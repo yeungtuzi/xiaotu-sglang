@@ -1160,3 +1160,38 @@ MTP index share candidate: requested=True topk=1 steps=3
 
 * **micro-bench 的收益是实的**（解包 2.85 + GEMM 1.24 = 4.10 ms/层，3.16×）；
 * 集成还差"带 gather 的 kernel"这一关，当前**默认关闭**，不影响已验证基线。
+
+---
+
+## 2026-11-21 22:10  J27 · fp8 集成：找到并修掉 3 个真问题，但模型内仍非法访存（下一步：小 prompt + LAUNCH_BLOCKING 定位）
+
+### 进度（每一条都是实测）
+
+1. **独立脚本证明 gather kernel 数值正确**：
+   `dev-docs/repro/moe_fp8_gather_gemm.py`（合成 sorted_ids）⇒ `max_err=0.00e+00`。
+   ⇒ kernel 本身的 gather 逻辑没问题。
+2. **性能瓶颈定位到"逐元素 gather"**：模型里那版每层要做 `P×K = 1.05 亿次`单字节 gather。
+   改为 **driver 侧先用 bf16 `index_select` 把 A 按 sorted 顺序预排好**（合并访存），
+   kernel 内改成顺序 `T.copy`（新增 `identity_rows` 模式）⇒ 全规模实测 **4.54 ms**（P_pad=65536）。
+3. **发现 per-row 激活尺度取错了位置**：identity 模式下 `As_[i]` 必须取 `Ascale[by*bm+i]`，
+   原来还在用 `RowSrc` 索引（那是"原槽位"语义）⇒ 已修。
+4. **发现 padding 规模远超预期**：4096 token 时 `num_post = 65536`，而 `P = 40960`
+   ⇒ **60% 是 per-expert 向 BM=128 对齐的填充**（每 expert 约 80 个 token 被凑到 128）。
+   这解释了为什么 fp8 GEMM 只有 ~59 TFLOPS（做了 1.6× 的无效功）。
+   ⇒ 后续把 BM 降到 64（填充降到 ~30%）是明确可做的优化，但要重新扫 tile。
+5. **模型内仍然非法访存**（`QFNMX_MOE_FP8 disabled ... illegal memory access`，
+   随后 GPU 上下文损坏、服务起不来）。用 `correct.env`（开关默认关）重启后
+   **prefill 3542 tok/s、ruler 全 0**，基线完好。
+
+### 下一步（已想好的定位路径）
+
+1. **小 prompt + `MUSA_LAUNCH_BLOCKING=1`**：把 `QFNMX_MOE_FP8_MIN_ROWS` 调到 64，
+   用 ~32 token 的请求让 fp8 路径第一次被调用，`LAUNCH_BLOCKING` 会把 illegal access
+   精确定位到具体 kernel/行（而不是异步报错）；
+2. 逐个隔离：先只跑 unpack（不跑 GEMM），再只跑 gate/up，再只跑 down；
+3. 顺便验证 padding 假设：对比 BM=64 时 `num_post` 与耗时。
+
+### 关于 reference 比对的两个坑（已记录，避免再浪费时间）
+
+* kernel 输出是 **sorted 顺序**，参考实现是**槽位顺序** ⇒ 必须 `ref.index_select(sids)` 后再比；
+* MUSA 上 `float8` 的 `index_select` 未实现 ⇒ 一律先转 bf16 再 gather。

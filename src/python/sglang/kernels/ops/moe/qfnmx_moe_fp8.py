@@ -84,7 +84,8 @@ def _build_unpack(NB: int, KB: int, bn: int = 16, bk: int = 2048, threads: int =
 
 
 def _build_gemm(
-    P: int, N: int, K: int, E: int, bm: int, bn: int, bk: int, stages: int, threads: int
+    P: int, N: int, K: int, E: int, bm: int, bn: int, bk: int, stages: int, threads: int,
+    identity_rows: bool = True,
 ):
     """带路由 gather + epilogue 缩放的 fp8 GEMM（静态形状，按 (P,N,K) 缓存）。
 
@@ -96,13 +97,13 @@ def _build_gemm(
 
     行号 >= P 的 padded 槽位写 0。
     """
-    key = ("gemm", P, N, K, E, bm, bn, bk, stages, threads)
+    key = ("gemm", P, N, K, E, bm, bn, bk, stages, threads, identity_rows)
     if key in _KT:
         return _KT[key]
     tilelang, T = _tl()
 
     @tilelang.jit(pass_configs=_pass_cfg(tilelang))
-    def build(P, N, K, E, bm, bn, bk, stages, threads):
+    def build(P, N, K, E, bm, bn, bk, stages, threads, IDENTITY_ROWS):
         NPB = (P + bm - 1) // bm          # 块的个数（与 RowSrc 长度一致）
         PB = max(NPB, 1)
 
@@ -124,33 +125,42 @@ def _build_gemm(
                 Rows = T.alloc_shared((bm,), "int32")
                 Cl = T.alloc_fragment((bm, bn), "float32")
                 T.clear(Cl)
-                e = BlockExpert[by]
+                e = T.max(BlockExpert[by], 0)
                 for i in T.Parallel(bm):
                     Rows[i] = RowSrc[by * bm + i]
-                    r = RowSrc[by * bm + i]
-                    As_[i] = T.if_then_else(r < P, Ascale[T.min(r, P - 1)], T.float32(0.0))
+                    # identity 模式下 A 已按 sorted 顺序排好 ⇒ 尺度也必须按顺序取，
+                    # 不能再用 RowSrc 去索引（那是"原槽位"的语义）。
+                    As_[i] = Ascale[by * bm + i]
                 for n in T.Parallel(bn):
                     Cs[n] = ColScale[e * N + bx * bn + n]
                 for k in T.Pipelined(T.ceildiv(K, bk), num_stages=stages):
-                    for i, kk in T.Parallel(bm, bk):
-                        r = Rows[i]
-                        As[i, kk] = T.if_then_else(
-                            r < P,
-                            A8[T.min(r, P - 1), k * bk + kk],
-                            T.Cast("float8_e4m3fn", T.float32(0.0)),
-                        )
+                    if IDENTITY_ROWS:
+                        # A 已在 driver 侧按 sorted 顺序预排好 ⇒ 顺序读（向量化），
+                        # 避免"每元素一次全球 gather"这个真实瓶颈。
+                        T.copy(A8[by * bm, k * bk], As)
+                    else:
+                        for i, kk in T.Parallel(bm, bk):
+                            r = Rows[i]
+                            As[i, kk] = T.if_then_else(
+                                r < P,
+                                A8[T.min(r, P - 1), k * bk + kk],
+                                T.Cast("float8_e4m3fn", T.float32(0.0)),
+                            )
                     T.copy(W8[e * N + bx * bn, k * bk], Bs)
                     T.gemm(As, Bs, Cl, transpose_B=True)
                 for i, j in T.Parallel(bm, bn):
                     Cl[i, j] = Cl[i, j] * As_[i] * Cs[j]
-                for i, j in T.Parallel(bm, bn):
-                    r = Rows[i]
-                    if r < P:
-                        Cout[r, bx * bn + j] = T.Cast("bfloat16", Cl[i, j])
+                if IDENTITY_ROWS:
+                    T.copy(Cl, Cout[by * bm, bx * bn])
+                else:
+                    for i, j in T.Parallel(bm, bn):
+                        r = Rows[i]
+                        if r < P:
+                            Cout[r, bx * bn + j] = T.Cast("bfloat16", Cl[i, j])
 
         return main
 
-    kern = build(P, N, K, E, bm, bn, bk, stages, threads)
+    kern = build(P, N, K, E, bm, bn, bk, stages, threads, identity_rows)
     _KT[key] = kern
     return kern
 
@@ -194,7 +204,11 @@ def _prep_one(w_packed: torch.Tensor, w_scale: torch.Tensor, pair: torch.Tensor)
         torch.tensor(2.0, device=w_packed.device), (m_n.float() - 127.0)
     ).to(torch.float32)
     out = torch.empty((NB, K), dtype=torch.float8_e4m3fn, device=w_packed.device)
-    kern = _build_unpack(NB, K)
+    # bk 必须整除 K（否则尾部列不会被写入）
+    bk = 2048
+    while bk > 32 and K % bk != 0:
+        bk //= 2
+    kern = _build_unpack(NB, K, bk=bk)
     kern(w_flat, s_flat, m_n, pair, out.view(torch.uint16).view(NB, KH))
     return out, col
 
@@ -257,36 +271,52 @@ def qfnmx_moe_fp8_forward(
     sorted_ids, expert_ids, num_post = moe_align_block_size(topk_ids, BM, E)
     num_post = int(num_post.item()) if torch.is_tensor(num_post) else int(num_post)
     npb = (num_post + BM - 1) // BM
-    if sorted_ids.numel() < npb * BM:
-        pad = npb * BM - sorted_ids.numel()
+    need = npb * BM
+    P_pad = need
+    if sorted_ids.numel() > need:      # align 返回的是 max 容量，按实际块数裁掉
+        sorted_ids = sorted_ids[:need]
+    if expert_ids.numel() > npb:
+        expert_ids = expert_ids[:npb]
+    if expert_ids.numel() < npb:       # 理论上不会，兜底
+        expert_ids = torch.cat(
+            [
+                expert_ids,
+                torch.zeros(npb - expert_ids.numel(), dtype=torch.int32, device=expert_ids.device),
+            ]
+        )
+    if sorted_ids.numel() < need:
+        pad = need - sorted_ids.numel()
         sorted_ids = torch.cat(
             [sorted_ids, torch.full((pad,), P, dtype=sorted_ids.dtype, device=sorted_ids.device)]
         )
 
-    h8, hscale = _quant_rows(hidden_states)                       # [T, K]
-    # 展平成 (token, topk) 槽位：槽位 s 的 token = s // topk
+    # 槽位 s 的 token = s // topk。
+    # ⚠️ 必须在 **bf16** 上做 gather：MUSA 的 float8 高级索引（IndexMusa）未实现。
     slot_of_token = torch.arange(num_tokens, device=hidden_states.device).repeat_interleave(topk)
-    P_pad = npb * BM
+    slot_hidden = hidden_states.index_select(0, slot_of_token)     # [P, K] bf16
 
-    def _pad_rows(x: torch.Tensor, pad_val: float) -> torch.Tensor:
-        if P_pad == P:
-            return x
-        out = torch.full((P_pad,) + x.shape[1:], pad_val, dtype=x.dtype, device=x.device)
-        out[:P] = x
-        return out
+    need = npb * BM
+    rows = sorted_ids[:need].to(torch.int64).clamp(max=P - 1)
+    if need < P_pad:
+        rows = torch.cat(
+            [rows, torch.zeros(P_pad - need, dtype=torch.int64, device=rows.device)]
+        )
+    elif need > P_pad:
+        rows = rows[:P_pad]
 
-    a8_pad = _pad_rows(h8[slot_of_token], 0.0)
-    asc_pad = _pad_rows(hscale[slot_of_token], 1.0)
+    # 按 sorted 顺序预排 A（bf16 上 index_select 是合并访存），随后再量化成 fp8；
+    # kernel 内因此不需要逐元素 gather（那是上一版慢/出错的根源）。
+    h_sorted = slot_hidden.index_select(0, rows)                   # [P_pad, K] bf16
+    a8, asc = _quant_rows(h_sorted)
 
     gate_up = torch.empty((P_pad, N13), dtype=torch.bfloat16, device=hidden_states.device)
-    gemm1 = _build_gemm(P_pad, N13, K, E, BM, 256, 128, 3, 256)
-    gemm1(
-        a8_pad,
-        asc_pad,
+    _build_gemm(P_pad, N13, K, E, BM, 256, 128, 3, 256)(
+        a8,
+        asc,
         w13_fp8.view(-1, K),
         col13,
-        sorted_ids,
-        expert_ids[:npb].contiguous(),
+        rows.to(torch.int32),
+        expert_ids,
         gate_up,
     )
 
@@ -298,21 +328,25 @@ def qfnmx_moe_fp8_forward(
         act2 = (torch.nn.functional.gelu(g.float()) * u.float()).to(torch.bfloat16)
 
     a2_8, a2_scale = _quant_rows(act2)
-    a2_pad = _pad_rows(a2_8, 0.0)
-    a2sc_pad = _pad_rows(a2_scale, 1.0)
+    if P_pad > P:
+        pad_n = P_pad - P
+        a2_8 = torch.cat([a2_8, torch.zeros((pad_n, I), dtype=a2_8.dtype, device=a2_8.device)])
+        a2_scale = torch.cat([a2_scale, torch.ones(pad_n, dtype=a2_scale.dtype, device=a2_scale.device)])
+
     out_sorted = torch.empty((P_pad, K), dtype=torch.bfloat16, device=hidden_states.device)
-    gemm2 = _build_gemm(P_pad, K, I, E, BM, 256, 64, 3, 256)
-    gemm2(
-        a2_pad,
-        a2sc_pad,
+    _build_gemm(P_pad, K, I, E, BM, 256, 64, 3, 256)(
+        a2_8,
+        a2_scale,
         w2_fp8.view(-1, I),
         col2,
-        sorted_ids,
-        expert_ids[:npb].contiguous(),
+        rows.to(torch.int32),
+        expert_ids,
         out_sorted,
     )
 
-    w = topk_weights.reshape(-1).to(torch.float32)
+    # 按 sorted 顺序收回：sorted 行的槽位号 = sorted_ids[:P]
+    slot_sorted = sorted_ids[:P].to(torch.int64)
+    w = topk_weights.reshape(-1).to(torch.float32)[slot_sorted]
     out = torch.zeros((num_tokens, K), dtype=torch.float32, device=hidden_states.device)
-    out.index_add_(0, slot_of_token, out_sorted[:P].float() * w[:, None])
+    out.index_add_(0, slot_of_token[slot_sorted], out_sorted[:P].float() * w[:, None])
     return out.to(hidden_states.dtype)
