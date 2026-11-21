@@ -170,3 +170,155 @@ target      : GPUTarget(backend='musa', arch=31, warp_size=32)
   fp16 tile=256x128x64:     0.72 ms     189.7 TFLOPS
   fp8  tile=256x128x64:     0.45 ms     305.3 TFLOPS
 ```
+
+---
+---
+
+# BUG REPORT #2 — MCCL：LL128 系列协议**完全不搬运数据**；SIMPLE 只有 15–22 GB/s（MTLink 可达 224 GB/s）
+
+**状态**：已复现，可独立运行，结论确定
+**报告日期**：2026-11-22
+**复现脚本**：`tools/check_mccl.py`（数值）、`dev-docs/repro/mccl_ar_bench.py`（速度/抖动）、
+`dev-docs/repro/mccl_ar_via_broadcast.py`（broadcast 是否搬数据）
+
+---
+
+## 1. 一句话结论
+
+在同一台 **MTT S5000 × 8 + 驱动 5.2.0-server** 的机器上，MCCL 的
+**`MCCL_PROTOS=1(LL128) / 4(COLLNET_LL128) / 8(FCX_SIMPLE) / 16` 四个协议族
+对所有集合通信（`all_reduce` / `broadcast` / `all_gather`）都不搬运任何数据**，
+表现为"极快"（21 MB 只要 0.098–0.153 ms，看起来 224 GB/s），实际结果就是本地 buffer；
+唯一能用的 **`MCCL_PROTOS=2`（RING_SIMPLE）只有 15–22 GB/s**，
+而同一对 GPU 的 MTLink 能力是 **224 GB/s**（由 LL128 广播的耗时反推）。
+
+---
+
+## 2. 硬件事实：本机有 MTLink（不是只有 PCIe）
+
+```
+$ mthreads-gmi topo -m        # Legend 原文
+MTx = Topology path that is a bonded set of x MTLinks.
+```
+
+GPU0..GPU7 两两之间均显示 **`MT2` = 2 条 bonded MTLink**。
+（注意 `mthreads-gmi -q` 里的 `PCIe Generation: Max 5 / Current 5, Link Width 16x`
+是**主机侧**链路，不是卡间链路。）
+
+实测（84 MB，`dev-docs/repro/musa_link_bw.py`）：
+
+| 路径 | 带宽 |
+|---|---:|
+| H2D（pin 内存） | 55.2 GB/s |
+| D2H | 53.9 GB/s |
+| torch `copy_` 跨卡（P2P） | **34.5 GB/s** |
+| MCCL `all_reduce` @PROTOS=2（21 MB） | 15–22 GB/s |
+
+⇒ 连 torch_musa 的跨卡 `copy_` 也只跑到 PCIe 量级，**没有用上 MT2**。
+
+---
+
+## 3. 缺陷 1：LL128/COLLNET_LL128/FCX_SIMPLE/PROTOS=16 **不搬数据**
+
+### 3.1 数值证据（`tools/check_mccl.py`）
+
+用解析可验证的输入：`rank0 = x`、`rank1 = -x` ⇒ `all_reduce` 必须逐位为 0。
+
+```
+MCCL_PROTOS=1 : 512B/4KB/64KB/512KB/2MB/8MB/20MB 全部 err = max|x|
+MCCL_PROTOS=4 : 同上
+MCCL_PROTOS=8 : 同上
+MCCL_PROTOS=16: 同上
+MCCL_PROTOS=2 : 全部 0.000e+00  PASS
+```
+
+两种用例的误差**完全相等**（`err(|sum=0|) == err(|sum=2x|)`）⇒ 返回的就是本地 buffer。
+
+### 3.2 broadcast 也不搬（排除"只有 reduce 坏"的解释）
+
+`dev-docs/repro/mccl_ar_via_broadcast.py`，同一进程内重复 3 次，rank0 侧打印：
+
+```
+PROTOS=1:
+  all_reduce[0]        = 1.0   (应为 3.0)
+  2×broadcast+add[0]   = 2.0   (应为 3.0)   ← 1.0+1.0 = 自己加自己
+PROTOS=2:
+  all_reduce[0]        = 3.0   ✅
+  2×broadcast+add[0]   = 3.0   ✅
+```
+
+`2×broadcast+add = 自己+自己` 说明 **LL128 下的 `broadcast` 同样没有把对端数据搬过来**。
+
+> 陷阱提示：如果只在 rank0 上校验 `broadcast(x, src=0)`，rank0 的值本来就对，
+> 会误判成"广播正确"。必须在**接收方**（rank1）或用"两个 rank 值不同"的用例校验。
+
+### 3.3 速度（21 MB，120 次采样，`mccl_ar_bench.py`）
+
+| PROTOS | p50 | "带宽" |
+|---|---:|---:|
+| 0（默认） | **8.84 ms** | 2.4 GB/s |
+| 2（SIMPLE） | 1.00–2.02 ms | 15–22 GB/s |
+| 1 / 4 / 8 | 0.096–0.098 ms | 213–224 GB/s（假） |
+| 16 | 0.153 ms | 137 GB/s（假） |
+| 32 | 启动即崩 | — |
+
+### 3.4 影响
+
+* 任何依赖 MCCL LL128 的负载会**静默得到错误结果**（自洽性检查测不出来，只有语义/数值校验能发现）；
+* 我们踩过的实际后果：开 LL128 后模型总结退化成两个汉字（见 `dev-docs/JOURNAL.md` J19–J20）；
+* `MCCL_PROTOS=0`（默认）虽然正确但慢到 **8.84 ms/21 MB**，
+  服务内实测 ~11.6 ms/次 ⇒ 4096 token prefill 从 3533 tok/s 掉到 **1799.6 tok/s**。
+
+---
+
+## 4. 缺陷 2：SIMPLE 的带宽只有 MTLink 的 1/10，且抖动大
+
+* MTLink 能力（由 LL128 广播 0.098 ms / 21 MB 反推）：**224 GB/s**；
+* SIMPLE 实测：**15–22 GB/s**；同一尺寸在不同进程/上下文里会在 **1.0 ↔ 2.0 ms** 之间成倍跳动；
+* 调 `MCCL_MAX_NCHANNELS=8` / `MCCL_NTHREADS=512` / `MCCL_BUFFSIZE=8M` 均无改善；
+* `MCCL_DEBUG=INFO` 显示它确实走的是直连 P2P：
+  `Channel 00 : 0[24000] -> 1[44000] via P2P/IPC/read`，`4 coll channels, 4 p2p channels`。
+
+⇒ 传输路径是对的，**带宽利用率只有 ~7–10%**。
+
+---
+
+## 5. 缺陷 3（相关）：TileLang/tvm_ffi 不允许 kernel 访问对端显存
+
+想绕开 MCCL 自写 transport 时遇到：
+
+```
+RuntimeError: kernel main input Dst device_id expected 0, but got 1
+```
+
+即 launch 适配器按 `tensor.device_id` 校验，禁止把**对端显存**的 tensor 传给本卡 kernel。
+而 MUSA 的 UVA + peer access（`torch.musa.can_device_access_peer(0,1) == True`）本身
+是支持这种访问的，所以这是**软件层面的限制**，不是硬件限制。
+
+---
+
+## 6. 复现步骤
+
+```bash
+# 1) 数值（每个协议单独一次启动）
+for p in 1 2 4 8 16; do
+  MCCL_PROTOS=$p MUSA_VISIBLE_DEVICES=1,2 torchrun --nproc_per_node=2 \
+    --master_port=$((29900+p)) tools/check_mccl.py
+done
+
+# 2) 速度/抖动
+MUSA_VISIBLE_DEVICES=1,2 MCCL_PROTOS=2 torchrun --nproc_per_node=2 \
+  dev-docs/repro/mccl_ar_bench.py --iters 120 --sizes 10485760
+
+# 3) 链路能力对照（H2D / D2H / P2P copy / 多流）
+MUSA_VISIBLE_DEVICES=1,2 python3 dev-docs/repro/musa_link_bw.py
+```
+
+---
+
+## 7. 建议上游修复优先级
+
+1. **LL128 系不搬数据**（正确性缺陷，最严重，且静默）；
+2. **SIMPLE 带宽只有 MTLink 的 1/10**（性能缺陷，直接影响 TP 推理吞吐）；
+3. **torch_musa 跨卡 `copy_` 只跑到 34.5 GB/s**（同样没用上 MT2）；
+4. **TileLang launch 的 `device_id` 校验** 允许 peer tensor（或提供显式开关）。
