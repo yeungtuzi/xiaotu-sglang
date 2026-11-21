@@ -322,3 +322,58 @@ MUSA_VISIBLE_DEVICES=1,2 python3 dev-docs/repro/musa_link_bw.py
 2. **SIMPLE 带宽只有 MTLink 的 1/10**（性能缺陷，直接影响 TP 推理吞吐）；
 3. **torch_musa 跨卡 `copy_` 只跑到 34.5 GB/s**（同样没用上 MT2）；
 4. **TileLang launch 的 `device_id` 校验** 允许 peer tensor（或提供显式开关）。
+
+---
+
+## 8. 追加实测（2026-11-22 00:40）：**用户 kernel 的 peer 访问只跑到 PCIe 速度**
+
+想绕开 MCCL 自写 transport，做了三件事并全部实测：
+
+### 8.1 绕过 TileLang 的 `device_id` 校验
+
+`tilelang.jit(execution_backend="cython")` **不会**校验 `device_id`（默认的 tvm_ffi 会）：
+`backend="cython"` 时 peer tensor 可以被传进 kernel，但**必须先显式启用 peer access**，
+否则直接 `MUSA error: an illegal memory access`。
+
+### 8.2 用 ctypes 启用 peer access（含 MTLink 交错模式）
+
+`/usr/local/musa-4.3.5/include/driver_types.h` 里定义了：
+
+```
+musaPeerAccessDefault                0x00
+musaPeerAccessUnidirInterleaved      0x01   (mtlink/pcie ratio 9:55)
+musaPeerAccessBidirInterleaved       0x02   (mtlink/pcie ratio 1:3)
+musaPeerAccessHeteroInterleaved      0x03
+musaPeerAccessHeteroBidirInterleaved 0x04
+```
+
+`libmusart.so` 导出 `musaDeviceEnablePeerAccess(int peer, unsigned int flags)`，可用 ctypes 直接调：
+
+```python
+import ctypes
+rt = ctypes.CDLL("/usr/local/musa-4.3.5/lib/libmusart.so")
+rt.musaDeviceEnablePeerAccess(1, 0x02)      # rc=0 表示成功
+```
+
+### 8.3 结果：**五种模式带宽完全一样，都是 PCIe 速度**
+
+| flags | kernel peer 0→1 | kernel peer 1→0 | torch `copy_` |
+|---|---:|---:|---:|
+| 0x00 | 27.9 GB/s | 35.2 GB/s | 31.4 GB/s |
+| 0x01 | 27.9 | 35.1 | 31.4 |
+| 0x02 | 27.9 | 35.2 | 31.4 |
+| 0x03 | 28.2 | 35.5 | 31.5 |
+| 0x04 | 27.9 | 35.1 | 31.4 |
+| （对照）同卡 kernel 拷贝 | **253–263 GB/s** | | |
+
+⇒ **MTLink 交错模式对本机无效**：无论哪个 flag，用户态 kernel 的 peer 读写都停在
+28–35 GB/s（PCIe5 x16 量级），而同卡拷贝有 253 GB/s，说明限制在**跨卡路径**而非 kernel 本身。
+
+### 8.4 对"自写 transport 可提速 10–20×"这一预期的更正
+
+* 先前算出的"MTLink 224 GB/s"来自 **LL128 广播的耗时**，而 LL128 被证明**根本不搬数据**
+  （见缺陷 1）⇒ 该数字**不能**作为 MTLink 能力证据，撤回；
+* 现在唯一可信的跨卡带宽上界是：torch `copy_` 31–35 GB/s、用户 kernel peer 28–35 GB/s、
+  MCCL SIMPLE all-reduce **42 GB/s wire**（21 MB / 1.0 ms，等效 21 GB/s）；
+* ⇒ **自写 kernel transport 不会比 MCCL SIMPLE 更快**（后者已经是目前最快的可用路径），
+  该方向到此为止，除非上游能让 MTLink 真正参与寻址。

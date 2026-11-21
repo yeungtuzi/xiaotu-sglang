@@ -1510,3 +1510,31 @@ rank0 的 `2×broadcast` 结果 = 1.0+1.0（自己加自己）⇒ 连 broadcast 
 
 1. LL128 / COLLNET_LL128 / FCX_SIMPLE 在本机**不搬运任何数据**（复现：`tools/check_mccl.py`）；
 2. torch_musa 跨卡 `copy_` 只有 34.5 GB/s，远低于 MT2 能力（broadcast 在 LL128 下能到 224 GB/s）。
+
+---
+
+## 2026-11-22 00:45  J36 · 自写 peer transport：做出来了，但**不比 MCCL 快**（收回乐观估计）
+
+### 实现（可复用）
+
+1. **绕过 TileLang 的 `device_id` 校验**：`tilelang.jit(execution_backend="cython")`；
+2. **启用 peer access**：ctypes 调 `libmusart.so` 的
+   `musaDeviceEnablePeerAccess(peer, flags)`（不调用会直接 illegal memory access）；
+3. 脚本：`dev-docs/repro/musa_peer_enable.py`（含 flags 参数与 copy_/kernel 对照）。
+
+### 实测（21 MB，GPU1/2）
+
+| 路径 | 0→1 | 1→0 |
+|---|---:|---:|
+| kernel peer（flags=0x00/01/02/03/04 全都一样） | **27.9–28.2 GB/s** | 35.1–35.5 GB/s |
+| torch `copy_` | 31.4 | — |
+| 同卡 kernel 拷贝（对照） | 253–263 | — |
+| MCCL SIMPLE all-reduce（21 MB / 1.0 ms） | 21 GB/s 有效 / 42 GB/s wire | |
+
+### 结论（撤回上一轮的乐观估计）
+
+* 用户态 kernel 的跨卡访问**停在 PCIe 级带宽**，五种"MTLink 交错"模式没有任何差异；
+* 因此自写 transport 最好也就 28–35 GB/s，**比 MCCL SIMPLE 的 42 GB/s wire 还慢**；
+* 之前算出的 "MTLink 224 GB/s" 来自 LL128 广播——而 LL128 根本不搬数据，
+  该数字**不能**当作链路能力，已在 bug 文档 8.4 节更正；
+* ⇒ TP=2 的 AR 目前最优解仍是 `MCCL_PROTOS=2`，成本 ~1–2 ms / 21 MB，无法再降。

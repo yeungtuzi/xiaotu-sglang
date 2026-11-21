@@ -369,3 +369,16 @@ PROTOS=1 同一进程内重复 3 次：
 4. 想真正吃满 MTLink，只能自己写 transport（TileLang 直接读写对端显存）——
    但 TileLang 的 launch 适配器会校验 `device_id`（`kernel main input Dst device_id
    expected 0, but got 1`），需要绕过（raw pointer 绑定/IPC handle），属于中等工程量。
+
+### 6.8 自写 transport 的实测结论（2026-11-22 00:40）：**不可行**，收回 6.7 的乐观估计
+
+| 步骤 | 结果 |
+|---|---|
+| 绕过 TileLang `device_id` 校验 | ✅ `execution_backend="cython"` 可行 |
+| peer 访问前提 | 必须显式 `musaDeviceEnablePeerAccess(1, flags)`（ctypes 调 `libmusart.so`），否则 illegal access |
+| flags 0x00/0x01/0x02/0x03/0x04 全试 | **带宽完全一致**：0→1 27.9–28.2 GB/s，1→0 35.1–35.5 GB/s |
+| 同卡 kernel 拷贝（对照） | 253–263 GB/s |
+| MCCL SIMPLE all-reduce | 21 GB/s 有效 / **42 GB/s wire** |
+
+⇒ 用户态 kernel 的跨卡访问只有 PCIe 级带宽，**比 MCCL SIMPLE 还慢**；
+"MTLink 224 GB/s"那个数字来自 LL128 的假路径，不能作数。自写 transport 到此为止。
