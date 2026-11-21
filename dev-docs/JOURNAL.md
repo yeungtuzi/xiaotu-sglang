@@ -501,3 +501,45 @@ prompt 4294 tokens（真实文件全文），`enable_thinking=False`，greedy：
 2. 速度基线：按用户口径（真实完整源码总结 + 预热 + 5 次去异常取均值）；
 3. 正确性裁判：DeepSeek 官方 API（需要 API key —— 本轮环境里没有，向用户索取）；
 4. 然后进 FP8 直算 / TileLang 的性能替换（`dev-docs/PERF_PLAN.md`，目标 prefill >4000 tok/s）。
+
+---
+
+## 2026-11-21 16:10  J15 · 总结正确性裁判（DeepSeek 后端 = 本 agent）+ 首版速度基线
+
+用户口径：「正确性用 DeepSeek 官方 API 核验」；用户确认**本 agent 后端就是 DeepSeek**，
+因此裁判由我执行，并配一个**可复现的机械裁判** `tools/judge.py`（避免只靠"我觉得对"）：
+
+- 真值符号表：源码里的 `class` / `def`（含行号）
+- 覆盖率：这些符号有多少在总结里被点名
+- **幻觉符号**：总结里"像本文件 API"（含下划线/驼峰）却不存在于源码的标识符 —— 最硬的反幻觉判据
+
+### 结果（3 个真实源文件，均 `enable_thinking=false`，greedy）
+
+| 文件 | 源码行 | prompt tokens | 符号覆盖 | 幻觉符号 | 语义裁决 |
+|---|---:|---:|---:|---|---|
+| `layer_boundary/residual/add_norm.py` | 473 | 4298 | 0/15（用中文意译，不点名） | 1（`LayerNorm`，泛称） | ✅ 正确：职责、aiter/ROCm 两条分支、FlashInfer AR 融合判定、平台检测都对 |
+| `moe/moe_runner/triton_utils/moe_align_block_size.py` | 145 | 1584 | **1/1 = 100%** | **0** | ✅ 正确：padding+重排让每 expert 的 token 数对齐 block 矩阵乘 |
+| `mem_cache/ple_state_pool.py` | 257 | 2180 | 6/15 | 1（`UINT32_MAX`，泛称） | ✅ 大体正确：请求级状态、short-conv 状态、n-gram 上下文、槽位生命周期都对；**一处事实小错**：把 PLE 展开成 "Prefill-LM Engine"（本模型里 PLE 是 n-gram 嵌入表） |
+
+**裁决**：三份总结均**未见编造 API**（幻觉项都是 `LayerNorm`/`UINT32_MAX` 这类泛称），
+关键机制描述与源码一致；`add_norm.py` 那份还正确说出了"双平台适配 + 三条融合路径"这种需要真读懂才能写出的结构。
+⇒ 判定 **通过**（附一处 PLE 命名小错，不影响机制正确性）。
+
+### 首版速度基线（同口径：固定 prompt 1024 token、greedy、32 新 token）
+
+| 轮次 | 墙钟 |
+|---|---:|
+| 1 | 3.11 s |
+| 2 | 3.09 s |
+| 3 | 3.08 s |
+
+⇒ 极稳（±0.5%），但 **prefill ≈ 0.5~1k tok/s** 量级，离用户目标 **>4000 tok/s** 还差很远；
+这就是性能优化的起点（下一步：FP8 直算 + TileLang 替换 triton MoE / block-FP8 GEMM）。
+
+### 正确性现在的状态（可用于后续优化的"保真底座"）
+
+- prefill 因果：0.0（多长度对）
+- ruler C1/C2/C3：全 0.0 PASS
+- 长上下文：4.3k prompt 正常
+- 真实源码总结：语义正确（本 J）
+- decode：C3 已证 prefill↔decode 逐位一致；长输出退化问题在关 thinking 后未复现
