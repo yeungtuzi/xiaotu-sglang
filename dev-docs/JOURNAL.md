@@ -449,3 +449,55 @@ M=59  down GEMM   : (sorted M=590) BLOCK_M=128 N=64 K=32 G=8 warps=8 stages=3
 1. 把"BLOCK_M=16 才正确"从"环境变量"变成**代码里的默认策略**（MXFP4 路径强制 BLOCK_M=16 或修 kernel）；
 2. 长上下文（2k/4k+）与真实源码总结跑起来，接 DeepSeek 裁判核验；
 3. 然后按 `dev-docs/PERF_PLAN.md` 做 FP8 直算 + TileLang 的性能替换（目标 prefill >4000 tok/s）。
+
+---
+
+## 2026-11-21 15:55  J14 · ★ 正确性里程碑：长上下文（4.3k prompt）真实源码总结**语义正确**；配置钉成 env 基线
+
+### 1) 把"正确配置"钉进环境基线（不再靠手工）
+
+新增 `tools/envs/correct.env`（= hist.env + 两行钉死项）：
+```
+QFNMX_MOE_CFG_MIN_M=0
+QFNMX_MOE_CFG=16,32,32,1,4,2
+```
+为什么必须钉：本移植的 MXFP4 专家 GEMM **只有这一档 tile 与反量化参考一致**，
+而默认路径会按 token 数从 tuned JSON / 启发式里选到 `BLOCK_SIZE_M=128, BLOCK_SIZE_N=64`
+之类组合（数值错，且 51/60 两个长度会选到不同条目 ⇒ 因果性失败）。
+代码侧也做了三处收敛（`fused_moe_triton_config.py` 的 `_QFNMX_MXFP4_SAFE_CFG`、
+`_prepare_fused_moe_run` 的先修配置再对齐、down GEMM 的 launch 侧钳制），
+但只要 tuned JSON 还在，硬钉 env 是最可靠的。
+
+### 2) 验证（`ENVFILE=tools/envs/correct.env`，真实服务）
+
+| 判据 | 结果 |
+|---|---|
+| 因果 51/60 | **0.000000e+00** |
+| ruler C1 确定性 / C2 因果 / C3 prefill↔decode | **全 0.0，VERDICT: PASS** |
+| **M=1024 prefill** | ✅ 正常（16 token） |
+| **M=4294 prefill + 总结**（真实源文件 `layer_boundary/residual/add_norm.py`） | ✅ 4294 prompt tokens 正常出 1024 token 答复 |
+
+### 3) 真实源码总结质量（关键：不止"不崩"，而是**内容对**）
+
+prompt 4294 tokens（真实文件全文），`enable_thinking=False`，greedy：
+
+输出 3011 字，正确识别出：
+- 文件职责：残差加法 + RMSNorm（+可选量化）的**跨后端融合调度**；
+- ROCm/aiter 路径 `_fused_rmsnorm_fp8_per_token_quant` 的两条分支与返回结构；
+- FlashInfer All-Reduce 融合的判定函数组；
+- 平台检测（`_is_cuda` / `_is_sm90` / `_is_hip`）与双平台适配。
+
+⇒ **prefill 侧（含长上下文、真实源码、总结任务）已经可用**。
+
+### 4) 一个使用上的坑（记为口径）
+
+- 默认 chat template 会进 thinking，**长输出会退化/不收尾**；总结类任务必须
+  `chat_template_kwargs={"enable_thinking": false}`（或不用 chat 模板）。
+- 早前"模型会陷循环"的现象，在钉好 MoE 配置 + 关 thinking 后**没有再出现**。
+
+### 5) 下一步
+
+1. decode 侧口径确认（C3 已过，还要做一次"长输出不退化"的 512+ token 生成观测）；
+2. 速度基线：按用户口径（真实完整源码总结 + 预热 + 5 次去异常取均值）；
+3. 正确性裁判：DeepSeek 官方 API（需要 API key —— 本轮环境里没有，向用户索取）；
+4. 然后进 FP8 直算 / TileLang 的性能替换（`dev-docs/PERF_PLAN.md`，目标 prefill >4000 tok/s）。

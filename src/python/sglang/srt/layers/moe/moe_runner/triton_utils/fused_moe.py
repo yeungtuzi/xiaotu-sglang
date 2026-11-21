@@ -618,6 +618,17 @@ def _qfnmx_cfg_fix(config, num_tokens, use_int4_w4a16, block_shape):
         and int(cfg.get("BLOCK_SIZE_K", 0)) > int(block_shape[1])
     ):
         cfg["BLOCK_SIZE_K"] = int(block_shape[1])
+    # QFNMX_MXFP4_BM16：MXFP4 专家 GEMM 在本仓库里 **BLOCK_SIZE_M>=32 会静默算错**
+    # （实测：51/60 因果差 5.6~6.7 vs BLOCK_M=16 时 0.0；反量化参考比对也只有 16 对得上）。
+    # 因此默认把 MXFP4 路径的 BLOCK_SIZE_M 固定为 16；需要扫参时用 QFNMX_MOE_CFG 覆盖。
+    if use_int4_w4a16 and not _os_cfg.environ.get("QFNMX_MOE_CFG"):
+        if int(cfg.get("BLOCK_SIZE_M", 0)) != 16:
+            print(
+                "[QFNMX_CFG_FIX] int4 BM %s -> 16 (M=%d N=%s bs=%s)"
+                % (cfg.get("BLOCK_SIZE_M"), num_tokens, cfg.get("BLOCK_SIZE_N"), block_shape),
+                flush=True,
+            )
+        cfg["BLOCK_SIZE_M"] = 16
     _ov = _os_cfg.environ.get("QFNMX_MOE_CFG", "")
     if _ov:
         _thr = int(_os_cfg.environ.get("QFNMX_MOE_CFG_MIN_M", "512") or 0)

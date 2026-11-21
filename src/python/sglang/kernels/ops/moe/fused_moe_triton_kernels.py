@@ -956,6 +956,26 @@ def invoke_fused_moe_kernel(
                 config["num_stages"] = _parts[5]
         except Exception as _e:
             print(f"[QFNMX_MOE_CFG] bad override {_ov!r}: {_e}", flush=True)
+    # QFNMX_CFG_FIX_AT_LAUNCH：down GEMM 的 config 走的是另一条解析路径
+    # （不在 _prepare_fused_moe_run 里），这里再兜一次 clamp。
+    # 第一 GEMM 的对齐已按 clamp 后的 BLOCK_SIZE_M 做完，所以这里不会破坏对齐。
+    # QFNMX_DOWN_BM16：MXFP4 的第二个 GEMM（down，top_k==1）在 auto 配置下
+    # 会随 sorted-token 数选到 BLOCK_SIZE_M=128，而本仓库该组合数值是错的
+    # （实测：M=510 时 16、M=590 时 128 ⇒ 同前缀不同总长结果不同）。
+    # 对齐是按第一个 GEMM 的 BLOCK_SIZE_M（16）做的，这里必须保持一致。
+    # 两个 GEMM 都强制同一套"已知安全" tile：tuned JSON 里的 128/64 组合在本移植上数值错，
+    # 且 51/60 两个长度可能命中不同 JSON 条目 ⇒ 因果性失败。BLOCK_SIZE_M 必须与
+    # moe_align_block_size 使用的值一致（up GEMM 的配置），这里保持 16。
+    if use_int4_w4a16 and not os.environ.get("QFNMX_MOE_CFG"):
+        config = dict(config)
+        config.update(
+            BLOCK_SIZE_M=16,
+            BLOCK_SIZE_N=32,
+            BLOCK_SIZE_K=32,
+            GROUP_SIZE_M=1,
+            num_warps=4,
+            num_stages=2,
+        )
     _qk = (int(A.shape[0]), str(config.get("BLOCK_SIZE_M")),
            str(config.get("BLOCK_SIZE_N")), str(config.get("BLOCK_SIZE_K")),
            str(config.get("GROUP_SIZE_M")), str(config.get("num_warps")),
