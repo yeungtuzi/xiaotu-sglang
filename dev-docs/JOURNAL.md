@@ -1452,3 +1452,23 @@ profile 里 `mccl:all_reduce` 占 24.5% 是在**混合 prefill+decode** 的窗�
 * 自写 P2P 归约（peer copy 35 GB/s + kernel 内相加，理论 ~0.7 ms/21 MB，比 SIMPLE 快 ~30%）；
 * 用 TileLang 写一个"读对端显存"的 kernel，验证 35 GB/s 是链路极限还是 torch_musa 的 copy 路径限制
   （若后者，AR 还有更大空间）。
+
+---
+
+## 2026-11-22 00:15  J34 · MCCL 二次复核：链路是 PCIe5 x16（无 MTLink），MCCL 确实走直连 P2P 且无抖动
+
+用户提示"卡跑在 PCIe5 x16，H2D 测过能到 ~50 GB/s"，据此复核：
+
+| 项 | 结果 |
+|---|---|
+| `mthreads-gmi -q` | PCIe **Gen5 x16**（Max=Current），确认无 MTLink |
+| H2D / D2H（84 MB） | **55.2 / 53.9 GB/s**（与用户实测一致） |
+| P2P `copy_` 单向 / 双向并发 | 34.5 / 聚合 34.2 GB/s（双向不翻倍 ⇒ 非全双工或走了 host 中转） |
+| MCCL 传输（`MCCL_DEBUG=INFO`） | `via P2P/IPC/read`，4 coll + 4 p2p channels ⇒ **确实是直连 P2P** |
+| PROTOS=2 的抖动 | 120 次：min 0.962 / p50 1.007 / p99 1.045 / max 1.045 ms ⇒ **max/min=1.1×** |
+| 效率 | 42 MB/55 GB/s = 0.76 ms 下限 vs 实测 1.00 ms ⇒ 峰值的 **76%** |
+
+⇒ "AR 偶尔几十 ms"只在**默认协议**下出现（PROTOS=0，实测 8.84 ms 独立 / ~11.6 ms 服务内，
+prefill 1799 vs 3533 tok/s）；`correct.env` 用的 PROTOS=2 既正确又稳定，且已在硬件极限附近。
+
+⇒ 自写 P2P 归约的天花板：最多再快 ~25%（≈24 ms/prefill ≈2%），不建议投入。

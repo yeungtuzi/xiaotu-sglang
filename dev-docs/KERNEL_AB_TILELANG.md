@@ -322,3 +322,43 @@ MCCL_PROTOS=2: 全部 err = 0.000e+00  PASS
 
 新增 `tools/check_mccl.py`：一条命令即可验证某个 `MCCL_PROTOS` 是否真的在归约
 （任何换驱动/换 MCCL 版本后应当先跑它）。已写进本文件顶部的告警。
+
+### 6.5 补充（用户提示"卡在 PCIe5 x16，H2D 约 50GB/s"之后的复核）
+
+**链路到底是不是 MTLink？不是。** `mthreads-gmi -q -i 1`：
+
+```
+PCIe Generation : Max 5 / Current 5
+Link Width      : Max 16x / Current 16x
+```
+
+实测（84 MB）：
+
+| 路径 | 带宽 |
+|---|---:|
+| H2D（pin 内存） | **55.2 GB/s** |
+| D2H | 53.9 GB/s |
+| P2P `copy_` 单向 | 34.5 GB/s |
+| P2P 双向并发 | 聚合 34.2 GB/s（单向 17.1） |
+| P2P 4 块 / 2 流 | 30.7 GB/s |
+
+⇒ 用户实测的 H2D ≈50 GB/s 与这里一致；`topo -m` 里 GPUs 之间的 `MT2` 只是
+mthreads-gmi 的 PCIe 拓扑标记（主板内 2 跳），**不是** MTLink 链路。
+所以"走 P2P 应该非常快"在本机不成立：上限就是 PCIe5 x16 的 ~55 GB/s。
+
+**MCCL 其实已经在用直连 P2P。** `MCCL_DEBUG=INFO`（PROTOS=2）：
+
+```
+Channel 00 : 0[24000] -> 1[44000] via P2P/IPC/read
+4 coll channels, 4 p2p channels, 4 p2p channels per peer
+```
+
+且此协议下抖动极小：21 MB 的 120 次采样 `min 0.962 / p50 1.007 / p99 1.045 / max 1.045 ms`
+（max/min = 1.1×）。**没有"几十 ms"的抖动**——那种抖动只在默认协议（PROTOS=0）下出现。
+
+**效率核算**：TP=2 环式 AR 每 rank 要收发各 21 MB ⇒ 42 MB / 55 GB/s = **0.76 ms 理论下限**，
+实测 1.00 ms ⇒ **达到峰值的 76%**（read-based IPC 传输的典型效率）。
+即使自写 P2P 归约，最多再快 ~25%，折合每次 prefill 约 **24 ms（~2%）**——性价比很低。
+
+⇒ AR 这条线的结论：**没有配置错误，已在硬件极限附近**；唯一真缺陷是
+LL128 系列协议不归约（上游 bug）与默认协议过慢（已规避）。
