@@ -763,3 +763,59 @@ MoE 仍占 ~54%，注意力 ~35%。两者都在 Triton 上；按 `BUG_Triton_MUS
 **换 TileLang kernel 才是数量级空间**：
 1. 先用 TileLang 写"每 expert 一段"的 MoE（bf16 解包 + tensor core），目标 MoE ≤5 ms/层；
 2. 注意力（QSA 的 indexer 已是 TileLang；GDN/`linattn` 6.16 ms/层 ×36 是新目标）。
+
+---
+
+## 2026-11-21 18:20  J19 · ★★ 达成用户目标：prefill **4460 tok/s（4096）/ 4831（8192）**，正确性仍全 0
+
+### 用 kernel 级 profile 找到了大头：**TP all-reduce**
+
+关掉 decode 图捕获后 `QFNMX_PROF=1` 可以正常出表（之前失败是 Kineto 与图捕获冲突）。
+DEV 榜第一是 `mcclKernel_AllReduce_RING_SIMPLE_Sum___mt_bfloat16`，
+`record_param_comms` 累计 **491 ms / 709 ms 设备时间（69%）**，共约 1763 次调用。
+
+用 `QFNMX_NO_AR=1`（跳过真实归约，输出必错，**仅测时**）量出上界：
+
+| | 有 AR | 无 AR（上界） | AR 占比 |
+|---|---:|---:|---:|
+| prefill (4096) | 3543 | **4679** | **24%** |
+| decode | 12.5 | 16.8 | 26% |
+
+### 修复：MCCL 协议从 Simple 换 LL128
+
+`libmccl.so` 里有 `MCCL_PROTOS/MCCL_ALGO/MCCL_LL128_BUFFSIZE` 等开关；
+本机 hist.env 一直在用 `MCCL_PROTOS=2`（**Simple 协议 = 高延迟路径**）。
+
+| MCCL_PROTOS | 实际 AR kernel | prefill (4096) | decode |
+|---|---|---:|---:|
+| 2（原） | `AllReduce_RING_SIMPLE` | 3543 | 12.50 |
+| **1** | **`AllReduce_RING_LL128`** | **4484.6** | 13.17 |
+| 4 | `AllReduce_COLLNET_LL128` | 4443.2 | 13.26 |
+
+⇒ 选 **`MCCL_PROTOS=1`**（RING_LL128），距"完全不要 AR"的上界 4679 只差 4%。
+
+### 定型结果（`tools/envs/correct.env`，5 次去最高最低均值）
+
+| 载荷 | prefill tok/s | decode tok/s |
+|---|---:|---:|
+| 4096 token | **4459.8** | 13.22 |
+| 8192 token | **4831.2** | 13.32 |
+
+**正确性同时复核**：`ruler` C1/C2/C3 = **0.0 / 0.0 / 0.0，VERDICT PASS**。
+
+### 累计进度（本轮系列优化）
+
+| 阶段 | prefill (4096) |
+|---|---:|
+| 最初（MoE tile=16 + Simple AR） | 1710 |
+| J17 修 tile（128,32,32,4,8,2） | 3543 |
+| **J19 换 AR 协议（LL128）** | **4460** |
+
+⇒ 相对起点 **2.6×**，且**用户要求的 >4000 tok/s 已达成**。
+
+### 剩余空间（下一步）
+
+1. decode 仍只有 13.2 tok/s：AR 已占 26%，剩余是逐层小 kernel（GEMV/稀疏注意力）与
+   MTP 装不下（J18）共同限制；要提速需要 decode 专用 kernel 或 EP。
+2. prefill 上界（无 AR）4679；要再往上必须动 kernel（MoE 仍是大头）：
+   TileLang 的 fp8/bf16 GEMM 按已知报告可到 100–300 TFLOPS 量级。
