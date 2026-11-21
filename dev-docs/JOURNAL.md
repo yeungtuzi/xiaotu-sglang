@@ -292,3 +292,55 @@ def clear_slots(self, indices):                  # 非 fused 路径补上清理
    **用于证明 A/B 跑在新代码上**（本项目多次出现"改了没生效/跑在旧进程"）。
 3. 探针在捕获期必须跳过（`capturing()`）：`[ROW]` 打印里的 `.tolist()` 曾直接让
    decode 图捕获失败（报 "MUSA error ... during capture"）。已加统一守卫。
+
+---
+
+## 2026-11-21 14:55  J11 · 按模型卡做"启动完整性检查"+ 实测输出质量：**量化分派正确，但输出仍退化**
+
+模型卡（modelscope `lovedheart/Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`）明确：
+官方 SGLang 会因 ①MXFP4 专家回退成普通 FP8 MoE（缩放因子错）②FP8_PB_WO 回退成
+UnquantizedLinearMethod（把打包 fp8 字节当 bf16 读）而**产生乱码**；要求用 `qsa-on-main`
+分支，并在日志里核验三项。
+
+### 三项核验（本机实测，本文档为证据）
+
+| 检查项 | 结果 |
+|---|---|
+| 日志 `quant=modelopt_mixed` | ✅ `quant=modelopt_mixed, quant_algo=MIXED_PRECISION` |
+| `not found in params_dict, skip loading` 条数 | ✅ **0** |
+| MoE 是否解析成 MXFP4 方法 | ✅ `quant_method=Mxfp4MoEMethod`（MUSA 无 CUTLASS，走本仓库 Triton MXFP4 路径） |
+
+### 新增：逐模块量化方法表（`[QUANT_TABLE]`，gate=`gates/quant_table`）
+
+与**检查点自己的** `config.json → quantization_config.quantized_layers`（205 条）逐条对齐：
+
+| 检查点条目（x 次） | 算法 | 我们的模块 | 实际方法 | 权重 dtype |
+|---|---|---|---|---|
+| `linear_attn.in_proj_qkv` + `in_proj_z`（36） | FP8_PB_WO | `linear_attn.in_proj_qkvz`（融合） | **Fp8LinearMethod** | float8_e4m3fn + `weight_scale_inv` |
+| `linear_attn.out_proj`（36） | FP8_PB_WO | 同名 | **Fp8LinearMethod** | 同上 |
+| `self_attn.q/k/v_proj`（12×3） | FP8_PB_WO | `qkv_proj`（融合） | **Fp8LinearMethod** | 同上 |
+| `self_attn.o_proj`（12） | FP8_PB_WO | `o_proj` | **Fp8LinearMethod** | 同上 |
+| `mlp.experts`（48） | W4A8_MXFP4_FP8 | `mlp.experts` | **Mxfp4MoEMethod** | 打包 uint8 |
+| `mtp.layers.0.mlp.experts`（1） | W4A8_MXFP4_FP8 | **本次未实例化**（`speculative_algorithm=None`，没开 MTP） | — | 开投机时需再验 |
+
+未量化而保持 bf16 的（与卡一致，**不是回退**）：`mlp.gate`（路由器）、`shared_expert.*`、
+`linear_attn.in_proj_ba`、`conv1d`、`ple.key/value_proj`、`indexer.index_qk_proj`、`lm_head`、视觉塔。
+⇒ **156 个 FP8_PB_WO 全部命中，没有一条静默回退成 UnquantizedLinearMethod。**
+
+### 但端到端输出仍然不对（关键新证据）
+
+greedy（temperature=0）实测：
+
+| 任务 | 输出特征 |
+|---|---|
+| "17*23，只回数字" | 一直在"思考"里打转，退化成 `**■...**` 重复，**始终没给出 391** |
+| "用一句中文解释 RMSNorm" | **语义正确**，但夹了 `スポンサーサイト`（无关日文）和未闭合 `</think>` |
+| "这段 Python 代码做什么" | **完全正确、干净** |
+| "从 1 数到 20" | 退化成 `count/list/count/list/...` 无限重复 |
+| "写两段灯塔看守人的故事" | 前 200 token 文笔流畅、无重复 |
+
+⇒ 结论：**不是分派错（否则整段乱码）、也不是不确定性（C1/C2/C3 全 0）**，
+而是**某个 kernel 的数值有系统性偏差**——模型能fluent 起头，但很快漂移/陷循环。
+下一步做**带参考实现的数值对比**：把 MXFP4 专家权重量化成 bf16 参考，
+在真实激活上比较 `fused_moe` 输出与 torch 参考（并扫 tile 配置），
+以及把 FP8_PB_WO 块量化按 128×128 反量化后比较 linear 输出。

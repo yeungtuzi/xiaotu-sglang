@@ -3774,7 +3774,39 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     n,
                 )
 
+        try:  # QFNMX_QUANT_TABLE：按模型卡"启动完整性检查"核对每个模块实际用的量化方法
+            import os as _os_q
+            import re as _re_q
+            from collections import Counter as _C_q
+
+            if _os_q.path.exists(
+                "/home/mccuseradmin/s5000/probe/gates/quant_table"
+            ):
+                _tab = _C_q()
+                for _n, _m in self.named_modules():
+                    _qm = getattr(_m, "quant_method", None)
+                    if _qm is None:
+                        continue
+                    _pat = _re_q.sub(r"\.\d+\.", ".N.", _n)
+                    _w = getattr(_m, "weight", None)
+                    _dt = str(getattr(_w, "dtype", None)).replace("torch.", "")
+                    _sc = ",".join(
+                        _k for _k in ("weight_scale", "weight_scale_inv",
+                                      "weight_scale_2", "input_scale")
+                        if getattr(_m, _k, None) is not None
+                    ) or "-"
+                    _tab[(_pat, type(_qm).__name__, _dt, _sc)] += 1
+                for (_pat, _cn, _dt, _sc), _c in sorted(_tab.items()):
+                    print(
+                        "[QUANT_TABLE] %-58s %-26s w=%-12s scales=%-32s x%d"
+                        % (_pat, _cn, _dt, _sc, _c),
+                        flush=True,
+                    )
+        except Exception as _e_q:
+            print("[QUANT_TABLE] fail %s" % (_e_q,), flush=True)
         return loaded_params
+
+
 
     def _maybe_quantize_lm_head(self) -> None:
         # One-shot swap at load time, never lazy: the decode CUDA graphs must
