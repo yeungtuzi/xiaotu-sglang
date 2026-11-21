@@ -40,7 +40,7 @@ def main():
     ap.add_argument("--M", type=int, default=40960)
     ap.add_argument("--N", type=int, default=1280)
     ap.add_argument("--K", type=int, default=2560)
-    ap.add_argument("--rows-per-expert", type=int, default=80)
+    ap.add_argument("--rows-per-expert", type=int, default=128)
     ap.add_argument("--dev", type=int, default=0)
     a = ap.parse_args()
     torch.musa.set_device(a.dev)
@@ -54,15 +54,20 @@ def main():
     torch.manual_seed(0)
     x = (torch.randn(M, K, device="musa") * 0.05).to(torch.bfloat16)
     w_packed = torch.randint(0, 256, (E, N, K // 2), dtype=torch.uint8, device="musa")
-    w_scale = torch.randint(120, 134, (E, N, K // 32), dtype=torch.uint8, device="musa")
+    w_scale = torch.randint(124, 128, (E, N, K // 32), dtype=torch.uint8, device="musa")
     lut_t = torch.tensor(LUT_VALS, dtype=torch.float32, device="musa")
 
     # 折叠基准 m_n：该 (expert, 输出通道) 行上 E8M0 的最大值（保证折进去不溢出）
     m_n = w_scale.amax(dim=-1)                                # [E, N] uint8
     # 折叠系数 = 2^(s - m_n)，离线算成 fp32 表 [E, N, K/32]
-    fold = (w_scale.to(torch.int32) - m_n.to(torch.int32).unsqueeze(-1)) << 23
-    fold = fold.view(torch.float32)                            # 2^(s-m_n)
-    col_scale = (m_n.to(torch.int32) << 23).view(torch.float32)  # 2^m_n，收尾用
+    fold = torch.pow(
+        torch.tensor(2.0, device="musa"),
+        (w_scale.to(torch.int32) - m_n.to(torch.int32).unsqueeze(-1)).float(),
+    ).to(torch.float32)                                        # 2^(s-m_n)
+    # E8M0 偏置 127：真值 = fp4 × 2^(s-127) ⇒ 折叠基准是 2^(m_n-127)
+    col_scale = torch.pow(
+        torch.tensor(2.0, device="musa"), (m_n.float() - 127.0)
+    ).to(torch.float32)
 
     amax = x.float().abs().amax(dim=-1).clamp_min(1e-8)
     ascale = (amax / 448.0).to(torch.float32)

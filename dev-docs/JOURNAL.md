@@ -1195,3 +1195,62 @@ MTP index share candidate: requested=True topk=1 steps=3
 
 * kernel 输出是 **sorted 顺序**，参考实现是**槽位顺序** ⇒ 必须 `ref.index_select(sids)` 后再比；
 * MUSA 上 `float8` 的 `index_select` 未实现 ⇒ 一律先转 bf16 再 gather。
+
+---
+
+## 2026-11-21 22:40  J28 · 设计纠偏：**"每层先解包成 scratch"不可行**；并补上 MUSA 缺的 fp8 gather
+
+### 用户指出的问题（完全正确）
+
+"每次 prefill 都要把全部层反量化一遍吗？" —— 是的，按 J25 的两段式设计：
+
+* 全层 fp8 权重 **100 GB**（每层 2.1 GB × 48），43 GB 余量装不下 ⇒ 只能滚动缓存；
+* 一次 prefill 顺序走完 48 层 ⇒ 滚动缓存（我设了 2 层）**一次也命中不了**；
+* 于是每次 prefill 固定多付 **48 × 2.85 ms ≈ 137 ms**；
+* 而 4096 token 时 MoE GEMM 本身只要 ~120 ms ⇒ **解包比计算还贵**，这条路从成本上不成立。
+
+### 关键修正：这些权重其实只被读一次 ⇒ 解包应该融进 GEMM
+
+MoE 是**按 expert 分块**的（对齐后每块一个 expert）。4096 token 时每 expert 约 80 个 token
+< BM=128 ⇒ **每个 expert 只有一个 M 块**，它的权重在一次 GEMM 里只读一遍。
+⇒ 把解包融进 K 循环**没有额外冗余**，还省掉 scratch 的 1.26 GB 写 + 1.26 GB 重读。
+
+本轮按"尺度折进 fp8"的写法重测了融合版（`dev-docs/repro/moe_fp8_folded.py`）：
+
+| 配置 | ms | TFLOPS | 数值 |
+|---|---:|---:|---|
+| BM128/BN256/BK128 | 40.62 | 6.6 | rel=2.95e-03 |
+| **BM128/BN128/BK128** | **15.24** | **17.6** | rel=2.95e-03 |
+| BM128/BN256/BK64 | 23.73 | 11.3 | rel=2.95e-03 |
+
+数值已经正确（2.95e-03），但速度仍差 —— 瓶颈是循环内解包里的 **`Fold` 表（float32）随机读**
+（每个权重 4 字节，比 fp4 本身的 0.5 字节还大 8 倍）。
+⇒ 下一步把 Fold 换成 **uint8 的"指数差 d"** + **uint16 成对表**（一次查表得两个 fp8 字节），
+这才是能让融合版接近 194 TFLOPS 的写法。
+
+### 顺手补上 MUSA 的一个缺口：fp8 行 gather（TileLang）
+
+MUSA 的 torch **没有 float8 的 `index_select`**（`IndexMusa`/`IndexSelect unsupported`），
+之前只能转 bf16 再 gather。现在自写了 `_build_gather_fp8` / `_gather_rows_fp8`：
+
+| 实现 | ms | 带宽 | 数值 |
+|---|---:|---:|---|
+| **TileLang fp8 gather** | **0.35** | **771 GB/s** | 逐位精确 |
+| torch bf16 绕行 | 0.82 | — | 逐位精确（但多 335 MB 显存） |
+
+已接进 fp8 前向（结果不变，rel 仍是 2.83e-02），并写进
+`dev-docs/KERNEL_AB_TILELANG.md` 第 4 节"MUSA 缺失算子清单"（含 uint16 缺失、Triton fp8 dot 退化、
+Kineto 与图捕获冲突、MCCL 非 Simple 协议数值错）。
+
+### 精度现状（待端到端裁决）
+
+fp8 路径相对"逐位反量化参考"的 `rel`：
+
+| 环节 | rel |
+|---|---|
+| 权重还原 | **0（逐位精确）** |
+| gate/up GEMM（fp8 激活） | ~1.5e-02 |
+| 整条 MoE（含 SwiGLU 后二次量化） | **2.8e-02**（参考也用同样量化时） |
+
+⇒ 这比模型里 block-FP8 稠密投影的 2e-3 大一档（因为 fp4 权重 + fp8 激活 = 双重 3 位尾数量化）。
+**是否可接受要由语义闸门裁决**（真实源码总结 + logprob 差异），下轮先把它跑通端到端再判断。

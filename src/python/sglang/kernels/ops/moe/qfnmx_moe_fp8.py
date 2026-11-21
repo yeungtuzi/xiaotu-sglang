@@ -83,6 +83,60 @@ def _build_unpack(NB: int, KB: int, bn: int = 16, bk: int = 2048, threads: int =
     return kern
 
 
+def _build_gather_fp8(P_src: int, P_out: int, K: int, bm: int = 128, bk: int = 512,
+                      threads: int = 256):
+    """按行号把 fp8 张量重排（`out[i] = A[rows[i]]`）。
+
+    为什么自己写：**MUSA 的 torch 上 float8 的 `index_select`/高级索引未实现**
+    （`IndexMusa` / `IndexSelect unsupported`），只能先转 bf16 再 gather，
+    等于多一次 2× 的读写。这里用 TileLang 直接做 fp8 行拷贝（逐元素 1 字节，
+    合并访存），既省内存流量，也补上了 MUSA 的这个缺口。
+    行号会被夹到 `[0, P_src)`，便于直接复用带哨兵的 `sorted_token_ids`。
+    """
+    key = ("gather_fp8", P_src, P_out, K, bm, bk, threads)
+    if key in _KT:
+        return _KT[key]
+    tilelang, T = _tl()
+
+    @tilelang.jit(pass_configs=_pass_cfg(tilelang))
+    def build(P_src, P_out, K, bm, bk, threads):
+        NB = (P_out + bm - 1) // bm
+
+        @T.prim_func
+        def main(
+            A: T.Tensor((P_src, K), "float8_e4m3fn"),
+            Rows: T.Tensor((NB * bm,), "int32"),
+            O: T.Tensor((P_out, K), "float8_e4m3fn"),
+        ):
+            with T.Kernel(K // bk, NB, threads=threads) as (bx, by):
+                for i, kk in T.Parallel(bm, bk):
+                    r = T.max(T.min(Rows[by * bm + i], P_src - 1), 0)
+                    O[by * bm + i, bx * bk + kk] = A[r, bx * bk + kk]
+
+        return main
+
+    kern = build(P_src, P_out, K, bm, bk, threads)
+    _KT[key] = kern
+    return kern
+
+
+def _gather_rows_fp8(x8: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    """fp8 行重排（MUSA 缺失能力的 TileLang 实现）。"""
+    if x8.dtype != torch.float8_e4m3fn:
+        return x8.index_select(0, rows)
+    P_src, K = x8.shape
+    P_out = rows.numel()
+    bm, bk = 128, 512
+    nb = (P_out + bm - 1) // bm
+    if P_out % bm:
+        rows = torch.cat(
+            [rows, torch.zeros(bm - P_out % bm, dtype=rows.dtype, device=rows.device)]
+        )
+    out = torch.empty((nb * bm, K), dtype=x8.dtype, device=x8.device)
+    _build_gather_fp8(P_src, nb * bm, K, bm, bk)(x8, rows.to(torch.int32), out)
+    return out[:P_out]
+
+
 def _build_gemm(
     P: int, N: int, K: int, E: int, bm: int, bn: int, bk: int, stages: int, threads: int,
     identity_rows: bool = True,
@@ -304,10 +358,12 @@ def qfnmx_moe_fp8_forward(
     elif need > P_pad:
         rows = rows[:P_pad]
 
-    # 按 sorted 顺序预排 A（bf16 上 index_select 是合并访存），随后再量化成 fp8；
-    # kernel 内因此不需要逐元素 gather（那是上一版慢/出错的根源）。
-    h_sorted = slot_hidden.index_select(0, rows)                   # [P_pad, K] bf16
-    a8, asc = _quant_rows(h_sorted)
+    # 按 sorted 顺序预排 A：先量化成 fp8（P 行），再用**自写的 TileLang fp8 gather**
+    # 一次性重排到 P_pad 行。MUSA 的 torch 上 float8 的 index_select 未实现，
+    # 走 bf16 绕行会多一倍读写（实测 0.82 ms vs 0.35 ms，且多占 335 MB）。
+    h8_p, asc_p = _quant_rows(slot_hidden)                          # [P, K] fp8
+    a8 = _gather_rows_fp8(h8_p, rows)                               # [P_pad, K] fp8
+    asc = asc_p[rows]
 
     gate_up = torch.empty((P_pad, N13), dtype=torch.bfloat16, device=hidden_states.device)
     _build_gemm(P_pad, N13, K, E, BM, 256, 128, 3, 256)(
@@ -320,7 +376,10 @@ def qfnmx_moe_fp8_forward(
         gate_up,
     )
 
-    act = gate_up[:P]
+    # ⚠️ 不能切 [:P]：sorted 顺序里真实槽位与哨兵**交错**（每个 expert 一块），
+    # 真实行可以出现在 P_pad 内的任意位置。整段 P_pad 都要走完，
+    # 最后再用 keep 掩码收回。
+    act = gate_up
     g, u = act[:, :I], act[:, I:]
     if activation == "silu":
         act2 = (torch.nn.functional.silu(g.float()) * u.float()).to(torch.bfloat16)
@@ -328,10 +387,6 @@ def qfnmx_moe_fp8_forward(
         act2 = (torch.nn.functional.gelu(g.float()) * u.float()).to(torch.bfloat16)
 
     a2_8, a2_scale = _quant_rows(act2)
-    if P_pad > P:
-        pad_n = P_pad - P
-        a2_8 = torch.cat([a2_8, torch.zeros((pad_n, I), dtype=a2_8.dtype, device=a2_8.device)])
-        a2_scale = torch.cat([a2_scale, torch.ones(pad_n, dtype=a2_scale.dtype, device=a2_scale.device)])
 
     out_sorted = torch.empty((P_pad, K), dtype=torch.bfloat16, device=hidden_states.device)
     _build_gemm(P_pad, K, I, E, BM, 256, 64, 3, 256)(
@@ -344,9 +399,12 @@ def qfnmx_moe_fp8_forward(
         out_sorted,
     )
 
-    # 按 sorted 顺序收回：sorted 行的槽位号 = sorted_ids[:P]
-    slot_sorted = sorted_ids[:P].to(torch.int64)
+    # 按 sorted 顺序收回。⚠️ 必须用 keep 掩码：对齐是**按 expert 分块**填充的，
+    # 每个 expert 的真实槽位在前、哨兵在后 ⇒ 前 P 行里混着哨兵，
+    # 直接取 [:P] 会把哨兵也收进来（这是 rel≈1.0 的原因）。
+    keep = (sorted_ids[:P_pad] < P)
+    slot_sorted = sorted_ids[:P_pad][keep].to(torch.int64)
     w = topk_weights.reshape(-1).to(torch.float32)[slot_sorted]
     out = torch.zeros((num_tokens, K), dtype=torch.float32, device=hidden_states.device)
-    out.index_add_(0, slot_of_token[slot_sorted], out_sorted[:P].float() * w[:, None])
+    out.index_add_(0, slot_of_token[slot_sorted], out_sorted[:P_pad][keep].float() * w[:, None])
     return out.to(hidden_states.dtype)

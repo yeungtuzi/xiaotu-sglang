@@ -216,3 +216,25 @@ prefill（4096）**3532 → 约 5200 tok/s**（估算，待集成后实测）。
 
 ⇒ 取 `bn16 / bk2048`：**解包 2.85 ms + GEMM 1.24 ms = 4.10 ms/层（相对 12.95 ⇒ 3.16×）**。
 （更大的 bk=4096 组合在容器里跑到超时，已按 PID 清理；不再往这个方向耗时间。）
+
+---
+
+## 4. MUSA 上缺失的算子/能力，以及我们用 TileLang 补的部分
+
+（这是长期资产：每次踩到 torch/triton 在 MUSA 上缺功能，先记这里，再决定要不要自写。）
+
+| 缺失项 | 现象 | 我们的处理 | 实测 |
+|---|---|---|---|
+| **float8 的高级索引 / `index_select`** | `IndexMusa not implemented for 'Float8_e4m3fn'`、`IndexSelect unsupported!` | `qfnmx_moe_fp8._build_gather_fp8` + `_gather_rows_fp8`：TileLang 逐元素 1 字节行拷贝，行号自动夹取（可直接吃带哨兵的 `sorted_token_ids`） | **0.35 ms / 771 GB/s，逐位精确**；同任务 bf16 绕行 0.82 ms（还多 335 MB 显存） |
+| **uint16 张量** | `SetMUTensorDType Unsupported tensor dtype: UInt16` | 成对表用 `int32` 存 16-bit 打包值，kernel 里 `T.Cast("uint16", ...)` | 解包 2.85 ms（552 GB/s） |
+| **Triton 的 fp8 `tl.dot`** | 只有 0.5–3.4 TFLOPS（数值正确） | 见 `BUG_Triton_MUSA_fp8_MMA_2026-11-20.md`，改 TileLang | TileLang fp8 194–215 TFLOPS |
+| **`torch.profiler` + 图捕获** | `Can't disable Kineto profiler when it's not running` | 关掉 decode 图捕获再 profile；或改用仓库自带的 `QFNMX_T` CUDA-event 计时 | — |
+| **MCCL 的非 Simple 协议** | LL128/COLLNET_LL128/FCX 数值错（自洽检查测不出） | 固定 `MCCL_PROTOS=2` | 见 JOURNAL J20 |
+
+### 用法
+
+```python
+from sglang.kernels.ops.moe.qfnmx_moe_fp8 import _gather_rows_fp8
+
+y = _gather_rows_fp8(x_fp8, rows_int32)   # 等价于 x_fp8.index_select(0, rows)
+```
