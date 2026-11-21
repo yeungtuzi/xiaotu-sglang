@@ -1,0 +1,15 @@
+--- /home/mccuseradmin/s5000/sglang-qsa/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py.bak_qsaplan	2026-11-17 20:13:31.601718628 +0800
++++ /home/mccuseradmin/s5000/sglang-qsa/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py	2026-11-18 05:15:04.145951765 +0800
+@@ -787,6 +787,12 @@
+     ):
+         """Compact per-row block ranges into ``capacity`` write entries,
+         a shape-derived bound (no sync); padding writes the inert reserved slot 0."""
++        # QFNMX: 空批次保护 —— 空表(0 行)或 capacity=0 时直接返回空计划，
++        # 否则下面会拿 rows 去索引尺寸 0 的维度（IndexError，已在 15K+1024 长输出实测崩溃）。
++        if token_slot_table.shape[0] == 0 or capacity == 0:
++            _z = torch.zeros(0, dtype=torch.int64, device=token_slot_table.device)
++            return _z.to(torch.int32), _z, _z, None
++
+         device = token_slot_table.device
+         # The table width is a host-side bound;
+         # assert on device so a short table fails loudly without a sync.

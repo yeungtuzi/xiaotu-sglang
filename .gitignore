@@ -1,0 +1,10 @@
+# 下载/传输暂存（可重建）
+build/dl/
+build/*.tgz
+*.raw
+__pycache__/
+*.pyc
+# 探针大产物
+probe/out/
+probe/*.npy
+probe/*.pt

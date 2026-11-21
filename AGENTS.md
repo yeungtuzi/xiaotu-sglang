@@ -1,0 +1,88 @@
+# AGENTS.md —— xiaotu-sglang（独立项目）
+
+> **本项目与 `repos/xiaotu-llm` 是两条独立的线，互不约束。**
+> - `xiaotu-llm` 的 feature/musa 线：服务 **ds41f**，项目章程是「CPU+GPU 混合推理，禁止以显存常驻为目标」。
+> - **本项目 `xiaotu-sglang`**：服务 **qfn-mxfp4**，章程是「**权重全驻留 GPU、全部计算在 GPU 上**」，用 SGLang 引擎。
+>
+> ⇒ 看到"禁止显存常驻""混合推理"之类的条款，那是 xiaotu-llm 的，**不适用于这里**。
+> 同理"不许阻塞前台"是 xiaotu-llm 的第一纪律；本项目**不受其约束**（但仍应避免让用户无谓等待）。
+
+## 1. 项目定义（2026-11-18 起）
+
+**目标**：在 MUSA S5000 `worker32093` 上，用 **SGLang** 引擎、**TP=2** 运行
+`Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`（简称 qfn-mxfp4），达成：
+
+| 指标 | 目标 | 当前最好（实测） |
+|---|---:|---:|
+| prefill | **> 4,000 tok/s** | 1,732 tok/s |
+| decode（长输出） | **> 500 tok/s** | 5.9 tok/s（171 ms/步）|
+
+**口径**：`docs/BENCH_PROTOCOL.md` §2 —— 15K 载荷 + `max_tokens=min_tokens=N` + `ignore_eos=true` + salt + warmup，N=1024（或 256），n ≥ 4×并发。
+
+## 2. 环境（硬事实，勿再"重新发现"）
+
+| 项 | 值 |
+|---|---|
+| 跳板 | `10.121.61.10` → TUI `"1"+Enter`×3 → `worker32093`(10.121.32.93)，用户 `mccuseradmin` |
+| 持久 SSH | `tmp/s5000-access/bssh_send.py`（客户端）/ `bssh_daemon.py`（daemon）|
+| 容器 | `sgltest`；python `/root/.virtualenvs/sglang-default/bin/python`（3.10.12, torch 2.9.0 MUSA）|
+| sglang fork | `/home/mccuseradmin/s5000/sglang-qsa/python/sglang`（**非 git 仓库**，改动靠 `.bak_*` 备份）|
+| 依赖 overlay | `/home/mccuseradmin/s5000/sgl_deps`；`PYTHONPATH=/home/mccuseradmin/s5000/sgl_deps:/home/mccuseradmin/s5000/sglang-qsa/python` |
+| 设备 | `MUSA_VISIBLE_DEVICES=1,2`（**GPU0 有别的 agent 在用，禁止碰**）|
+| 模型 | `/data/models/Qwen/Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`（117 GB，MXFP4 专家 + FP8 其余）|
+| 服务端口 | 31000（`curl 127.0.0.1:31000/health`）|
+| 启动脚本 | `scripts/launch_nocache.sh`（稳定配置）、`launch_fm2.sh`（fast MoE + 探针）|
+| 服务启动耗时 | ≈4–5 分钟 |
+
+## 3. 硬件能力（**已实测/已反汇编验证**，禁止再凭直觉否定）
+
+| 项 | 实测值 | 依据 |
+|---|---:|---|
+| FP8 峰值 | 1000 TFLOPS（厂商标称） | 厂商规格 |
+| 厂商 fp8 GEMM 4096³ | **703 TFLOPS**（峰值 70%） | `probe/fp8_orient.py` |
+| 厂商 bf16 GEMM | 374–397 TFLOPS | 同上 |
+| bf16 GEMV 有效带宽 | 1,278–1,297 GB/s（满带宽） | `probe/fp8_bw.py` |
+| Triton `tl.dot` fp8 / bf16 | 74 / 90–95 TFLOPS，**都发 SQMMA** | `probe/tdot_sweep.py`、`probe/asm_probe.py` |
+| Triton fp8 + `num_stages≥3` | **非法访存崩溃**（后端 bug） | 同上 |
+| libdevice | 存在：`/usr/local/musa/mtgpu/bitcode/libdevice.31.bc`（默认加载） | `MUSAOptions.extern_libs` |
+| 捕获期分配 | **不支持**（连 `torch.empty(4)` 都失败） | 报告 §14 |
+| 零分配图捕获 | **可用**：48 层小算子链 4.36 → 1.50 ms（2.90×） | `probe/gcap_poc.py` |
+| MXFP4→FP8 LUT 展开 | **0 误差**（6,553,600 元素） | `probe/fp8_expand.py` |
+
+## 4. 方法纪律（2026-11-18 用户明确要求，源于一次真实翻车）
+
+1. ⛔ **禁止**在未查上游文档 / 未读本地源码 / 未反汇编 / 未标定带宽峰值前，断言"本机缺某能力"。
+2. 任何"慢 N 倍"的结论必须同时给：**实测值、理论下限（带宽或峰值）、达成率**。
+3. 自己写的低效实现**不能**作为硬件能力的证据（会形成自证循环）。
+4. 结论必须标注来源：`实测` / `源码` / `反汇编` / `厂商标称` / `推断`；**推断不得单独作为结论**。
+
+> 反面案例（详见 `dev-docs/REPORT_*.md` §17）：曾断言"缺 libdevice""fp8 dot 不走张量核""厂商无高效 GEMV"，
+> 全部被反汇编/标定推翻；更糟的是据错误假设写了低效实现，又用其数字"证明"硬件弱。
+
+## 5. 运维纪律
+
+1. **只碰 GPU1/GPU2**；GPU0 属于其他 agent。
+2. 杀 sglang 进程时：只在容器内、按**已核对的 PID** 杀；⛔ 禁止 `pkill -f`（历史两次误杀自己的 shell）。
+3. SSH daemon 单会话：**远端命令保持在 90 秒内**，长任务用 `docker exec -d` 后台跑 + 短查询。
+   会话卡死时用 `pgrep -x python3 -a | grep -F bssh_daemo` 找 PID（**不要用 `pgrep -f`**，会匹配到自己）后重启 daemon。
+4. 每次改动都要有 `.bak_*` 备份；源码目录不是 git 仓库。
+
+## 6. 目录结构
+
+```
+AGENTS.md                本文件
+README.md                项目简介与结果速览
+dev-docs/                报告（append-only）、协议引用、状态台账
+  REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md
+probe/                   独立探针脚本（fp8 展开/带宽标定/图捕获/MoE 原型…）
+patches/                 对 sglang fork 的 unified diff + 新文件全文
+scripts/                 启动脚本、基准脚本、质量检查
+notes/                   零散记录
+```
+
+## 7. 当前状态（2026-11-18 14:20）
+
+- 已达成：QSA prefill 配置 MUSA 化（190→66 ms/层）、QSA 空批次崩溃修复、容量断言改 readback、
+  图捕获根因定位 + 零分配 PoC、MXFP4→FP8 无损 LUT 展开、fp8 带宽/GEMM 能力标定。
+- 未达成：prefill 1,732（目标 4,000）、decode 5.9（目标 500）。
+- 进行中：**全 FP8 计算链路**（存储保持 4-bit，计算前 LUT 动态展开成 fp8，走厂商 `_scaled_mm`）。

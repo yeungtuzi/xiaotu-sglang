@@ -1,0 +1,42 @@
+--- /home/mccuseradmin/s5000/sglang-qsa/python/sglang/srt/models/qwen4_exp.py.bak_plegraph	2026-11-18 03:57:04.930789089 +0800
++++ /home/mccuseradmin/s5000/sglang-qsa/python/sglang/srt/models/qwen4_exp.py	2026-11-18 10:02:12.799374801 +0800
+@@ -261,6 +261,27 @@
+         _QFNMX_PEND.append((tok[0], tok[1], _e))
+ 
+ 
++
++def _ple_skip_in_capture() -> bool:
++    """捕获期跳过主机内存 gather（env SGLANG_PLE_GRAPH_SKIP=1 才启用）。"""
++    import os as _os
++
++    if _os.environ.get("SGLANG_PLE_GRAPH_SKIP", "0") != "1":
++        return False
++    try:
++        from sglang.srt.model_executor.runner_utils.capture_mode import (
++            get_is_capture_mode,
++        )
++
++        if get_is_capture_mode():
++            return True
++    except Exception:
++        pass
++    try:
++        return bool(torch.cuda.is_current_stream_capturing())
++    except Exception:
++        return False
++
+ class _PLEBatch(msgspec.Struct, frozen=True):
+     mode: ForwardMode
+     use_decode_fast_path: bool
+@@ -1324,6 +1345,11 @@
+             output = out
+ 
+         flat_ids = input_ids.reshape(-1).long()
++        # 【2026-11-18】图捕获期跳过 PLE gather：本内核按设计零拷贝读取主机 pinned 表，
++        # MUSA 在 graph capture 中会非法访问。捕获时只记录输出缓冲（形状固定），
++        # 真实数据由每步的 eager 预取（图外）填入。
++        if _ple_skip_in_capture():
++            return output
+         if flat_ids.numel():
+             table, ids = self.weight, flat_ids
+             vocab_start = self.shard_indices.org_vocab_start_index

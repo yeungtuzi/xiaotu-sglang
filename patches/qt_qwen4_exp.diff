@@ -1,0 +1,174 @@
+--- /home/mccuseradmin/s5000/sglang-qsa/python/sglang/srt/models/qwen4_exp.py.bak_qt_20261118	2026-11-16 03:35:03.000000000 +0800
++++ /home/mccuseradmin/s5000/sglang-qsa/python/sglang/srt/models/qwen4_exp.py	2026-11-18 10:02:12.799374801 +0800
+@@ -195,6 +195,93 @@
+     return processed_tokens
+ 
+ 
++
++# ---- QFNMX 计时探针（env QFNMX_T=1；后台线程每 5s 打印各段平均值）----
++import os as _qos
++import threading as _qth
++_QFNMX_T = _qos.environ.get("QFNMX_T", "0") == "1"
++_QFNMX_LOCK = _qth.Lock()
++_QFNMX_PEND = []
++_QFNMX_TOT = {}
++_QFNMX_CNT = {}
++_QFNMX_STARTED = [False]
++
++
++def _qt_report():
++    import time as _time
++    import torch
++    while True:
++        _time.sleep(5.0)
++        with _QFNMX_LOCK:
++            pend = list(_QFNMX_PEND)
++            _QFNMX_PEND.clear()
++        if not pend:
++            continue
++        try:
++            torch.musa.synchronize()
++        except Exception:
++            pass
++        agg = {}
++        cnt = {}
++        for _t, _s2, _e2 in pend:
++            try:
++                agg[_t] = agg.get(_t, 0.0) + _s2.elapsed_time(_e2)
++            except Exception:
++                pass
++            cnt[_t] = cnt.get(_t, 0) + 1
++        with _QFNMX_LOCK:
++            for _t, _v in agg.items():
++                _QFNMX_TOT[_t] = _QFNMX_TOT.get(_t, 0.0) + _v
++                _QFNMX_CNT[_t] = _QFNMX_CNT.get(_t, 0) + cnt[_t]
++        parts = " ".join(
++            f"{_t}:n={cnt[_t]} avg={agg[_t]/max(cnt[_t],1):.2f}ms" for _t in agg
++        )
++        print(f"[QT5s] {parts}", flush=True)
++
++
++def _qt_begin(tag):
++    if not _QFNMX_T:
++        return None
++    import torch
++    if not _QFNMX_STARTED[0]:
++        _QFNMX_STARTED[0] = True
++        _qth.Thread(target=_qt_report, daemon=True).start()
++    _s = torch.musa.Event(enable_timing=True)
++    _s.record()
++    return (tag, _s)
++
++
++def _qt_end(tok):
++    if tok is None:
++        return
++    import torch
++    _e = torch.musa.Event(enable_timing=True)
++    _e.record()
++    with _QFNMX_LOCK:
++        _QFNMX_PEND.append((tok[0], tok[1], _e))
++
++
++
++def _ple_skip_in_capture() -> bool:
++    """捕获期跳过主机内存 gather（env SGLANG_PLE_GRAPH_SKIP=1 才启用）。"""
++    import os as _os
++
++    if _os.environ.get("SGLANG_PLE_GRAPH_SKIP", "0") != "1":
++        return False
++    try:
++        from sglang.srt.model_executor.runner_utils.capture_mode import (
++            get_is_capture_mode,
++        )
++
++        if get_is_capture_mode():
++            return True
++    except Exception:
++        pass
++    try:
++        return bool(torch.cuda.is_current_stream_capturing())
++    except Exception:
++        return False
++
+ class _PLEBatch(msgspec.Struct, frozen=True):
+     mode: ForwardMode
+     use_decode_fast_path: bool
+@@ -1258,6 +1345,11 @@
+             output = out
+ 
+         flat_ids = input_ids.reshape(-1).long()
++        # 【2026-11-18】图捕获期跳过 PLE gather：本内核按设计零拷贝读取主机 pinned 表，
++        # MUSA 在 graph capture 中会非法访问。捕获时只记录输出缓冲（形状固定），
++        # 真实数据由每步的 eager 预取（图外）填入。
++        if _ple_skip_in_capture():
++            return output
+         if flat_ids.numel():
+             table, ids = self.weight, flat_ids
+             vocab_start = self.shard_indices.org_vocab_start_index
+@@ -2181,9 +2273,11 @@
+     ):
+         forward_batch = kwargs.get("forward_batch", None)
+ 
++        _qk = _qt_begin('prep')
+         hidden_states = self._prepare_attn_stage(
+             hidden_states, forward_batch, kwargs.get("ple_batch")
+         )
++        _qt_end(_qk)
+ 
+         if not forward_batch.forward_mode.is_idle():
+             if get_forward().sp_active:
+@@ -2193,10 +2287,17 @@
+                     output_is_tp_partial=True,
+                 )
+             else:
++                _qk = _qt_begin('linattn')
+                 hidden_states = self.linear_attn(hidden_states, forward_batch)
++                _qt_end(_qk)
+ 
++        _qk = _qt_begin('boundary')
+         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+-        return self._run_ffn_stage(hidden_states, forward_batch)
++        _qt_end(_qk)
++        _qk = _qt_begin('ffn')
++        _qout = self._run_ffn_stage(hidden_states, forward_batch)
++        _qt_end(_qk)
++        return _qout
+ 
+ 
+ class Qwen4ExpAttentionDecoderLayer(
+@@ -2389,9 +2490,11 @@
+         forward_batch: ForwardBatch,
+         **kwargs: Any,
+     ):
++        _qk = _qt_begin('prep')
+         hidden_states = self._prepare_attn_stage(
+             hidden_states, forward_batch, kwargs.get("ple_batch")
+         )
++        _qt_end(_qk)
+ 
+         if not forward_batch.forward_mode.is_idle():
+             if get_forward().sp_active:
+@@ -2406,14 +2509,21 @@
+                     total_rows=positions.shape[-1],
+                 )
+             else:
++                _qk = _qt_begin('fullattn')
+                 hidden_states = self.self_attention(
+                     positions=positions,
+                     hidden_states=hidden_states,
+                     forward_batch=forward_batch,
+                 )
++                _qt_end(_qk)
+ 
++        _qk = _qt_begin('boundary')
+         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+-        return self._run_ffn_stage(hidden_states, forward_batch)
++        _qt_end(_qk)
++        _qk = _qt_begin('ffn')
++        _qout = self._run_ffn_stage(hidden_states, forward_batch)
++        _qt_end(_qk)
++        return _qout
+ 
+ 
+ ALL_DECODER_LAYER_TYPES = {

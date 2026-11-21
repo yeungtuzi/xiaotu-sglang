@@ -1,0 +1,1543 @@
+"""Validated sparse GQA operators migrated from the QSA reference branch."""
+
+from typing import Optional
+
+import torch
+import triton
+import triton.language as tl
+
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+_H20_CONFIGS = [
+    (32, (32, 8, 2)),
+    (64, (64, 8, 2)),
+    (1024, (32, 4, 2)),
+    (float("inf"), (16, 1, 2)),
+]
+_L20_CONFIGS = [
+    (32, (32, 8, 2)),
+    (64, (64, 8, 2)),
+    (128, (64, 4, 2)),
+    (512, (32, 4, 2)),
+    (float("inf"), (16, 1, 2)),
+]
+
+
+# Launch to use in place of the one-warp tail bucket when SGLANG_QSA_PREFILL_MULTI_WARP
+# is set. Only that bucket is one-warp in either table, so the flag cannot disturb the
+# buckets someone else tuned.
+_MULTI_WARP_CONFIG = (16, 2, 3)
+
+# 【2026-11-18】MUSA(MTT S5000) 专用分桶。原表 _L20_CONFIGS 在 >512 行桶里是
+# (BLOCK_N=16, num_warps=1)：单 warp 承担 16 头 × 256 维，实测 702 ms/层；
+# 在此机器上实测 (64,4,2) ≈ 231 ms、(16,2,3) ≈ 239 ms ⇒ 取 (64,4,2)。
+_MUSA_CONFIGS = [
+    (32, (32, 4, 2)),
+    (256, (64, 4, 2)),
+    (float("inf"), (64, 4, 2)),
+]
+
+# QFNMX_QSA_CFG_OVERRIDE: 扫参用，QFNMX_QSA_PREFILL_CFG="32,8,3" 覆盖最大桶
+_qfnmx_cfg_override = __import__("os").environ.get("QFNMX_QSA_PREFILL_CFG", "")
+if _qfnmx_cfg_override:
+    try:
+        _bm, _w, _s = (int(x) for x in _qfnmx_cfg_override.split(","))
+        _MUSA_CONFIGS = _MUSA_CONFIGS[:-1] + [(float("inf"), (_bm, _w, _s))]
+        print(f"[QFNMX_QSA_CFG] large bucket -> {(_bm, _w, _s)}", flush=True)
+    except Exception as _e:
+        print(f"[QFNMX_QSA_CFG] bad cfg {_qfnmx_cfg_override!r}: {_e}", flush=True)
+
+
+
+# Measured on the RTX PRO 6000 (SM120) with paired CUDA-graph ABBA against the
+# shipped buckets; only rows with a confirmed win differ from _L20_CONFIGS.
+# The <=32 bucket is the one that matters: NEXTN verify runs the extend path at
+# bs*draft-tokens rows (<=16), so it re-runs every decode step -- (64, 4, 2) is
+# +35% there (12/12), the old (32, 8, 2) was tuning a shape SM120 dislikes.
+# The <=512 partial-chunk bucket gains +2.9% (6/6) from one more pipeline
+# stage, and the tail is the multi-warp config committed by 0464f49cc1, now
+# spelled out instead of flag-routed.
+_SM120_CONFIGS = [
+    (32, (64, 4, 2)),
+    (64, (64, 8, 2)),
+    (128, (64, 4, 2)),
+    (512, (32, 4, 3)),
+    (float("inf"), (16, 2, 3)),
+]
+
+
+def _get_best_config(total_q: int):
+    if is_batch_invariant_mode_enabled():
+        return (32, 4, 2)
+    from sglang.srt.environ import envs
+    from sglang.srt.utils import is_sm120
+
+    if "MTT" in torch.cuda.get_device_name(0):
+        table = _MUSA_CONFIGS
+    elif is_sm120():
+        table = _SM120_CONFIGS
+    elif "H20" in torch.cuda.get_device_name(0):
+        table = _H20_CONFIGS
+    else:
+        table = _L20_CONFIGS
+    cfg = next(cfg for limit, cfg in table if total_q <= limit)
+    # One warp has nowhere to put the head_dim-deep QK reduction, so it serialises it.
+    if cfg[1] == 1 and envs.SGLANG_QSA_PREFILL_MULTI_WARP.get():
+        cfg = _MULTI_WARP_CONFIG
+    return cfg
+
+
+@triton.jit
+def _sparse_gqa_prefill(
+    q,
+    k,
+    v,
+    out,
+    indices,
+    cu_seqlens,
+    scale,
+    topk,
+    sq_m: tl.constexpr,
+    sq_h: tl.constexpr,
+    sq_d: tl.constexpr,
+    sk_n: tl.constexpr,
+    sk_h: tl.constexpr,
+    sk_d: tl.constexpr,
+    sv_n: tl.constexpr,
+    sv_h: tl.constexpr,
+    sv_d: tl.constexpr,
+    so_m: tl.constexpr,
+    so_h: tl.constexpr,
+    so_d: tl.constexpr,
+    si_m: tl.constexpr,
+    si_g: tl.constexpr,
+    si_n: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    batch_group = tl.program_id(1)
+    group = batch_group % NUM_KV_HEADS
+    batch = batch_group // NUM_KV_HEADS
+    seq_start = tl.load(cu_seqlens + batch).to(tl.int64)
+    seq_end = tl.load(cu_seqlens + batch + 1).to(tl.int64)
+    query_relative = tl.program_id(0).to(tl.int64)
+    query = seq_start + query_relative
+    if query >= seq_end:
+        return
+
+    row_topk = tl.minimum(topk, query_relative + 1)
+    row_limit = tl.minimum(topk, ((row_topk + BLOCK_N - 1) // BLOCK_N) * BLOCK_N)
+    offs_h = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    head_start = group * GROUP_SIZE
+    q_values = tl.load(
+        q
+        + query * sq_m
+        + (head_start + offs_h[:, None]) * sq_h
+        + offs_d[None, :] * sq_d,
+        mask=(offs_h < GROUP_SIZE)[:, None],
+        other=0.0,
+    )
+    q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
+    k_base = k + seq_start * sk_n + group * sk_h
+    v_base = v + seq_start * sv_n + group * sv_h
+    idx_row = indices + query * si_m + group * si_g
+    max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+    normalizer = tl.zeros([BLOCK_M], tl.float32)
+    accumulator = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+    offs_n = tl.arange(0, BLOCK_N)
+    for start in range(0, row_limit, BLOCK_N):
+        current = start + offs_n
+        token = tl.load(idx_row + current * si_n, mask=current < topk, other=-1)
+        valid = token >= 0
+        keys = tl.load(
+            k_base + token[None, :] * sk_n + offs_d[:, None] * sk_d,
+            mask=valid[None, :],
+            other=0.0,
+        )
+        values = tl.load(
+            v_base + token[:, None] * sv_n + offs_d[None, :] * sv_d,
+            mask=valid[:, None],
+            other=0.0,
+        )
+        scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
+        next_max = tl.maximum(max_value, tl.max(scores, 1))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.math.exp2(scores - next_max[:, None])
+        accumulator = tl.dot(
+            probabilities.to(values.dtype), values, accumulator * alpha[:, None]
+        )
+        normalizer = normalizer * alpha + tl.sum(probabilities, 1)
+        max_value = next_max
+    output = accumulator / normalizer[:, None]
+    tl.store(
+        out
+        + query * so_m
+        + (head_start + offs_h[:, None]) * so_h
+        + offs_d[None, :] * so_d,
+        output,
+        mask=(offs_h < GROUP_SIZE)[:, None],
+    )
+
+
+def sparse_gqa_fwd_interface_triton(q, k, v, max_seqlen_k, indices, cu_seqlens, scale):
+    total_q, num_q_heads, head_dim = q.shape
+    num_kv_heads = k.shape[1]
+    group_size = num_q_heads // num_kv_heads
+    block_m = max(16, triton.next_power_of_2(group_size))
+    block_n, warps, stages = _get_best_config(total_q)
+    # QFNMX_QSA_TILE: 分块复用 prefill（一个 program 处理 TILE_R 行，K/V 只 gather 一次）
+    _os_t = __import__("os")
+    if (_os_t.environ.get("QFNMX_QSA_TILE", "0") == "1"
+            and k.shape[1] == 1 and cu_seqlens.shape[0] == 2 and q.shape[0] > 512):
+        try:
+            from sglang.srt.layers.attention.qsa.qfnmx_tiled import qfnmx_qsa_prefill_tiled
+            return qfnmx_qsa_prefill_tiled(
+                q, k, v, indices, scale,
+                int(_os_t.environ.get("QFNMX_QSA_TILE_R", "2")))
+        except Exception as _e_t:
+            print(f"[QFNMX_QSA_TILE] fallback to original kernel: {_e_t}", flush=True)
+    # QFNMX_QSA_DUMP: 一次性转储 topk_indices（仅大 prefill）
+    _os_d = __import__("os")
+    if _os_d.environ.get("QFNMX_QSA_DUMP") == "1" and indices.shape[0] >= 8:
+        try:
+            __import__("torch").save(
+                {"idx": indices.detach().cpu(), "cu": cu_seqlens.detach().cpu(),
+                 "rows": indices.shape[0], "topk": indices.shape[-1]},
+                "/home/mccuseradmin/s5000/probe/qsa_dump.pt")
+            print(f"[QSA_DUMP] saved rows={indices.shape[0]} topk={indices.shape[-1]}", flush=True)
+        except Exception as _e:
+            print(f"[QSA_DUMP] fail {_e}", flush=True)
+    # QFNMX_QSA_SHAPE_PROBE: 一次性打印真实形状/grid
+    _os_q = __import__("os")
+    if _os_q.environ.get("QFNMX_QSA_SHAPE_PROBE") == "1" and not globals().get("_qsa_probe_done"):
+        globals()["_qsa_probe_done"] = True
+        print(f"[QSA_SHAPE] q={tuple(q.shape)} k={tuple(k.shape)} v={tuple(v.shape)} "
+              f"idx={tuple(indices.shape)} max_seqlen_k={max_seqlen_k} total_q={total_q} "
+              f"q_stride={q.stride()} k_stride={k.stride()} idx_stride={indices.stride()} "
+              f"q_dtype={q.dtype} k_dtype={k.dtype} idx_dtype={indices.dtype}", flush=True)
+    out = torch.empty_like(q)
+    import os as _oid
+    if _oid.environ.get("QFNMX_IDX_DUMP", "0") == "1":
+        try:
+            globals()["_qfnmx_idx_ctr"] = globals().get("_qfnmx_idx_ctr", 0) + 1
+            if globals()["_qfnmx_idx_ctr"] <= 2:
+                import torch as _ot
+                _ot.save(
+                    {"idx": indices.detach().cpu(), "cu": cu_seqlens.detach().cpu()},
+                    "/home/mccuseradmin/s5000/probe/qsa_idx_%d_%d.pt"
+                    % (int(cu_seqlens[1] - cu_seqlens[0]), globals()["_qfnmx_idx_ctr"]),
+                )
+        except Exception as _oe:
+            print("[QFNMX_IDX_DUMP] 失败:", _oe, flush=True)
+    _sparse_gqa_prefill[(max_seqlen_k, (cu_seqlens.shape[0] - 1) * num_kv_heads)](
+        q,
+        k,
+        v,
+        out,
+        indices,
+        cu_seqlens,
+        scale,
+        indices.shape[-1],
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        indices.stride(0),
+        indices.stride(1) if indices.ndim == 3 else 0,
+        indices.stride(2) if indices.ndim == 3 else indices.stride(1),
+        NUM_KV_HEADS=num_kv_heads,
+        GROUP_SIZE=group_size,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        HEAD_DIM=head_dim,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    try:  # QFNMX_QSA_OUT_PROBE
+        import os as _oqp
+
+        if _oqp.environ.get("QFNMX_QSA_OUT_PROBE", "0") == "1":
+            print(f"[QSA_OUT] rows={q.shape[0]} q={float(q.float().abs().max()):.3e} "
+                  f"k={float(k.float().abs().max()):.3e} v={float(v.float().abs().max()):.3e} "
+                  f"idx={tuple(indices.shape)} out={float(out.float().abs().max()):.3e}", flush=True)
+    except Exception as _e:
+        print(f"[QSA_OUT] fail {_e}", flush=True)
+    try:  # QFNMX_QSA_REF
+        import os as _oqr
+
+        if _oqr.environ.get("QFNMX_QSA_REF", "0") == "1":
+            import torch as _tq
+
+            _n = min(3, q.shape[0])
+            _H, _D = q.shape[1], q.shape[2]
+            _HKV = k.shape[1]
+            _grp = _H // _HKV
+            _errs = []
+            for _i in range(_n):
+                _idx = indices[_i]
+                _idx = _idx[_idx >= 0].long()
+                _qi = q[_i].float()
+                _ki = k[_idx].float()
+                _vi = v[_idx].float()
+                if _grp > 1:
+                    _ki = _ki.repeat_interleave(_grp, dim=1)
+                    _vi = _vi.repeat_interleave(_grp, dim=1)
+                _sc = _tq.einsum("hd,nhd->hn", _qi, _ki) * scale
+                _p = _tq.softmax(_sc, dim=-1)
+                _o = _tq.einsum("hn,nhd->hd", _p, _vi)
+                _got = out[_i].float()
+                _den = _o.abs().max().clamp_min(1e-6)
+                _errs.append(float((_got - _o).abs().max() / _den))
+            print(f"[QSA_REF] rows={q.shape[0]} H={_H} HKV={_HKV} D={_D} "
+                  f"rel_first{_n}={[round(e, 5) for e in _errs]}", flush=True)
+    except Exception as _e:
+        print(f"[QSA_REF] fail {type(_e).__name__}: {_e}", flush=True)
+    try:  # QFNMX_KV_CONSIST
+        import json as _jk
+        import os as _ok
+
+        if _ok.environ.get("QFNMX_KV_CONSIST", "0") == "1":
+            with open("/home/mccuseradmin/s5000/probe/kv_consist.jsonl", "a") as _fk:
+                _fk.write(_jk.dumps({"tag": "prefill", "rows": int(out.shape[0]),
+                                     "last_sum": round(float(out[-1].float().abs().sum()), 4),
+                                     "q_last_sum": round(float(q[-1].float().abs().sum()), 4)}) + "\n")
+    except Exception as _ek:
+        print(f"[KV_CONSIST] fail {_ek}", flush=True)
+    try:  # KV_CONSIST_ALL
+        import json as _jk2
+        import os as _ok2
+
+        if _ok2.environ.get("QFNMX_KV_CONSIST", "0") == "1":
+            with open("/home/mccuseradmin/s5000/probe/kv_consist.jsonl", "a") as _fk2:
+                _fk2.write(_jk2.dumps({"fn": "sparse_gqa_fwd_interface_triton", "rows": int(out.shape[0]),
+                                       "last_sum": round(float(out[-1].float().abs().sum()), 4)}) + "\n")
+    except Exception as _ek2:
+        print(f"[KV_CONSIST_ALL] fail {_ek2}", flush=True)
+    return out
+
+
+@triton.jit
+def _sparse_gqa_chunk_prefill(
+    q,
+    k,
+    v,
+    out,
+    indices,
+    cu_q,
+    cu_k,
+    kv_lens,
+    scale,
+    topk,
+    sq_m: tl.constexpr,
+    sq_h: tl.constexpr,
+    sq_d: tl.constexpr,
+    sk_n: tl.constexpr,
+    sk_h: tl.constexpr,
+    sk_d: tl.constexpr,
+    sv_n: tl.constexpr,
+    sv_h: tl.constexpr,
+    sv_d: tl.constexpr,
+    so_m: tl.constexpr,
+    so_h: tl.constexpr,
+    so_d: tl.constexpr,
+    si_m: tl.constexpr,
+    si_g: tl.constexpr,
+    si_n: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    SLOT_INDICES: tl.constexpr,
+):
+    """One query row x one KV head group over its ``topk`` selected tokens.
+
+    ``indices`` hold positions relative to row ``cu_k[batch]`` of ``k``/``v``
+    (a packed context), or, with ``SLOT_INDICES``, rows of ``k``/``v`` itself
+    (KV-pool slots; ``cu_k`` is unused)."""
+    query_relative = tl.program_id(0).to(tl.int64)
+    batch_group = tl.program_id(1)
+    group = batch_group % NUM_KV_HEADS
+    batch = batch_group // NUM_KV_HEADS
+    q_start = tl.load(cu_q + batch)
+    q_end = tl.load(cu_q + batch + 1)
+    query = (q_start + query_relative).to(tl.int64)
+    if query >= q_end:
+        return
+    if SLOT_INDICES:
+        k_start = 0
+    else:
+        k_start = tl.load(cu_k + batch).to(tl.int64)
+    kv_len = tl.load(kv_lens + batch).to(tl.int64)
+    visible = query_relative + kv_len - (q_end - q_start) + 1
+    row_topk = tl.minimum(topk, visible)
+    row_limit = tl.minimum(topk, ((row_topk + BLOCK_N - 1) // BLOCK_N) * BLOCK_N)
+    offs_h = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    q_values = tl.load(
+        q
+        + query * sq_m
+        + (group * GROUP_SIZE + offs_h[:, None]) * sq_h
+        + offs_d[None, :] * sq_d,
+        mask=(offs_h < GROUP_SIZE)[:, None],
+        other=0.0,
+    )
+    q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
+    k_base = k + k_start * sk_n + group * sk_h
+    v_base = v + k_start * sv_n + group * sv_h
+    idx_row = indices + query * si_m + group * si_g
+    max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+    normalizer = tl.zeros([BLOCK_M], tl.float32)
+    accumulator = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+    offs_n = tl.arange(0, BLOCK_N)
+    for start in range(0, row_limit, BLOCK_N):
+        current = start + offs_n
+        token = tl.load(idx_row + current * si_n, mask=current < topk, other=-1)
+        valid = token >= 0
+        if SLOT_INDICES:
+            # 64-bit: slot * sk_n overflows int32 on a pool of a few M tokens.
+            token = token.to(tl.int64)
+        keys = tl.load(
+            k_base + token[None, :] * sk_n + offs_d[:, None] * sk_d,
+            mask=valid[None, :],
+            other=0.0,
+        )
+        values = tl.load(
+            v_base + token[:, None] * sv_n + offs_d[None, :] * sv_d,
+            mask=valid[:, None],
+            other=0.0,
+        )
+        # Direct callers and the KV pool can be FP8; packing uses Q's dtype.
+        # QSA stores unscaled K/V, so a plain cast supports both callers.
+        keys = keys.to(q_values.dtype)
+        values = values.to(q_values.dtype)
+        scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
+        next_max = tl.maximum(max_value, tl.max(scores, 1))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.math.exp2(scores - next_max[:, None])
+        accumulator = tl.dot(
+            probabilities.to(values.dtype), values, accumulator * alpha[:, None]
+        )
+        normalizer = normalizer * alpha + tl.sum(probabilities, 1)
+        max_value = next_max
+    output = accumulator / normalizer[:, None]
+    tl.store(
+        out
+        + query * so_m
+        + (group * GROUP_SIZE + offs_h[:, None]) * so_h
+        + offs_d[None, :] * so_d,
+        output,
+        mask=(offs_h < GROUP_SIZE)[:, None],
+    )
+
+
+@triton.jit(do_not_specialize=["TOTAL_K", "BS"])
+def _pack_qsa_prefill_kv(
+    k,
+    v,
+    packed_k,
+    packed_v,
+    req_to_token,
+    req_indices,
+    cu_k,
+    SK0: tl.constexpr,
+    SK1: tl.constexpr,
+    SK2: tl.constexpr,
+    SV0: tl.constexpr,
+    SV1: tl.constexpr,
+    SV2: tl.constexpr,
+    SR0: tl.constexpr,
+    SR1: tl.constexpr,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+    TOTAL_K,
+    BS,
+    COMPACT: tl.constexpr,
+):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    token = offsets // (HEADS * DIM)
+    if COMPACT:
+        valid = token < TOTAL_K
+        lo = tl.full((BLOCK,), 0, tl.int32)
+        hi = lo + BS
+        steps = BS
+        while steps > 0:
+            mid = (lo + hi + 1) // 2
+            start = tl.load(cu_k + mid).to(tl.int64)
+            after = token >= start
+            lo = tl.where(after, mid, lo)
+            hi = tl.where(after, hi, mid - 1)
+            steps = steps // 2
+        start = tl.load(cu_k + lo, valid, 0).to(tl.int64)
+        req = tl.load(req_indices + lo, valid, 0).to(tl.int64)
+        token = token - start
+        dst = offsets
+    else:
+        batch = tl.program_id(1)
+        start = tl.load(cu_k + batch).to(tl.int64)
+        end = tl.load(cu_k + batch + 1).to(tl.int64)
+        valid = token < end - start
+        req = tl.load(req_indices + batch).to(tl.int64)
+        dst = start * HEADS * DIM + offsets
+    head = offsets // DIM % HEADS
+    dim = offsets % DIM
+    slot = tl.load(req_to_token + req * SR0 + token * SR1, valid, 0).to(tl.int64)
+    keys = tl.load(k + slot * SK0 + head * SK1 + dim * SK2, valid, 0.0)
+    values = tl.load(v + slot * SV0 + head * SV1 + dim * SV2, valid, 0.0)
+    tl.store(packed_k + dst, keys, valid)
+    tl.store(packed_v + dst, values, valid)
+
+
+def pack_qsa_prefill_kv(
+    *, k, v, req_to_token, req_indices, cu_k, total_k, max_k, output_dtype=None
+):
+    heads, dim = k.shape[1:]
+    packed_k = torch.empty(
+        (total_k, heads, dim), dtype=output_dtype or k.dtype, device=k.device
+    )
+    packed_v = torch.empty(
+        (total_k, heads, dim), dtype=output_dtype or v.dtype, device=v.device
+    )
+    batch_size = req_indices.numel()
+    _dbg_ret = None
+    blocks_per_request = triton.cdiv(max_k * heads * dim, 1024)
+    compact = (
+        max_k * batch_size > 2 * total_k and blocks_per_request * batch_size >= 4096
+    )
+    grid = (
+        (triton.cdiv(total_k * heads * dim, 1024),)
+        if compact
+        else (blocks_per_request, batch_size)
+    )
+    _pack_qsa_prefill_kv[grid](
+        k,
+        v,
+        packed_k,
+        packed_v,
+        req_to_token,
+        req_indices,
+        cu_k,
+        *k.stride(),
+        *v.stride(),
+        *req_to_token.stride(),
+        HEADS=heads,
+        DIM=dim,
+        BLOCK=1024,
+        TOTAL_K=total_k,
+        BS=batch_size,
+        COMPACT=compact,
+    )
+    try:  # QFNMX_PACK_PROBE
+        import os as _opk
+
+        if _opk.environ.get("QFNMX_PACK_PROBE", "0") == "1":
+            _zf = float((packed_k == 0).float().mean())
+            _am = float(packed_k.float().abs().max())
+            print(f"[PACK] total_k={total_k} max_k={max_k} heads={heads} dim={dim} "
+                  f"zero_frac={_zf:.4f} absmax={_am:.4e}", flush=True)
+    except Exception as _ep:
+        print(f"[PACK] fail {_ep}", flush=True)
+    return packed_k, packed_v
+
+
+def sparse_gqa_fwd_interface_triton_ck(
+    q, k, v, indices, cu_q, cu_k, kv_lens, scale, max_q: Optional[int] = None
+):
+    k, v = k.contiguous(), v.contiguous()
+    total_q, num_q_heads, head_dim = q.shape
+    num_kv_heads = k.shape[1]
+    group_size = num_q_heads // num_kv_heads
+    if max_q is None:
+        # Callers that already hold the query lengths on the host pass them;
+        # reading the maximum back off cu_q stalls the pipeline on every layer.
+        max_q = int((cu_q[1:] - cu_q[:-1]).max().item())
+    block_m = max(16, triton.next_power_of_2(group_size))
+    block_n, warps, stages = _get_best_config(total_q)
+    out = torch.empty_like(q)
+    _sparse_gqa_chunk_prefill[(max_q, (cu_q.shape[0] - 1) * num_kv_heads)](
+        q,
+        k,
+        v,
+        out,
+        indices,
+        cu_q,
+        cu_k,
+        kv_lens,
+        scale,
+        indices.shape[-1],
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        indices.stride(0),
+        indices.stride(1) if indices.ndim == 3 else 0,
+        indices.stride(2) if indices.ndim == 3 else indices.stride(1),
+        NUM_KV_HEADS=num_kv_heads,
+        GROUP_SIZE=group_size,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        HEAD_DIM=head_dim,
+        SLOT_INDICES=False,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    try:  # KV_CONSIST_ALL
+        import json as _jk2
+        import os as _ok2
+
+        if _ok2.environ.get("QFNMX_KV_CONSIST", "0") == "1":
+            with open("/home/mccuseradmin/s5000/probe/kv_consist.jsonl", "a") as _fk2:
+                _fk2.write(_jk2.dumps({"fn": "sparse_gqa_fwd_interface_triton_ck", "rows": int(out.shape[0]),
+                                       "last_sum": round(float(out[-1].float().abs().sum()), 4)}) + "\n")
+    except Exception as _ek2:
+        print(f"[KV_CONSIST_ALL] fail {_ek2}", flush=True)
+    return out
+
+
+@triton.jit
+def _nvfp4_gather_planes(
+    pk,
+    sf,
+    rows,
+    kvh,
+    N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+    SF_STRIDE: tl.constexpr,
+    GS,
+):
+    """Dequantize N packed nvfp4 rows as the two column planes the layout gives.
+
+    Packed byte ``b`` of a row holds column ``2b`` in its low nibble and column
+    ``2b + 1`` in its high nibble, so the row splits into a plane of even
+    columns (low nibbles) and one of odd columns (high nibbles) with no
+    shuffling at all: one contiguous ``HEAD_DIM // 2`` byte load per row plus the
+    hardware e2m1->f16x2 converter.  Eight entries of a plane span eight bytes
+    = sixteen columns = exactly one block scale, which is why the scale is
+    applied through the 3-D view.  ``GS`` is the layer's global scale, applied
+    here so the values match ``NVFP4KVQuantizeUtil.dequantize`` bit for bit.
+    """
+    codes = tl.load(
+        pk
+        + rows[:, None] * ROW_STRIDE
+        + kvh * (HEAD_DIM // 2)
+        + tl.arange(0, HEAD_DIM // 2)[None, :]
+    )
+    lo, hi = tl.inline_asm_elementwise(
+        "{ .reg .b8 q; .reg .b32 t; cvt.u8.u32 q, $2; cvt.rn.f16x2.e2m1x2 t, q;"
+        " mov.b32 {$0, $1}, t; }",
+        "=h,=h,r",
+        [codes],
+        dtype=(tl.float16, tl.float16),
+        is_pure=True,
+        pack=1,
+    )
+    scales = (
+        tl.load(
+            sf
+            + rows[:, None] * SF_STRIDE
+            + kvh * (HEAD_DIM // 16)
+            + tl.arange(0, HEAD_DIM // 16)[None, :]
+        )
+        .to(tl.float8e4nv, bitcast=True)
+        .to(tl.float32)
+    )
+    lo3 = tl.reshape(lo.to(tl.float32), (N, HEAD_DIM // 16, 8)) * scales[:, :, None]
+    hi3 = tl.reshape(hi.to(tl.float32), (N, HEAD_DIM // 16, 8)) * scales[:, :, None]
+    return (
+        tl.reshape(lo3 * GS, (N, HEAD_DIM // 2)).to(tl.bfloat16),
+        tl.reshape(hi3 * GS, (N, HEAD_DIM // 2)).to(tl.bfloat16),
+    )
+
+
+@triton.jit
+def _sparse_gqa_chunk_prefill_nvfp4(
+    q,
+    kp,
+    ksf,
+    vp,
+    vsf,
+    out,
+    indices,
+    cu_q,
+    cu_k,
+    kv_lens,
+    scale,
+    k_gs,
+    v_gs,
+    topk,
+    sq_m: tl.constexpr,
+    sq_h: tl.constexpr,
+    sq_d: tl.constexpr,
+    so_m: tl.constexpr,
+    so_h: tl.constexpr,
+    so_d: tl.constexpr,
+    si_m: tl.constexpr,
+    si_g: tl.constexpr,
+    si_n: tl.constexpr,
+    PK_STRIDE: tl.constexpr,
+    SF_STRIDE: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    """``_sparse_gqa_chunk_prefill`` reading packed nvfp4 rows instead of
+    dequantized ones, so the gather never materializes the [rows, heads, dim]
+    bf16 scratch.  Same addressing, causal cap and softmax; the only structural
+    change is that every head_dim-deep dot becomes a pair of head_dim/2 dots,
+    one per nibble plane.
+    """
+    query_relative = tl.program_id(0).to(tl.int64)
+    batch_group = tl.program_id(1)
+    group = batch_group % NUM_KV_HEADS
+    batch = batch_group // NUM_KV_HEADS
+    q_start = tl.load(cu_q + batch)
+    q_end = tl.load(cu_q + batch + 1)
+    query = (q_start + query_relative).to(tl.int64)
+    if query >= q_end:
+        return
+    k_start = tl.load(cu_k + batch).to(tl.int64)
+    kv_len = tl.load(kv_lens + batch).to(tl.int64)
+    visible = query_relative + kv_len - (q_end - q_start) + 1
+    row_topk = tl.minimum(topk, visible)
+    row_limit = tl.minimum(topk, ((row_topk + BLOCK_N - 1) // BLOCK_N) * BLOCK_N)
+    HALF: tl.constexpr = HEAD_DIM // 2
+    offs_h = tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N)
+    offs_d = tl.arange(0, HEAD_DIM)
+    hmask = (offs_h < GROUP_SIZE)[:, None]
+    # Q is split the way the nibbles are: column 2p feeds plane 0, 2p + 1 feeds
+    # plane 1, so the two plane dots add up to the full head_dim dot.
+    q_base = q + query * sq_m + (group * GROUP_SIZE + offs_h[:, None]) * sq_h
+    q_e = (
+        tl.load(
+            q_base + (tl.arange(0, HALF) * 2)[None, :] * sq_d, mask=hmask, other=0.0
+        )
+        * scale
+        * 1.4426950408
+    ).to(tl.bfloat16)
+    q_o = (
+        tl.load(
+            q_base + (tl.arange(0, HALF) * 2 + 1)[None, :] * sq_d, mask=hmask, other=0.0
+        )
+        * scale
+        * 1.4426950408
+    ).to(tl.bfloat16)
+    idx_row = indices + query * si_m + group * si_g
+    k_base = kp + k_start * PK_STRIDE
+    ksf_base = ksf + k_start * SF_STRIDE
+    v_base = vp + k_start * PK_STRIDE
+    vsf_base = vsf + k_start * SF_STRIDE
+    max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+    normalizer = tl.zeros([BLOCK_M], tl.float32)
+    acc_e = tl.zeros([BLOCK_M, HALF], tl.float32)
+    acc_o = tl.zeros([BLOCK_M, HALF], tl.float32)
+    for start in range(0, row_limit, BLOCK_N):
+        current = start + offs_n
+        token = tl.load(idx_row + current * si_n, mask=current < topk, other=-1)
+        valid = token >= 0
+        rows = tl.where(valid, token, 0).to(tl.int64)
+        k_e, k_o = _nvfp4_gather_planes(
+            k_base, ksf_base, rows, group, BLOCK_N, HEAD_DIM, PK_STRIDE, SF_STRIDE, k_gs
+        )
+        scores = tl.dot(q_e, tl.trans(k_e)) + tl.dot(q_o, tl.trans(k_o))
+        scores = tl.where(valid[None, :], scores, -float("inf"))
+        v_e, v_o = _nvfp4_gather_planes(
+            v_base, vsf_base, rows, group, BLOCK_N, HEAD_DIM, PK_STRIDE, SF_STRIDE, v_gs
+        )
+        next_max = tl.maximum(max_value, tl.max(scores, 1))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.math.exp2(scores - next_max[:, None])
+        weights = probabilities.to(tl.bfloat16)
+        acc_e = tl.dot(weights, v_e, acc_e * alpha[:, None])
+        acc_o = tl.dot(weights, v_o, acc_o * alpha[:, None])
+        normalizer = normalizer * alpha + tl.sum(probabilities, 1)
+        max_value = next_max
+    output = tl.interleave(acc_e / normalizer[:, None], acc_o / normalizer[:, None])
+    tl.store(
+        out
+        + query * so_m
+        + (group * GROUP_SIZE + offs_h[:, None]) * so_h
+        + offs_d[None, :] * so_d,
+        output,
+        mask=hmask,
+    )
+
+
+def sparse_gqa_fwd_interface_triton_ck_nvfp4(
+    q,
+    k_pk,
+    k_sf,
+    v_pk,
+    v_sf,
+    k_gs,
+    v_gs,
+    indices,
+    cu_q,
+    cu_k,
+    kv_lens,
+    scale,
+    max_q: int | None = None,
+):
+    """``sparse_gqa_fwd_interface_triton_ck`` on packed rows + block scales.
+
+    Only for a layer whose KV cache really is packed nvfp4; anything else must
+    keep the dequantizing path, since a silently mis-read cache is not a
+    fallback but wrong output.
+    """
+    total_q, num_q_heads, head_dim = q.shape
+    num_kv_heads = k_pk.shape[1]
+    group_size = num_q_heads // num_kv_heads
+    if max_q is None:
+        max_q = int((cu_q[1:] - cu_q[:-1]).max().item())
+    block_m = max(16, triton.next_power_of_2(group_size))
+    block_n, warps, stages = _get_best_config(total_q)
+    out = torch.empty_like(q)
+    _sparse_gqa_chunk_prefill_nvfp4[(max_q, (cu_q.shape[0] - 1) * num_kv_heads)](
+        q,
+        k_pk,
+        k_sf,
+        v_pk,
+        v_sf,
+        out,
+        indices,
+        cu_q,
+        cu_k,
+        kv_lens,
+        scale,
+        k_gs,
+        v_gs,
+        indices.shape[-1],
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        indices.stride(0),
+        indices.stride(1) if indices.ndim == 3 else 0,
+        indices.stride(2) if indices.ndim == 3 else indices.stride(1),
+        k_pk.stride(0),
+        k_sf.stride(0),
+        NUM_KV_HEADS=num_kv_heads,
+        GROUP_SIZE=group_size,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        HEAD_DIM=head_dim,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    try:  # KV_CONSIST_ALL
+        import json as _jk2
+        import os as _ok2
+
+        if _ok2.environ.get("QFNMX_KV_CONSIST", "0") == "1":
+            with open("/home/mccuseradmin/s5000/probe/kv_consist.jsonl", "a") as _fk2:
+                _fk2.write(_jk2.dumps({"fn": "sparse_gqa_fwd_interface_triton_ck_nvfp4", "rows": int(out.shape[0]),
+                                       "last_sum": round(float(out[-1].float().abs().sum()), 4)}) + "\n")
+    except Exception as _ek2:
+        print(f"[KV_CONSIST_ALL] fail {_ek2}", flush=True)
+    return out
+
+
+def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale):
+    """Run one packed sparse-attention row per request without a host sync.
+
+    Reuses the chunk-prefill kernel at a fixed query length of one, so graph
+    capture never hits the ``.item()`` that the general interface needs to
+    derive ``max_q``.
+    """
+
+    k, v = k.contiguous(), v.contiguous()
+    total_q, num_q_heads, head_dim = q.shape
+    num_kv_heads = k.shape[1]
+    group_size = num_q_heads // num_kv_heads
+    block_m = max(16, triton.next_power_of_2(group_size))
+    block_n, warps, stages = _get_best_config(total_q)
+    out = torch.empty_like(q)
+    _sparse_gqa_chunk_prefill[(1, (cu_q.shape[0] - 1) * num_kv_heads)](
+        q,
+        k,
+        v,
+        out,
+        indices,
+        cu_q,
+        cu_k,
+        kv_lens,
+        scale,
+        indices.shape[-1],
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        indices.stride(0),
+        indices.stride(1) if indices.ndim == 3 else 0,
+        indices.stride(2) if indices.ndim == 3 else indices.stride(1),
+        NUM_KV_HEADS=num_kv_heads,
+        GROUP_SIZE=group_size,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        HEAD_DIM=head_dim,
+        SLOT_INDICES=False,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    try:  # QFNMX_KV_CONSIST
+        import json as _jk
+        import os as _ok
+
+        if _ok.environ.get("QFNMX_KV_CONSIST", "0") == "1":
+            with open("/home/mccuseradmin/s5000/probe/kv_consist.jsonl", "a") as _fk:
+                _fk.write(_jk.dumps({"tag": "decode", "rows": int(out.shape[0]),
+                                     "last_sum": round(float(out[-1].float().abs().sum()), 4),
+                                     "q_last_sum": round(float(q[-1].float().abs().sum()), 4)}) + "\n")
+    except Exception as _ek:
+        print(f"[KV_CONSIST] fail {_ek}", flush=True)
+    try:  # KV_CONSIST_ALL
+        import json as _jk2
+        import os as _ok2
+
+        if _ok2.environ.get("QFNMX_KV_CONSIST", "0") == "1":
+            with open("/home/mccuseradmin/s5000/probe/kv_consist.jsonl", "a") as _fk2:
+                _fk2.write(_jk2.dumps({"fn": "sparse_gqa_packed_decode_triton", "rows": int(out.shape[0]),
+                                       "last_sum": round(float(out[-1].float().abs().sum()), 4)}) + "\n")
+    except Exception as _ek2:
+        print(f"[KV_CONSIST_ALL] fail {_ek2}", flush=True)
+    return out
+
+
+@triton.jit
+def _resolve_prefill_slots(
+    indices,
+    slots,
+    cu_q,
+    slot_table,
+    slot_rows,
+    topk,
+    si_m,
+    ss_m,
+    st_m,
+    BLOCK: tl.constexpr,
+):
+    """``slots[row, j] = slot_table[entry % slot_rows, indices[row, j]]``, -1
+    where the index is; one program per query row of an entry."""
+    entry = tl.program_id(1)
+    q_start = tl.load(cu_q + entry)
+    row = q_start + tl.program_id(0)
+    if row >= tl.load(cu_q + entry + 1):
+        return
+    row = row.to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    token = tl.load(indices + row * si_m + cols, mask=cols < topk, other=-1)
+    valid = token >= 0
+    table_row = slot_table + (entry % slot_rows).to(tl.int64) * st_m
+    slot = tl.load(table_row + token, mask=valid, other=-1)
+    tl.store(slots + row * ss_m + cols, slot, mask=cols < topk)
+
+
+def sparse_gqa_paged_prefill_triton(
+    q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
+):
+    """Chunk-prefill sparse attention that reads K/V in place from the KV pool.
+
+    Same entry geometry as ``sparse_gqa_fwd_interface_triton_ck`` (``cu_q`` and
+    ``kv_lens`` per entry, ``indices`` are logical positions of the entry's
+    request), but no packed copy of each request's context: entry ``e``'s
+    position ``t`` is read from pool slot
+    ``slot_table[e % slot_table.shape[0], t]``. Prefill CP passes two entries
+    per request (zigzag prev blocks, then next blocks) over one table row per
+    request. ``max_q`` is the longest entry's query count, from host lengths.
+    The selected tokens, the current chunk's included, must already be in the
+    pool.
+
+    The slots are resolved in a pass of their own: looking them up inside the
+    attention loop puts a second dependent load in front of every K/V load and
+    made the kernel 1.5x slower."""
+    total_q, num_q_heads, head_dim = q.shape
+    num_kv_heads = k_cache.shape[1]
+    group_size = num_q_heads // num_kv_heads
+    num_entries = cu_q.shape[0] - 1
+    out = torch.empty_like(q)
+    if total_q == 0 or num_entries == 0:
+        return out
+    indices = indices[:total_q]
+    topk = indices.shape[-1]
+    assert indices.ndim == 2 and indices.stride(-1) == 1
+    assert slot_table.stride(-1) == 1
+    slots = torch.empty((total_q, topk), dtype=slot_table.dtype, device=indices.device)
+    _resolve_prefill_slots[(max_q, num_entries)](
+        indices,
+        slots,
+        cu_q,
+        slot_table,
+        slot_table.shape[0],
+        topk,
+        indices.stride(0),
+        slots.stride(0),
+        slot_table.stride(0),
+        BLOCK=triton.next_power_of_2(topk),
+        num_warps=4,
+    )
+    block_m = max(16, triton.next_power_of_2(group_size))
+    block_n, warps, stages = _get_best_config(total_q)
+    _sparse_gqa_chunk_prefill[(max_q, num_entries * num_kv_heads)](
+        q,
+        k_cache,
+        v_cache,
+        out,
+        slots,
+        cu_q,
+        cu_q,
+        kv_lens,
+        scale,
+        topk,
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        k_cache.stride(2),
+        v_cache.stride(0),
+        v_cache.stride(1),
+        v_cache.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        slots.stride(0),
+        0,
+        slots.stride(1),
+        NUM_KV_HEADS=num_kv_heads,
+        GROUP_SIZE=group_size,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        HEAD_DIM=head_dim,
+        SLOT_INDICES=True,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    try:  # KV_CONSIST_ALL
+        import json as _jk2
+        import os as _ok2
+
+        if _ok2.environ.get("QFNMX_KV_CONSIST", "0") == "1":
+            with open("/home/mccuseradmin/s5000/probe/kv_consist.jsonl", "a") as _fk2:
+                _fk2.write(_jk2.dumps({"fn": "sparse_gqa_paged_prefill_triton", "rows": int(out.shape[0]),
+                                       "last_sum": round(float(out[-1].float().abs().sum()), 4)}) + "\n")
+    except Exception as _ek2:
+        print(f"[KV_CONSIST_ALL] fail {_ek2}", flush=True)
+    return out
+
+
+@triton.jit
+def _fa2_valid_counts(
+    seq_lens,
+    indices,
+    counts,
+    topk: tl.constexpr,
+    stride_i: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_TOPK)
+    length = tl.load(seq_lens + row)
+    positions = tl.load(
+        indices + row * stride_i + cols,
+        mask=cols < topk,
+        other=-1,
+    )
+    valid = (positions >= 0) & (positions < length)
+    tl.store(counts + row, tl.sum(valid.to(tl.int32), axis=0))
+
+
+@triton.jit
+def _fa2_prefix_sum(counts, cu_k, batch, BLOCK_B: tl.constexpr):
+    rows = tl.arange(0, BLOCK_B)
+    valid_rows = rows < batch
+    row_counts = tl.load(counts + rows, mask=valid_rows, other=0)
+    tl.store(cu_k, 0)
+    tl.store(cu_k + rows + 1, tl.cumsum(row_counts, 0), mask=valid_rows)
+
+
+def qwen_sparse_fa2_cu_seqlens_triton(
+    seq_lens, indices, counts, cu_k, batch, topk, block_b: Optional[int] = None
+):
+    block_b = block_b or triton.next_power_of_2(batch)
+    # One request per program: Triton caps a tile at 1M elements,
+    # which [next_pow2(topk), next_pow2(batch)] exceeds at topk=2051, batch=512.
+    _fa2_valid_counts[(batch,)](
+        seq_lens,
+        indices,
+        counts,
+        topk,
+        indices.stride(0),
+        BLOCK_TOPK=triton.next_power_of_2(topk),
+        num_warps=8,
+    )
+    # Prefix sum is only over the batch dimension and remains a small 1-D
+    # tensor, including during CUDA graph capture.
+    _fa2_prefix_sum[(1,)](
+        counts,
+        cu_k,
+        batch,
+        BLOCK_B=block_b,
+        num_warps=8,
+    )
+
+
+@triton.jit
+def _compact_kv(
+    k,
+    v,
+    req_to_token,
+    req_indices,
+    indices,
+    seq_lens,
+    cu_k,
+    out_k,
+    out_v,
+    topk: tl.constexpr,
+    heads: tl.constexpr,
+    dim: tl.constexpr,
+    req_stride: tl.constexpr,
+    idx_stride: tl.constexpr,
+    pad_cols,
+    BLOCK_TOPK: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    ZERO_FILL: tl.constexpr,
+):
+    batch, head, block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
+    dims = tl.arange(0, BLOCK_D)
+    length = tl.load(seq_lens + batch)
+    req = tl.load(req_indices + batch)
+    pack_start = tl.load(cu_k + batch)
+    valid_count = tl.load(cu_k + batch + 1) - pack_start
+    positions = tl.load(indices + batch * idx_stride + cols, mask=cols < topk, other=-1)
+    valid = (cols < valid_count) & (positions >= 0) & (positions < length)
+    slots = tl.load(
+        req_to_token + req * req_stride + tl.where(valid, positions, 0),
+        mask=valid,
+        other=0,
+    )
+    # 64-bit element offsets: slot * heads * dim exceeds int32 once the pool holds
+    # more than 2^31 / (heads * dim) tokens (~4.2M for 2 x 256), which an FP8 pool
+    # on one GPU does reach.
+    src = slots.to(tl.int64)[:, None] * heads * dim + head * dim + dims[None, :]
+    dst = (
+        (pack_start + cols).to(tl.int64)[:, None] * heads * dim
+        + head * dim
+        + dims[None, :]
+    )
+    load_mask = valid[:, None] & (dims[None, :] < dim)
+    if ZERO_FILL:
+        # Strided (page-aligned) packing: the paged decode kernel reads whole pages,
+        # so every slot in [valid_count, pad_cols) must hold zeros, never stale bytes.
+        # `valid_count` here is the row's page-aligned stride, not its valid count, so
+        # the store covers the full region while the load stays limited to valid rows.
+        store_mask = (cols < pad_cols)[:, None] & (dims[None, :] < dim)
+    else:
+        store_mask = load_mask
+    # Dequantize while gathering: the scratch is allocated in the query dtype, so an
+    # FP8 pool is read as fp8 and stored as bf16. The QSA backend writes the pool
+    # without per-tensor k/v scales (see set_kv_buffer calls in
+    # qwen_sparse_attn_backend.py), so no scale is applied here either.
+    out_dtype = out_k.dtype.element_ty
+    tl.store(
+        out_k + dst,
+        tl.load(k + src, mask=load_mask, other=0.0).to(out_dtype),
+        mask=store_mask,
+    )
+    tl.store(
+        out_v + dst,
+        tl.load(v + src, mask=load_mask, other=0.0).to(out_dtype),
+        mask=store_mask,
+    )
+
+
+@triton.jit
+def _compact_kv_gathered_rows(
+    k,
+    v,
+    indices,
+    seq_lens,
+    cu_k,
+    out_k,
+    out_v,
+    topk: tl.constexpr,
+    heads: tl.constexpr,
+    dim: tl.constexpr,
+    idx_stride: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Pack KV rows that were already gathered (one source row per
+    (batch, column), addressed by ``batch * topk + col``) into the packed
+    layout.  Same validity rules as ``_compact_kv``; consumers that must
+    dequantize whole rows before element access (FP4 quantized pools) hand
+    in row-order buffers here because they cannot element-index the pool."""
+    batch, head, block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
+    dims = tl.arange(0, BLOCK_D)
+    length = tl.load(seq_lens + batch)
+    pack_start = tl.load(cu_k + batch)
+    valid_count = tl.load(cu_k + batch + 1) - pack_start
+    positions = tl.load(indices + batch * idx_stride + cols, mask=cols < topk, other=-1)
+    valid = (cols < valid_count) & (positions >= 0) & (positions < length)
+    src = (batch * topk + cols)[:, None] * heads * dim + head * dim + dims[None, :]
+    dst = (pack_start + cols)[:, None] * heads * dim + head * dim + dims[None, :]
+    mask = valid[:, None] & (dims[None, :] < dim)
+    tl.store(out_k + dst, tl.load(k + src, mask=mask, other=0.0), mask=mask)
+    tl.store(out_v + dst, tl.load(v + src, mask=mask, other=0.0), mask=mask)
+
+
+def qwen_sparse_valid_counts_triton(seq_lens, indices, counts, batch, topk):
+    """Valid-count pass alone, without the packed cu_seqlens prefix sum."""
+    _fa2_valid_counts[(batch,)](
+        seq_lens,
+        indices,
+        counts,
+        topk,
+        indices.stride(0),
+        BLOCK_TOPK=triton.next_power_of_2(topk),
+        num_warps=8,
+    )
+
+
+def qwen_sparse_kv_extraction_compact_triton(
+    k,
+    v,
+    req_to_token,
+    req_indices,
+    indices,
+    seq_lens,
+    cu_k,
+    out_k,
+    out_v,
+    batch,
+    topk,
+    zero_fill_cols: int = 0,
+):
+    """Gather the selected K/V rows into ``out_k``/``out_v``.
+
+    ``zero_fill_cols`` > 0 selects the strided (page-aligned) layout used by the paged
+    decode kernel: row ``b`` owns ``[cu_k[b], cu_k[b] + zero_fill_cols)`` and every slot
+    past its valid rows is zero-filled. Paged kernels read whole pages and multiply the
+    masked probabilities into V, so stale or uninitialized bytes there (NaN/Inf bit
+    patterns) would otherwise leak into the output. ``0`` keeps the compact layout for
+    the varlen fallback, whose rows are packed back-to-back.
+
+    ``out_k``/``out_v`` may use a wider dtype than the pool (bf16 scratch for an FP8
+    pool); rows are converted while gathering.
+
+    Both layouts assume the valid entries of each ``indices`` row are contiguous at
+    the front (``expand_qsa_block_indices`` sorts them that way): ``valid_count`` is a
+    count, not a mask, so a ``-1`` in the middle of a row would shift the packing.
+    """
+    _, heads, dim = k.shape
+    block_topk = 16
+    zero_fill = zero_fill_cols > 0
+    num_cols = zero_fill_cols if zero_fill else topk
+    _compact_kv[(batch, heads, triton.cdiv(num_cols, block_topk))](
+        k,
+        v,
+        req_to_token,
+        req_indices,
+        indices,
+        seq_lens,
+        cu_k,
+        out_k,
+        out_v,
+        topk,
+        heads,
+        dim,
+        req_to_token.stride(0),
+        indices.stride(0),
+        num_cols,
+        BLOCK_TOPK=block_topk,
+        BLOCK_D=triton.next_power_of_2(dim),
+        ZERO_FILL=zero_fill,
+        num_warps=8,
+    )
+
+
+def qwen_sparse_kv_extraction_gathered_rows_triton(
+    k, v, indices, seq_lens, cu_k, out_k, out_v, batch, topk
+):
+    """Pack row-gathered KV (``k``/``v`` shaped [batch*topk, heads, dim]) into
+    the packed layout; see ``_compact_kv_gathered_rows``."""
+    _, heads, dim = k.shape
+    block_topk = 16
+    _compact_kv_gathered_rows[(batch, heads, triton.cdiv(topk, block_topk))](
+        k,
+        v,
+        indices,
+        seq_lens,
+        cu_k,
+        out_k,
+        out_v,
+        topk,
+        heads,
+        dim,
+        indices.stride(0),
+        BLOCK_TOPK=block_topk,
+        BLOCK_D=triton.next_power_of_2(dim),
+        num_warps=8,
+    )
+
+
+@triton.jit
+def _nvfp4_nibbles_to_f32(nib):
+    """E2M1 nibble (0..15, sign bit at 3) to fp32, matching E2M1_VALUES."""
+    m = nib & 7
+    v = tl.where(
+        m == 0,
+        0.0,
+        tl.where(
+            m == 1,
+            0.5,
+            tl.where(
+                m == 2,
+                1.0,
+                tl.where(
+                    m == 3,
+                    1.5,
+                    tl.where(
+                        m == 4, 2.0, tl.where(m == 5, 3.0, tl.where(m == 6, 4.0, 6.0))
+                    ),
+                ),
+            ),
+        ),
+    )
+    # multiply, do not negate: triton lowers -v as 0.0 - v, which maps the
+    # E2M1 negative zero (nibble 8) back to +0.0.
+    return v * tl.where(((nib >> 3) & 1) == 1, -1.0, 1.0)
+
+
+@triton.jit
+def _gather_dequant_fp4_kv(
+    k_fp4,
+    v_fp4,
+    k_sf,
+    v_sf,
+    k_gs,
+    v_gs,
+    req_to_token,
+    req_indices,
+    indices,
+    seq_lens,
+    cu_k,
+    out_k,
+    out_v,
+    out_k_sf,
+    out_v_sf,
+    topk: tl.constexpr,
+    heads: tl.constexpr,
+    dim: tl.constexpr,
+    fp4_row_stride,
+    sf_row_stride,
+    req_stride,
+    idx_stride,
+    pad_cols,
+    BLOCK_TOPK: tl.constexpr,
+    ZERO_FILL: tl.constexpr,
+    PACKED: tl.constexpr,
+):
+    """Gather top-k KV rows straight out of packed NVFP4 storage, dequantize
+    in registers and write the result into the packed attention scratch.
+    With PACKED, write the raw nibbles + SF bytes instead (native FP4 decode).
+
+    Fuses the historical gather (4 index_selects + full-tensor dequant
+    materialization) and the gathered-rows packing into one launch. Validity
+    rules match _compact_kv_gathered_rows: invalid columns leave the scratch
+    untouched, exactly as before.
+    """
+    batch, head, block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
+    d2 = tl.arange(0, dim // 2)
+    sf_j = tl.arange(0, dim // 16)
+    length = tl.load(seq_lens + batch)
+    req = tl.load(req_indices + batch)
+    pack_start = tl.load(cu_k + batch)
+    valid_count = tl.load(cu_k + batch + 1) - pack_start
+    positions = tl.load(indices + batch * idx_stride + cols, mask=cols < topk, other=-1)
+    valid = (cols < valid_count) & (positions >= 0) & (positions < length)
+    if ZERO_FILL:
+        # Strided (page-aligned) packing: like _compact_kv, the paged decode
+        # kernel reads whole pages, so every slot in [valid_count, pad_cols) is
+        # zeroed here instead of staying stale scratch bytes.
+        store_cols = cols < pad_cols
+    else:
+        store_cols = valid
+    slots = tl.load(
+        req_to_token + req * req_stride + tl.where(valid, positions, 0),
+        mask=valid,
+        other=0,
+    ).to(tl.int64)
+
+    fp4_base = slots[:, None] * fp4_row_stride + head * (dim // 2) + d2[None, :]
+    sf_base = slots[:, None] * sf_row_stride + head * (dim // 16) + sf_j[None, :]
+    dst = (
+        (pack_start + cols).to(tl.int64)[:, None] * heads * dim
+        + head * dim
+        + tl.arange(0, dim)[None, :]
+    )
+    if PACKED:
+        # Native NVFP4 decode scratch: copy the packed nibbles and the raw SF
+        # bytes through untouched (the kernel dequantizes in registers and the
+        # global scales ride on the bmm scales), so this gather is a bitwise
+        # row copy.  Invalid columns land as nibble 0 with SF 0, i.e. value 0.
+        dst_p = (
+            (pack_start + cols).to(tl.int64)[:, None] * heads * (dim // 2)
+            + head * (dim // 2)
+            + d2[None, :]
+        )
+        dst_s = (
+            (pack_start + cols).to(tl.int64)[:, None] * heads * (dim // 16)
+            + head * (dim // 16)
+            + sf_j[None, :]
+        )
+        for kv in tl.static_range(2):
+            if kv == 0:
+                fp4, sf_ptr, out, out_sf = k_fp4, k_sf, out_k, out_k_sf
+            else:
+                fp4, sf_ptr, out, out_sf = v_fp4, v_sf, out_v, out_v_sf
+            packed = tl.load(fp4 + fp4_base, mask=valid[:, None], other=0)
+            tl.store(out + dst_p, packed, mask=store_cols[:, None])
+            sfb = tl.load(sf_ptr + sf_base, mask=valid[:, None], other=0)
+            tl.store(out_sf + dst_s, sfb, mask=store_cols[:, None])
+    else:
+        out_dtype = out_k.dtype.element_ty
+        gs_k = tl.load(k_gs + 0)
+        gs_v = tl.load(v_gs + 0)
+        for kv in tl.static_range(2):
+            if kv == 0:
+                fp4, sf_ptr, gs, out = k_fp4, k_sf, gs_k, out_k
+            else:
+                fp4, sf_ptr, gs, out = v_fp4, v_sf, gs_v, out_v
+            packed = tl.load(fp4 + fp4_base, mask=valid[:, None], other=0)
+            lo = _nvfp4_nibbles_to_f32((packed & 0xF).to(tl.int32))
+            hi = _nvfp4_nibbles_to_f32(((packed >> 4) & 0xF).to(tl.int32))
+            vals = tl.interleave(lo, hi)
+            sf = tl.load(sf_ptr + sf_base, mask=valid[:, None], other=0).to(
+                tl.float8e4nv, bitcast=True
+            )
+            sf = sf.to(tl.float32)
+            for _ in tl.static_range(4):
+                sf = tl.interleave(sf, sf)
+            tl.store(
+                out + dst, ((vals * sf) * gs).to(out_dtype), mask=store_cols[:, None]
+            )
+
+
+def qwen_sparse_kv_gather_dequant_fp4_triton(
+    k_fp4,
+    v_fp4,
+    k_sf,
+    v_sf,
+    k_gs,
+    v_gs,
+    req_to_token,
+    req_indices,
+    indices,
+    seq_lens,
+    cu_k,
+    out_k,
+    out_v,
+    batch,
+    topk,
+    heads,
+    dim,
+    zero_fill_cols: int = 0,
+    out_k_sf=None,
+    out_v_sf=None,
+):
+    """Gather + dequantize the selected (batch, topk) NVFP4 KV rows into the
+    packed layout addressed by cu_k.  ``zero_fill_cols`` > 0 selects the strided
+    (page-aligned) layout, mirroring qwen_sparse_kv_extraction_compact_triton.
+
+    When ``out_k_sf``/``out_v_sf`` are given, out_k/out_v are uint8 packed
+    scratch buffers and the kernel copies nibbles + SF bytes through instead of
+    dequantizing (native FP4 decode; the scales ride on the bmm scales).
+
+    k_fp4/v_fp4 are the pool's packed uint8 buffers, k_sf/v_sf the raw scale
+    bytes (viewed as uint8) and k_gs/v_gs the layer's fp32 [1] global scales,
+    sliced host-side (a view, graph-safe) so no layer index reaches the kernel
+    (a traced int argument would be baked into the compiled kernel).
+    """
+    block_topk = 16
+    zero_fill = zero_fill_cols > 0
+    num_cols = zero_fill_cols if zero_fill else topk
+    _gather_dequant_fp4_kv[(batch, heads, triton.cdiv(num_cols, block_topk))](
+        k_fp4,
+        v_fp4,
+        k_sf,
+        v_sf,
+        k_gs,
+        v_gs,
+        req_to_token,
+        req_indices,
+        indices,
+        seq_lens,
+        cu_k,
+        out_k,
+        out_v,
+        out_k_sf,
+        out_v_sf,
+        topk,
+        heads,
+        dim,
+        k_fp4.stride(0),
+        k_sf.stride(0),
+        req_to_token.stride(0),
+        indices.stride(0),
+        num_cols,
+        BLOCK_TOPK=block_topk,
+        ZERO_FILL=zero_fill,
+        PACKED=out_k_sf is not None,
+        num_warps=4,
+    )
+
+
+__all__ = [
+    "pack_qsa_prefill_kv",
+    "qwen_sparse_fa2_cu_seqlens_triton",
+    "qwen_sparse_valid_counts_triton",
+    "qwen_sparse_kv_extraction_compact_triton",
+    "qwen_sparse_kv_extraction_gathered_rows_triton",
+    "qwen_sparse_kv_gather_dequant_fp4_triton",
+    "sparse_gqa_fwd_interface_triton",
+    "sparse_gqa_fwd_interface_triton_ck",
+    "sparse_gqa_packed_decode_triton",
+    "sparse_gqa_paged_prefill_triton",
+]

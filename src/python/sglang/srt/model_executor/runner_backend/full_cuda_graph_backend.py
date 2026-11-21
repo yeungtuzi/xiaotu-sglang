@@ -1,0 +1,230 @@
+# Copyright 2023-2026 SGLang Team
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+"""FullCudaGraphBackend — captures the entire model forward as one
+torch.cuda.CUDAGraph per shape.
+"""
+
+from __future__ import annotations
+
+from contextlib import AbstractContextManager, contextmanager
+from functools import partial
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
+
+import torch
+
+from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
+from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+    set_graph_pool_id,
+)
+from sglang.srt.model_executor.runner_backend.base_cuda_graph_backend import (
+    BaseCudaGraphBackend,
+)
+from sglang.srt.model_executor.runner_utils.pool import (
+    get_or_create_global_graph_memory_pool,
+)
+from sglang.srt.utils import get_bool_env_var
+from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
+        BaseCudaGraphRunner,
+    )
+    from sglang.srt.model_executor.runner.shape_key import ShapeKey
+
+
+class FullCudaGraphBackend(BaseCudaGraphBackend):
+    """One torch.cuda.CUDAGraph per shape; attention metadata is
+    captured inside the graph. Memory-saver-aware.
+    """
+
+    def __init__(
+        self,
+        cuda_graph_runner: BaseCudaGraphRunner,
+        *,
+        enable_memory_saver: bool = False,
+    ) -> None:
+        self._graphs: Dict[Any, torch.cuda.CUDAGraph] = {}
+        self._outputs: Dict[Any, Any] = {}
+        self._pool = None
+        self._device_module = cuda_graph_runner.device_module
+        self._tp_group = cuda_graph_runner.model_runner.tp_group
+        self._capture_stream: Optional[torch.cuda.Stream] = None
+        self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
+            enable=enable_memory_saver
+            and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
+        )
+
+    @contextmanager
+    def capture_session(self, stream: torch.cuda.Stream):
+        # QFNMX_GC_FREEZE: 捕获期禁用 GC，避免已编译 Triton kernel 被回收
+        # （pytorch#199412 / sglang#35348）
+        import gc as _gc_qfnmx
+
+        _gc_was = _gc_qfnmx.isenabled()
+        if _gc_was:
+            _gc_qfnmx.collect()
+            _gc_qfnmx.freeze()
+            _gc_qfnmx.disable()
+        try:
+            yield from self._qfnmx_capture_session_impl(stream)
+        finally:
+            if _gc_was:
+                _gc_qfnmx.enable()
+                _gc_qfnmx.unfreeze()
+
+    def _qfnmx_capture_session_impl(self, stream: torch.cuda.Stream):
+        if self._pool is None:
+            self._pool = get_or_create_global_graph_memory_pool(self._device_module)
+        set_graph_pool_id(self._pool)
+        self._capture_stream = stream
+        try:
+            yield
+        finally:
+            self._capture_stream = None
+
+    def capture_one(
+        self,
+        shape_key: ShapeKey,
+        forward_fn: Callable[[], Any],
+        dummies: Optional[Any] = None,
+        post_warmup_hook: Optional[Callable[[], None]] = None,
+    ) -> None:
+        # Two warmups so kernels are loaded and one-time setup is paid before capture.
+        # post_warmup_hook lets the attention backend reset state that warmup mutated.
+        for _ in range(2):
+            self._device_module.synchronize()
+            self._tp_group.barrier()
+            forward_fn()
+            if post_warmup_hook is not None:
+                post_warmup_hook()
+
+        graph = torch.cuda.CUDAGraph()
+
+        graph_ctx: Callable[..., AbstractContextManager]
+        if (
+            self._memory_saver_adapter is not None
+            and self._memory_saver_adapter.enabled
+        ):
+            graph_ctx = partial(
+                self._memory_saver_adapter.cuda_graph,
+                tag=GPU_MEMORY_TYPE_CUDA_GRAPH,
+            )
+        else:
+            graph_ctx = self._device_module.graph
+
+        _qfnmx_gkw = dict(
+            cuda_graph=graph, pool=self._pool, stream=self._capture_stream
+        )
+        import os as _os_rel
+
+        if _os_rel.environ.get("QFNMX_GRAPH_RELAXED", "1") == "1":
+            # QFNMX_GRAPH_RELAXED: MUSA 捕获期默认禁止任何分配，relaxed 模式放行
+            try:
+                with graph_ctx(**_qfnmx_gkw, capture_error_mode="relaxed"):
+                    out = forward_fn()
+            except TypeError:
+                with graph_ctx(**_qfnmx_gkw):
+                    out = forward_fn()
+        else:
+            with graph_ctx(**_qfnmx_gkw):
+                out = forward_fn()
+
+        self._graphs[shape_key] = graph
+        self._outputs[shape_key] = out
+
+    def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
+        return shape_key in self._graphs
+
+    @contextmanager
+    def replay_session(self):
+        yield
+
+    def replay(
+        self,
+        shape_key: ShapeKey,
+        static_forward_batch: ForwardBatch,
+        **kwargs,
+    ) -> Any:
+        _qfnmx_replay_profiled(self._graphs[shape_key])  # QFNMX_GRAPH_PROF
+        return self._outputs[shape_key]
+
+    def cleanup(self) -> None:
+        self._graphs.clear()
+        self._outputs.clear()
+        self._pool = None
+
+
+# ================= QFNMX_GRAPH_PROF =================
+_QFNMX_GP = {"n": 0, "done": False}
+
+
+def _qfnmx_replay_profiled(graph, tag=""):
+    """replay 同时统计 CPU/GPU 时间线（前 8 次里的第 5 次做一次 profiler）。"""
+    import os
+    import time
+
+    import torch
+
+    _QFNMX_GP["n"] += 1
+    n = _QFNMX_GP["n"]
+    if os.environ.get("QFNMX_GRAPH_PROF", "0") != "1":
+        graph.replay()
+        return
+    do_prof = n == 5 and not _QFNMX_GP["done"]
+    if not do_prof:
+        t0 = time.perf_counter()
+        ev0 = torch.musa.Event(enable_timing=True)
+        ev1 = torch.musa.Event(enable_timing=True)
+        ev0.record()
+        graph.replay()
+        ev1.record()
+        torch.musa.synchronize()
+        wall = (time.perf_counter() - t0) * 1e3
+        gpu = ev0.elapsed_time(ev1)
+        if n % 5 == 0:
+            print(
+                f"[QFNMX_GRAPH_TIME] replay#{n} wall={wall:.1f}ms gpu={gpu:.1f}ms cpu={wall-gpu:.1f}ms",
+                flush=True,
+            )
+        return
+    _QFNMX_GP["done"] = True
+    from torch.profiler import ProfilerActivity, profile
+
+    acts = [ProfilerActivity.CPU, ProfilerActivity.CUDA]
+    with profile(activities=acts, record_shapes=False) as prof:
+        graph.replay()
+        torch.musa.synchronize()
+    print("[QFNMX_GRAPH_PROF] === top by CUDA self time ===", flush=True)
+    tbl = prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=18)
+    print(tbl, flush=True)
+    print("[QFNMX_GRAPH_PROF] === top by CPU self time ===", flush=True)
+    tbl2 = prof.key_averages().table(sort_by="self_cpu_time_total", row_limit=14)
+    print(tbl2, flush=True)
+    # QFNMX_GRAPH_PROF_AGG: 按 kernel 名汇总设备时间
+    import collections as _col
+
+    agg = _col.defaultdict(lambda: [0.0, 0])
+    tot = 0.0
+    for e in prof.events():
+        d = getattr(e, "self_device_time_total", 0) or 0
+        if d <= 0:
+            continue
+        agg[e.key][0] += d
+        agg[e.key][1] += 1
+        tot += d
+    print(f"[QFNMX_GRAPH_PROF_AGG] total_device={tot/1e3:.2f}ms kernels={sum(v[1] for v in agg.values())}", flush=True)
+    for k, (d, c) in sorted(agg.items(), key=lambda kv: -kv[1][0])[:40]:  # QFNMX_PROF_TOPN
+        print(f"   {d/1e3:8.2f}ms n={c:<5d} avg={d/max(c,1):7.1f}us  {k[:62]}", flush=True)
+# =============== end QFNMX_GRAPH_PROF ===============

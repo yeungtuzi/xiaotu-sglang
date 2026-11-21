@@ -1,0 +1,76 @@
+--- /home/mccuseradmin/s5000/sglang-qsa/python/sglang/srt/layers/moe/moe_runner/triton.py.bak_fastmoe	2026-11-17 16:57:46.000000000 +0800
++++ /home/mccuseradmin/s5000/sglang-qsa/python/sglang/srt/layers/moe/moe_runner/triton.py	2026-11-18 04:54:03.905232439 +0800
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import os
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Any, List, Optional
+ 
+@@ -91,6 +92,32 @@
+         running_state: dict,
+         hooks: Optional[Any] = None,
+     ) -> TritonRunnerOutput:
++        # 【2026-11-18】MXFP4 打包权重 · prefill 快速路径：按需反量化 + 分组 bmm
++        #   （原型实测 8192 token 时 27.9 ms/层 ⇒ 48 层约 1.34 s/chunk ⇒ ~6,100 tok/s）
++        if (
++            os.environ.get("SGLANG_MXFP4_FASTMOE", "0") == "1"
++            and quant_info.w13_weight is not None
++            and quant_info.w13_weight.dtype == torch.uint8
++            and getattr(quant_info, "w13_scale", None) is not None
++        ):
++            _hs = runner_input.hidden_states
++            _tw, _ti = runner_input.topk_weights, runner_input.topk_ids
++            if _hs.shape[0] * max(1, _ti.shape[1]) >= int(
++                os.environ.get("SGLANG_MXFP4_FASTMOE_MIN_SLOTS", "512")
++            ):
++                from sglang.kernels.ops.moe.mxfp4_fastmoe import fast_moe
++
++                out = fast_moe(
++                    _hs,
++                    quant_info.w13_weight,
++                    quant_info.w13_scale,
++                    quant_info.w2_weight,
++                    quant_info.w2_scale,
++                    _tw,
++                    _ti,
++                )
++                return TritonRunnerOutput(hidden_states=out)
++
+         if quant_info.use_mxfp8 and is_hip() and is_gfx95_supported():
+             from sglang.kernels.ops.moe.mxfp8_moe_amd_gfx95 import (
+                 fused_experts_mxfp8,
+@@ -231,6 +258,33 @@
+             fused_experts,
+         )
+ 
++        # 【2026-11-18】MXFP4 打包权重快速路径（prefill）：按需反量化 + 分组 bmm
++        if (
++            os.environ.get("SGLANG_MXFP4_FASTMOE", "0") == "1"
++            and not runner_config.apply_router_weight_on_input
++            and float(runner_config.routed_scaling_factor or 1.0) == 1.0
++            and quant_info.w13_weight is not None
++            and quant_info.w13_weight.dtype == torch.uint8
++            and quant_info.w13_scale is not None
++        ):
++            _tw, _ti, _ = dispatch_output.topk_output
++            _hs = dispatch_output.hidden_states
++            _slots = _hs.shape[0] * max(1, _ti.shape[1])
++            if _slots >= int(os.environ.get("SGLANG_MXFP4_FASTMOE_MIN_SLOTS", "512")):
++                from sglang.kernels.ops.moe.mxfp4_fastmoe import fast_moe
++
++                _out = fast_moe(
++                    _hs,
++                    quant_info.w13_weight,
++                    quant_info.w13_scale,
++                    quant_info.w2_weight,
++                    quant_info.w2_scale,
++                    _tw,
++                    _ti,
++                )
++                print(f"[FASTMOE-HIT] slots={_slots}", flush=True)
++                return StandardCombineInput(hidden_states=_out)
++
+         # SGLANG_OPT_MOE_QUANT_ONCE: use the caller's pre-quantized activation
+         # (per-token-group-128 fp8 q + scales) instead of re-quantizing inside
+         # invoke_fused_moe_kernel.

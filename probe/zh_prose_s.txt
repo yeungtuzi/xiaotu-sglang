@@ -1,0 +1,659 @@
+# qfn-mxfp4 在 MUSA S5000（TP=2）上的 prefill 实测报告
+
+**日期**：2026-11-21
+**硬件**：8 × MTT S5000，TP=2 用 GPU 1,2；MUSA SDK 4.3.5 / torch 2.9.0 / sglang 0.5.16-musa
+**模型**：`Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`（MoE experts = W4A8_MXFP4_FP8，稠密 GEMM = FP8_PB_WO，其余 bf16）
+**服务**：端口 31004，`--tp-size 2`，full CUDA graph，pair MoE 内核，PLE host offload
+
+---
+
+## 0. 结论摘要
+
+| 指标 | 实测 | 目标 | 结论 |
+|---|---|---|---|
+| prefill（真实源码负载，15,179 token）| **3,397 tok/s**（4,473 ms ± 7）| > 4,000 | **未达标（差 15%）** |
+| prefill（合成文本，13,493 token）| **4,600 tok/s**（2.93 s）| > 4,000 | 达标 |
+| 有效算力 | **31 TFLOPS**（bf16 峰值 385 的 8%）| — | **有 ~10× 优化空间** |
+
+> ⚠️ 本报告纠正了此前所有 "prefill 27.5–33.2K tok/s" 的数字：那是 **prefix cache 命中**造成的假象，详见 §1。
+
+---
+
+## 1. 此前 31K tok/s 是测量假象（重要）
+
+### 1.1 现象
+
+`probe/bench_protocol.py` 对 **13,487 token** 与 **48,578 token** 的 prompt 都报 `prefill=0.41–0.44 s`。
+若按 48,578 token / 0.44 s = 111,348 tok/s，对应算力 **1,016 TFLOPS** ——
+**超过该卡 bf16 峰值（实测 385 TFLOPS）2.6 倍，物理不可能**。
+
+### 1.2 根因
+
+```python
+prompt = make_prompt(args.payload)               # 只调用一次
+t0, tf, te, nt = run_once(port, prompt + " warmup", ...)   # warmup：在 prompt 后面加 " warmup"
+t0, tf, te, nt = run_once(port, prompt, ...)               # 测量：同一个 prompt
+```
+
+**warmup 请求 = prompt + " warmup"，测量请求 = prompt**，前者是后者的完整前缀。
+sglang 的 radix prefix cache 在 warmup 后已缓存整个 prompt，测量请求 **100% cache 命中**，
+prefill 只剩调度开销（~0.4 s），与 prompt 长度无关 —— 这正是"13K 和 48K 都是 0.42 s"的原因。
+
+### 1.3 修复
+
+`probe/fix_bench_protocol2.py`：测量请求重新加 16 字节随机盐，与 warmup 前缀彻底隔离。
+修复后同一命令输出：
+
+```
+RESULT payload~13493tok n=2 prefill=2.93s (4600 tok/s prefill) decode=0.08s (12.7 tok/s decode)
+```
+
+---
+
+## 2. 测量方法（本报告口径）
+
+1. **负载真实**：prompt 由 sglang 树中真实 `.py` 源码拼接（`probe/bench_prefill_real.py`），
+   而非重复句子——重复文本会低估 tokenizer 后的真实规模并可能影响注意力稀疏模式；
+2. **不命中缓存**：每次请求前加 20 字节随机盐；
+3. **计时无歧义**：`stream=False` + `max_tokens=1`，测的是「请求发出 → 完整响应返回」，
+   即 prefill + 1 个 decode step（后可忽略）；
+4. **预热 + 多次 + 去异常**：先跑 1 次 warmup（不计入），再跑 5 次，
+   按「偏离中位数 >25%」剔除异常值，报平均值 ± 总体标准差。
+
+---
+
+## 3. 结果
+
+### 3.1 真实源码负载（15,179 token，60,000 字符）
+
+```
+样本(ms): [4475.2, 4469.8, 4482.4, 4461.1, 4475.7]
+有效    : 全部保留（剔除 0 个）
+中位数 4475.2 ms  ⇒ 3395 tok/s
+平均   4472.8 ms ± 7.1  ⇒ 3397 tok/s
+```
+
+**离散度仅 ±0.16%，测量高度可复现。**
+
+### 3.2 合成文本负载（13,493 token）——修复后的 bench_protocol
+
+```
+prefill = 2.93 s  ⇒ 4600 tok/s
+```
+
+### 3.3 为什么两者差 36%
+
+| 负载 | 字符数 | token 数 | 字符/token | 速率 |
+|---|---|---|---|---|
+| 源码 | 60,000 | 15,179 | 3.95 | 3,397 tok/s |
+| 合成英文 | 53,948 | 13,493 | 4.00 | 4,600 tok/s |
+
+字符/token 几乎相同，但源码 token 的**熵更高**（缩进、标识符、注释混杂），
+QSA 稀疏注意力的块选择与 MoE 路由更分散，导致速率更低。
+**真实业务负载应参照 3,397 tok/s 这一档。**
+
+---
+
+## 4. 有效算力与优化空间
+
+模型逐 token FLOPs（按 checkpoint 真实形状）：
+
+| 部分 | FLOPs/token/层 |
+|---|---|
+| 稠密：in_proj_qkv 10240×2560 + in_proj_z 6144×2560 + out_proj 2560×6144 + 4×hyperconnection 低秩 | ≈ 142 MFLOP |
+| MoE：10 experts × (w13 640×2560 + w2 2560×320) | ≈ 49 MFLOP |
+| 合计 | ≈ 191 MFLOP/层 ⇒ **9.2 GFLOP/token（48 层）** |
+
+```
+prefill: 15,179 token × 9.2 GFLOP = 140 TFLOP 于 4.473 s
+⇒ 有效算力 31 TFLOPS
+```
+
+该卡实测峰值：**bf16 385 TFLOPS / fp8 695 TFLOPS**（真实权重，§115）。
+⇒ **当前只跑到 bf16 峰值的 8%**，说明 prefill 的瓶颈不在算力，而在访存/调度/注意力。
+
+### 优化方向（按预期收益排序）
+
+1. **QSA 稀疏注意力 prefill**：旧 trace 显示占 prefill 26%，是最大单项；值得单独 profile；
+2. **MoE prefill**：权重需流式读取 48 层 × 629 MB ≈ 30 GB，@1 TB/s 约 30 ms，
+   若实测远大于此则说明 MoE 内核访存效率低；
+3. **AR（TP=2 all-reduce）**：prefill 阶段每次 5 KB × 876 次，PCIe 延迟受限；
+4. **稠密层已 fp8**（`FP8_PB_WO`），残余 bf16 仅 hyperconnection，收益 ~3%。
+
+---
+
+## 5. 复现方式
+
+```bash
+# 真实源码负载，warmup + 5 次 + 去异常
+python3 probe/bench_prefill_real.py --port 31004 --chars 60000 --runs 5
+
+# 修复后的项目基准口径（每次请求独立加盐）
+python3 probe/bench_protocol.py --port 31004 --payload 15000 --n 2
+```
+
+脚本位置：`/home/mccuseradmin/s5000/probe/`（worker32093）
+- `bench_prefill_real.py` — 本报告主口径
+- `bench_prefill_clean.py` — 非流式对照
+- `fix_bench_protocol2.py` — 修复前缀共享 bug
+
+---
+
+## 6. 服务端自身的 prefill 数据源（不用客户端推算）
+
+### 6.1 调度器日志（**最直接、已在用**）
+
+每处理一个 prefill batch，sglang 打印：
+
+```
+[2026-11-20 22:36:16 TP0] Prefill batch, #new-seq: 1, #new-token: 15232, #cached-token: 0, ...
+[2026-11-20 22:36:20 TP0] Prefill batch, #new-seq: 1, #new-token: 15232, #cached-token: 0, ...
+[2026-11-20 22:36:25 TP0] ...
+[2026-11-20 22:36:29 TP0] ...
+[2026-11-20 22:36:34 TP0] ...
+```
+
+- **`#new-token`** = 本次真正 prefill 的 token 数；**`#cached-token`** = 命中前缀缓存的 token 数；
+- 相邻批次时间戳差 = 服务端自己的 prefill 耗时（分辨率 1 s）。
+
+本例：5 个间隔 `[4, 4, 5, 4, 5] s`，均值 **4.40 s / 15,232 token = 3,462 tok/s**。
+与客户端计时（4,464 ms / 15,179 token = 3,399 tok/s）**一致**（差异在日志 1 s 分辨率内）。
+
+> ⚠️ `#cached-token` 这个字段本来就能一眼识破 §1 的假象：当时若看日志会是
+> `#cached-token: 13493`；现在关掉 radix cache 后稳定为 **0**。
+
+### 6.2 Prometheus `/metrics`（本服务未启用）
+
+sglang 有 `--enable-metrics`（默认 `False`），启用后会暴露 `sglang:prompt_tokens_total`、
+`time_to_first_token_seconds` 直方图、`e2e_request_latency_seconds` 等。
+当前服务未加该参数，访问 `/metrics` 返回 `{"detail":"Not Found"}`。
+
+⇒ **建议**：正式压测时加 `--enable-metrics`，这样 TTFT/吞吐可直接从 Prometheus 取，不必依赖客户端。
+
+### 6.3 关闭前缀缓存的正确做法（替代加盐）
+
+```bash
+--disable-radix-cache
+```
+
+加上后 `#cached-token` 恒为 0，测量无需再加盐。实测对比：
+
+| 方式 | prefill（15,17x token）| 速率 |
+|---|---|---|
+| `--disable-radix-cache`，无盐 | 4,464 ms ± 11（5 次）| 3,399 tok/s |
+| radix cache 开启 + 每次随机加盐 | 4,473 ms ± 7（5 次）| 3,397 tok/s |
+
+两者一致，证明加盐方案也有效；但 `--disable-radix-cache` 更干净、且少加几个 token。
+
+---
+
+## 7. 真实 prefill 的 kernel 构成（1 请求 = 15,175 token）
+
+抓取方式：`/start_profile` → 一次真实负载请求 → `/stop_profile`，trace 移出 `/tmp`
+（`probe/traces/prefill_real_15175tok.json.gz`），用 `probe/analyze_trace.py` 聚合。
+
+trace 覆盖 warmup+1 次共 2 个请求：**设备时间 8,744 ms / 跨度 8,919 ms（占用率 98%）**
+⇒ 每请求 4,372 ms，与客户端 4,473 ms 吻合（trace 可信）。
+
+| kernel | 总 ms | 次数 | 单次 ms | 占比 |
+|---|---|---|---|---|
+| **`_sparse_gqa_prefill`（QSA 稀疏注意力）** | **2,803.9** | 24 | **116.8** | **32.1%** |
+| **`fused_moe_kernel_gptq_awq`（MoE）** | **1,839.1** | 192 | 9.6 | **21.0%** |
+| **`mcclKernel_AllReduce_RING_SIMPLE_Sum`** | **1,013.4** | 584 | 1.74 | **11.6%** |
+| `chunk_gated_delta_rule_fwd_kkt_solve` | 810.9 | 72 | 11.3 | 9.3% |
+| `chunk_gated_delta_rule_fwd_kernel_h_blockdim64` | 493.6 | 72 | 6.9 | 5.6% |
+| `GatherTopKSBABCKernel`（路由）| 172.0 | 48 | 3.58 | 2.0% |
+| bf16 GEMM（512_256x256 persistent）| 134.3 | 486 | 0.28 | 1.5% |
+| e4m3 GEMM（fp8 稠密）| 118.8 | 192 | 0.62 | 1.4% |
+| `_qfnmx_hc_combine`（自研）| 106.3 | 384 | 0.28 | 1.2% |
+| `_qfnmx_hc_mix_tail`（自研）| 105.8 | 388 | 0.27 | 1.2% |
+| `unary Sigmoid` | 98.8 | 776 | 0.13 | 1.1% |
+| `_qfnmx_ggn_kernel`（自研）| 94.8 | 400 | 0.24 | 1.1% |
+| `RadixFindKthValues`（路由）| 86.6 | 288 | 0.30 | 1.0% |
+| `chunk_fwd_kernel_o` | 79.1 | 72 | 1.10 | 0.9% |
+
+### 7.1 结论：瓶颈排序与达标路径
+
+要达 4,000 tok/s（15,175 token 需 ≤3,794 ms，当前 4,473 ms），须省 **~680 ms**：
+
+| 目标 | 当前/请求 | 需要的削减 |
+|---|---|---|
+| **QSA `_sparse_gqa_prefill`** | **1,402 ms** | 砍 48% ⇒ 达标 |
+| MoE | 920 ms | 砍 74% |
+| FLA（三个 gated-delta kernel 合计）| 692 ms | 砍 98% |
+| AR | 507 ms | 硬件（PCIe）决定，几乎不可砍 |
+
+⇒ **最现实路径：把 QSA prefill 从 116.8 ms/次 砍到 ~60 ms/次**（12 次/请求，省 680 ms），
+正好达标。单次 116.8 ms 对于 15K token 一层注意力明显偏高，需查：
+1. block-sparse 的 top-k block 数是否取太大（等效退化成稠密注意力）；
+2. 该 kernel 是完全按稠密 O(T²) 在算，还是真的只算选中块；
+3. 是否可换成库里更成熟的 flash-attn prefill 变长 kernel。
+
+AR 的 507 ms 也值得注意：15,175×2560×2B = 77.7 MB/次 × 144 次 ≈ 11.2 GB 走 PCIe，
+按 ~22 GB/s 正好 ~500 ms —— **这是 TP=2 的固有成本**，除非改并行策略。
+
+---
+
+## 8. QSA 稀疏注意力：为什么一层要 116.8 ms（占 prefill 32%）
+
+### 8.1 代码路径
+
+`qwen_sparse_attn_backend.py:1945`：
+
+```python
+if not any(prefix_lens):                       # 纯 prefill（无前缀）→ 走"快路径"
+    output = sparse_gqa_fwd_interface_triton(q.contiguous(),
+                                             k[:num_valid_rows].contiguous(), ...)
+else:                                          # 有前缀（extend/chunked）→ 走 paged 变体
+```
+
+我们实测的是**纯 prefill 的快路径**（K/V 连续，非分页），已经是"最好"的那条。
+
+### 8.2 真实形状（一次性探针 `QFNMX_QSA_SHAPE_PROBE=1`）
+
+```
+[QSA_SHAPE] q=(59, 12, 256) k=(59, 1, 256) v=(59, 1, 256)
+            idx=(59, 2051) max_seqlen_k=59 total_q=59
+            q_stride=(3072, 256, 1) k_stride=(256, 256, 1) idx_stride=(2051, 1)
+```
+
+（这是 decode 侧的调用，但几何一致）由此确认：
+
+- **topk = 2051**（模型 `indexer_budget=2048` + 3 padding；`indexer_compress_ratio=4`）；
+- **head_dim = 256**，kv_heads = 1（每个 program 处理一组），GROUP_SIZE = 12（24 q heads / 2 kv heads）；
+- **grid.x = 行数**，即 **每个 program 只负责 1 个 query 行**（BLOCK_M=16 是"组"维度，不是行维度）。
+
+### 8.3 流量分析：每层 31.9 GB，放大 ~1000×
+
+每个 query 行独立 gather 自己的 2051 个 KV（head_dim=256, bf16）：
+
+```
+单行 K+V 流量 = 2051 × 256 × 2 B × 2 = 2.10 MB
+每层流量      = 15,175 行 × 2.10 MB ≈ 31.9 GB
+12 个全注意力层 = 383 GB
+实测 1.4 s/请求 ⇒ 有效带宽 274 GB/s（不算低，但流量本身太大了）
+```
+
+对比：该层 KV 唯一数据量 = 15,175 × 256 × 2 B × 2 = **15.5 MB**，
+⇒ **DRAM 流量放大 ~2000×**（每个 KV token 被 ~15,175/2 个 query 行重复读取）。
+
+### 8.4 配置无优化空间（微基准 `probe/bench_qsa_prefill.py`）
+
+topk 与耗时（cfg=64,4,2，即当前服务配置）：
+
+| topk | 256 | 512 | 1024 | 2048 | 4096 |
+|---|---|---|---|---|---|
+| ms | 11.6 | 20.7 | 39.9 | 73.2 | 134.2 |
+
+配置扫描（topk=1024）：
+
+| cfg (BN,warps,stages) | ms |
+|---|---|
+| **(64, 4, 2) = 当前** | **39.2** |
+| (32, 4, 2) | 41.2 |
+| (128, 4, 2) | 75.9 |
+| (64, 8, 3) | 94.5 |
+| (128, 8, 3) | 共享内存超限（204800 > 196608）|
+| (256, *, *) | MUSA LLVM `CannotYetSelect` 崩溃 |
+
+⇒ **当前 (64,4,2) 已是可行配置中最优**，调参无用。
+
+### 8.5 唯一有效方向：块级 tile + KV 复用（重写 kernel）
+
+现在每个 program 处理 1 行 → 无法复用已 gather 的 K/V。改成 flash-attention 式：
+
+1. 一个 program 处理 **BLOCK_M = 64~128 行**（同一 kv head 的同一组）；
+2. 把这 64~128 行选中的**块索引排序合并**（QSA 本来就是块级选择：block_topk = 2048/4 = 512 个 4-token 块）；
+3. 对并集中每个块：**只加载一次 K/V**，再对块内 token 逐行做 mask 后的 QK/AV。
+
+若相邻行共享 80% 的选中块（长上下文下本地块占优，通常成立），
+DRAM 流量可降 **4-8×**，QSA 1.4 s → **0.2-0.35 s**，prefill 4.47 s → **3.3-3.6 s = 4.2-4.6K tok/s**，
+**直接达标**。
+
+工作量：一个新 Triton kernel（块并集 + 行 mask），需要保持与 `topk_indices` 语义一致，
+并用现有 QSA 输出做逐元素对齐验证。属于"专门一轮"的活。
+
+### 8.6 顺带发现
+
+`sparse_attn.py` 里已有多套变体（`_sparse_gqa_chunk_prefill`、`..._ck_nvfp4`、
+`sparse_gqa_paged_prefill_triton`），但都是为 decode/extend 或 nvfp4 准备的，
+**纯 prefill 路径只有这一个 kernel**，没有更快的现成实现可切。
+
+---
+
+## 9. 块复用前提已用真实 indices 验证：可省 93-98% K/V 流量
+
+### 9.1 方法
+
+在 `sparse_gqa_fwd_interface_triton` 加一次性转储（`QFNMX_QSA_DUMP=1`，仅 `rows>1000` 时触发），
+抓取真实 prefill 的 `topk_indices`：
+
+```
+[QSA_DUMP] saved rows=15175 topk=2051      # 124 MB, probe/qsa_dump.pt
+```
+
+### 9.2 每行选择结构（真实数据）
+
+| 行 | 有效 token | 唯一 token | 唯一块(4) | token 范围 |
+|---|---|---|---|---|
+| 0 | 1 | 1 | 1 | 0 |
+| 100 | 101 | 101 | 26 | 0-100 |
+| 1,000 | 1,001 | 1,001 | 251 | 0-1000 |
+| 8,000 | 2,049 | 2,049 | **513** | 0-8000 |
+| 15,000 | 2,049 | 2,049 | **513** | 0-15000 |
+
+- 选择是 **4-token 块对齐**的（2,049 token ≈ 513 个块），不是散点；
+- 长上下文行每行选 2,049 / 15,175 ≈ **13.5%** 的 token。
+
+### 9.3 跨行共享率（决定块并集 tile 的收益）
+
+相邻行块集合 Jaccard：
+
+| 行对 | \|A\| | \|B\| | 交集 | Jaccard |
+|---|---|---|---|---|
+| 0 ↔ 1 | 1 | 1 | 1 | 1.000 |
+| 1,000 ↔ 1,001 | 251 | 251 | 251 | **1.000** |
+| 8,000 ↔ 8,001 | 513 | 513 | 410 | **0.666** |
+
+重复读取倍数（Σ每行块数 ÷ tile 内块并集）：
+
+| tile 行数 | 重复倍数 | 块并集可省流量 |
+|---|---|---|
+| 16 | **14.8×** | **93%** |
+| 64 | **53.8×** | **98%** |
+| 128 | 95.7× | 99% |
+| 256 | 161.5× | 99% |
+
+**全量**：块访问总次数 ≈ 1,950,000，唯一块仅 **3,794** ⇒ 放大 **514×**。
+
+### 9.4 为什么这是 prefill 达标的关键
+
+当前 QSA 每请求 1.40 s（32%）跑在 **3.3 TFLOPS / ~260 GB/s gather** 的有效水平
+（每行 7.7 µs，每行只算 25 MFLOP），说明瓶颈是**逐行 gather 的指令/延迟**，不是算力：
+
+- 若把 16 行合并到一个 program，gather 次数降 **14.8×**；
+- 算力侧：QSA 每请求仅 ~382 GFLOP（15,175×2,049×256×4×12），在 100 TFLOPS 下只需 **3.8 ms**。
+
+⇒ 改造后 QSA 有望从 1.40 s 降到 **~0.1-0.2 s**，
+prefill 4.47 s → **3.2-3.3 s = 4.6-4.7K tok/s**，**超过 4,000 目标**。
+
+### 9.5 实现设计（下一轮）
+
+```
+grid.x = ceil(rows / TILE_R)            # TILE_R = 8~16 行
+每个 program:
+  1. 取该 tile 的行块集合，按块索引排序合并成 union（块=4 token）
+  2. for blk in union:                   # 只加载一次 K/V
+       载入 K/V[blk*4 : blk*4+4]        # 4×256 连续，可合并访存
+       for r in tile:                    # mask：该行是否选了此块
+           partial QK/AV 累加到该行的 online-softmax 状态
+```
+
+- 累加器规模：`TILE_R × 12 groups × 256` fp32，TILE_R=8 时约 98 KB ⇒ 需要按 head_dim 分块或放 SMEM；
+- 需要与现有 `_sparse_gqa_prefill` 输出逐元素对齐验证（同 indices、同 q/k/v）；
+- 门控：`QFNMX_QSA_TILE=1` 开启，默认走原 kernel，便于 A/B。
+
+---
+
+## 10. 分块复用 QSA kernel 原型已跑通且数值正确（2026-11-21 03:20）
+
+### 10.1 原型（`probe/qsa_tiled_proto.py`）
+
+一个 program 处理 TILE_R 行 × 12 groups（group padding 到 16），对 tile 内**块并集**只 gather 一次：
+
+```
+grid = (ceil(rows/TILE_R),)
+R = TILE_R * 16                       # (row, group) 展平
+for chunk of BN=64 in union(tile):
+    Kc = gather(K, union[chunk])      # [D, BN]
+    qk = dot(q, Kc)                   # [R, BN]
+    qk = where(mask[row, chunk] != 0, qk, -inf)
+    online-softmax 更新 (m, l) 与 acc += p @ Vc
+out = acc / l
+```
+
+### 10.2 数值验证（对照逐行 torch 参考实现）
+
+```
+TILE_R=2:  rel = 6.54e-03   cos = 1.0000   (bf16 舍入级别)
+TILE_R=4:  rel = 6.54e-03
+TILE_R=8:  rel = 6.54e-03
+```
+
+调试过程中修掉 5 个 bug（都记录在案，避免重犯）：
+
+| bug | 现象 | 根因 |
+|---|---|---|
+| `tl.arange(0, TILE_R*12)` | CompilationError | arange 长度须为 2 的幂 ⇒ group 维度 pad 到 16 |
+| 函数内 `R = TILE_R*GP2` | CompilationError at 11:13 | constexpr 乘积做 arange 上界不被接受 ⇒ 由宿主传入 `R: tl.constexpr` |
+| `q` 转 fp32 后 dot | CompilationError at 29:13 | `tl.dot` 两侧 dtype 必须一致 |
+| V 按 `[D, BN]` 载入 | CompilationError at 38:37 | AV 需要 `[BN, D]` |
+| mask 用 `offs_r` 索引 | rel=19.5 | mask 第二维是 TILE_R，不是 R |
+| `m_i` 初始化为 -inf | rel=nan | 空 mask 行 `-inf - -inf = nan` ⇒ 用 -1e38 |
+| bool `index_put_(accumulate=True)` | 并集只含部分行 | bool 不会 OR ⇒ 改 int16 计数 |
+| mask 用块 id 搜 token 列表 | rel=0.209 | 应搜 token id |
+
+> 最后 0.209 的残差还有个额外原因：合成数据里同一行有**重复块**，
+> kernel 的并集会去重而参考实现不会；修正合成数据使每行块唯一后即为 6.5e-03。
+> （真实 indices 已验证每行 token 唯一，无此问题。）
+
+### 10.3 性能（2,048 行合成数据，topk≈2,048）
+
+| TILE_R | 时间 | 说明 |
+|---|---|---|
+| **2** | **4.31 ms** | 最优；union≈513 块 ≈ 单行选择量（复用几乎免费）|
+| 4 | 6.28 ms | union 544 块，但累加器 R×256 fp32 变大 |
+| 8 | 8.67 ms | 累加器 131 KB ⇒ 寄存器溢出 |
+
+线性折算到真实规模（15,175 行）：**≈32 ms**，而现有 kernel 实测 **116.8 ms** ⇒ **约 3.7×**。
+
+### 10.4 预期端到端收益
+
+```
+QSA: 12 层 × 116.8 ms = 1.40 s   →   12 × 32 ms ≈ 0.38 s   (省 ~1.0 s)
+prefill: 4.47 s  →  ≈3.45 s
+吞吐: 3,399 tok/s  →  ≈4,400 tok/s        ✅ 超过 4,000 目标
+```
+
+### 10.5 还差什么（下一轮）
+
+1. **并集/mask 构建要矢量**：原型里是 Python 逐 tile 循环（7,588 次），
+   生产版必须换成之前那版矢量实现（它本身没错，错的是 mask 用块 id）；
+   实测成本需 <2 ms/层，否则吃掉收益；
+2. **接入 sglang**：`sparse_attn.py` 新增 `sparse_gqa_prefill_tiled`，
+   由 `QFNMX_QSA_TILE=1` 门控，默认仍走原 kernel；
+3. **与真实 indices 逐元素对齐**（用我们已有的 `QFNMX_QSA_DUMP` 抓一次真实 indices 做回归）；
+4. TILE_R 与 BN 在真实规模上再扫一遍（合成数据的最优点不一定适用于 15K 行）。
+
+---
+
+## 11. 分块复用 QSA 已接入 sglang：prefill 4,241 tok/s（过 4,000 目标）✅
+
+### 11.1 接入方式（加法式，默认关闭）
+
+- 新文件 `sglang/srt/layers/attention/qsa/qfnmx_tiled.py`：分块 kernel + 矢量并集/mask 构建 + 入口
+  `qfnmx_qsa_prefill_tiled(q, k, v, indices, scale, tile_r)`
+- `sparse_attn.py::sparse_gqa_fwd_interface_triton` 内加**门控分支**（`QFNMX_QSA_TILE=1`）：
+  仅当 `kv_heads==1`、单序列、`rows>512` 时启用，异常自动回退原 kernel
+- 默认（未设环境变量）走原 kernel，行为不变
+
+### 11.2 真实 indices 对拍（唯一有意义的正确性判据）
+
+用 `QFNMX_QSA_DUMP=1` 抓真实 prefill 的 `topk_indices`（15,175×2,051），
+同一份 q/k/v/indices 喂两个 kernel：
+
+| | 耗时 | rel_err | cos | 异常行 |
+|---|---|---|---|---|
+| 现有 `_sparse_gqa_prefill` | **115.78 ms** | 基线 | 1.0 | — |
+| 分块 TILE_R=2 | **27.50 ms** | 8.39e-04 | 0.999998 | **0/15,175** |
+| 分块 TILE_R=4 | 49.28 ms | 8.39e-04 | 0.999998 | 0/15,175 |
+
+并集/mask 构建（热）：16.2 ms/层。
+
+### 11.3 关键修复：mask 必须 token 级（真实数据有"部分块"）
+
+真实 indices 里 **11,382 行存在部分块**（例：行 8000 有 513 块，512 完整 + 1 个只选了部分 token）。
+最初按"整块展开"建 mask，给每行多算 ~1 个 token ⇒ 32 行明显错、整体 cos 0.95。
+改成 **并集按块（超集无妨）+ mask 按 token 精确标记**（`pos = rank[tile, tok//4]*4 + tok%4`）
+后达到 rel=8.4e-04、异常行 0。
+
+### 11.4 端到端（TP=2，radix cache 关闭，真实源码载荷）
+
+| 指标 | 接入前 | 接入后 | 变化 |
+|---|---|---|---|
+| prefill 15,175 tok | 4,461 ms (3,400 tok/s) | **3,578 / 3,597 ms** | **−19.8%** |
+| **prefill 吞吐** | 3,400 tok/s | **4,241 tok/s** | **+24.7%** ✅ |
+| kernel 回退次数 | — | **0** | 分块路径生效 |
+
+项目基准口径（`bench_protocol.py`，15K 载荷 + salt + warmup + 关 radix cache）：
+```
+RESULT payload~13493tok  prefill=3.71s (3638 tok/s prefill)  decode=6.6~7.6 tok/s
+```
+（该载荷 13,493 tok 比 15,175 tok 少，但测得略慢，与载荷内容/块稀疏度有关）
+
+### 11.5 待核实（下一轮）
+
+decode 本次测得 6.6-7.6 tok/s，而早先记录为 13.3-13.5 tok/s。
+分块路径只在 `rows>512` 生效、decode 时 rows=1 走原 kernel，
+理论上不应有影响；需要做一次 **同载荷 A/B**（`QFNMX_QSA_TILE=0/1` 各测一次 decode）确认，
+排除是"上下文长度 13.5K 下 decode 本来就这么慢"或"早先短上下文测出的 13.5"。
+
+---
+
+## 12. ⚠️ 重大发现：输出连贯性从未建立，崩坏阈值 = 65 token（2026-11-21 00:30）
+
+### 12.1 现象
+
+之前所有工作都只测吞吐，**没有验证输出内容**。实测（TP=2，当前 launch 配置）：
+
+| 调用 | prompt token | 输出 |
+|---|---|---|
+| completions 短 | 7 | ✅ 连贯：「把注意力公式里的Q、K、V分别是什么…」|
+| completions 短（再发一次） | 7 | ✅ 连贯（内容不同，但通顺）|
+| chat/completions | 59 | ❌ `PILATES 1111111111…` |
+| completions 长 | 6,806 | ❌ `</parameter></text>…` |
+
+小长度精扫（completions 端点，重复同一句话）：
+
+| ptok | 输出 |
+|---|---|
+| 23 | ✅ 连贯 |
+| 37 | ✅（复述原文）|
+| **65** | ❌ `0 0 0 0 0 0 …` |
+| 121 | ❌ `从管道里穿过。。。。` |
+| 233 | ❌ `n-put 0 0 0 …` |
+| 457 | ❌ `364444441555555…` |
+| 905 | ❌ `1999年6月20日，中国加入世界贸易组织…`（幻觉）|
+
+⇒ **崩坏阈值在 37–65 token 之间，恰好在第一个 KV page（page-size=64）边界**。
+7 token 正常说明**权重与大部分 kernel 是对的**，问题在"第二个 page 之后"的路径。
+
+### 12.2 已排除
+
+- **不是分块 QSA**：测试时 `QFNMX_QSA_TILE=0`，走原 kernel，一样崩。
+- **不是 chunked prefill**：`--chunked-prefill-size 32768`，6,806 token 是单块。
+- **不是 PLE 状态跨请求污染**：连发相同短请求，每次都连贯（内容不同）。
+- **不是 page-size 本身可以简单换掉**：`--page-size 1` 直接启动失败，报错：
+
+```
+ValueError: compressed QSA requires a paged full-KV cache with the page a multiple
+of the compress ratio (compressed slots are full_slot // ratio)
+```
+
+### 12.3 最可能的根因（下一轮查）
+
+QSA 用**压缩 KV 槽**：`compressed_slot = full_slot // compress_ratio(4)`，并要求
+`page_size` 是 `compress_ratio` 的倍数。阈值 65 正好跨第一个 page ⇒
+**压缩槽映射在跨页时算错**是最吻合的解释。
+
+排查点：
+1. `sglang/srt/mem_cache/qsa_kv_pool.py`（第 145 行附近）——压缩槽的 page 内/跨 page 换算；
+2. `qsa/sparse_attn.py` 的 paged 变体（`sparse_gqa_paged_prefill_triton`）——按页 gather 时的槽号；
+3. indexer 侧写 indices 时用的槽号是压缩槽还是全槽。
+
+判据：把 `page_size` 改成 4 的倍数但不同值（如 8/16/32）重测阈值是否随之移动到 `page_size+1`。
+若阈值随 page_size 移动 ⇒ 确认是跨页映射 bug，定位范围立刻收敛到槽号换算。
+
+### 12.4 影响
+
+- 本项目此前所有性能数字（prefill 3.4K→4.24K tok/s、decode 13.5）**都是在输出不可用的配置下测的**；
+- 完成判据「贪心输出连贯」**尚未达成**，必须优先修；
+- 性能结论本身仍然成立（kernel 层面的加速是真实的），但要在修好正确性后复测确认。
+
+
+# Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4 在 MUSA S5000 上的 SGLang 纯 GPU 跑通与性能
+
+> 模型：`lovedheart/Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`（231 文件 / 125.1 GB）
+> 机器：MUSA S5000，容器 `qfn-tp1` 同宿主，TP=2（GPU1+GPU2），80 GB ×2
+> 要求：纯 GPU（不混合推理、不 RAM 驻留），engram 留 RAM
+> 口径：warmup 后测 3 次、剔除异常取中值；短/长 prefill 的 TTFT + decode tok/s + TPOT
+> 纪律：SSH 复用单条常驻会话；脚本不落 `/tmp`；本文件 append-only
+
+## §1 环境与移植现状（2026-11-17 18:15）
+
+### 1.1 为什么不能用现成镜像
+
+| 候选 | 结论 |
+|---|---|
+| 镜像 `registry.mthreads.com/.../sglang:v0.5.12.post1...` | 自带 MUSA 版 `torch_musa` + `sgl_kernel` ✓，但 **sglang 树里没有 `qwen4_exp`**（模型卡明确要求），`srt/platforms/` 也没有 `musa.py` ✗ |
+| 官方 PyPI `sglang` | 最新 0.5.9，比 fork 的基线旧 1.2 万 commit，无 qwen4_exp ✗ |
+| fork `lovedheart/sglang@qsa-on-main` | ✓ 有 `qwen4_exp.py`/`qwen4_exp_mtp.py`、`srt/platforms/musa.py`、`W4A8_MXFP4_FP8` + `FP8_PB_WO` 调度（186 文件 / +58073 行，基线 upstream `fd4b4fdd` 2026-11-15）|
+
+⇒ **方案：镜像的 MUSA 运行时 + fork 的 sglang 源码（PYTHONPATH 覆盖）**。
+
+### 1.2 出网限制（关键约束）
+
+worker 出网是**白名单**：`modelscope.cn` / `pypi.tuna.tsinghua.edu.cn` 通；
+`github.com` / `raw.githubusercontent.com` / `codeload` / `jsdelivr` / `gitclone` / `ghproxy` / `gitee` / `hf-mirror` **全部超时**。
+
+⇒ fork 源码在**本机克隆**（GitHub 可达），再经**堡垒机会话分块 base64** 传到 worker：
+`python/` 树 24.5 MB，实测 ~44–95 KB/s，用时 341 s，md5 校验一致 ✓
+（落点 `/home/mccuseradmin/s5000/sglang-qsa/python`，勿放 `/tmp`）。
+
+### 1.3 可复现的运行环境
+
+容器参数必须与 `qfn-tp1` 一致，否则 `torch_musa` 初始化即 `terminate`：
+
+```
+docker run -d --name sgltest --runtime=mthreads --ipc=host --network=host --shm-size=32g \
+  --security-opt seccomp=unconfined --security-opt label=disable \
+  -v /home/mccuseradmin/s5000:/home/mccuseradmin/s5000 -v /data/models:/data/models:ro \
+  --entrypoint bash <sglang 镜像> -c "sleep 3600"
+```
+
+- `seccomp=unconfined` 是必须的：受限时 `pthread_create` 返回 EPERM，OpenBLAS 线程创建失败 → `terminate called without an active exception`；
+- 容器内 python：`/root/.virtualenvs/sglang-default/bin/python`（torch_musa + MUSA 版 `sgl_kernel`）；
+- 代码覆盖：`PYTHONPATH=/home/mccuseradmin/s5000/sgl_deps:/home/mccuseradmin/s5000/sglang-qsa/python`；
+- 验证：`torch.musa.device_count()==2` ✓、`from sgl_kernel import sgl_per_token_quant_fp8` ✓、`import sglang.srt.entrypoints.http_server` ✓（`HTTP_SERVER_OK`）。
+
+### 1.4 MUSA 移植补丁（逐个记录，勿忘同步回本地真源）
+
+| # | 文件 | 症状 | 改动 |
+|---|---|---|---|
+| P1 | `srt/model_loader/loader.py` | `ValueError: quantization method modelopt_mixed is not supported ... Minimum capability: 80. Current capability: 31` | 能力号门禁是 CUDA 语义（MUSA 的 `get_device_capability()` 返回架构号 3.1），改为 `if not _is_npu and not is_musa():` 跳过该门禁 |
+
+本地补丁：`/root/lvllm/notes/musa_patch01.diff`（`git diff` in `repos/sglang-qsa`）。
+
+### 1.5 干跑进展（`--load-format dummy`）
+
+- ✅ 参数解析、平台识别、tokenizer 加载、**模型结构构建**、量化配置解析（`modelopt_mixed` → `W4A8_MXFP4_FP8` → `Mxfp4MoEMethod`）全部通过；
+- ⚠️ 卡在 `initialize_dummy_weights`：把 47.69 GiB 的参数转 fp16 时 OOM（GPU1 已占 58.69/79.91 GiB）。
+  这是**假权重路径特有的**（真权重按 4bit 存，同样大小不会做整块 fp16 转换），故不作为阻塞项；
+- 真权重加载 + KV cache + CUDA graph + 内核执行仍待验证（等权重下完）。
+
+### 1.6 权重下载
+
+`/data/models/Qwen/Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`（宿主机 `/data` 为 13 TB 独立卷，
+但 `mccuseradmin` 只能写 `Qwen/` 与 `deepseek-ai/` 子目录）。
+
+- 16:16 启动，逐文件 `curl -C -` 断点续传，日志 `/home/mccuseradmin/s5000/dl_qwen38.log`；
+- 18:52 进度 **103/231、29 GB、FAIL=0**，速率 ~11 GB/h ⇒ 预计 **02:30 左右**完成；
+- 已额外补下小文件（`tokenizer.json` 12.8 MB、`vocab.json` 6.7 MB 等），否则 tokenizer 加载失败。
+
+## §2 干跑第二轮：三处 MUSA 补丁 + 假权重 OOM 归因（2026-11-17 18:22）
+
+### 2.1 补丁清单（全部在 `repos/sglang-qsa`，本地 diff：`notes/musa_patch0{1,2,3}.diff`）
+
+| # | 文件 | 症状（原始报错） | 改动 | 性质 |
+|---|---|---|---|---|
+| P1 | `srt/model_loader/loader.py` | `ValueError: The quantization method modelop
