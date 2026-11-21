@@ -1762,3 +1762,34 @@ MCCL 的 LL128/COLLNET/FCX/PROTOS=16、以及 sglang 的 MusaJitCustomAllreduce�
 
 （把 attention/MLP 输出的 AR 换成 reduce-scatter + 分片短卷积 + all-gather）
 实测 3571.5 tok/s / 12.38 tok/s —— 与基线一致（噪声内），对 Qwen4-Exp 不生效。已记录。
+
+---
+
+## 2026-11-22 02:10  J43 · 事故与恢复：sgltest 容器被打停；adaptive 投机不可用
+
+### 事故：容器 `sgltest` 停止（exit 0），已恢复
+
+* 时间线：`--speculative-adaptive` 启动崩溃 → 紧接着的 `--speculative-eagle-topk 2` 启动时，
+  容器状态变成 `Exited (0)`（非 OOM，exit code 0），`tools/rc.py` 报
+  `Error response from daemon: Container ... is not running`。
+* 影响：所有远端命令全部不可用（包括 bench/ruler）。
+* 恢复：`docker start sgltest`（**容器没被删除，只是停了**），随后验证
+  `torch.musa.device_count()==8`、GPU1 显存 0 MiB、`sgl-musa-0516` 树完好；
+  重启服务后 **prefill 3560.9 tok/s / decode 12.32 tok/s**（与基线一致）。
+* 记进操作手册：**启动失败后先 `docker ps --filter name=sgltest` 看容器是否还在跑**，
+  不在就用 `docker start sgltest`；这比重新 `docker run` 安全得多。
+
+### `--speculative-adaptive` 不可用（端口缺失）
+
+```
+[QFNMX] config_bag(spec) 缺失，返回惰性兜底
+Scheduler hit an exception ... init_all_cuda_graphs
+```
+
+⇒ 本移植缺少 adaptive 投机所需的 `config_bag(spec)` 初始化，属于**未移植功能**，
+不是配置问题。要让"prefill 快 + decode 快"两者兼得，只能靠自适应投机，
+而它需要先补齐这块移植（工作量中等，暂缓）。
+
+### `--speculative-eagle-topk 2` 未测成
+
+（容器在启动期间停止，未拿到数据；已记录为"未验证"，不要当成失败结论。）
