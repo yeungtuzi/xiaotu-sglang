@@ -1699,3 +1699,37 @@ MCCL 的 LL128/COLLNET/FCX/PROTOS=16、以及 sglang 的 MusaJitCustomAllreduce�
 
 * 期间服务被杀掉过（探测脚本把 GPU 打挂），已重启 `base28` 并复核：
   **prefill 3565.6 tok/s / decode 12.6 tok/s**（与基线一致）。
+
+---
+
+## 2026-11-22 01:50  J41 · 自制 AR 收尾：**映射内存的原子操作静默无效** ⇒ 这条路走不通
+
+### 逐级验证结果（`dev-docs/repro/musa_ar_stage_debug.py`）
+
+```
+[阶段1] peer store 到达: got=2.0 expect=2.0 OK     ← 普通 tl.store 写映射内存：有效
+[阶段2] peer flag 到达: flag=0 expect=7 FAIL       ← tl.atomic_xchg 写映射内存：静默无效
+[阶段3] 预置 flag 时自旋迭代=0（应为 0）            ← while + volatile load 能正常工作
+[阶段4] seq=100/101/102 自旋迭代=200000 TIMEOUT    ← 真实跨 rank 永远等不到
+```
+
+补充实验 `musa_ar_plainstore.py`（flag 改用普通 store）：**300/300 与 MCCL 不一致**，
+且出现 462 ms 的自旋超时 ⇒ 跨 PCIe 写序没有 fence 保证，靠 store 当 flag 不可靠。
+
+### 按止损条件收尾
+
+我在 J40 设的止损是"再给 2 轮"：协议要么调通并 300/300 一致，要么停。现在是结果明确的不通：
+
+1. 跨进程 peer 访问**必须** IPC handle（`data_ptr()` 在 UVA 下会撞地址，第一版就是因此"写到自己"）；
+2. **IPC 映射内存上的原子操作静默无效** ⇒ 没有可靠的单边 flag 协议；
+3. 普通 store 当 flag 在实践里也不可靠（300/300 错误）。
+
+⇒ 结论：**现有 MUSA 栈上无法安全自研 all-reduce**，TP=2 的正确解只能是 MCCL SIMPLE。
+已把这三点写进 `BUG_Triton_MUSA_fp8_MMA_2026-11-20.md` 第 10 节（作为给上游的输入）。
+
+### 接下来转向
+
+通信这条线到此为止（MCCl SIMPLE 24% 是硬成本）。剩下的可动项按大小：
+1. GDN short-conv 的 `cat([state,x])`（7.1 ms）+ 逐元素 glue（~22 ms）⇒ 约 2.5%；
+2. `musa_topk_softmax`（7.3 ms，2.5%）——可考虑与 MoE 的 gather 合并；
+3. 两个未归因的 bf16 GEMM（18.6 + 10.4 ms，9.8%）——需要先把 kernel 归因到具体模块。

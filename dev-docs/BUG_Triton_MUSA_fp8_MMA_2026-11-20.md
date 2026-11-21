@@ -429,3 +429,31 @@ rank0 = x, rank1 = 2x，期望 3x，与 MCCL 结果比较：
   并在 `JOURNAL.md` J39 记录了打开后的实测数据，避免后人再被"+27% decode"诱惑）；
 * 建议上游修 `MusaJitCustomAllreduce`（或至少让 dispatch 在 MUSA 上给出明确报错，
   而不是 bare assert 的空消息）。
+
+---
+
+## 10. 缺陷 5（2026-11-22）：对 **IPC 映射的对端显存**做原子操作**静默无效**
+
+写自制 all-reduce 时逐级验证（`dev-docs/repro/musa_ar_stage_debug.py`）：
+
+| 阶段 | 内容 | 结果 |
+|---|---|---|
+| 1 | kernel 用普通 `tl.store` 把数据写进 **IPC 映射过来的对端显存** | ✅ 到达（got=2.0, expect=2.0） |
+| 2 | kernel 用 `tl.atomic_xchg` 把 seq 写进 **IPC 映射的对端 flag** | ❌ **完全不生效**（flag 仍为 0） |
+| 3 | 自旋循环本身（host 预置 flag） | ✅ 立即退出（迭代 0），说明 `while` + `volatile load` 能编译能跑 |
+| 4 | 真实跨 rank 等待 | ❌ 300/300 失败，且出现过 462 ms 的自旋超时 |
+
+### 结论
+
+* 跨进程 peer 访问必须走 IPC handle（`musaIpcGetMemHandle` / `musaIpcOpenMemHandle`，
+  句柄是**按值**传的 64 字节结构体；注意两个进程的 `data_ptr()` 在 UVA 下会撞成同一个值，
+  直接传地址会"写到自己"）；
+* **普通 store 到映射内存有效，但原子操作无效**（`atomic_xchg`/`atomic_add` 静默无效）；
+* 用普通 store 当 flag（`dev-docs/repro/musa_ar_plainstore.py`）也**不可靠**：
+  连续 300 次与 MCCL 对拍 **300/300 不一致**（跨 PCIe 写序没有 fence 保证）。
+
+⇒ 在现有 MUSA 软件栈上**无法安全地自研 all-reduce**：没有可用的跨设备原子操作，
+就没有可靠的单边 flag 协议。TP=2 的正确解只能是 MCCL SIMPLE。
+
+> 这三条（IPC 映射可用 / 映射内存原子无效 / 写序不可靠）建议一并上报，
+> 它们直接决定"能不能在 MUSA 上写自定义集合通信"。
