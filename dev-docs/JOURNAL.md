@@ -1538,3 +1538,42 @@ rank0 的 `2×broadcast` 结果 = 1.0+1.0（自己加自己）⇒ 连 broadcast 
 * 之前算出的 "MTLink 224 GB/s" 来自 LL128 广播——而 LL128 根本不搬数据，
   该数字**不能**当作链路能力，已在 bug 文档 8.4 节更正；
 * ⇒ TP=2 的 AR 目前最优解仍是 `MCCL_PROTOS=2`，成本 ~1–2 ms / 21 MB，无法再降。
+
+---
+
+## 2026-11-22 00:55  J37 · AR 真实成本量化（NO_AR 对照）：prefill 24%、decode 25%，且服务内比裸测慢 3×
+
+### 用 `QFNMX_NO_AR=1`（去掉 all-reduce，仅用于计时，输出不可用）对照
+
+| 配置 | prefill | decode |
+|---|---:|---:|
+| `correct.env`（含 AR） | 3533.6–3544.1 tok/s | 12.53 tok/s |
+| `QFNMX_NO_AR=1` | **4670.4 tok/s** | **16.69 tok/s** |
+
+⇒ AR 成本：**prefill 282 ms / 次（24%）**、**decode 20 ms / 步（25%）**。
+
+### 关键：服务内的 AR 比裸测慢 3 倍
+
+| 场景 | 21 MB all_reduce |
+|---|---:|
+| 裸测（两进程只用 MCCL，PROTOS=2） | **1.00 ms** |
+| 服务内（282 ms ÷ 96 次） | **~2.9 ms** |
+
+小尺寸同样偏慢：裸测 5 KB 的 AR 是 **124 µs** p50，服务内 decode 折算是 ~208 µs（1.7×）。
+（decode profile 里 `mccl:all_reduce` 平均 **826 µs/次**、876 次共 723 ms，
+说明 profile 窗口里还混了 chunked-prefill 的大 payload。）
+
+⇒ 负载一样、payload 一样，服务内却更慢 ⇒ **差的是"等对端"的时间**，也就是两个 TP rank 的
+host 侧不同步（Python/launch 抖动、日志、调度边界）被直接算进 AR 里。
+
+### 顺带排除：prefill CUDA graph 仍不可用
+
+`--cuda-graph-backend-prefill breakable --cuda-graph-bs-prefill 1` 也在捕获阶段失败
+（`AssertionError`，紧跟在 `Capture target prefill CUDA graph begin ... backend=breakable` 之后，
+与 `full` 的 `QSA CUDA graph state is not initialized` 同类）。⇒ QSA 在 MUSA 上只支持 decode 图。
+
+### 下一步（明确的攻击点）
+
+1. 减少 host 侧抖动/不对称：这条直接对应 AR 里"等对端"的 1.9 ms；
+2. 检查 `record_param_comms` / 对称内存包装的每次调用开销（decode profile 里它自己就占 72 ms）；
+3. 若能把服务内 AR 拉回裸测水平（1.0 ms），prefill 约 +24%（→ ~4400 tok/s），decode +25%。
