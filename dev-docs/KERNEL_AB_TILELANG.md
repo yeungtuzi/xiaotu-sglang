@@ -266,3 +266,13 @@ unpack 写完，双缓冲起不到作用（MUSA 上又必须 `TL_DISABLE_WARP_SP
 ⇒ 停下这条路（代码保留在 `QFNMX_MOE_FP8` 开关后面，默认关闭），
 把力气转到**注意力（QSA 12 层 ×15.35 ms、GDN 36 层 ×6.16 ms）**与 156 个 block-FP8 稠密投影
 ——它们的尺度粒度是 128，fp8 的 194–215 TFLOPS 才真正吃得下。
+
+## 5. 其它被排除的旋钮（都有实测，别再重复试）
+
+| 开关 | 预期 | 实测 | 结论 |
+|---|---|---|---|
+| `--enable-single-batch-overlap` | 把 24.5% 的 all-reduce 藏到计算后面 | 3547.6 vs 基线 3532–3562 | ❌ 该开关对本模型/后端无效 |
+| `--enable-two-batch-overlap` | 同上 | 要求 `--enable-dp-attention`；单请求无收益 | ❌ |
+| `--cuda-graph-backend-prefill full --cuda-graph-bs-prefill 1` | 消掉 prefill 的 kernel 发射开销 | 捕获阶段直接失败：**`RuntimeError: QSA CUDA graph state is not initialized`** | ❌ QSA 后端在 MUSA 上只支持 decode 图，不支持 prefill 图 |
+| `--chunked-prefill-size 8192`（vs 32768） | 更小分块更省显存/更平滑 | 3555 / 3977 vs 3549 / 3954 | ≈ 无差别（噪声内） |
+| MTP `--speculative-num-steps` = 2 / 3 / 5 | 步数越多 decode 越快 | decode 19.88 / **22.52** / 16.19 tok/s | **3 步最优**（5 步接受长度掉到 1–3） |

@@ -1388,3 +1388,13 @@ QSA indexer metadata ⇒ `QSA backend did not provide indexer metadata`。
   --speculative-num-draft-tokens 4`，decode 22.5–23.2 tok/s，prefill 3279–3633 tok/s。
 
 MTP 不再是"被阻塞"，而是一个可选的、已验证的加速档位。
+
+---
+
+## 2026-11-21 23:20  J32 · 收尾：prefill CUDA graph 在 QSA 上不可用；MTP 步数扫描；最终报告
+
+* `--cuda-graph-backend-prefill full --cuda-graph-bs-prefill 1`：捕获阶段失败
+  `RuntimeError: QSA CUDA graph state is not initialized` ⇒ **QSA 后端在 MUSA 上只支持 decode 图**；
+* MTP 步数扫描：2 / 3 / 5 步 ⇒ decode 19.88 / **22.52** / 16.19 tok/s ⇒ **3 步最优**；
+* `--chunked-prefill-size` 8192 vs 32768：3555/3977 vs 3549/3954 ⇒ 噪声内无差别；
+* 写出最终报告 `dev-docs/REPORT_FINAL_Q3_2026-11-21.md`（含"时间去哪了"与"明确未做"清单）。
