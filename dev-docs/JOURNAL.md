@@ -1811,3 +1811,46 @@ NotImplementedError: Qwen4-Exp QSA MTP currently supports speculative_eagle_topk
 可调空间到此完全封闭，最终两档配置已写进 `KERNEL_AB_TILELANG.md` 第 7 节。
 
 服务已恢复 `base31` 并复核：**prefill 3515.2 tok/s / decode 12.29 tok/s**（噪声内与基线一致）。
+
+---
+
+## 2026-11-22 02:45  J45 · 纯 prefill profile 的尝试：窗口没抓到 prefill（记下坑），但拿到一张更细的分解
+
+### 新增工具
+
+`QFNMX_PROF_PREFILL=1`：在 extend 前向的入口/出口各包一次 profiler，**stop 之后再回放事件**
+（解决 J42 里 `p.events()` 时序问题）。实现在 `qwen4_exp.py` 末尾（默认关）。
+
+### 结果（窗口总 311 ms 设备时间）
+
+| kernel | 设备时间 | 占比 | 调用数 |
+|---|---:|---:|---:|
+| `aten::mm`（汇总） | 12.12 ms | 25.7% | — |
+| `mccl:all_reduce` | **6.64 ms** | 14.05% | 96 |
+| **`_gemv`** | **6.50 ms** | **13.77%** | 96 |
+| `bf16…128_64x64`（MoE） | 5.95 ms | 12.60% | 132 |
+| `bf16…384_64x16` | 3.11 ms | 6.59% | 157 |
+| `deep_gemm_fp8_fp8_bf16` | 1.89 ms | 3.99% | — |
+| `bf16…128_32x128` | 1.75 ms | 3.70% | — |
+| GDN chunk 两件套 | 3.26 ms | 6.9% | 36+36 |
+| `topk_softmax` | 1.21 ms | 2.55% | 48 |
+| `aten::cat` | 1.17 ms | 2.49% | — |
+
+### 坑：这个窗口其实不是 4096-token 的 prefill
+
+形状表里 `topk_softmax` 的输入是 `[[1, 10], [1, 10], …]`、`deep_gemm` 是 `[[1, 2560], …]`，
+都是 **M=1** ⇒ 虽然 `forward_mode.is_extend()` 为真，抓到的却是"1 个 token 的 extend"
+（很可能是 MTP/draft-extend 或首步投机路径），**不是我们要的大 prefill**。
+⇒ 结论：`_gemv`（96 次、每次 66.9 µs）在这张表里属于**小 M 路径**，
+不能据此认为它在 4096-token prefill 里也占 13.8%。
+
+### 到此为止的判断
+
+归因要继续，需要更精确的窗口（例如按 `batch_size`/token 数过滤，而不是按 forward_mode）。
+考虑到：
+* 所有"大杠杆"已被证明封死（AR/MTLink/MCCL、MoE fp8、prefill 图、overlap 开关、投机空间）；
+* 剩余项单项都 ≤3%（glue / topk_softmax / cat）；
+* 归因本身已消耗多轮且窗口难以稳定构造；
+
+**本目标的性能部分到此收口**：正确性三闸门通过、prefill 2.08×、decode（MTP 档）1.8×，
+其余全部有据可查地记录为"受限于上游软件栈"。

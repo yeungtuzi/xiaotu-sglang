@@ -4731,3 +4731,123 @@ try:
 except Exception as _e_pool:  # pragma: no cover
     print(f"[QFNMX_MUSA_POOL] install skipped: {_e_pool}", flush=True)
 # =============== end QFNMX_MUSA_POOL_INSTALL ===============
+
+
+# ===================== QFNMX_PROF_PREFILL =====================
+def _qfnmx_install_prof_prefill():
+    """`QFNMX_PROF_PREFILL=1`：只 profile **一次 prefill 前向**（干净窗口）。
+
+    为什么需要：`QFNMX_PROF` 的窗口里混着大量 decode step，kernel 占比被污染
+    （例如 `_gemv` 到底属于 prefill 还是 decode 完全看不出来）。
+    这里在 extend（prefill）前向开始/结束处各包一次 profiler，**stop 之后**再回放事件，
+    因此 `p.events()` / 栈信息都是完整的。
+    """
+    import functools as _ft
+    import os as _os
+
+    if _os.environ.get("QFNMX_PROF_PREFILL", "0") != "1":
+        return
+    import torch as _t
+
+    cls = globals().get("Qwen4ExpForConditionalGeneration") or globals().get(
+        "Qwen4ExpModel"
+    )
+    if cls is None:
+        return
+    _orig = cls.forward
+    _st = {"skip": 1, "done": False}
+
+    def _find_batch(a, kw):
+        fb = kw.get("forward_batch")
+        if fb is not None:
+            return fb
+        for x in a:
+            if hasattr(x, "forward_mode"):
+                return x
+        return None
+
+    def _dump(p):
+        try:
+            ka = p.key_averages()
+            print(
+                "[PROF_PREFILL] === top by DEV ===", flush=True
+            )
+            print(ka.table(sort_by="self_cuda_time_total", row_limit=28), flush=True)
+        except Exception as e:
+            print(f"[PROF_PREFILL] dev table failed: {e}", flush=True)
+        try:
+            kb = p.key_averages(group_by_input_shape=True)
+            print("[PROF_PREFILL] === by input shape ===", flush=True)
+            print(kb.table(sort_by="self_cuda_time_total", row_limit=30), flush=True)
+        except Exception as e:
+            print(f"[PROF_PREFILL] shape table failed: {e}", flush=True)
+        keys = _os.environ.get("QFNMX_PROF_STACK_KEYS", "")
+        if keys:
+            want = [t for t in keys.split(",") if t]
+            seen = set()
+            for ev in p.events():
+                try:
+                    if not any(t in ev.name for t in want) or ev.name in seen:
+                        continue
+                    seen.add(ev.name)
+                    print(
+                        f"[PROF_PREFILL_STACK] {ev.name[:64]} "
+                        f"cnt={ev.count} dev={ev.device_time_total/1000.0:.1f}ms",
+                        flush=True,
+                    )
+                    for fr in (getattr(ev, "stack", None) or [])[-12:]:
+                        print(f"    {fr}", flush=True)
+                except Exception:
+                    pass
+
+    @_ft.wraps(_orig)
+    def _wrapper(self, *a, **kw):
+        if _st["done"]:
+            return _orig(self, *a, **kw)
+        fb = _find_batch(a, kw)
+        mode = getattr(fb, "forward_mode", None)
+        is_extend = bool(mode is not None and getattr(mode, "is_extend", lambda: False)())
+        if not is_extend:
+            return _orig(self, *a, **kw)
+        if _st["skip"] > 0:
+            _st["skip"] -= 1
+            return _orig(self, *a, **kw)
+
+        prof = None
+        try:
+            prof = _t.profiler.profile(
+                activities=[
+                    _t.profiler.ProfilerActivity.CPU,
+                    _t.profiler.ProfilerActivity.CUDA,
+                ],
+                record_shapes=True,
+                with_stack=_os.environ.get("QFNMX_PROF_STACK", "0") == "1",
+            )
+            prof.__enter__()
+        except Exception as e:
+            print(f"[PROF_PREFILL] profiler unavailable: {e}", flush=True)
+            return _orig(self, *a, **kw)
+
+        try:
+            out = _orig(self, *a, **kw)
+            try:
+                _t.musa.synchronize()
+            except Exception:
+                pass
+        finally:
+            try:
+                prof.__exit__(None, None, None)
+            except Exception:
+                pass
+            _st["done"] = True
+            _dump(prof)
+        return out
+
+    cls.forward = _wrapper
+
+
+try:
+    _qfnmx_install_prof_prefill()
+except Exception as _e_pp:  # pragma: no cover
+    print(f"[PROF_PREFILL] install skipped: {_e_pp}", flush=True)
+# =============== end QFNMX_PROF_PREFILL ===============
