@@ -1292,3 +1292,52 @@ fp8 的 194–215 TFLOPS 需要**尺度按 128 块**。本模型正好有 156 �
 1. **注意力**：QSA 稀疏 prefill（12 层 × 15.35 ms）+ GDN（36 层 × 6.16 ms）；
    先做 micro-bench（Triton vs TileLang），再决定替换；
 2. 156 个 block-FP8 投影的 GEMM 是否已走 fp8 tensor core（用 kernel 级 profile 确认）。
+
+---
+
+## 2026-11-21 23:20  J30 · 阶段收口：正确性三闸门 + 官方口径最终数字 + kernel 级时间账
+
+### 正确性（全套复核）
+
+| 闸门 | 结果 |
+|---|---|
+| `ruler` C1 确定性 / C2 因果 / C3 prefill↔decode | **0.0 / 0.0 / 0.0 PASS** |
+| 语义闸门（真实源码 4294 token 总结） | 内容正确（GPUDirect / RMSNorm 融合等要点都对） |
+
+### 官方口径速度（5 次去最高最低均值，`correct.env`）
+
+| prompt | prefill tok/s | decode tok/s |
+|---|---:|---:|
+| 1700 | 2645.0 | 12.97 |
+| 4096 | **3548.7** | 12.53 |
+| 8192 | **3953.6** | 12.52 |
+
+相对本会话起点（同配置 1710 tok/s @4096）⇒ **2.08×**。
+
+### kernel 级时间账（`QFNMX_PROF=1`，prefill 为主，总计 ~296 ms 设备时间）
+
+| kernel | 设备时间 | 占比 | 能不能动 |
+|---|---:|---:|---|
+| MCCL all-reduce（Simple 协议，TP=2） | 72.4 ms | 24.5% | 换协议会算错（J20），只能减少归约字节 |
+| `bf16…ssgemm_nt_tce_128_64x64`（MoE int4 展开） | 36.3 ms | 12.3% | MoE 已到栈上限（J29） |
+| `bf16…ssgemm_nt_tce_384_64x16` | 18.6 ms | 6.3% | 待认领（形状特殊，疑 GDN/投影） |
+| `deep_gemm_fp8_fp8_bf16_nt`（156 个 block-FP8 投影） | 11.4 ms | 3.8% | **已在 fp8 tensor core 上** ✓ |
+| `fused_recurrent_gated_delta_rule_packed_decode` | 10.6 ms | 3.6% | GDN decode 路径 |
+| `bf16…ssgemm_nt_tce_128_32x128` | 10.4 ms | 3.5% | 同上待认领 |
+| `musa_topk_softmax`（路由） | 7.3 ms | 2.5% | 可考虑融进 MoE |
+| `aten::cat` | 7.1 ms | 2.4% | GDN short-conv 的 `cat([state, x])`，可融 |
+| `e4m3e4m3…ssgemm_128_32x128` | 5.8 ms | 2.0% | fp8 ✓ |
+| 逐元素 `sigmoid/div/mul/copy` 各 ~5–6 ms | ~22 ms | ~7% | 可融合 |
+
+### 本轮又排除的两个方向
+
+* `--enable-single-batch-overlap`（想把 24.5% 的 AR 藏到计算后面）：**实测无变化**
+  （3547.6 vs 基线 3532–3562），该开关对本模型/后端无效；
+* `--enable-two-batch-overlap`：要求 DP attention（非 EP 路径），单请求无收益（J22 已记）。
+
+### 结论与下一步优先级
+
+1. 156 个 block-FP8 投影**确认已走 fp8**（`deep_gemm_fp8_fp8_bf16_nt`），不是漏点；
+2. 剩下能动的是：AR 字节数（24.5%）、`aten::cat`+逐元素 glue（~9%）、`topk_softmax`（2.5%）、
+   以及待认领的两个特殊形状 bf16 GEMM（18.6 + 10.4 = 9.8%）；
+3. decode 仍受 **MTP draft 后端缺失**（J22）与 AR 延迟双重限制（12.5 tok/s）。
