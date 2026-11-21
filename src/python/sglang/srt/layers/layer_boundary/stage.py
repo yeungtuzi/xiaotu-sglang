@@ -457,6 +457,18 @@ class StageBoundary:
         # Aux consumers need a materialized output before the input norm.
         # Complete communication here, preserving the existing add+norm kernel
         # and its FP32 accumulation. Its residual result also supplies capture.
+        # QFNMX_CAUSAL_DUMP：进入 prepare 时的 hidden_states（= 上一层输出）
+        try:
+            from sglang.srt.layers.moe.qfnmx_layer_ctx import get_layer as _qc_gl
+
+            if _qc_gl() in (0, 1, 2, 3):
+                from sglang.srt.layers.qfnmx_causal import cmp as _qc_cmp
+
+                _qc_cmp(2000 + 10 * _qc_gl(), hidden_states)
+                _qc_cmp(2003 + 10 * _qc_gl(), stream.residual)
+                _qc_cmp(2005 + 10 * _qc_gl(), stream.pending)
+        except Exception as _qc_e:
+            print("[CAUSAL] stage entry probe fail %s" % (_qc_e,), flush=True)
         capture_before_read = capture is not None and (
             (stream.residual is None and stream.pending is None)
             or post_residual_addition is not None
@@ -481,6 +493,45 @@ class StageBoundary:
             post_residual_addition=post_residual_addition,
             read_context=read_context,
         )
+        # QFNMX_CAUSAL_DUMP：_prepare 之后（加残差 + norm 完）的 compute 输入
+        try:
+            from sglang.srt.layers.moe.qfnmx_layer_ctx import get_layer as _qc_gl2
+
+            if _qc_gl2() in (0, 1, 2, 3):
+                from sglang.srt.layers.qfnmx_causal import cmp as _qc_cmp2
+
+                _qc_cmp2(2001 + 10 * _qc_gl2(), hidden_states)
+                _qc_cmp2(2002 + 10 * _qc_gl2(), stream.residual)
+
+                import os as _qc_os
+
+                if _qc_os.path.exists(
+                    "/home/mccuseradmin/s5000/probe/gates/stage_detail"
+                ) and _qc_gl2() in (0, 1, 2) and int(hidden_states.shape[0]) in (51, 60, 40):
+                    try:
+                        _qc_sp = get_forward().sp_active
+                    except Exception:
+                        _qc_sp = "?"
+                    print(
+                        "[STAGE_DETAIL] L%d rows=%d norm=%s qf=%r mode=%s sp=%s hid=%s res=%s h0=%s r0=%s"
+                        % (
+                            _qc_gl2(),
+                            int(hidden_states.shape[0]),
+                            type(self.norm).__name__,
+                            quant_format,
+                            str(forward_batch.forward_mode),
+                            _qc_sp,
+                            tuple(hidden_states.shape),
+                            None if stream.residual is None else tuple(stream.residual.shape),
+                            [round(float(v), 5) for v in hidden_states[0, :3].float().tolist()],
+                            [round(float(v), 5) for v in stream.residual[0, :3].float().tolist()]
+                            if stream.residual is not None
+                            else None,
+                        ),
+                        flush=True,
+                    )
+        except Exception as _qc_e2:
+            print("[CAUSAL] stage post probe fail %s" % (_qc_e2,), flush=True)
         entry = steps.entry
         if capture is not None and not capture_before_read:
             value = stream.residual

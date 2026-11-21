@@ -149,3 +149,43 @@ layer1 的输入（= layer0 输出）已逐位相同，却在 `attn_boundary.pre
 **下一步（下个会话第一步）**：在 `attn_boundary.prepare` 内部再切一刀
 （`stream_of` / `row_transport` / `residual/stream.py`），并把 offset 相关变量打出来
 （`query_start_loc`、`prefix_lens`、`num_token_non_padded`、pad 后行数）。
+
+---
+
+## 2026-11-21 13:45  J8 · 第二处病灶收窄到「层间 add+norm（HC 融合算子）」的**固定前 9 行**
+
+**方法升级**：`qfnmx_causal.py` 成为跨模块共用判据，`L1/L2` 改为**文件门控**
+（`probe/gates/causal_lens` 写 `"51 60"`），**免重启改判据长度**；`stage.py` 内加入
+S2000/S2001/S2002/S2003（prepare 入口 hidden / 出口 hidden / 出口 residual / 入口 residual）。
+
+**关键数据（cfg16，两 rank 完全一致）**
+
+| 观测点 | L0 | L1 | L2 |
+|---|---|---|---|
+| S2000 prepare 入口 hidden | 0 | **0** | — |
+| S2003 prepare 入口 residual | 0 | **0** | — |
+| S2001 prepare 出口（归一化后 compute 输入） | 0 | **1.511（9 行）** | 0.1245（51 行） |
+| S2002 prepare 出口 residual | 0 | **5.93e-02（9 行）** | — |
+
+**长度间隔无关**：L2 取 52 / 53 / 54 / 60 / 64，以及 L1=40、L2=60 ——
+**差异行恒为 [0..8]**（不是 T2−T1 的错位，也不是尾部 padding 问题）。
+
+**确定性**：同一 (51,60) 请求对连跑两次 → 客户端 max|diff| 都是 4.384271，
+但 **layer1 第 0 行的值在不同轮次之间会变**：
+```
+首轮  h0=[0.02173, 0.08496, -0.83203]  r0=[-0.00211, 0.00598, -0.00354]
+其后  h0=[0.01685, 0.08154, -0.83594]  r0=[-0.00293, 0.00531, -0.00415]
+```
+⇒ 前 9 行**读到了上一请求残留的状态**（首轮的上一请求是启动 warmup）。
+
+**排除了的**
+- `QFNMX_HC_TRITON=0`、`QFNMX_GGN_TRITON=0`、两者同时关：S2011 仍 1.51（**不消灭**）；
+- `sp_active=False`（不是序列并行）；`forward_mode=EXTEND`；`quant_format=''`；
+- `self.norm is NoneType` ⇒ 这段 add+norm 由 **plan 绑定的融合算子**完成（不是模型的 norm 模块），
+  因此嫌疑面锁定在 `layers/layer_boundary/residual/` 的几个 MUSA 侧融合实现
+  （`ihc.py` / `mhc.py` / `add_norm_hip.py` / `gated.py`）。
+
+**下一步（下轮第一件事）**：读这 4 个文件里"行块/tile 前言（prologue）"的偏移写法，
+找固定跳过前 9 行的循环起点；确认后用最小离线用例复现（同一输入、不同行数 ⇒ 前 9 行不同）。
+
+**当前服务**：`gapprobe5`（cfg16 + 探针），health=200，仍不正确（客户端因果差 6.84）。
