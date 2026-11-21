@@ -276,3 +276,49 @@ unpack 写完，双缓冲起不到作用（MUSA 上又必须 `TL_DISABLE_WARP_SP
 | `--cuda-graph-backend-prefill full --cuda-graph-bs-prefill 1` | 消掉 prefill 的 kernel 发射开销 | 捕获阶段直接失败：**`RuntimeError: QSA CUDA graph state is not initialized`** | ❌ QSA 后端在 MUSA 上只支持 decode 图，不支持 prefill 图 |
 | `--chunked-prefill-size 8192`（vs 32768） | 更小分块更省显存/更平滑 | 3555 / 3977 vs 3549 / 3954 | ≈ 无差别（噪声内） |
 | MTP `--speculative-num-steps` = 2 / 3 / 5 | 步数越多 decode 越快 | decode 19.88 / **22.52** / 16.19 tok/s | **3 步最优**（5 步接受长度掉到 1–3） |
+
+---
+
+## 6. MCCL all-reduce：把"不稳定/几十 ms"这件事查清楚了（2026-11-21 深夜）
+
+### 6.1 三个实测事实（都在 GPU1/2 上，21 MB ≈ 4096×2560 bf16，与 prefill 每层 AR 同量级）
+
+| 测量 | 结果 |
+|---|---|
+| 原始 peer copy（`copy_` 跨卡，流水线 8 个在飞） | 21 MB → 0.66 ms = **31.8 GB/s**；336 MB → **35.5 GB/s**（已是平台期） |
+| MCCL send / recv（点对点） | 1.39 ms = 15.1 GB/s |
+| `MCCL_PROTOS=2`（RING_SIMPLE）all_reduce | 1.00 ms = **20.9 GB/s**（≈ 链路极限的 60%，wire 42 GB/s） |
+| `MCCL_PROTOS=0`（**默认**）all_reduce | **8.84 ms = 2.4 GB/s** ← 比链路慢 10 倍，这就是"几十 ms 抖动"的来源 |
+| `MCCL_PROTOS=1/4/8`（LL128/COLLNET_LL128/FCX_SIMPLE） | **0.096 ms = 220 GB/s** ← 假快 |
+
+### 6.2 为什么 1/4/8 是"假快"：它们**根本没做归约**
+
+用解析可验证的输入测（`rank0=x, rank1=-x` 应当逐位为 0；`rank0=rank1=x` 应当是 2x）：
+
+```
+MCCL_PROTOS=1: 512B/4KB/64KB/512KB/2MB/8MB/20MB 全部 err = max|x|   ← 结果等于本地输入
+MCCL_PROTOS=4: 同上
+MCCL_PROTOS=8: 同上
+MCCL_PROTOS=2: 全部 err = 0.000e+00  PASS
+```
+
+两种用例的误差**完全相等**（`err(|sum=0|) == err(|sum=2x|)`），这正是"返回本地 buffer"的特征
+（world_size 被当成 1）。这与 J19–J20 观察到的"开 LL128 后总结退化成两个字"完全吻合。
+
+### 6.3 结论（对性能排障的意义）
+
+1. **`MCCL_PROTOS=2` 不是保守选择，而是唯一正确的选择**，而且它已经接近硬件极限：
+   21 MB 的 TP=2 all_reduce 至少要搬 2×21 MB，35 GB/s 链路 ⇒ 理论下限 ~1.2 ms，实测 1.00 ms；
+2. 本机 `copy_` 的跨卡带宽只有 **35 GB/s**（PCIe Gen4 x16 量级），不是 MTLink 级别；
+   拓扑表里 GPUs 之间标的 `MT2` 并不代表可用 MTLink 带宽被用上；
+3. 因此"AR 应该非常快"在**这条链路**上不成立：4096 token 的 prefill 每层 2 次 AR（约 96 次/前向）
+   ⇒ **AR 固定成本 ~96 ms/次 prefill（约 4%）**，不是之前估的 24.5%
+   （24.5% 是在"混合 prefill+decode"的 profile 窗口里算的，占比被污染）；
+4. 真要更快只有两条路：**(a)** 修 MCCL 的 LL128（上游问题，会让归约静默失效）；
+   **(b)** 自己写 P2P 归约（peer copy 35 GB/s + kernel 内相加，理论 0.7 ms，收益 ~30%），
+   但需要处理对称内存与多流，风险中等。
+
+### 6.4 已经落地的防呆
+
+新增 `tools/check_mccl.py`：一条命令即可验证某个 `MCCL_PROTOS` 是否真的在归约
+（任何换驱动/换 MCCL 版本后应当先跑它）。已写进本文件顶部的告警。
