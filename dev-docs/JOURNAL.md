@@ -1733,3 +1733,32 @@ MCCL 的 LL128/COLLNET/FCX/PROTOS=16、以及 sglang 的 MusaJitCustomAllreduce�
 1. GDN short-conv 的 `cat([state,x])`（7.1 ms）+ 逐元素 glue（~22 ms）⇒ 约 2.5%；
 2. `musa_topk_softmax`（7.3 ms，2.5%）——可考虑与 MoE 的 gather 合并；
 3. 两个未归因的 bf16 GEMM（18.6 + 10.4 ms，9.8%）——需要先把 kernel 归因到具体模块。
+
+---
+
+## 2026-11-22 01:45  J42 · 两个"未归因 kernel"的归因尝试 + `--enable-scattered-sconv` 排除
+
+### 归因工具
+
+给 profiler 加了 `QFNMX_PROF_STACK_KEYS=<kernel名子串>`：
+用 `p.events()` + `with_stack` 打印命中 kernel 的 Python 栈。**但它打出来的
+`device_time_total` 全是 0、栈也是空的**——`p.events()` 只有在 profiler stop 之后才完整，
+而我们的打印发生在 profiling 还没结束的时候。⇒ 这个法子要改成"stop 之后再 echo"，本轮没时间改。
+
+### 顺带看到的新信息（decode 窗口）
+
+| kernel | 设备时间 | 占比 |
+|---|---:|---:|
+| `_gemv` | **38.96 ms** | 14% |
+| `aten::mm`（所有 matmul 汇总） | 72.7 ms | 27% |
+| `mccl:all_reduce` | 41.7 ms | 15% |
+| `bf16…128_64x64`（MoE） | 36.1 ms | 13% |
+| `bf16…384_64x16` | 18.45 ms | 6.7% |
+
+`_gemv` 38.96 ms 很可能是 **PLE（23.8 GiB 宿主表）的 gather/投影**，
+或者是 decode 的 matvec；要分清必须把 profile 窗口做成"纯 prefill"，而 prefill 没法开图。
+
+### `--enable-scattered-sconv` 排除
+
+（把 attention/MLP 输出的 AR 换成 reduce-scatter + 分片短卷积 + all-gather）
+实测 3571.5 tok/s / 12.38 tok/s —— 与基线一致（噪声内），对 Qwen4-Exp 不生效。已记录。

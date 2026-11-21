@@ -3955,6 +3955,28 @@ def _qfnmx_install_prof_hook():
                                     )
                                 except Exception as _e2:
                                     print(f"[QFNMX_PROF] shape table failed: {_e2}", flush=True)
+                            # QFNMX_PROF_STACK_KEYS=a,b：按 kernel 名子串打印 Python 栈，
+                            # 用来把"神秘形状的 kernel"归因到具体模块/算子。
+                            _keys = _os.environ.get("QFNMX_PROF_STACK_KEYS", "")
+                            if _keys:
+                                _want = [t for t in _keys.split(",") if t]
+                                _seen = set()
+                                for _ev in p.events():
+                                    try:
+                                        if not any(t in _ev.name for t in _want):
+                                            continue
+                                        if _ev.name in _seen:
+                                            continue
+                                        _seen.add(_ev.name)
+                                        print(
+                                            f"[PROF_STACK] {_ev.name[:70]} "
+                                            f"={_ev.device_time_total/1000.0:.1f}ms",
+                                            flush=True,
+                                        )
+                                        for _fr in (getattr(_ev, "stack", None) or [])[-14:]:
+                                            print(f"    {_fr}", flush=True)
+                                    except Exception:
+                                        pass
                         except Exception as e:
                             print(f"[QFNMX_PROF] table {_tag} failed: {e}", flush=True)
                 except Exception as e:
