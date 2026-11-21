@@ -696,3 +696,70 @@ Triton-MUSA 的 **fp8 `tl.dot` 只有 0.5–3.4 TFLOPS**（数值正确但走降
 新配置下的分阶段占比（M=4096，每层每次）：
 `ffn 12.95ms · fullattn 15.35ms · linattn 6.16ms · prep 0.92ms`
 ⇒ MoE 从 77% 降到约 **54%**，注意力升到 **35%**（下一刀该动注意力 + down GEMM 单独配置）。
+
+---
+
+## 2026-11-21 18:00  J18 · 本轮全是"负结果"，但把优化空间收窄了（并记下两条硬约束）
+
+### 1) down GEMM 单独配 tile：**没有收益**，且发现硬约束
+
+新增 `QFNMX_MOE_CFG_DOWN`（down 用 top_k==1 识别）。实测（up 固定 `128,32,32,4,8,2`，4096 token）：
+
+| down 配置 | 51/60 因果 | prefill |
+|---|---|---:|
+| 与 up 相同（基线） | 0.0 | **3544** |
+| `128,64,32,4,8,2` | 0.0 | 3460 |
+| `128,128,32,4,8,2` | 0.0 | 2588 |
+| `256,32,32,4,8,3` | **5.77 ❌** | 3559 |
+
+⇒ ① 分开配没有收益；② **down 的 BLOCK_SIZE_M 必须等于 up 的**——两个 GEMM 共用同一份
+`moe_align_block_size` 结果（按 up 的 BM 对齐），down 用更大的 BM 就会把
+"block → expert" 的映射解错，数值直接错（这解释了 `256` 那行的 5.77）。
+
+### 2) 用整数位拼接替换 MXFP4 的 LUT gather：**慢 4%，已回退**
+
+原实现是 `tl.load(mxfp4_lut_ptr + nibble)`（每元素一次 gather）。我把它换成
+"E2M1 → fp16 位模式"的纯整数拼接（`bits = (s<<15)|((e+14)<<10)|(m<<9)`）：
+
+- 数值：**逐位一致**（51/60 因果 0.0）
+- 速度：**3408 vs 3550 tok/s（-4%）**
+
+⇒ 该 LUT 走的是常量缓存/向量化路径，gather 并不是瓶颈。已回退并把这个负结果写进注释。
+
+### 3) 注意力侧两个开关都是负收益
+
+| 开关 | prefill | 结论 |
+|---|---:|---|
+| 基线（`QFNMX_QSA_TILE=1`, `QFNMX_GGN_TRITON=1`） | **3544** | — |
+| `QFNMX_QSA_TILE=0` | 3083 | 更差 |
+| `QFNMX_GGN_TRITON=0` | 3390 | 更差 |
+
+### 4) MTP 投机解码：**在 TP=2 / 2×80GB 上装不下**（重要结论）
+
+按模型卡的生产参数加 `--speculative-algo NEXTN --speculative-num-steps 3
+--speculative-eagle-topk 1 --speculative-num-draft-tokens 4`：
+
+| mem-fraction-static | 结果 |
+|---|---|
+| 0.78 | ❌ `Loaded weights leave no GPU memory for the KV cache ... 需 >0.901` |
+| 0.90 | ❌ 同样报需 >0.901 |
+| 0.93 | ❌ **仍然**报需 >0.901（阈值随权重占用水涨船高，属于死循环约束） |
+
+⇒ 加载 MTP 草稿模型后，2 卡 80 GB 已无 KV 空间。**decode 只能走非投机路径**
+（当前 12.5 tok/s）。要开 MTP 必须换更省显存的方案（EP / 更多卡 / 更小 draft）。
+
+### 5) 当前仍是最好的状态（已复核）
+
+```
+ENVFILE=tools/envs/correct.env   # MIN_M=32 + QFNMX_MOE_CFG=128,32,32,4,8,2
+```
+- ruler **C1/C2/C3 = 0.0，PASS**
+- 4096-token prefill **3543.6 tok/s**（5 次 trimmed）
+- decode 12.5 tok/s
+
+### 下一步（唯一剩下的数量级空间）
+
+MoE 仍占 ~54%，注意力 ~35%。两者都在 Triton 上；按 `BUG_Triton_MUSA_fp8_MMA` 的结论，
+**换 TileLang kernel 才是数量级空间**：
+1. 先用 TileLang 写"每 expert 一段"的 MoE（bf16 解包 + tensor core），目标 MoE ≤5 ms/层；
+2. 注意力（QSA 的 indexer 已是 TileLang；GDN/`linattn` 6.16 ms/层 ×36 是新目标）。

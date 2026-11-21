@@ -309,6 +309,8 @@ def fused_moe_kernel_gptq_awq(
         b = tl.load(b_ptrs, mask=k_mask, other=k_other)
         if use_mxfp4_w4a16:
             # e2m1 packed：每字节两个 nibble -> 查表（含符号位）
+            # QFNMX 备注：试过用整数位拼接（fp16 位模式）替代 gather，实测**慢 4%**
+            # （3408 vs 3550 tok/s），说明该 LUT 走的是常量缓存/向量化路径，保持原实现。
             b = tl.load(mxfp4_lut_ptr + (((b >> b_shifter) & 0xF)).to(tl.int32))
         elif use_int4_w4a16:
             b = (b >> b_shifter) & 0xF
@@ -963,6 +965,27 @@ def invoke_fused_moe_kernel(
     # 会随 sorted-token 数选到 BLOCK_SIZE_M=128，而本仓库该组合数值是错的
     # （实测：M=510 时 16、M=590 时 128 ⇒ 同前缀不同总长结果不同）。
     # 对齐是按第一个 GEMM 的 BLOCK_SIZE_M（16）做的，这里必须保持一致。
+    # QFNMX_MOE_CFG_DOWN：down GEMM（top_k==1）单独一套 tile。
+    # 两个 GEMM 的 N/K 形状差别很大（up: N=1280,K=2560；down: N=2560,K=640），
+    # 共用一套 tile 必然有一边不满，所以允许分别指定。
+    _ovd = os.environ.get("QFNMX_MOE_CFG_DOWN", "")
+    if _ovd and use_int4_w4a16 and int(top_k) == 1:
+        try:
+            _pd = [int(x) for x in _ovd.split(",")]
+            config = dict(config)
+            (
+                config["BLOCK_SIZE_M"],
+                config["BLOCK_SIZE_N"],
+                config["BLOCK_SIZE_K"],
+                config["GROUP_SIZE_M"],
+            ) = _pd[:4]
+            if len(_pd) >= 5:
+                config["num_warps"] = _pd[4]
+            if len(_pd) >= 6:
+                config["num_stages"] = _pd[5]
+        except Exception as _ed:
+            print(f"[QFNMX_MOE_CFG_DOWN] bad override {_ovd!r}: {_ed}", flush=True)
+
     # 两个 GEMM 都强制同一套"已知安全" tile：tuned JSON 里的 128/64 组合在本移植上数值错，
     # 且 51/60 两个长度可能命中不同 JSON 条目 ⇒ 因果性失败。BLOCK_SIZE_M 必须与
     # moe_align_block_size 使用的值一致（up GEMM 的配置），这里保持 16。
