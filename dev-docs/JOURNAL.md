@@ -1472,3 +1472,41 @@ profile 里 `mccl:all_reduce` 占 24.5% 是在**混合 prefill+decode** 的窗�
 prefill 1799 vs 3533 tok/s）；`correct.env` 用的 PROTOS=2 既正确又稳定，且已在硬件极限附近。
 
 ⇒ 自写 P2P 归约的天花板：最多再快 ~25%（≈24 ms/prefill ≈2%），不建议投入。
+
+---
+
+## 2026-11-22 00:25  J35 · 更正：MTLink 确实存在（MT2=2 条绑定 MTLink）；但 LL128 系"完全不搬数据"
+
+### 更正与证据
+
+`mthreads-gmi topo -m` 的 Legend：`MTx = Topology path that is a bonded set of x MTLinks`
+⇒ GPUs 之间是 **MT2 = 2 条绑定 MTLink**；`-q` 里的 `PCIe Gen5 x16` 只是**主机侧**链路。
+**J34 里"没有 MTLink"的结论作废。**
+
+### 但所有软件路径都到不了 MTLink 速度
+
+| 路径 | 21-22 MB | 正确性 |
+|---|---:|---|
+| MCCL broadcast @PROTOS=1 | 0.098 ms / 224 GB/s | ❌ 不改数据（见下） |
+| MCCL all_reduce @PROTOS=1/4/8/16 | 0.11–0.15 ms | ❌ 完全不搬数据 |
+| MCCL all_reduce @PROTOS=2 | 1.0–2.0 ms / 15–22 GB/s | ✅ |
+| MCCL broadcast @PROTOS=2 | 0.42 ms / 52.7 GB/s | ✅ |
+| torch `copy_` 跨卡 | 34.5 GB/s | ✅（但远低于 MTLink） |
+| 2×broadcast+本地相加 @PROTOS=2 | 3.2 ms | ✅（更慢，不采用） |
+
+**LL128 是"完全不搬"，不只是"reduce 算错"**：同一进程重复 3 次，
+rank0 的 `2×broadcast` 结果 = 1.0+1.0（自己加自己）⇒ 连 broadcast 都没把对端数据搬来。
+之前那次"broadcast correct=True"是因为只在 rank0 校验，而 rank0 的值本来就对。
+
+### 影响
+
+* `MCCL_PROTOS=2` 仍是唯一可用路径，但不是"接近极限"，而是**只有 MTLink 能力的 1/10**；
+* 同一尺寸的 AR 在不同进程/上下文里会在 1.0–2.0 ms 之间成倍跳动（实测），
+  这正是"AR 时间不稳定"的另一半解释（第一半是默认协议 8.8-11.6 ms）；
+* 想真正吃满 MTLink 需自写 transport（TileLang 直接读写对端显存），
+  当前被 launch 适配器的 `device_id expected 0, but got 1` 拦住，需 raw pointer/IPC handles。
+
+### 待上报上游的两条
+
+1. LL128 / COLLNET_LL128 / FCX_SIMPLE 在本机**不搬运任何数据**（复现：`tools/check_mccl.py`）；
+2. torch_musa 跨卡 `copy_` 只有 34.5 GB/s，远低于 MT2 能力（broadcast 在 LL128 下能到 224 GB/s）。

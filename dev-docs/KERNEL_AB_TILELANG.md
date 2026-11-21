@@ -323,42 +323,49 @@ MCCL_PROTOS=2: 全部 err = 0.000e+00  PASS
 新增 `tools/check_mccl.py`：一条命令即可验证某个 `MCCL_PROTOS` 是否真的在归约
 （任何换驱动/换 MCCL 版本后应当先跑它）。已写进本文件顶部的告警。
 
-### 6.5 补充（用户提示"卡在 PCIe5 x16，H2D 约 50GB/s"之后的复核）
+### 6.5 更正（2026-11-22 00:20）：**本机确实有 MTLink**，我之前的判断是错的
 
-**链路到底是不是 MTLink？不是。** `mthreads-gmi -q -i 1`：
-
-```
-PCIe Generation : Max 5 / Current 5
-Link Width      : Max 16x / Current 16x
-```
-
-实测（84 MB）：
-
-| 路径 | 带宽 |
-|---|---:|
-| H2D（pin 内存） | **55.2 GB/s** |
-| D2H | 53.9 GB/s |
-| P2P `copy_` 单向 | 34.5 GB/s |
-| P2P 双向并发 | 聚合 34.2 GB/s（单向 17.1） |
-| P2P 4 块 / 2 流 | 30.7 GB/s |
-
-⇒ 用户实测的 H2D ≈50 GB/s 与这里一致；`topo -m` 里 GPUs 之间的 `MT2` 只是
-mthreads-gmi 的 PCIe 拓扑标记（主板内 2 跳），**不是** MTLink 链路。
-所以"走 P2P 应该非常快"在本机不成立：上限就是 PCIe5 x16 的 ~55 GB/s。
-
-**MCCL 其实已经在用直连 P2P。** `MCCL_DEBUG=INFO`（PROTOS=2）：
+`mthreads-gmi topo -m` 的 **Legend** 里写着：
 
 ```
-Channel 00 : 0[24000] -> 1[44000] via P2P/IPC/read
-4 coll channels, 4 p2p channels, 4 p2p channels per peer
+MTx = Topology path that is a bonded set of x MTLinks.
 ```
 
-且此协议下抖动极小：21 MB 的 120 次采样 `min 0.962 / p50 1.007 / p99 1.045 / max 1.045 ms`
-（max/min = 1.1×）。**没有"几十 ms"的抖动**——那种抖动只在默认协议（PROTOS=0）下出现。
+而 GPUs 之间全是 **`MT2` = 2 条 bonded MTLink**。`-q` 里那条 `PCIe Gen5 x16`
+是**主机侧**链路，不是卡间链路。⇒ 硬件上有 MTLink，且是双链路绑定。
 
-**效率核算**：TP=2 环式 AR 每 rank 要收发各 21 MB ⇒ 42 MB / 55 GB/s = **0.76 ms 理论下限**，
-实测 1.00 ms ⇒ **达到峰值的 76%**（read-based IPC 传输的典型效率）。
-即使自写 P2P 归约，最多再快 ~25%，折合每次 prefill 约 **24 ms（~2%）**——性价比很低。
+### 6.6 但**所有能走通的软件路径都到不了 MTLink 的速度**（这是新结论）
 
-⇒ AR 这条线的结论：**没有配置错误，已在硬件极限附近**；唯一真缺陷是
-LL128 系列协议不归约（上游 bug）与默认协议过慢（已规避）。
+| 路径 | 21-22 MB 实测 | 说明 |
+|---|---:|---|
+| MCCL `broadcast`（PROTOS=1，LL128） | 0.098 ms / **224 GB/s** | 看起来到了 MTLink 速度 |
+| MCCL `all_reduce`（PROTOS=1/4/8/16） | 0.11–0.15 ms | **数据根本没动**（见下）|
+| MCCL `all_reduce`（PROTOS=2，SIMPLE） | 1.0–2.0 ms / 15–22 GB/s | 正确，但只有 MTLink 的 1/10 |
+| MCCL `broadcast`（PROTOS=2） | 0.42 ms / 52.7 GB/s | 正确 |
+| torch `copy_` 跨卡 | 34.5 GB/s | 也没走满 MTLink |
+| `2×broadcast + 本地相加`（PROTOS=2） | 3.2 ms | 正确但比 SIMPLE all_reduce 更慢 |
+
+**LL128 系列不是"reduce 算错"，而是"完全不搬数据"**（这次用重复实验确认）：
+
+```
+PROTOS=1 同一进程内重复 3 次：
+  all_reduce[0]=1.0 (应 3.0)   broadcast_ar[0]=2.0 (应 3.0)
+  —— rank0 的 2×broadcast 结果 = 自己 1.0 + 自己 1.0，说明 broadcast 也没有把
+     rank1 的数据搬过来；此前"broadcast correct=True"是因为我只在 rank0 上检查，
+     而 rank0 的值本来就是对的。
+```
+
+⇒ **LL128/COLLNET/FCX/PROTOS=16 的"快"全部来自"什么都没做"**。这不是可用路径。
+
+### 6.7 结论与建议
+
+1. 硬件有 MTLink（MT2 双链路），但**当前驱动（5.2.0-server）/MCCL 没有可用的快速路径**：
+   LL128 系全废，SIMPLE 只有 15–22 GB/s；
+2. 因此 TP=2 的 AR 目前只能停在 ~1–2 ms / 21 MB；这也解释了实测里
+   `PROTOS=2` 有 1.0 ↔ 2.0 ms 的**成倍跳动**（同一尺寸不同进程/上下文）；
+3. 值得向上游（摩尔线程）报两条：
+   * **LL128 / COLLNET_LL128 / FCX_SIMPLE 在本机不搬运任何数据**（附 `tools/check_mccl.py`）；
+   * **torch_musa 的跨卡 `copy_` 只跑到 34.5 GB/s**，远低于 MT2 的能力（224 GB/s 量级）；
+4. 想真正吃满 MTLink，只能自己写 transport（TileLang 直接读写对端显存）——
+   但 TileLang 的 launch 适配器会校验 `device_id`（`kernel main input Dst device_id
+   expected 0, but got 1`），需要绕过（raw pointer 绑定/IPC handle），属于中等工程量。
