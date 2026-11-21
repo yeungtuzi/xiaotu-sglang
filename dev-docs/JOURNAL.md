@@ -1669,3 +1669,33 @@ Setup Custom allreduce failed with .
 MCCL 的 LL128/COLLNET/FCX/PROTOS=16、以及 sglang 的 MusaJitCustomAllreduce。
 ⇒ 任何通信相关的"提速"，**必须先用解析可验证的输入（rank0=x, rank1=-x / 2x）验数值**，
 自洽性检查（ruler C1/C2/C3）一律测不出来。
+
+---
+
+## 2026-11-22 01:35  J40 · 自制 AR 原型：IPC 映射打通，但 flag 协议跑挂（下一步要分开排查）
+
+### 本轮打通的三个技术点（都可复用）
+
+1. **Triton 可以写自旋 kernel**：TileLang 没有 `while`，所以自定义 AR 必须用 Triton
+   （`tl.atomic_add/xchg(sem="release"/"acquire")`、`tl.load(..., volatile=True)` 都可用）；
+2. **跨进程 peer 访问必须走 IPC handle**：两个进程的 `data_ptr()` 在 UVA 下**会撞成同一个地址**
+   （实测 rank0 `stage=0x10018802800`，对端也是同一个值）⇒ 直接传地址会"写到自己"
+   （第一版就是这么错的：`out[0]=2.00` 而不是 3.00）；
+3. **`musaIpcOpenMemHandle` 的句柄是按值传的 64 字节结构体**（不是指针）。
+   用 ctypes 定义 `Structure{ uint8[64] }` 后：`musaIpcGetMemHandle` rc=0、
+   `musaIpcOpenMemHandle` rc=0，映射地址 `0x10027600000`（与本地不同，说明映射成功）。
+
+### 还没解决的
+
+* 按块 flag + acquire/release 的协议**跑挂**：进程被我的 500 s 超时杀掉（signal 15），
+  说明自旋一直没等到对端的 flag；
+* 可疑点（下一轮按顺序排查）：
+  a) 对端是否真的写到了映射地址（用 host 侧 `torch` 读一下映射区验证，先绕开 kernel）；
+  b) `atomic_xchg(..., sem="release")` 在 MUSA Triton 上是否被正确 lower；
+  c) `tl.atomic_add(ptr, 0)` 是否被编译成真正的原子读（还是被优化掉）；
+  d) 是否两个 rank 的 kernel 压根没同时驻留（自旋等待需要并发执行）。
+
+### 服务状态
+
+* 期间服务被杀掉过（探测脚本把 GPU 打挂），已重启 `base28` 并复核：
+  **prefill 3565.6 tok/s / decode 12.6 tok/s**（与基线一致）。
