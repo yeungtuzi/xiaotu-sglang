@@ -683,3 +683,16 @@ Triton-MUSA 的 **fp8 `tl.dot` 只有 0.5–3.4 TFLOPS**（数值正确但走降
 2. down GEMM 单独配置（目前 up/down 共用一套 tile，未必最优）；
 3. TileLang fp8 MoE（目标：MoE 再降 2–3×，冲 4000+）；
 4. decode（12.6 tok/s）单列：72→ 现在约 79 ms/步，需查 decode 侧 kernel（含 MTP 未开）。
+
+### J17 追加：不同 prompt 长度下的最终数字（5 次 trimmed 均值，同一服务）
+
+| prompt | prefill tok/s | decode tok/s |
+|---|---:|---:|
+| 1700 | 2592 | 12.9 |
+| 4096 | **3551** | 12.6 |
+| 8192 | **3959** | 12.6 |
+
+⇒ 大 batch 下已基本摸到用户目标（>4000），小 batch 仍偏慢（MoE 在 M 小时 tile 利用率低）。
+新配置下的分阶段占比（M=4096，每层每次）：
+`ffn 12.95ms · fullattn 15.35ms · linattn 6.16ms · prep 0.92ms`
+⇒ MoE 从 77% 降到约 **54%**，注意力升到 **35%**（下一刀该动注意力 + down GEMM 单独配置）。
