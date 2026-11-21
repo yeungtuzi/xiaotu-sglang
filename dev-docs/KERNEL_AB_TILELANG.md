@@ -382,3 +382,19 @@ PROTOS=1 同一进程内重复 3 次：
 
 ⇒ 用户态 kernel 的跨卡访问只有 PCIe 级带宽，**比 MCCL SIMPLE 还慢**；
 "MTLink 224 GB/s"那个数字来自 LL128 的假路径，不能作数。自写 transport 到此为止。
+
+### 7. 投机解码（MTP）的可调空间：已封闭
+
+| 旋钮 | 结果 |
+|---|---|
+| `--speculative-eagle-topk` | **只能是 1**：`QwenSparseMultiStepDraftBackend.__init__` 显式
+`raise NotImplementedError("Qwen4-Exp QSA MTP currently supports speculative_eagle_topk=1")` |
+| `--speculative-num-steps` | 2 → decode **19.88**；**3 → 22.52（最优）**；5 → 16.19 tok/s |
+| `--speculative-num-draft-tokens` | 与 steps 绑定（topk=1 时 = steps+1） |
+| `--speculative-adaptive` | ❌ 本移植缺 `config_bag(spec)` 初始化（`[QFNMX] config_bag(spec) 缺失`），
+`init_all_cuda_graphs` 直接抛异常 ⇒ 未移植功能 |
+
+⇒ 最终两档配置：
+* **prefill 优先**：不开投機，4096 = 3.5–3.6k、8192 = 4.0k tok/s，decode 12.3–12.6；
+* **decode 优先**：`--speculative-algo NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1
+  --speculative-num-draft-tokens 4`，decode 22.5–23.2 tok/s，prefill −7.6%。

@@ -1793,3 +1793,21 @@ Scheduler hit an exception ... init_all_cuda_graphs
 ### `--speculative-eagle-topk 2` 未测成
 
 （容器在启动期间停止，未拿到数据；已记录为"未验证"，不要当成失败结论。）
+
+---
+
+## 2026-11-22 02:25  J44 · 投机解码可调空间封闭（topk 必须为 1）
+
+重测 `--speculative-eagle-topk 2`（容器已恢复），启动即失败，原因明确写在代码里：
+
+```
+File ".../qwen_sparse_attn_backend.py", line 2891, in __init__
+    raise NotImplementedError(
+NotImplementedError: Qwen4-Exp QSA MTP currently supports speculative_eagle_topk=1
+```
+
+⇒ **topk 只能是 1**（树本身的设计约束），draft tokens 因此与 steps 绑定。
+结合 J31/J32 的步数扫描（2→19.88 / **3→22.52** / 5→16.19 tok/s），投机这条线的
+可调空间到此完全封闭，最终两档配置已写进 `KERNEL_AB_TILELANG.md` 第 7 节。
+
+服务已恢复 `base31` 并复核：**prefill 3515.2 tok/s / decode 12.29 tok/s**（噪声内与基线一致）。
