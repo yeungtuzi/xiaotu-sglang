@@ -1038,3 +1038,36 @@ MTP index share candidate: requested=True topk=1 steps=3
 1. 按 fp8 方案实现 MoE 专家 GEMM（自写 TileLang + 尺度按组分摊），先在 micro-bench 里跑通数值，
    再切模型内，过三道正确性闸门（注意：改 fp8 后**位级因果**会变，需改成"语义闸门 + 误差界"）；
 2. 台账队列继续：QSA 稀疏注意力 → GDN（36 层 × 6.16 ms）。
+
+---
+
+## 2026-11-21 21:40  J24 · MoE 的两条 TileLang 路线都算清了：**fp8 不适用，解包也还不划算**
+
+按 J23 的计划把 MoE 专家 GEMM 的 fp8 方案实现了（`dev-docs/repro/moe_fp8_tilelang.py`）：
+
+* 结构：激活 per-token fp8 + 权重 fp4→E4M3 精确解包 + 每 32 个 K 一组的 E8M0 尺度乘到累加器；
+* 结果：**8–20 TFLOPS**（最好 20.0 @ BM128/BN128/st3），远低于普通 fp8 GEMM 的 194 TFLOPS。
+
+原因不是实现瑕疵，而是**结构性的**：尺度粒度 32 ⇒ gemm 只能按 BK=32 分组，
+每个 K 步 `clear(tmp)→gemm(32)→tmp×scale 累加`，fragment 开销吃掉全部收益。
+**fp8 的 194 TFLOPS 只在"尺度按 128 块"时成立**——本模型里那 156 个 block-FP8 投影正好是 128 块
+（所以它们走 fp8 是对的），MXFP4 专家不是。
+
+第二条路（先解包成 bf16 再跑普通 bf16 GEMM）也量了
+（`dev-docs/repro/mxfp4_unpack_tilelang.py`）：
+
+* **数值逐位精确**（`max_err=0.0`）——2^(s-127) 折进 bf16 无损（fp4 3 位尾数 / bf16 8 位指数）；
+* 但解包 **15.46 ms/层**（带宽仅 271 GB/s，达标的 18%），加上 bf16 GEMM 4.3 ms/层
+  ⇒ **19.8 ms/层**，比现在 Triton int4 的 12.95 ms/层还慢。
+* 更快变体（纯算术 + 每线程 8 字节）编译失败：`Check failed: (!need_scalarize_) is false`。
+
+⇒ **决定：MXFP4 专家 GEMM 保持现有 Triton int4 kernel**（~31 TFLOPS）。
+剩下的可选方向是"解包带宽优化到 ~2 ms/层"（收益上限约 2×），
+但性价比不如把力气放到 **block-FP8 稠密投影 + 注意力（QSA/GDN）** 上——
+那才是 fp8/TileLang 真正的收益区。
+
+### 状态
+
+* 正确性基线未动：`correct.env`（MIN_M=32 + 128,32,32,4,8,2 + MCCL_PROTOS=2），
+  4096 prefill **3532 tok/s**，ruler 全 0；
+* 两条负结果都写进 `dev-docs/KERNEL_AB_TILELANG.md`，附完整实测表与复现命令。
