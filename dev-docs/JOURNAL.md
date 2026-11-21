@@ -543,3 +543,78 @@ prompt 4294 tokens（真实文件全文），`enable_thinking=False`，greedy：
 - 长上下文：4.3k prompt 正常
 - 真实源码总结：语义正确（本 J）
 - decode：C3 已证 prefill↔decode 逐位一致；长输出退化问题在关 thinking 后未复现
+
+---
+
+## 2026-11-21 16:30  J16 · 性能阶段开工：先量出"时间花在哪"，再定优化顺序
+
+### 基准工具（用户口径）
+
+`tools/bench.py`（容器内跑）：真实源码 ids、固定 greedy、固定 `max_tokens`、
+预热 + 5 次取"去最高最低"均值；流式取 `TTFT` 与末 token 时刻，分别算
+`prefill tok/s = prompt_tokens / TTFT`、`decode tok/s = (ct-1) / (末-首)`。
+
+### 基线（`tools/envs/correct.env`，1024 prompt / 32 new，3 次）
+
+| 指标 | 值 |
+|---|---|
+| prefill | **1276 tok/s** |
+| decode | **13.9 tok/s**（72 ms/步） |
+| 1700 prompt | prefill **1491 tok/s** |
+
+### 分阶段耗时（`QFNMX_T=1`，M=1700 prefill，每层每次调用）
+
+`[QT5s] ffn:18.29ms  fullattn:6.70ms  linattn:2.30ms  prep:0.41ms  boundary:0.00ms`
+
+折算整段 prefill（48 层）：
+
+| 阶段 | 次数 | 单次 | 合计 | 占比 |
+|---|---:|---:|---:|---:|
+| **ffn（= MoE 专家 + 共享专家）** | 48 | 18.3 ms | **878 ms** | **77%** |
+| fullattn（QSA，12 层） | 12 | 7.0 ms | 84 ms | 7% |
+| linattn（GDN，36 层） | 36 | 2.3 ms | 83 ms | 7% |
+| prep（HC/残差读入） | 48 | 0.4 ms | 20 ms | 2% |
+| 其它（embedding/终局/lm_head） | — | — | ~75 ms | 7% |
+| 合计 | | | ~1.14 s | 100% |
+
+⇒ **MoE 是唯一的大头（77%）**；注意力合计只有 15%。
+
+### 重要反直觉数据：MoE 并不是"傻慢"，而是还没吃到 fp8 峰值
+
+每层 MoE 的 FLOPs（M_padded=17000, topk=10）：
+gate/up `2*17000*1280*2560 = 111 GFLOP`，down `2*17000*2560*640 = 56 GFLOP` ⇒ 167 GFLOP/层。
+18.3 ms ⇒ **~9.1 TFLOP/s（双卡）**。相对 S5000 的 fp8 峰值仍是**个位数百分比**，
+说明瓶颈是 tile 太小（BLOCK_M=16 被迫）、数据复用差，而不是"算力已经吃满"。
+
+### BLOCK_M=16 内做 tile 调参：**已到天花板**
+
+| 配置 | 51/60 因果 | 1700 prefill |
+|---|---|---:|
+| `16,32,32,1,4,2`（基线） | 0.0 | 1491 |
+| `16,64,32,8,4,3` | 0.0 | **1550**（+4%） |
+| `16,128,32,8,8,3` | 0.0 | 1413 |
+| `16,64,32,4,8,4` | 0.0 | 1441 |
+
+⇒ 在"必须 BLOCK_M=16"的约束下，调参最多 +4%，**这条路走不通**。
+
+### 上界预演（数值不可用，只看速度天花板）
+
+强制 `128,64,32,8,8,3`：1700 prefill **2428 tok/s**（+63%），MoE 从 18.3→约 9.2 ms/层。
+即便如此也只有 2428，且**数值是错的**（因果性不通过）。
+⇒ 想上 **4000 tok/s**，MoE 必须再快 **≥3×**（18.3 → ≤6 ms/层），
+这已经不是调参能到的量级，**必须换 kernel**。
+
+### 环境结论：TileLang 在本机可用，且本仓库已经在用
+
+```
+tilelang 0.1.8+musa.3   (torch 2.9.0)
+```
+本仓库已有 TileLang 代码：`srt/layers/attention/qsa/qsa_indexer.py`、`qsa/mqa.py`、
+`kernels/ops/layernorm/mhc.py` ⇒ 说明 MUSA 上的 TileLang 编译/运行链路是通的。
+
+### 下一步（按用户口径：FP8 直算 + 自写算子）
+
+1. **自写 TileLang MoE**（MXFP4 权重 → 寄存器内解包成 fp8/bf16 喂 tensor core，
+   SwiGLU + 路由融合；不再走 triton 的 GPTQ/AWQ 桩）——目标 MoE ≤6 ms/层；
+2. 第二刀：156 个 block-FP8 投影（现在也是通用 triton，占 `fullattn/linattn` 的相当部分）；
+3. decode（13.9 tok/s）单列：72 ms/步，等 prefill 达标后再做（含开 MTP 投机）。
