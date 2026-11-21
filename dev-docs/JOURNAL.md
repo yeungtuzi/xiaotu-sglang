@@ -1577,3 +1577,46 @@ host 侧不同步（Python/launch 抖动、日志、调度边界）被直接算�
 1. 减少 host 侧抖动/不对称：这条直接对应 AR 里"等对端"的 1.9 ms；
 2. 检查 `record_param_comms` / 对称内存包装的每次调用开销（decode profile 里它自己就占 72 ms）；
 3. 若能把服务内 AR 拉回裸测水平（1.0 ms），prefill 约 +24%（→ ~4400 tok/s），decode +25%。
+
+---
+
+## 2026-11-22 01:00  J38 · AR 探针：载荷只有 5 KB，却有 46 ms 离群；顺手确认"调试 env 不拖速度"
+
+### 1) 载荷形状（`QFNMX_AR_PROBE=1`，新增在 `communication_op.py`）
+
+```
+[AR_PROBE] ((1, 2560), 'torch.bfloat16') n=96  avg=0.757ms max=46.404ms
+[AR_PROBE] ((1, 2560), 'torch.bfloat16') n=96  avg=0.583ms max=39.969ms
+```
+
+⇒ decode 每次 all-reduce 的载荷是 **`[1, 2560] bf16 = 5 KB`**，
+但单次耗时 0.39–0.76 ms（裸测 MCCL 5 KB 只要 **0.124 ms**），并出现 **46 ms** 离群值
+——这正是用户说的"AR 偶尔几十 ms"。
+
+⚠️ 口径说明：探针在 AR 前后各做一次 `torch.musa.synchronize()`，
+所以它测到的是"排空前序 + AR"，**偏大**；可靠的总量口径仍然是 J37 的 NO_AR 差值
+（prefill 282 ms / decode 20 ms）。
+
+### 2) 为什么 5 KB 也要 0.2–0.8 ms
+
+* MCCL 每次集合通信的固定开销（kernel 启动 + IPC 握手 + 对端等待）在裸测就有 **124 µs**；
+* 96 次 decode AR ⇒ 光是固定开销就 12–20 ms/步，占 decode 步时间的 15–25%；
+* 同尺寸下"自制 2 个 kernel（peer 写 + 读相加）"实测只要 **min 37–52 µs**
+  （`dev-docs/repro/musa_ar_tiny.py`，含每次 `synchronize()` 的 ~37 µs 底噪）。
+
+⇒ **decode 的 AR 是"延迟问题"而不是带宽问题**：5 KB 的传输本身可以忽略，
+全花在 MCCL 的固定开销上。这给了一个明确的上限估计：
+若把 5 KB 的 AR 做到 ~40 µs，decode 可从 12.5 → 约 15.6 tok/s（+25%）。
+
+### 3) 顺带排除：调试 env 不影响速度
+
+`QFNMX_CAUSAL_DUMP=1` 打开时 3562.4/3973.6 tok/s，关掉后 3544.1/3984 tok/s —— 噪声内一致。
+⇒ 之前的基线数字没有被调试代码拖累。
+
+### 4) 下一步（唯一还有量级的杠杆）
+
+写一个 **MUSA 版自定义 all-reduce**（延迟导向）：
+* 单 kernel：把本 rank 贡献写到对端 staging（peer store）→ `atomic_store` 置 flag →
+  `atomic_load` 自旋等对端 flag（**带超时，超时则退回 MCCL**，避免死锁）→ 读对端 staging 相加；
+* 必须可被 CUDA graph 捕获（不能有 host 同步）；
+* 收益预估：decode +25%，prefill 若也能把 2.9 ms 降到 ~1.5 ms 则 +12%。
