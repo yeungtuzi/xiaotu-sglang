@@ -1006,3 +1006,35 @@ MTP index share candidate: requested=True topk=1 steps=3
 1. TileLang **变长 grouped MoE GEMM**（消除 padding 浪费 + 绕开 Triton 降级路径）；
 2. draft 侧 QSA 多步后端实现（MTP 的最后一块，decode 唯一大杠杆）；
 3. GDN 注意力 kernel。
+
+---
+
+## 2026-11-21 21:05  J23 · ★ 算子台账第一个关键结论：**fp8 TileLang 194 TFLOPS，是 Triton bf16 的 3.67×**
+
+按用户口径（只做 micro-bench、必须给实测依据）测了同形状下三套引擎（M=40960, N=1280, K=2560）：
+
+| 实现 | ms | TFLOPS |
+|---|---:|---:|
+| Triton bf16 最优 | 5.07 | 53.0 |
+| TileLang bf16 BM128/BN256/BK64 | 2.89 | 92.8 |
+| **TileLang fp8 BM128/BN256/BK128** | **1.38** | **194.4** |
+
+* **fp8/bf16 = 2.09×**，与用户给的"bf16 算力减半"一致；
+* fp8 相对 Triton bf16 是 **3.67×**；
+* 最优 tile `BM128/BN256/BK128`；BM=256 反而掉到 65 TFLOPS。
+
+⇒ **MoE 专家 GEMM 应改走 fp8**：权重 MXFP4 → E4M3（8 个幅值全部精确），
+激活按 per-token/128 块量化，E8M0 尺度在 BK=32 的累加器上按组乘。
+模型内 MoE 现在 ~31 TFLOPS，若 GEMM 到 194 TFLOPS 量级，MoE 12.95 ms/层 → 4–6 ms/层。
+
+### 其他记录
+
+* MXFP4 解包版 TileLang kernel 已能编译，但本 harness 里 `max_err=4.0`（Triton 侧 kernel 也还编译不过），
+  属于**测试脚手架自身**的问题，不影响上面 fp8 的结论；台账里已标注 WIP 与下一步。
+* QSA prefill 桶配置扫描（`QFNMX_QSA_PREFILL_CFG`）在噪声内 ⇒ 不是那个桶的 tile 问题。
+
+### 下一步
+
+1. 按 fp8 方案实现 MoE 专家 GEMM（自写 TileLang + 尺度按组分摊），先在 micro-bench 里跑通数值，
+   再切模型内，过三道正确性闸门（注意：改 fp8 后**位级因果**会变，需改成"语义闸门 + 误差界"）；
+2. 台账队列继续：QSA 稀疏注意力 → GDN（36 层 × 6.16 ms）。

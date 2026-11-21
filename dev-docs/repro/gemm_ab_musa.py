@@ -109,6 +109,51 @@ def bench_tilelang(a, b, bm=128, bn=128, bk=64, stages=3, threads=256):
     return (time.perf_counter() - t0) / 10 * 1e3, c
 
 
+def bench_tilelang_fp8(a, b, bm=128, bn=256, bk=128, stages=3, threads=256):
+    """a [M,K] fp8_e4m3, b [N,K] fp8_e4m3 (NT) -> c [M,N] bf16"""
+    import tilelang
+    import tilelang.language as T
+
+    M, K = a.shape
+    N = b.shape[0]
+
+    @tilelang.jit(
+        pass_configs={
+            tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+            tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
+            tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+        }
+    )
+    def build(M, N, K, bm, bn, bk, stages, threads):
+        @T.prim_func
+        def main(
+            A: T.Tensor((M, K), "float8_e4m3fn"),
+            B: T.Tensor((N, K), "float8_e4m3fn"),
+            C: T.Tensor((M, N), "bfloat16"),
+        ):
+            with T.Kernel(T.ceildiv(N, bn), T.ceildiv(M, bm), threads=threads) as (bx, by):
+                As = T.alloc_shared((bm, bk), "float8_e4m3fn")
+                Bs = T.alloc_shared((bn, bk), "float8_e4m3fn")
+                Cl = T.alloc_fragment((bm, bn), "float32")
+                T.clear(Cl)
+                for k in T.Pipelined(T.ceildiv(K, bk), num_stages=stages):
+                    T.copy(A[by * bm, k * bk], As)
+                    T.copy(B[bx * bn, k * bk], Bs)
+                    T.gemm(As, Bs, Cl, transpose_B=True)
+                T.copy(Cl, C[by * bm, bx * bn])
+
+        return main
+
+    kern = build(M, N, K, bm, bn, bk, stages, threads)
+    c = torch.empty((M, N), dtype=torch.bfloat16, device=a.device)
+    kern(a, b, c); torch.musa.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(10):
+        kern(a, b, c)
+    torch.musa.synchronize()
+    return (time.perf_counter() - t0) / 10 * 1e3, c
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--M", type=int, default=40960)
@@ -132,10 +177,20 @@ def main():
         ("tilelang BM128/BN256/BK64", lambda: bench_tilelang(x, w, bn=256)),
         ("tilelang BM64/BN128/BK64", lambda: bench_tilelang(x, w, bm=64)),
     ]
+    x8 = (x.float() / 4.0).to(torch.float8_e4m3fn)
+    w8 = (w.float() / 4.0).to(torch.float8_e4m3fn)
+    ref8 = (x8.float() @ w8.float().T).to(torch.bfloat16)
+    cases += [
+        ("tilelang fp8 BM128/BN256/BK128", lambda: bench_tilelang_fp8(x8, w8)),
+        ("tilelang fp8 BM128/BN256/BK64", lambda: bench_tilelang_fp8(x8, w8, bk=64)),
+        ("tilelang fp8 BM128/BN128/BK128", lambda: bench_tilelang_fp8(x8, w8, bn=128)),
+        ("tilelang fp8 BM256/BN256/BK128", lambda: bench_tilelang_fp8(x8, w8, bm=256)),
+    ]
     for tag, fn in cases:
         try:
             ms, c = fn()
-            err = (c.float() - ref.float()).abs().max().item()
+            r = ref8 if "fp8" in tag else ref
+            err = (c.float() - r.float()).abs().max().item()
             rows.append((tag, ms, flops / ms / 1e9, err))
             print(f"  {tag:26s} {ms:8.2f} ms  {flops/ms/1e9:7.1f} TFLOPS  err={err:.3e}")
         except Exception as e:

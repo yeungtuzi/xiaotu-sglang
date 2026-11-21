@@ -16,6 +16,14 @@ import time
 
 import torch
 
+# Triton 的 JIT 在模块命名空间里解析 kernel 源码，`tl` 必须是模块级名字
+try:
+    import triton
+    import triton.language as tl
+except Exception:  # pragma: no cover
+    triton = None
+    tl = None
+
 LUT_VALS = [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6]
 
 
@@ -36,9 +44,6 @@ def dequant_ref(w_packed: torch.Tensor, w_scale: torch.Tensor) -> torch.Tensor:
 
 # ---------------------------------------------------------------- Triton
 def bench_triton(a, w_packed, w_scale, bm=128, bn=32, bk=32, warps=8, stages=2):
-    import triton
-    import triton.language as tl
-
     M, K = a.shape
     N = w_packed.shape[0]
 
@@ -101,6 +106,7 @@ def bench_triton(a, w_packed, w_scale, bm=128, bn=32, bk=32, warps=8, stages=2):
 
 # ---------------------------------------------------------------- TileLang
 def bench_tilelang(a, w_packed, w_scale, bm=128, bn=128, bk=32, stages=3, threads=256):
+    assert bk == 32, "解包版要求 bk == 32（一个尺度组）"
     import tilelang
     import tilelang.language as T
 
@@ -133,15 +139,20 @@ def bench_tilelang(a, w_packed, w_scale, bm=128, bn=128, bk=32, stages=3, thread
                 T.clear(Cl)
                 for k in T.Pipelined(T.ceildiv(K, bk), num_stages=stages):
                     T.copy(A[by * bm, k * bk], As)
-                    for n, kk in T.Parallel(bn, bk):
-                        packed = W[bx * bn + n, k * (bk // 2) + kk // 2]
-                        nib = T.if_then_else((kk % 2) == 0, packed & 15, packed >> 4)
-                        val = LUT[nib]
-                        sc = S[bx * bn + n, k * (bk // 32) + kk // 32]
+                    # 解包：bk 固定为 32（= 一个 E8M0 尺度组），所以每个 k 步只有
+                    # 一个尺度；按 (bn, bk//2) 循环、一次写偶/奇两列，避免
+                    # T.Parallel(bn, bk) 里的非仿射索引（kk//2、kk%2）。
+                    for n, kh in T.Parallel(bn, bk // 2):
+                        packed = W[bx * bn + n, k * (bk // 2) + kh]
+                        sc = S[bx * bn + n, k]
                         scale = T.reinterpret(
                             "float32", T.shift_left(T.Cast("int32", sc), 23)
                         )
-                        Ws[n, kk] = T.Cast("bfloat16", val * scale)
+                        # 用仓库里那张权威 LUT（含符号位）查表，避免自造公式出错
+                        lo = T.Cast("int32", packed & 15)
+                        hi = T.Cast("int32", packed >> 4)
+                        Ws[n, 2 * kh] = T.Cast("bfloat16", LUT[lo] * scale)
+                        Ws[n, 2 * kh + 1] = T.Cast("bfloat16", LUT[hi] * scale)
                     T.gemm(As, Ws, Cl, transpose_B=True)
                 T.copy(Cl, C[by * bm, bx * bn])
 
@@ -185,7 +196,9 @@ def main():
         ("triton BM128/BN32/BK32", lambda: bench_triton(x, w_packed, w_scale)),
         ("triton BM128/BN64/BK32", lambda: bench_triton(x, w_packed, w_scale, bn=64)),
         ("tilelang BM128/BN128/BK32", lambda: bench_tilelang(x, w_packed, w_scale)),
+        ("tilelang BM128/BN256/BK32", lambda: bench_tilelang(x, w_packed, w_scale, bn=256)),
         ("tilelang BM128/BN64/BK32", lambda: bench_tilelang(x, w_packed, w_scale, bn=64)),
+        ("tilelang BM256/BN128/BK32", lambda: bench_tilelang(x, w_packed, w_scale, bm=256)),
         ("tilelang BM64/BN128/BK32", lambda: bench_tilelang(x, w_packed, w_scale, bm=64)),
     ):
         try:

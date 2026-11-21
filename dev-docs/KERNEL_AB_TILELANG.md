@@ -36,6 +36,34 @@ MUSA_VISIBLE_DEVICES=1 python3 dev-docs/repro/gemm_ab_musa.py --dev 0
 
 ---
 
+## 1b. ★ fp8 GEMM @ 同一 MoE 形状 —— ✅ 比 bf16 TileLang 再快 **2.09×**（194 TFLOPS）
+
+脚本同 `dev-docs/repro/gemm_ab_musa.py`（`bench_tilelang_fp8`），操作数 `float8_e4m3fn`，NT 布局，
+形状同上（M=40960, N=1280, K=2560）。fp8 的 `max_err=0`（本组输入取值在 fp8 上精确）。
+
+| 实现 | ms | TFLOPS | 相对 Triton bf16 |
+|---|---:|---:|---:|
+| Triton bf16（最优） | 5.07 | 53.0 | 1.00× |
+| TileLang bf16 BM128/BN256/BK64 | 2.89 | 92.8 | 1.75× |
+| **TileLang fp8 BM128/BN256/BK128** | **1.38** | **194.4** | **3.67×** |
+| TileLang fp8 BM128/BN128/BK128 | 1.78 | 151.2 | 2.85× |
+| TileLang fp8 BM256/BN256/BK128 | 4.12 | 65.2 | 1.23× |
+
+* **fp8 / bf16 = 2.09×**（与"bf16 算力减半"的结论完全一致）；
+* 最优 tile：`BM=128, BN=256, BK=128, threads=256, stages=3`；BM 再大（256）反而崩到 65 TFLOPS；
+* 与 4096³ 参考（TileLang fp8 256–305 TFLOPS）相比，本形状（N 只有 1280、K 2560）已经能到 194 TFLOPS，
+  说明**这个形状值得换成 fp8 计算**。
+
+⇒ 结论（写进实施计划）：**MoE 专家 GEMM 应该走 fp8 计算路径**——
+权重 MXFP4 → 精确解包成 E4M3（fp4 的 8 个幅值 0/0.5/1/1.5/2/3/4/6 在 E4M3 里全部精确），
+激活按 per-token/128 块量化成 fp8（与模型里 156 个 block-FP8 投影同一套口径），
+每 32 个 K 一组的 E8M0 尺度在 **BLOCK_K=32 的累加器上按组乘**（组内 gemm 保持 fp8）。
+
+预期收益：模型内 MoE 现在实测约 31 TFLOPS，若 GEMM 到 194 TFLOPS 量级，
+MoE 的 12.95 ms/层有望降到 4–6 ms/层 ⇒ prefill 4096 从 3532 提到 5000+。
+
+---
+
 ## 2. MXFP4(W4A16) 解包 + GEMM —— ⏳ 进行中（TileLang 版本尚未编译通过）
 
 脚本：`dev-docs/repro/mxfp4_gemm_ab_musa.py`（同一形状，权重为 E2M1 打包 uint8 + 每 32 个 K 一个 E8M0 尺度）。
