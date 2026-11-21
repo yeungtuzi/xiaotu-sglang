@@ -168,7 +168,10 @@ def main():
             pair[d, byte] = int(b8[lo].item()) | (int(b8[hi].item()) << 8)
     m_flat = m_n.reshape(-1).contiguous()
 
-    for bn, bk, threads in ((128, 512, 256), (256, 256, 256), (64, 512, 128)):
+    for bn, bk, threads in (
+        (16, 2048, 256), (8, 4096, 256), (16, 4096, 256), (16, 2048, 128),
+        (8, 2048, 128), (16, 2048, 512),
+    ):
         try:
             up = build_unpack(E * N, K, bn, bk, threads)
             w8 = torch.empty((E, N, K), dtype=torch.float8_e4m3fn, device="musa")
