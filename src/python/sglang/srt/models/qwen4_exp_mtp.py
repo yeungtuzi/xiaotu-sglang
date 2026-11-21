@@ -33,7 +33,12 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         prefix: str = "",
     ) -> None:
         nn.Module.__init__(self)
-        quant_config = self.own_quant_config(config, quant_config)
+        # QFNMX_MTP_QUANT: 本 checkpoint 的 MTP 层是 **MXFP4 量化过的**
+        # （model-mtp-mxfp4.safetensors；模型卡的完整性校验要求
+        #  `mtp.layers.0.mlp.experts` 解析成 MXFP4），所以**不能**沿用基类
+        # Qwen3_5ForCausalLMMTP 里"modelopt_mixed ⇒ quant_config=None"的做法。
+        # 直接沿用 target 传进来的 quant_config，由前缀 "mtp." 解析量化方式。
+        # （`own_quant_config` 在 base 树里并不存在，这行是本文件首次被真正执行时暴露出来的。）
 
         self.is_multimodal = hasattr(config, "text_config")
         if self.is_multimodal:

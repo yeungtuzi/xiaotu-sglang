@@ -640,6 +640,17 @@ class ModelConfig:
             self.hf_config.architectures[0] = "Qwen3MoeForCausalLMMTP"
             self.hf_config.num_nextn_predict_layers = 1
 
+        # QFNMX_MTP_DRAFT: Qwen4-Exp 的 MTP 草稿模型（qwen4_exp_mtp.py 里已有
+        # Qwen4ExpForCausalLMMTP，它自己会把 num_hidden_layers 改成 1、清空 ple_layer_ids）。
+        # 之前缺这一条 ⇒ draft 按"完整 48 层"构建，把整个 checkpoint 又加载一遍（+35 GB），
+        # MTP 因此装不下。这里只做架构改写，深度/层数由 Qwen4ExpForCausalLMMTP 负责。
+        if (
+            is_draft_model
+            and self.hf_config.architectures[0] == "Qwen4ExpForConditionalGeneration"
+        ):
+            self.hf_config.architectures[0] = "Qwen4ExpForCausalLMMTP"
+            self.hf_config.num_nextn_predict_layers = 1
+
         if is_draft_model and self.hf_config.architectures[0] in [
             "Qwen3_5ForConditionalGeneration",
             "Qwen3_5MoeForConditionalGeneration",

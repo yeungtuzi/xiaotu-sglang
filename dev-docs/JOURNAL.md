@@ -886,3 +886,64 @@ J19 里我把 `MCCL_PROTOS` 从 2 改成 1（RING_LL128），prefill 3543 → **
    要么等待/修复 MCCL LL128，要么减少 AR 字节（融合/降精度），
    要么用"TP=1 + 权重切分"之类绕开跨卡归约；
 3. MoE / 注意力换 TileLang kernel（数量级空间仍在这里）。
+
+---
+
+## 2026-11-21 19:30  J21 · MTP 打通之路：修掉 3 个真实移植缺口，卡在 draft 的 QSA indexer
+
+上一轮定位"MTP 装不下 = 模型被加载两遍"。顺着这条线一路修，暴露出**四个从未被执行到的移植缺口**
+（说明 MTP 这条路在本移植里从来没跑通过一次）：
+
+### 缺口 1：draft 架构改写表缺 Qwen4 分支 ✅ 已修
+
+`configs/model_config.py` 的 `is_draft_model` 分支里有 Qwen3Next/Qwen3Moe/Qwen3_5/HYV3…，
+**没有 `Qwen4ExpForConditionalGeneration`** ⇒ draft 按完整 48 层构建，把整个 checkpoint 又装一遍。
+
+修：加一条分支把架构改写成 `Qwen4ExpForCausalLMMTP`（该类本来就在
+`srt/models/qwen4_exp_mtp.py` 里，且自己会把 `num_hidden_layers=1`、清空 `ple_layer_ids`）+ `num_nextn_predict_layers=1`。
+
+效果：加载轮次 **2 → 1**，target 载完后 `avail mem=43.4 GB`（原来只剩 8.25 GB）。
+
+### 缺口 2：`qwen4_exp_mtp.py` 调了不存在的 `self.own_quant_config` ✅ 已修
+
+`AttributeError: 'Qwen4ExpForCausalLMMTP' object has no attribute 'own_quant_config'`
+（全树只有这一处引用）。基类 `Qwen3_5ForCausalLMMTP` 的做法是
+`modelopt_fp4/modelopt_mixed ⇒ quant_config=None`，但**我们的 MTP 层是 MXFP4 量化过的**
+（`model-mtp-mxfp4.safetensors`，模型卡要求 `mtp.layers.0.mlp.experts` 解析成 MXFP4），
+所以这里改成**直接沿用 target 的 quant_config**，由前缀 `mtp.` 解析。
+
+### 缺口 3：`pp_spec_stable_rows_enabled` 全树未定义 ✅ 已修
+
+开投机后 target 的 PLE commit 路径会走
+`select_verify_intermediate_state_indices` → `if not pp_spec_stable_rows_enabled():` → **NameError**。
+在 `srt/layers/attention/linear/utils.py` 补了定义：非 PP（`pp_size<=1`）或异常一律返回 False，
+即回到默认索引，语义与原行为一致。
+
+### 缺口 4（未解决）：draft 的 QSA 拿不到 indexer metadata ❌
+
+draft 图捕获（decode / draft-extend 两个 runner）都报
+`QSA backend did not provide indexer metadata`。我先加了
+`QFNMX_DRAFT_GRAPH_FALLBACK`（捕获失败就退化 eager，不影响投机数值），
+结果 eager 路径同样报错——`srt/layers/attention/qsa/glue.py:62 get_qsa_indexer_metadata`
+在 draft 前向里被调用，而 metadata 只由 **target** 的 attention backend 针对其
+forward_batch 准备。
+
+⇒ 要让 MTP 真正可用，需要让 draft 的 QSA 层自己准备 indexer metadata
+（或让 draft 复用 target 已算好的 top-k 索引）。这是**功能实现**，不是配置问题。
+
+### 本轮结论与状态
+
+| 项 | 状态 |
+|---|---|
+| 双重加载（+35 GB） | ✅ 已修（draft 只装 1 层） |
+| MTP quant 解析 | ✅ 已修（沿用 target 的 MXFP4） |
+| 投机路径 NameError | ✅ 已修 |
+| draft QSA indexer metadata | ❌ 待实现（MTP 仍不可用） |
+| **默认（无投机）基线** | ✅ 复核无损：ruler 全 0、prefill **3561 tok/s**、总结正确 |
+
+四个改动在**不开投机时完全不生效**，默认链路已验证不受影响。
+
+### 下一步
+
+1. 实现 draft 侧 QSA indexer metadata（或让 draft 复用 target 索引）——这是 decode 提速的唯一大杠杆；
+2. 若短期做不完，转回 kernel：MoE / GDN 换 TileLang（prefill 仍有 ~2× 空间）。

@@ -77,6 +77,26 @@ def get_linear_attn_prefill_backend() -> LinearAttnKernelBackend:
     return LINEAR_ATTN_PREFILL_BACKEND
 
 
+def pp_spec_stable_rows_enabled() -> bool:
+    """"PP + 投机解码按请求行固定中间态映射"开关（默认关）。
+
+    QFNMX 备注：这个符号在本移植里**从未定义过**，只在
+    `select_verify_intermediate_state_indices` 里被引用 ⇒ 平时不报错，
+    一旦打开投机解码（MTP/NEXTN）走到 verify 路径就直接 NameError。
+    语义：只有流水线并行（pp_size > 1）且显式开启该特性时才需要稳定行映射；
+    TP-only 场景返回 False，走默认索引（与原行为一致）。
+    """
+    try:
+        from sglang.srt.server_args import get_global_server_args
+
+        args = get_global_server_args()
+        if args is None or getattr(args, "pp_size", 1) <= 1:
+            return False
+        return bool(getattr(args, "pp_spec_stable_rows", False))
+    except Exception:
+        return False
+
+
 def select_verify_intermediate_state_indices(
     default_indices, req_pool_indices, valid, pool_size: int
 ):
