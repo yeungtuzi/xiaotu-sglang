@@ -238,3 +238,31 @@ from sglang.kernels.ops.moe.qfnmx_moe_fp8 import _gather_rows_fp8
 
 y = _gather_rows_fp8(x_fp8, rows_int32)   # 等价于 x_fp8.index_select(0, rows)
 ```
+
+### 2d. 融合版解包（K 循环内）v1/v2 —— ❌ 都不可行，收尾结论
+
+两个版本都在 GEMM 的 K 循环里解包（v1 用 float32 fold 表，v2 用 uint8 指数差 + uint16 成对表）：
+
+| 版本 | 配置 | ms | TFLOPS | 数值 |
+|---|---|---:|---:|---|
+| v1（fold f32） | BM128/BN128/BK128 | 15.24 | **17.6** | rel=2.95e-03 |
+| v2（delta u8 + pair 表） | BM128/BN128/BK128 | 19.39 | 13.8 | rel=2.95e-03 |
+| v2 | BM128/BN256/BK128 | 18.71 | 14.3 | rel=2.95e-03 |
+| v2 | BM128/BN128/BK64 | 16.66 | **16.1** | rel=2.95e-03 |
+| 参照：**纯 fp8 GEMM**（无解包） | BM128/BN256/BK128 | 1.24 | **215** | — |
+
+⇒ 融合解包只有 **14–18 TFLOPS，是纯 fp8 的 1/12**。原因不是查表形式（v1→v2 没有改善），
+而是 **`T.Parallel` 解包写在 `T.Pipelined` 里会打断软件流水**：每个 K 步 gemm 都要等整块
+unpack 写完，双缓冲起不到作用（MUSA 上又必须 `TL_DISABLE_WARP_SPECIALIZED`，无法靠 warp 专门化掩盖）。
+
+### 2e. 结论：**本模型的 MoE 在现有栈上没有可用的 fp8 路径**（两条路都算死了）
+
+| 方案 | 成本/层 | 对比现状（Triton int4 = 12.95 ms/层） |
+|---|---|---|
+| 每次前向单独解包到 scratch | 解包 2.85 + GEMM 1.24 = **4.10 ms**，但**每层每次 prefill 都要重做**（48 层 ≈ 137 ms，而 4096 token 的 MoE GEMM 仅 ~120 ms） | 不可行（解包比计算贵） |
+| 全层 fp8 常驻 | **100 GB**（2.1 GB/层 × 48） | 显存装不下（余量 43 GB） |
+| 融合解包（v1/v2） | 536 GFLOP ÷ 16 TFLOPS ≈ **33 ms** | 更慢 |
+
+⇒ 停下这条路（代码保留在 `QFNMX_MOE_FP8` 开关后面，默认关闭），
+把力气转到**注意力（QSA 12 层 ×15.35 ms、GDN 36 层 ×6.16 ms）**与 156 个 block-FP8 稠密投影
+——它们的尺度粒度是 128，fp8 的 194–215 TFLOPS 才真正吃得下。
