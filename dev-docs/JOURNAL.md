@@ -1398,3 +1398,57 @@ MTP 不再是"被阻塞"，而是一个可选的、已验证的加速档位。
 * MTP 步数扫描：2 / 3 / 5 步 ⇒ decode 19.88 / **22.52** / 16.19 tok/s ⇒ **3 步最优**；
 * `--chunked-prefill-size` 8192 vs 32768：3555/3977 vs 3549/3954 ⇒ 噪声内无差别；
 * 写出最终报告 `dev-docs/REPORT_FINAL_Q3_2026-11-21.md`（含"时间去哪了"与"明确未做"清单）。
+
+---
+
+## 2026-11-21 23:35  J33 · MCCL 排障（用户提出"AR 偶尔几十 ms 不对"）：查清了，是**协议**问题
+
+### 结论先行（四条，都有实测）
+
+1. **`MCCL_PROTOS=1/4/8/16` 根本不归约**（静默返回本地 buffer）——它们"快 10 倍"是假快；
+2. **`MCCL_PROTOS=0`（默认）慢到 8.8 ms/21 MB**（2.4 GB/s），服务内实测 ~11.6 ms/次 ⇒
+   **prefill 1799.6 vs 3533.6 tok/s（砍半）**。用户看到的"几十 ms"就是它；
+3. **`MCCL_PROTOS=2`（SIMPLE）1.00 ms / 20.9 GB/s**，已经接近链路极限；
+4. 本机跨卡 `copy_` 只有 **31.8–35.5 GB/s**（21–336 MB 平台期），不是 MTLink 级别带宽，
+   所以"AR 应该非常快"在这条链路上不成立。
+
+### 证据
+
+数值自检（`tools/check_mccl.py`，解析可验证输入：`rank0=x, rank1=-x` 必须为 0）：
+
+```
+MCCL_PROTOS=1 : 512B…20MB 全部 err = max|x|   ← 等于本地输入，world_size 被当成 1
+MCCL_PROTOS=4 : 同上
+MCCL_PROTOS=8 : 同上
+MCCL_PROTOS=16: 同上
+MCCL_PROTOS=2 : 全部 0.000e+00  PASS
+```
+
+速度（21 MB，120 次）：
+
+| PROTOS | p50 | 带宽 | 数值 |
+|---|---:|---:|---|
+| 0（默认） | 8.84 ms | 2.4 GB/s | 未测（服务内实测砍半） |
+| 2（SIMPLE） | 1.00 ms | 20.9 GB/s | ✅ |
+| 1 / 4 / 8 | 0.096–0.098 ms | 213–220 GB/s | ❌ 不归约 |
+| 16 | 0.153 ms | 137 GB/s | ❌ 不归约 |
+| 32 | 启动崩 | — | — |
+
+`MCCL_MAX_NCHANNELS=8` / `MCCL_NTHREADS=512` / `MCCL_BUFFSIZE=8M` 对 SIMPLE 都无改善。
+
+### 因此对"40% 时间在 AR"这一旧结论的修正
+
+profile 里 `mccl:all_reduce` 占 24.5% 是在**混合 prefill+decode** 的窗口里算的，被污染。
+按链路极限重算：4096 token 每层 2 次 21 MB AR ⇒ 96 次 × ~1.0 ms ≈ **96 ms / 次 prefill（约 8%）**，
+这才是 AR 的真实固定成本。
+
+### 已落地的防呆
+
+* `tools/check_mccl.py`：一条命令验证某协议是否真的在归约（换驱动/MCCL 版本后先跑它）；
+* `tools/envs/correct.env` 里把这条结论写成注释（含数值、带宽、服务内实测）。
+
+### 还没做（需要更大投入）
+
+* 自写 P2P 归约（peer copy 35 GB/s + kernel 内相加，理论 ~0.7 ms/21 MB，比 SIMPLE 快 ~30%）；
+* 用 TileLang 写一个"读对端显存"的 kernel，验证 35 GB/s 是链路极限还是 torch_musa 的 copy 路径限制
+  （若后者，AR 还有更大空间）。
