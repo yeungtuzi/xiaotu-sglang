@@ -596,6 +596,54 @@ def _down_moe_use_tma():
     return support_tensor_descriptor()
 
 
+# QFNMX_CFG_FIX：MoE tile 配置的正确性修复 + 环境覆盖前移
+# 背景（本项目实测）：
+#   1) MXFP4 权重是按 32 个元素一组量化的（block_shape=[0,32]）。BLOCK_SIZE_K > 32 时
+#      本仓库的 mxfp4 GEMM 对 scale 的索引会错，输出"看起来合理但数值错"——
+#      表现为模型能 fluent 起头、随后漂移/陷循环。
+#   2) 环境覆盖（QFNMX_MOE_CFG）原来只在 kernel 发射处生效，而 moe_align_block_size
+#      用的是**自动配置**的 BLOCK_SIZE_M ⇒ 对齐粒度与 kernel 粒度不一致，
+#      M=1024 时直接 illegal memory access。覆盖必须在"对齐之前"解析。
+def _qfnmx_cfg_fix(config, num_tokens, use_int4_w4a16, block_shape):
+    import os as _os_cfg
+
+    if not config:
+        return config
+    cfg = dict(config)
+    if (
+        use_int4_w4a16
+        and block_shape is not None
+        and len(block_shape) >= 2
+        and block_shape[1]
+        and int(cfg.get("BLOCK_SIZE_K", 0)) > int(block_shape[1])
+    ):
+        cfg["BLOCK_SIZE_K"] = int(block_shape[1])
+    _ov = _os_cfg.environ.get("QFNMX_MOE_CFG", "")
+    if _ov:
+        _thr = int(_os_cfg.environ.get("QFNMX_MOE_CFG_MIN_M", "512") or 0)
+        if _thr < 0:
+            if num_tokens >= -_thr:
+                _ov = ""
+        elif num_tokens < _thr:
+            _ov = ""
+    if _ov and use_int4_w4a16:
+        try:
+            _parts = [int(x) for x in _ov.split(",")]
+            (
+                cfg["BLOCK_SIZE_M"],
+                cfg["BLOCK_SIZE_N"],
+                cfg["BLOCK_SIZE_K"],
+                cfg["GROUP_SIZE_M"],
+            ) = _parts[:4]
+            if len(_parts) >= 5:
+                cfg["num_warps"] = _parts[4]
+            if len(_parts) >= 6:
+                cfg["num_stages"] = _parts[5]
+        except Exception as _e:
+            print(f"[QFNMX_MOE_CFG] bad override {_ov!r}: {_e}", flush=True)
+    return cfg
+
+
 def _prepare_fused_moe_run(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -643,6 +691,9 @@ def _prepare_fused_moe_run(
         and down_config is not None
         and down_config.pop("USE_TMA", False)
     )
+    # QFNMX_CFG_FIX：先修配置，再按修好的 BLOCK_SIZE_M 做对齐（否则两者不一致会越界）
+    config = _qfnmx_cfg_fix(config, num_tokens, use_int4_w4a16, block_shape)
+    down_config = _qfnmx_cfg_fix(down_config, num_tokens, use_int4_w4a16, block_shape)
 
     sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
         topk_ids, config["BLOCK_SIZE_M"], E

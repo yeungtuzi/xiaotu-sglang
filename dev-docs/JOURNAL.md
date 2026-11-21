@@ -396,3 +396,56 @@ traceback 落在 `qsa/metadata.py:204` 的 `int(compressed_cu_seqlens[-1].item()
 - 优先走 **FP8 计算路径**，**不要把 fp8 / mxfp4 反量化成 bf16** 再算；
 - triton 在 fp8 上性能差，**自写 TileLang 算子**实测可到 **680~700 GFlops** 级（S5000 fp8 峰值 >1T）；
 - 目标：**prefill > 4000 tok/s**。
+
+---
+
+## 2026-11-21 15:45  J13 · ★ 找到 MoE 长上下文崩溃的根因 + 定位到"BLOCK_M ≥ 32 就数值错"的 kernel bug
+
+### 崩溃根因（代码级）
+
+`QFNMX_MOE_CFG` 这个调参用的环境覆盖，原来只在 **kernel 发射处**生效，
+而 `moe_align_block_size(topk_ids, config["BLOCK_SIZE_M"], E)` 用的是**自动配置**的块大小：
+
+- 对齐按 auto 的 `BLOCK_SIZE_M`（大 M 时是 64）切块，kernel 却按覆盖后的 16 解释这些块
+  ⇒ grid 比 `expert_ids` 实际长度大 4 倍 ⇒ 越界读 → `illegal memory access`
+- 实测：M=1024 + 强制 16 必崩；M=1024 + 默认（对齐与 kernel 一致）不崩
+
+**修复**：把覆盖（含 BLOCK_K 钳制）前移到 `_prepare_fused_moe_run`，**先修配置、再做对齐、再发射**：
+`_qfnmx_cfg_fix(config/down_config, num_tokens, use_int4_w4a16, block_shape)`。
+修复后：**强制 16 + M=1024 → 不崩且因果差 0**。
+
+### 真正的数值病灶：MXFP4 MoE 的 BLOCK_SIZE_M ≥ 32 时结果错
+
+先把"每个 M 实际用的配置"打出来（`[QFNMX_MOE_CFG]` 加了 M 与 warps/stages）：
+
+```
+M=51  gate/up GEMM: BLOCK_M=16 N=32 K=32 G=1
+M=51  down GEMM   : (sorted M=510) BLOCK_M=16  N=32 K=32 G=1
+M=59  down GEMM   : (sorted M=590) BLOCK_M=128 N=64 K=32 G=8 warps=8 stages=3
+```
+
+⇒ **两个长度落到不同的 down-GEMM tile 配置**，于是"同前缀不同总长"结果不同。
+再叠加 tile 扫描（都在 PLE 修复之后、只改 MoE 配置）：
+
+| 强制配置 | 51/60 因果差 | M=1024 |
+|---|---:|---|
+| `16,32,32,1,4,2` | **0.000e+00** | ✅（本次修复后） |
+| `32,32,32,1,4,2` | 5.65e+00 | ❌ 崩 |
+| `64,32,32,1,4,2` | 6.73e+00 | ✅ |
+| 默认（auto） | 1.4e+01 | ✅ |
+
+⇒ **BLOCK_M=16 是唯一数值正确的一档**；32/64 会静默算错（模型仍能 fluent 起手、随后漂移/陷循环，
+正是 J11 观察到的现象）。这解释了全部遗留症状，也解释了"为什么只有 cfg16 让 layer0 因果"。
+
+### 当前"正确 + 不崩"的配置（已实测）
+
+`QFNMX_MOE_CFG_MIN_M=0 QFNMX_MOE_CFG=16,32,32,1,4,2` + PLE 槽位复位修复 + 覆盖前移修复：
+
+- 因果（51/60）= **0.000000e+00**
+- M=1024 prefill ✅；`ruler` C1/C2/C3 全 0，**VERDICT: PASS**
+
+### 下一步
+
+1. 把"BLOCK_M=16 才正确"从"环境变量"变成**代码里的默认策略**（MXFP4 路径强制 BLOCK_M=16 或修 kernel）；
+2. 长上下文（2k/4k+）与真实源码总结跑起来，接 DeepSeek 裁判核验；
+3. 然后按 `dev-docs/PERF_PLAN.md` 做 FP8 直算 + TileLang 的性能替换（目标 prefill >4000 tok/s）。

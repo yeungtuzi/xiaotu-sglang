@@ -931,16 +931,7 @@ def invoke_fused_moe_kernel(
     # ===== END TO BE REFACTORED ====
 
     # QFNMX_MOE_CFG: 打印一次配置并支持环境变量覆盖（扫参用）
-    _qfnmx_key = (str(config.get("BLOCK_SIZE_M")), str(config.get("BLOCK_SIZE_N")),
-                  str(config.get("BLOCK_SIZE_K")), str(config.get("GROUP_SIZE_M")))
-    if _qfnmx_key not in _QFNMX_MOE_CFG_SEEN:
-        _QFNMX_MOE_CFG_SEEN.add(_qfnmx_key)
-        print(
-            "[QFNMX_MOE_CFG] M=%d N=%d K=%d E=%d topk=%d cfg=%s"
-            % (A.shape[0], B.shape[2] - padded_size, A.shape[1], B.shape[0], top_k,
-               dict(config)),
-            flush=True,
-        )
+
     _ov = os.environ.get("QFNMX_MOE_CFG", "")
     # QFNMX_MOE_CFG_PREFILL_ONLY: 只在大 M（prefill）时覆盖，decode 保持默认
     if _ov:
@@ -965,6 +956,18 @@ def invoke_fused_moe_kernel(
                 config["num_stages"] = _parts[5]
         except Exception as _e:
             print(f"[QFNMX_MOE_CFG] bad override {_ov!r}: {_e}", flush=True)
+    _qk = (int(A.shape[0]), str(config.get("BLOCK_SIZE_M")),
+           str(config.get("BLOCK_SIZE_N")), str(config.get("BLOCK_SIZE_K")),
+           str(config.get("GROUP_SIZE_M")), str(config.get("num_warps")),
+           str(config.get("num_stages")))
+    if _qk not in _QFNMX_MOE_CFG_SEEN:
+        _QFNMX_MOE_CFG_SEEN.add(_qk)
+        print(
+            "[QFNMX_MOE_CFG] M=%d N=%d K=%d E=%d topk=%d cfg=%s"
+            % (A.shape[0], B.shape[2] - padded_size, A.shape[1], B.shape[0], top_k,
+               dict(config)),
+            flush=True,
+        )
     if (
         (use_int8_w8a16 or use_int4_w4a16)
         and block_shape is not None
