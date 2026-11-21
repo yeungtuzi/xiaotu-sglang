@@ -947,3 +947,62 @@ forward_batch 准备。
 
 1. 实现 draft 侧 QSA indexer metadata（或让 draft 复用 target 索引）——这是 decode 提速的唯一大杠杆；
 2. 若短期做不完，转回 kernel：MoE / GDN 换 TileLang（prefill 仍有 ~2× 空间）。
+
+---
+
+## 2026-11-21 20:20  J22 · MTP 的最后一道坎已定位：draft 用的是 **Triton 后端**，不是 QSA 后端
+
+按上一轮计划，从**参考树** `repos/sglang-src` 里把缺失的接线整块移植过来：
+
+### 已移植（与参考树一致）
+
+`srt/speculative/eagle_worker_v2.py` 补了两块（本移植来自较早版本，整块缺失）：
+
+1. `_qsa_index_share_requested(hf_config)`：读 `index_share_for_mtp_iteration`（嵌套 `text_config` 也读）；
+2. `EAGLEWorkerV2._configure_qsa_mtp_index_share()`：用 draft 的 `QSAIndexer` 层 id 构造
+   `QSAMTPSharedSparseIndices(layer_ids, num_requests, token_topk=pool.qsa_token_topk +
+   pool.qsa_compress_ratio - 1, tail_width=steps+1)`，并对 **draft_attn_backend /
+   draft_extend_attn_backend 两个后端** `set_mtp_shared_sparse_indices(state)`。
+   位置与参考树一致（`__init__` 里 draft 后端建好之后），条件也一致
+   （`topk==1`、`steps>1`、两个后端 `isinstance` 是 Qwen sparse 类、非 adaptive）。
+
+### 还没生效的原因（探针实测）
+
+```
+MTP index share candidate: requested=True topk=1 steps=3
+  draft_attn=TritonMultiStepDraftBackend  draft_extend_attn=TritonAttnBackend
+```
+
+⇒ 条件里的 `isinstance(..., QwenSparseMultiStepDraftBackend / QwenSparseAttnBackend)` 为假，
+函数按设计提前返回；draft 仍然走 Triton 后端 ⇒ 没有 QSA indexer metadata ⇒
+`QSA backend did not provide indexer metadata`。
+
+链路查清：
+* 目标模型用 `HybridAttnBackend`（`hybrid_attn_backend.py:152` 提供 `get_indexer_metadata`），
+  QSA full-attn 侧是 `QwenSparseAttnBackend`；
+* draft 后端由 `srt/speculative/draft_utils.py` 的 factory 创建，`backend_type` 取
+  `speculative_draft_attention_backend or decode_attention_backend or attention_backend`，
+  本机没指定 ⇒ 落到 `"triton"`；即使指定 `hybrid_linear_attn`，它的分支
+  （`_create_hybrid_linear_attn_decode_backend`）也只返回 fa3/triton，**不是 QSA 后端**；
+* 而 `QwenSparseMultiStepDraftBackend` 在**整棵树里没有任何构造点**（只有定义）。
+
+⇒ 要打通 MTP，需要**新写** draft 侧 QSA 多步后端的选择与构造（实现量不小，
+且一旦算错会静默降低接受率/输出质量），不是接线能解决的。
+
+### 本轮验证
+
+* 默认（无投机）链路复核：ruler **C1/C2/C3 = 0.0 PASS**，4096 prefill **3524.7 tok/s**；
+* 移植进来的代码在无投机/非 QSA 后端时不生效（唯一副作用是一行 debug 日志）。
+
+### 另：BLOCK_M 中间档不可用
+
+想验证"每个 expert 的 token 数 < BM 造成 padding 浪费"这一猜想，试了
+`BM=96 / 80`：前者启动即崩、后者挂死 ⇒ **kernel 只接受 2 的幂**。
+结合 4096 token 时每 expert 约 80 个 token、8192 时约 160 个，可解释
+"8192 (3990) 比 4096 (3532) 更快"。真正的解法是**变长 grouped GEMM**（TileLang）。
+
+### 下一步（排序）
+
+1. TileLang **变长 grouped MoE GEMM**（消除 padding 浪费 + 绕开 Triton 降级路径）；
+2. draft 侧 QSA 多步后端实现（MTP 的最后一块，decode 唯一大杠杆）；
+3. GDN 注意力 kernel。
