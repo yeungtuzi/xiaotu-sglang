@@ -1119,3 +1119,44 @@ MTP index share candidate: requested=True topk=1 steps=3
 2. 激活复用现有 per-token fp8 量化；GEMM 用上面的配置与 epilogue；
 3. **正确性闸门改口径**：位级因果会失效，改为"语义闸门 + 误差界（rel ~3e-3）"，
    并写进本文件与台账，不偷偷放宽。
+
+---
+
+## 2026-11-21 21:05  J26 · fp8 MoE 集成第一版：接线完成、微观数值已验证，但 kernel 还非法访存
+
+### 做了什么
+
+1. 新模块 `srt/../kernels/ops/moe/qfnmx_moe_fp8.py`：
+   * `_build_unpack`：fp4+E8M0 → fp8（尺度折叠，uint16 成对表）；
+   * `_build_gemm`：带路由 gather（`sorted_token_ids` → 行）与 epilogue 缩放的纯 fp8 GEMM
+     （`a_scale[row] × col_scale[e*N+n]`），形状 (P, N, K, E) 静态、按 shape 缓存；
+   * `get_fp8_weights`：每层权重缓存（fp8 + col_scale，最多 2 层滚动）；
+   * `qfnmx_moe_fp8_forward`：对齐 → gate/up → SwiGLU(torch) → per-token 量化 → down → 加权 scatter。
+2. `fused_experts_impl` 入口加旁路：`QFNMX_MOE_FP8=1` 且 `rows = tokens*topk ≥ 512`
+   且不在图捕获期时走 fp8 路径；**任何异常都会打印警告并自动关闭该开关**，退回已验证的 int4 路径。
+
+### 结果：还没跑通
+
+| 阶段 | 状态 |
+|---|---|
+| 首次启动 | `TypeError: Forward references must evaluate to types. Got buffer.` ⇒ 已修（去掉 `from __future__ import annotations`、张量形状全部具体化） |
+| 第二次启动 | 能编译、能跑，但 **`MUSA error: an illegal memory access`**，随后开关自动关闭 |
+| 副作用 | 非法访存已经把 GPU 上下文弄坏，服务卡在 503（回退机制救不了已损坏的上下文） |
+| 恢复 | 用 `correct.env`（默认 `QFNMX_MOE_FP8=0`）重启，**ruler C1/C2/C3 全 0，prefill 3562.9 tok/s** 正常 |
+
+### 下一步（问题定位方向）
+
+可疑点集中在"带 gather 的 A 行加载"这一处（micro-bench 里的版本没有 gather，是连续行）：
+
+1. `Rows` 在 `T.Parallel(bm)` 里写入 shared，随后在 `T.Parallel(bm, bk)` 里读取——
+   两段之间可能没有屏障，读到的行号是脏的（虽然有 `T.min` 夹取，但 `RowSrc` 本身长度
+   是 `PB*bm`，越界仍可能）；
+2. 在 `T.Pipelined` 里用 `T.Parallel` 做 gather 写 `As`（不是 `T.copy`），
+   流水线的多缓冲可能把 `As` 轮转错；
+3. 先在**独立脚本里**用合成的 `sorted_ids/expert_ids` 对参考实现校验这个 kernel，
+   再进模型——这一步本轮没时间做，是下轮第一件事。
+
+### 结论
+
+* **micro-bench 的收益是实的**（解包 2.85 + GEMM 1.24 = 4.10 ms/层，3.16×）；
+* 集成还差"带 gather 的 kernel"这一关，当前**默认关闭**，不影响已验证基线。

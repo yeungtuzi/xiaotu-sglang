@@ -1,0 +1,318 @@
+"""QFNMX MoE fp8 路径：MXFP4 专家 → fp8 权重（尺度折叠）+ 纯 fp8 TileLang GEMM。
+
+设计与实测依据见 `dev-docs/DESIGN_MOE_FP8_INTEGRATION.md` 与
+`dev-docs/KERNEL_AB_TILELANG.md` 2c 节：
+
+  * 权重侧无损：fp4 的 8 个幅值在 E4M3 里精确可表示；折叠基准取每行
+    (expert × 输出通道) 的 E8M0 最大值 `m`，`w_fp8 = fp4 × 2^(s-m)`，
+    收尾把 `2^(m-127)` 乘回输出列（E8M0 偏置 127）。实测权重还原 rel=0。
+  * GEMM 是**纯 fp8**（BM=128, BN=256, BK=128）⇒ 实测 215 TFLOPS。
+  * 激活按 per-token 量化成 fp8（复用模型既有的 block-FP8 口径）。
+  * 端到端与 bf16 路径的偏差 rel≈2.95e-03（与 156 个 block-FP8 投影同量级）。
+
+开关：`QFNMX_MOE_FP8=1`（默认 0，走原有 Triton int4 路径）。
+"""
+import os
+from typing import Dict, Optional, Tuple
+
+import torch
+
+_MXFP4_LUT_VALS = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+]
+
+
+def qfnmx_moe_fp8_enabled() -> bool:
+    return os.environ.get("QFNMX_MOE_FP8", "0") == "1"
+
+
+# --------------------------------------------------------------------------
+# TileLang kernels（懒编译，编译一次后缓存）
+# --------------------------------------------------------------------------
+_KT: Dict[tuple, object] = {}
+
+
+def _tl():
+    import tilelang
+    import tilelang.language as T
+
+    return tilelang, T
+
+
+def _pass_cfg(tilelang):
+    return {
+        tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+        tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
+        tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+    }
+
+
+def _build_unpack(NB: int, KB: int, bn: int = 16, bk: int = 2048, threads: int = 256):
+    """fp4(打包) + E8M0 → fp8（尺度已折叠，按行基准 m 归一）。
+
+    输入 W[NB, KB//2] uint8、S[NB, KB//32] uint8、Mn[NB] uint8（行最大值）、
+    PAIR[16, 256] int32（成对表：d → 两个 fp8 字节），输出 O16[NB, KB//2] uint16。
+    """
+    key = ("unpack", NB, KB, bn, bk, threads)
+    if key in _KT:
+        return _KT[key]
+    tilelang, T = _tl()
+
+    @tilelang.jit(pass_configs=_pass_cfg(tilelang))
+    def build(NB, KB, bn, bk, threads):
+        @T.prim_func
+        def main(
+            W: T.Tensor((NB, KB // 2), "uint8"),
+            S: T.Tensor((NB, KB // 32), "uint8"),
+            Mn: T.Tensor((NB,), "uint8"),
+            PAIR: T.Tensor((16, 256), "int32"),
+            O16: T.Tensor((NB, KB // 2), "uint16"),
+        ):
+            with T.Kernel(T.ceildiv(NB, bn), KB // bk, threads=threads) as (bx, bk_i):
+                for i, j in T.Parallel(bn, bk // 2):
+                    row = bx * bn + i
+                    jj = bk_i * (bk // 2) + j
+                    d = T.Cast("int32", Mn[row]) - T.Cast("int32", S[row, (2 * jj) // 32])
+                    O16[row, jj] = T.Cast("uint16", PAIR[d, W[row, jj]])
+
+        return main
+
+    kern = build(NB, KB, bn, bk, threads)
+    _KT[key] = kern
+    return kern
+
+
+def _build_gemm(
+    P: int, N: int, K: int, E: int, bm: int, bn: int, bk: int, stages: int, threads: int
+):
+    """带路由 gather + epilogue 缩放的 fp8 GEMM（静态形状，按 (P,N,K) 缓存）。
+
+    A8 [P, K] fp8(已 per-token 量化)、Ascale [P] f32、
+    W8 [E*N, K] fp8、ColScale [E*N] f32、
+    RowSrc [P_pad] int32（sorted_token_ids：块内行 -> token 槽位）、
+    BlockExpert [PB] int32（每块的 expert 编号）、
+    输出 Cout [P, N] bf16。
+
+    行号 >= P 的 padded 槽位写 0。
+    """
+    key = ("gemm", P, N, K, E, bm, bn, bk, stages, threads)
+    if key in _KT:
+        return _KT[key]
+    tilelang, T = _tl()
+
+    @tilelang.jit(pass_configs=_pass_cfg(tilelang))
+    def build(P, N, K, E, bm, bn, bk, stages, threads):
+        NPB = (P + bm - 1) // bm          # 块的个数（与 RowSrc 长度一致）
+        PB = max(NPB, 1)
+
+        @T.prim_func
+        def main(
+            A8: T.Tensor((P, K), "float8_e4m3fn"),
+            Ascale: T.Tensor((P,), "float32"),
+            W8: T.Tensor((E * N, K), "float8_e4m3fn"),
+            ColScale: T.Tensor((E * N,), "float32"),
+            RowSrc: T.Tensor((PB * bm,), "int32"),
+            BlockExpert: T.Tensor((PB,), "int32"),
+            Cout: T.Tensor((P, N), "bfloat16"),
+        ):
+            with T.Kernel(T.ceildiv(N, bn), PB, threads=threads) as (bx, by):
+                As = T.alloc_shared((bm, bk), "float8_e4m3fn")
+                Bs = T.alloc_shared((bn, bk), "float8_e4m3fn")
+                As_ = T.alloc_shared((bm,), "float32")
+                Cs = T.alloc_shared((bn,), "float32")
+                Rows = T.alloc_shared((bm,), "int32")
+                Cl = T.alloc_fragment((bm, bn), "float32")
+                T.clear(Cl)
+                e = BlockExpert[by]
+                for i in T.Parallel(bm):
+                    Rows[i] = RowSrc[by * bm + i]
+                    r = RowSrc[by * bm + i]
+                    As_[i] = T.if_then_else(r < P, Ascale[T.min(r, P - 1)], T.float32(0.0))
+                for n in T.Parallel(bn):
+                    Cs[n] = ColScale[e * N + bx * bn + n]
+                for k in T.Pipelined(T.ceildiv(K, bk), num_stages=stages):
+                    for i, kk in T.Parallel(bm, bk):
+                        r = Rows[i]
+                        As[i, kk] = T.if_then_else(
+                            r < P,
+                            A8[T.min(r, P - 1), k * bk + kk],
+                            T.Cast("float8_e4m3fn", T.float32(0.0)),
+                        )
+                    T.copy(W8[e * N + bx * bn, k * bk], Bs)
+                    T.gemm(As, Bs, Cl, transpose_B=True)
+                for i, j in T.Parallel(bm, bn):
+                    Cl[i, j] = Cl[i, j] * As_[i] * Cs[j]
+                for i, j in T.Parallel(bm, bn):
+                    r = Rows[i]
+                    if r < P:
+                        Cout[r, bx * bn + j] = T.Cast("bfloat16", Cl[i, j])
+
+        return main
+
+    kern = build(P, N, K, E, bm, bn, bk, stages, threads)
+    _KT[key] = kern
+    return kern
+
+
+# --------------------------------------------------------------------------
+# fp8 权重缓存（每层一份，滚动复用：键是 w13 的 data_ptr）
+# --------------------------------------------------------------------------
+_W_CACHE: Dict[int, dict] = {}
+_PAIR_CACHE: Dict[int, torch.Tensor] = {}
+_MAX_LAYER_CACHE = 2
+
+
+def _pair_table(device) -> torch.Tensor:
+    key = int(device.index or 0)
+    t = _PAIR_CACHE.get(key)
+    if t is None:
+        lut = torch.tensor(_MXFP4_LUT_VALS, dtype=torch.float32, device=device)
+        pair = torch.zeros((16, 256), dtype=torch.int32, device=device)
+        byte_rows = []
+        for d in range(16):
+            vals = lut * (2.0 ** (-d))
+            b8 = vals.to(torch.float8_e4m3fn).view(torch.uint8).to(torch.int64)
+            byte_rows.append(b8.cpu().tolist())
+        for d in range(16):
+            row = byte_rows[d]
+            for byte in range(256):
+                pair[d, byte] = int(row[byte & 15]) | (int(row[byte >> 4]) << 8)
+        _PAIR_CACHE[key] = pair
+        t = pair
+    return t
+
+
+def _prep_one(w_packed: torch.Tensor, w_scale: torch.Tensor, pair: torch.Tensor):
+    """[NB, K/2] u8 + [NB, K/32] u8 -> (fp8 [NB,K], col_scale [NB])"""
+    NB, KH = w_packed.shape
+    K = KH * 2
+    w_flat = w_packed.reshape(NB, KH).contiguous()
+    s_flat = w_scale.reshape(NB, K // 32).contiguous()
+    m_n = s_flat.amax(dim=-1).contiguous()                     # uint8 [NB]
+    col = torch.pow(
+        torch.tensor(2.0, device=w_packed.device), (m_n.float() - 127.0)
+    ).to(torch.float32)
+    out = torch.empty((NB, K), dtype=torch.float8_e4m3fn, device=w_packed.device)
+    kern = _build_unpack(NB, K)
+    kern(w_flat, s_flat, m_n, pair, out.view(torch.uint16).view(NB, KH))
+    return out, col
+
+
+def get_fp8_weights(w13: torch.Tensor, s13: torch.Tensor, w2: torch.Tensor, s2: torch.Tensor):
+    """把本层的 MXFP4 权重转成 fp8（带缓存）。返回 (w13_fp8, col13, w2_fp8, col2)。"""
+    key = int(w13.data_ptr())
+    ent = _W_CACHE.get(key)
+    if ent is not None:
+        return ent
+    pair = _pair_table(w13.device)
+    E, N13, _ = w13.shape
+    w13_fp8, col13 = _prep_one(w13.reshape(E * N13, -1), s13.reshape(E * N13, -1), pair)
+    E2, N2, _ = w2.shape
+    w2_fp8, col2 = _prep_one(w2.reshape(E2 * N2, -1), s2.reshape(E2 * N2, -1), pair)
+    ent = (
+        w13_fp8.view(E, N13, -1),
+        col13,
+        w2_fp8.view(E2, N2, -1),
+        col2,
+    )
+    if len(_W_CACHE) >= _MAX_LAYER_CACHE:
+        _W_CACHE.clear()
+    _W_CACHE[key] = ent
+    return ent
+
+
+def _quant_rows(x: torch.Tensor):
+    """per-token fp8 量化，返回 (x8, scale) 使 x ≈ x8 * scale[:, None]。"""
+    amax = x.float().abs().amax(dim=-1).clamp_min(1e-8)
+    scale = (amax / 448.0).to(torch.float32)
+    x8 = (x.float() / scale[:, None]).to(torch.float8_e4m3fn)
+    return x8, scale
+
+
+def qfnmx_moe_fp8_forward(
+    hidden_states: torch.Tensor,
+    w13: torch.Tensor,
+    s13: torch.Tensor,
+    w2: torch.Tensor,
+    s2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    activation: str = "silu",
+) -> torch.Tensor:
+    """MXFP4 专家的 fp8 前向（prefill 大 batch 用）。语义与 fused_experts 对齐。"""
+    from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
+        moe_align_block_size,
+    )
+
+    num_tokens, K = hidden_states.shape
+    topk = topk_ids.shape[1]
+    E = w13.shape[0]
+    N13 = w13.shape[1]          # 2 * I（本 rank）
+    I = N13 // 2
+    P = num_tokens * topk
+    BM = 128
+    w13_fp8, col13, w2_fp8, col2 = get_fp8_weights(w13, s13, w2, s2)
+
+    sorted_ids, expert_ids, num_post = moe_align_block_size(topk_ids, BM, E)
+    num_post = int(num_post.item()) if torch.is_tensor(num_post) else int(num_post)
+    npb = (num_post + BM - 1) // BM
+    if sorted_ids.numel() < npb * BM:
+        pad = npb * BM - sorted_ids.numel()
+        sorted_ids = torch.cat(
+            [sorted_ids, torch.full((pad,), P, dtype=sorted_ids.dtype, device=sorted_ids.device)]
+        )
+
+    h8, hscale = _quant_rows(hidden_states)                       # [T, K]
+    # 展平成 (token, topk) 槽位：槽位 s 的 token = s // topk
+    slot_of_token = torch.arange(num_tokens, device=hidden_states.device).repeat_interleave(topk)
+    P_pad = npb * BM
+
+    def _pad_rows(x: torch.Tensor, pad_val: float) -> torch.Tensor:
+        if P_pad == P:
+            return x
+        out = torch.full((P_pad,) + x.shape[1:], pad_val, dtype=x.dtype, device=x.device)
+        out[:P] = x
+        return out
+
+    a8_pad = _pad_rows(h8[slot_of_token], 0.0)
+    asc_pad = _pad_rows(hscale[slot_of_token], 1.0)
+
+    gate_up = torch.empty((P_pad, N13), dtype=torch.bfloat16, device=hidden_states.device)
+    gemm1 = _build_gemm(P_pad, N13, K, E, BM, 256, 128, 3, 256)
+    gemm1(
+        a8_pad,
+        asc_pad,
+        w13_fp8.view(-1, K),
+        col13,
+        sorted_ids,
+        expert_ids[:npb].contiguous(),
+        gate_up,
+    )
+
+    act = gate_up[:P]
+    g, u = act[:, :I], act[:, I:]
+    if activation == "silu":
+        act2 = (torch.nn.functional.silu(g.float()) * u.float()).to(torch.bfloat16)
+    else:
+        act2 = (torch.nn.functional.gelu(g.float()) * u.float()).to(torch.bfloat16)
+
+    a2_8, a2_scale = _quant_rows(act2)
+    a2_pad = _pad_rows(a2_8, 0.0)
+    a2sc_pad = _pad_rows(a2_scale, 1.0)
+    out_sorted = torch.empty((P_pad, K), dtype=torch.bfloat16, device=hidden_states.device)
+    gemm2 = _build_gemm(P_pad, K, I, E, BM, 256, 64, 3, 256)
+    gemm2(
+        a2_pad,
+        a2sc_pad,
+        w2_fp8.view(-1, I),
+        col2,
+        sorted_ids,
+        expert_ids[:npb].contiguous(),
+        out_sorted,
+    )
+
+    w = topk_weights.reshape(-1).to(torch.float32)
+    out = torch.zeros((num_tokens, K), dtype=torch.float32, device=hidden_states.device)
+    out.index_add_(0, slot_of_token, out_sorted[:P].float() * w[:, None])
+    return out.to(hidden_states.dtype)

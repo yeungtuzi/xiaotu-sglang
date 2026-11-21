@@ -1303,6 +1303,42 @@ def fused_experts_impl(
     swiglu_limit: Optional[float] = None,
     gate_up_interleaved: bool = True,
 ):
+    # QFNMX_MOE_FP8：MXFP4 专家走"解包 fp8 + 纯 fp8 GEMM"，
+    # 仅大 batch（prefill）启用；小 batch（decode/capture）仍走 Triton int4。
+    # 设计与实测见 dev-docs/DESIGN_MOE_FP8_INTEGRATION.md。
+    import os as _os_fp8
+
+    if use_int4_w4a16 and _os_fp8.environ.get("QFNMX_MOE_FP8", "0") == "1":
+        _rows = int(hidden_states.shape[0]) * int(topk_ids.shape[1])
+        _min_rows = int(_os_fp8.environ.get("QFNMX_MOE_FP8_MIN_ROWS", "512"))
+        try:
+            _capturing = bool(torch.musa.is_current_stream_capturing())
+        except Exception:
+            _capturing = False
+        if _rows >= _min_rows and not _capturing:
+            try:
+                from sglang.kernels.ops.moe.qfnmx_moe_fp8 import qfnmx_moe_fp8_forward
+
+                return qfnmx_moe_fp8_forward(
+                    hidden_states,
+                    w1,
+                    w1_scale,
+                    w2,
+                    w2_scale,
+                    topk_weights,
+                    topk_ids,
+                    activation=activation,
+                )
+            except Exception as _e_fp8:  # 任何问题都退回已验证的 int4 路径
+                import logging as _lg_fp8
+
+                _lg_fp8.getLogger(__name__).warning(
+                    "QFNMX_MOE_FP8 disabled after failure: %s: %s",
+                    type(_e_fp8).__name__,
+                    _e_fp8,
+                )
+                _os_fp8.environ["QFNMX_MOE_FP8"] = "0"
+
     padded_size = padding_size
     if not (use_fp8_w8a8 or use_int8_w8a8) or block_shape is not None or _use_aiter:
         padded_size = 0
