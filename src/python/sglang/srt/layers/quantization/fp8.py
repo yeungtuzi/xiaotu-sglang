@@ -991,7 +991,7 @@ class Fp8LinearMethod(LinearMethodBase):
                     bias=bias,
                 )
 
-            return self.w8a8_block_fp8_linear(
+            out = self.w8a8_block_fp8_linear(
                 input=x,
                 weight=layer.weight,
                 block_size=self.weight_block_size,
@@ -999,6 +999,72 @@ class Fp8LinearMethod(LinearMethodBase):
                 input_scale=None,
                 bias=bias,
             )
+            # QFNMX_LIN_CHECK：用"按 128 块反量化权重 + 同样的按块动态量化激活"
+            # 的 torch 参考，核验 block-FP8 GEMM 的数值（块索引/scale 方向错会 O(1) 偏差）。
+            try:
+                import os as _os_lc
+
+                if _os_lc.path.exists(
+                    "/home/mccuseradmin/s5000/probe/gates/lin_check"
+                ):
+                    _n = globals().get("_qfnmx_lin_n", 0)
+                    _pfx = getattr(layer, "prefix", None) or getattr(
+                        layer, "name", "?"
+                    )
+                    if _n < 24 and "layers.0." in str(_pfx) or "layers.1." in str(_pfx):
+                        globals()["_qfnmx_lin_n"] = _n + 1
+                        import torch.nn.functional as _F
+
+                        _w = layer.weight
+                        _s = layer.weight_scale_inv
+                        _N, _K = _w.shape
+                        _bN, _bK = _s.shape
+                        _w32 = _w.to(torch.float32).view(
+                            _bN, _N // _bN, _bK, _K // _bK
+                        )
+                        _wdq = (
+                            (_w32 * _s.to(torch.float32).view(_bN, 1, _bK, 1))
+                            .reshape(_N, _K)
+                            .to(x.dtype)
+                        )
+
+                        def _dq_act(_t, _bs=128):
+                            _k = _t.shape[-1]
+                            _nb = (_k + _bs - 1) // _bs
+                            _f = _t.to(torch.float32)
+                            if _nb * _bs != _k:
+                                _f = _F.pad(_f, (0, _nb * _bs - _k))
+                            _r = _f.view(*_f.shape[:-1], _nb, _bs)
+                            _am = _r.abs().amax(-1, keepdim=True).clamp_min(1e-12)
+                            _sc = _am / 448.0
+                            _q = (_r / _sc).clamp(-448.0, 448.0).to(
+                                torch.float8_e4m3fn
+                            )
+                            return (
+                                (_q.to(torch.float32) * _sc)
+                                .view(*_t.shape[:-1], _nb * _bs)[..., :_k]
+                                .to(x.dtype)
+                            )
+
+                        _ref = _F.linear(_dq_act(x), _wdq)
+                        if bias is not None:
+                            _ref = _ref + bias
+                        _d = float((_ref.float() - out.float()).abs().amax())
+                        _sc0 = float(out.float().abs().amax()) or 1.0
+                        print(
+                            "[LIN_CHECK] %-52s x=%s out=%s maxdiff=%.3e rel=%.3e"
+                            % (
+                                str(_pfx)[-52:],
+                                tuple(x.shape),
+                                tuple(out.shape),
+                                _d,
+                                _d / _sc0,
+                            ),
+                            flush=True,
+                        )
+            except Exception as _e_lc:
+                print("[LIN_CHECK] fail %s" % (_e_lc,), flush=True)
+            return out
 
         return apply_fp8_linear(
             input=x,

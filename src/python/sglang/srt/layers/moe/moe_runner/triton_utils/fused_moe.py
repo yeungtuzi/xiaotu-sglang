@@ -456,7 +456,7 @@ def fused_experts(
         )
         return hidden_states
     else:
-        return outplace_fused_experts(
+        _res_moe = outplace_fused_experts(
             hidden_states,
             w1,
             w2,
@@ -487,6 +487,75 @@ def fused_experts(
             swiglu_limit=moe_runner_config.swiglu_limit,
             gate_up_interleaved=moe_runner_config.gate_up_interleaved,
         )
+        # QFNMX_MOE_DUMP：把 layer0/1 的 MoE 入参、路由、打包权重与我们的输出落盘，
+        # 供离线用"纯 torch 反量化参考"逐位核对 kernel 数值。
+        try:
+            import os as _osd
+
+            _g = "/home/mccuseradmin/s5000/probe/gates/moe_dump"
+            _capd = False
+            try:
+                _capd = bool(torch.musa.is_current_stream_capturing())
+            except Exception:
+                pass
+            from sglang.srt.layers.moe.qfnmx_layer_ctx import (
+                get_layer as _qc_gld,
+            )
+
+            _layd = _qc_gld()
+            if (
+                _osd.path.exists(_g)
+                and not _capd
+                and _layd in (0, 1)
+                and int(hidden_states.shape[0]) in (51, 60)
+                and str(moe_runner_config.activation) == "silu"
+                and bool(getattr(moe_runner_config, "is_gated", True))
+            ):
+                _out = _osd.environ.get("QFNMX_DUMP_DIR", "/home/mccuseradmin/s5000/transfer")
+                _p = "%s/moe_L%d_M%d.pt" % (_out, _layd, int(hidden_states.shape[0]))
+                if not _osd.path.exists(_p):
+                    torch.save(
+                        {
+                            "hidden": hidden_states.detach().float().cpu(),
+                            "topk_ids": topk_ids.detach().cpu(),
+                            "topk_weights": topk_weights.detach().float().cpu(),
+                            "out": (
+                                None
+                                if _res_moe is None
+                                else _res_moe.detach().float().cpu()
+                            ),
+                            "w1": w1.detach().cpu(),
+                            "w2": w2.detach().cpu(),
+                            "w1_scale": None
+                            if w1_scale is None
+                            else w1_scale.detach().cpu(),
+                            "w2_scale": None
+                            if w2_scale is None
+                            else w2_scale.detach().cpu(),
+                            "block_shape": block_shape,
+                            "routed_scaling_factor": float(
+                                moe_runner_config.routed_scaling_factor or 1.0
+                            ),
+                            "gate_up_interleaved": bool(
+                                moe_runner_config.gate_up_interleaved
+                            ),
+                        },
+                        _p,
+                    )
+                    print(
+                        "[MOE_DUMP] saved %s (%s) w1=%s/%s w1s=%s"
+                        % (
+                            _p,
+                            tuple(_res_moe.shape) if _res_moe is not None else None,
+                            tuple(w1.shape),
+                            w1.dtype,
+                            None if w1_scale is None else tuple(w1_scale.shape),
+                        ),
+                        flush=True,
+                    )
+        except Exception as _ed:
+            print("[MOE_DUMP] fail %s" % (_ed,), flush=True)
+        return _res_moe
 
 
 @torch.compile

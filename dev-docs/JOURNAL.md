@@ -344,3 +344,55 @@ greedy（temperature=0）实测：
 下一步做**带参考实现的数值对比**：把 MXFP4 专家权重量化成 bf16 参考，
 在真实激活上比较 `fused_moe` 输出与 torch 参考（并扫 tile 配置），
 以及把 FP8_PB_WO 块量化按 128×128 反量化后比较 linear 输出。
+
+---
+
+## 2026-11-21 15:05  J12 · 两个量化 kernel 都用"纯 torch 反量化参考"验过了；发现长 prefill 崩溃
+
+### 1) block-FP8 线性（156 个投影）：**数值正确**
+
+探针 `[LIN_CHECK]`（gate=`gates/lin_check`，挂在 `Fp8LinearMethod.apply` 的 block 分支）：
+用"按 128×128 块反量化权重 + 同等按块动态量化激活"的 torch 参考比对。
+
+```
+layers.0.linear_attn.in_proj_qkvz  x=(1,2560) out=(1,8192)  maxdiff=6.25e-02  rel=2.2e-03
+layers.1.linear_attn.in_proj_qkvz  x=(1,2560) out=(1,8192)  maxdiff=3.12e-02  rel=1.8e-03
+```
+rel≈2e-3 正是 **bf16 输出量化台阶**（2^-8≈3.9e-3 的一半），⇒ 块索引/scale 方向都对。
+
+### 2) MXFP4 专家 MoE：**数值正确**，且布局已逐字节确认
+
+`tools/moe_layout2.py` 用字节匹配解出 TP=2 下传给 kernel 的张量布局：
+
+- `w1[e] = cat([gate[e][r*320:(r+1)*320], up[e][r*320:(r+1)*320]], 0)`，uint8（K 维 2 值/字节，**低半字节=偶 K**）
+- `w2[e] = down[e][:, r*160:(r+1)*160]`（K 维按中间通道切半）
+- scale = **E8M0**（uint8）：值 ×2^(s−127)，每 32 个 K 一个
+- 实测 `w2[0] == down[:, 160:320]` **逐字节相等**、`w1[0]` 前 8 行 == `gate[320..327]` ⇒ 该 dump 是 rank1
+
+`tools/moe_ref.py`（E2M1 LUT {0,.5,1,1.5,2,3,4,6} + 符号位）在真实激活上比：
+```
+max|ours-ref| = 7.33e-04   rel = 5.65e-03   (ours_absmax 0.1299 / ref 0.1303)
+per-token maxdiff: [3e-4, 2e-4, 5e-4, 1e-4, 1e-4, 7e-4]
+```
+⇒ 与参考一致到 bf16/fp8 量化噪声级。**MoE kernel 与 cfg16 搭配是"正确"的**（不只是"自洽"）。
+
+### 3) ★ 新硬故障：prefill ≥1024 token 直接崩（QSA indexer）
+
+| prompt 长度 | 结果 |
+|---|---|
+| 512 | ✅ 正常出 32 token |
+| 1024 | ❌ 服务崩：`RuntimeError: MUSA error: an illegal memory access` |
+| 1700 | ❌（服务已死，连接拒绝） |
+
+traceback 落在 `qsa/metadata.py:204` 的 `int(compressed_cu_seqlens[-1].item())`——
+这是**异步错误**的收敛点，不是真凶；`build_qsa_row_ranges` 本身是纯 torch。
+⇒ 真凶是它之前某个 kernel/越界写。正在用 `MUSA_LAUNCH_BLOCKING=1` 复现定位。
+
+**这条是当前最高优先级**：用户口径的"真实完整源码总结"必须能跑长上下文，
+1024 就崩根本没得测。
+
+### 4) 用户新增性能口径（已记，正确性之后再执行）
+
+- 优先走 **FP8 计算路径**，**不要把 fp8 / mxfp4 反量化成 bf16** 再算；
+- triton 在 fp8 上性能差，**自写 TileLang 算子**实测可到 **680~700 GFlops** 级（S5000 fp8 峰值 >1T）；
+- 目标：**prefill > 4000 tok/s**。
