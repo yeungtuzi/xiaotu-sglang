@@ -61,3 +61,17 @@
 | name | client | L-1 | L101 | L103 | L104 | moe_topk | trace |
 |---|---|---|---|---|---|---|---|
 | cfg16 | 6.835234 |  |  |  |  | L01 rows=51 id_diff=52 w_maxdiff=2.171e-02 ❌ | M=51 topk=10 E=512 N=640 w1=(512, 640, 1280)/torch.uint8 w2=(512, 2560, 160)/torch.uint8 block=(0, 32) fp8w8a8=False int8w8a8=False int4w4a16=True act=silu gate |
+
+## A/B 1400
+
+| name | client | L-1 | L101 | L103 | L104 | moe_topk | trace |
+|---|---|---|---|---|---|---|---|
+| c16_hcmixoff | 6.835234 |  |  |  |  | L01 rows=51 id_diff=52 w_maxdiff=2.171e-02 ❌ | M=51 topk=10 E=512 N=640 w1=(512, 640, 1280)/torch.uint8 w2=(512, 2560, 160)/torch.uint8 block=(0, 32) fp8w8a8=False int8w8a8=False int4w4a16=True act=silu gate |
+| c16_hcfoldoff | 6.835234 |  |  |  |  | L01 rows=51 id_diff=52 w_maxdiff=2.171e-02 ❌ | M=51 topk=10 E=512 N=640 w1=(512, 640, 1280)/torch.uint8 w2=(512, 2560, 160)/torch.uint8 block=(0, 32) fp8w8a8=False int8w8a8=False int4w4a16=True act=silu gate |
+| c16_hcfusoff | 6.835234 |  |  |  |  | L01 rows=51 id_diff=52 w_maxdiff=2.171e-02 ❌ | M=51 topk=10 E=512 N=640 w1=(512, 640, 1280)/torch.uint8 w2=(512, 2560, 160)/torch.uint8 block=(0, 32) fp8w8a8=False int8w8a8=False int4w4a16=True act=silu gate |
+
+## A/B 1410
+
+| name | client | L-1 | L101 | L103 | L104 | moe_topk | trace |
+|---|---|---|---|---|---|---|---|
+| c16_ggntorch | 8.224237 |  |  |  |  | L01 rows=51 id_diff=52 w_maxdiff=2.171e-02 ❌ | M=51 topk=10 E=512 N=640 w1=(512, 640, 1280)/torch.uint8 w2=(512, 2560, 160)/torch.uint8 block=(0, 32) fp8w8a8=False int8w8a8=False int4w4a16=True act=silu gate |

@@ -189,3 +189,45 @@ S2000/S2001/S2002/S2003（prepare 入口 hidden / 出口 hidden / 出口 residua
 找固定跳过前 9 行的循环起点；确认后用最小离线用例复现（同一输入、不同行数 ⇒ 前 9 行不同）。
 
 **当前服务**：`gapprobe5`（cfg16 + 探针），health=200，仍不正确（客户端因果差 6.84）。
+
+---
+
+## 2026-11-21 14:05  J9 · 追到 HC mix：输入逐位相同、输出全错；并逐项排除 HC 相关开关
+
+**新增探针**：`stream.input()`（S3000/3001/3002）、`gated._read()`（S3010/3011/3012）、
+`GatedResidual.mix()` 内（S3020 传入的 normalized_input / S3021 现场重算的 hc_norm，另有
+`[MIX_CHECK] stale_norm_maxdiff`）。
+
+**观察（cfg16，51 vs 60，两 rank 一致）**
+
+| 观测点 | 值 |
+|---|---|
+| S3000 `stream.input` 的 hidden | 0 |
+| S3001 `stream.input` 的 residual | 0 |
+| S3002 `pending.value` | 0 |
+| **S3010 `mix(residual)` 的输出（layer1 的 attn read）** | **1.576e+01，diffrows=51** |
+| S3011 mix 返回的 residual（= 输入） | 0 |
+| S3012 mix 返回的 payload(norm_g) | 9.96e-02 ~ 7.87e-01，diffrows=51 |
+| S3021 现场重算 `hc_norm(hyper_input)` | **5.93e-02，diffrows=[0..8]**（attn read） |
+
+⇒ **`mix()` 的输入逐位相同，输出全 51 行都不同** ⇒ 不是"前 9 行"那么简单，
+而是 HC mix 内部读了与请求相关的状态/异步结果。
+
+**本轮 A/B（全部单变量，基于 cfg16）—— 都无效**
+
+| 变量 | 客户端 max\|diff\| |
+|---|---:|
+| 基线 cfg16 | 6.835234 |
+| `SGLANG_HC_MIX_TRITON=0` | 6.835234（**逐位相同** ⇒ 该快路在本形状未被使用） |
+| `SGLANG_HC_NORM_FOLD=0` | 6.835234（同上） |
+| `SGLANG_HC_DECODE_FUSION=0` | 6.835234（同上） |
+| `QFNMX_GGN_TORCH=1`（grouped norm 强制纯 torch） | 8.224237（变了但没修好） |
+
+**结论（实测）**
+1. HC 的那几个"快路开关"在 prefill 的这两个长度上**根本没被走到**（结果逐位相同是判据；
+   注意不能用"没变化"当"已排除"，要看是否逐位相同）。
+2. 强制 torch 版 grouped norm 后 client 差异**变了（6.84→8.22）但未消失** ⇒
+   norm 的数值实现确实参与，但**不是唯一病灶**；说明 mix 里还有第二个随请求变化的状态源。
+3. 下一步必须给"attn read / ffn read"两个调用点**分别编号**（本轮 S3010/S3020 的日志顺序
+   有歧义），并把 `GatedResidualState` 的 `normed` / `gate_partials` 生命周期打出来
+   （怀疑：`clear_coefficients()` 在某些路径上没有调用，导致跨层/跨请求复用陈旧 normed）。

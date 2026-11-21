@@ -1,0 +1,29 @@
+[
+ {
+  "name": "c16_hcmixoff",
+  "ok": true,
+  "log": "ab_1400_c16_hcmixoff",
+  "extra": "QFNMX_MOE_CFG_MIN_M=0 QFNMX_MOE_CFG=16,32,32,1,4,2 SGLANG_HC_MIX_TRITON=0",
+  "client": 6.835234,
+  "trace": "M=51 topk=10 E=512 N=640 w1=(512, 640, 1280)/torch.uint8 w2=(512, 2560, 160)/torch.uint8 block=(0, 32) fp8w8a8=False int8w8a8=False int4w4a16=True act=silu gated=True no_combine=False inplace=False fused_quant=False",
+  "moe_topk": "L01 rows=51 id_diff=52 w_maxdiff=2.171e-02 ❌"
+ },
+ {
+  "name": "c16_hcfoldoff",
+  "ok": true,
+  "log": "ab_1400_c16_hcfoldoff",
+  "extra": "QFNMX_MOE_CFG_MIN_M=0 QFNMX_MOE_CFG=16,32,32,1,4,2 SGLANG_HC_NORM_FOLD=0",
+  "client": 6.835234,
+  "trace": "M=51 topk=10 E=512 N=640 w1=(512, 640, 1280)/torch.uint8 w2=(512, 2560, 160)/torch.uint8 block=(0, 32) fp8w8a8=False int8w8a8=False int4w4a16=True act=silu gated=True no_combine=False inplace=False fused_quant=False",
+  "moe_topk": "L01 rows=51 id_diff=52 w_maxdiff=2.171e-02 ❌"
+ },
+ {
+  "name": "c16_hcfusoff",
+  "ok": true,
+  "log": "ab_1400_c16_hcfusoff",
+  "extra": "QFNMX_MOE_CFG_MIN_M=0 QFNMX_MOE_CFG=16,32,32,1,4,2 SGLANG_HC_DECODE_FUSION=0",
+  "client": 6.835234,
+  "trace": "M=51 topk=10 E=512 N=640 w1=(512, 640, 1280)/torch.uint8 w2=(512, 2560, 160)/torch.uint8 block=(0, 32) fp8w8a8=False int8w8a8=False int4w4a16=True act=silu gated=True no_combine=False inplace=False fused_quant=False",
+  "moe_topk": "L01 rows=51 id_diff=52 w_maxdiff=2.171e-02 ❌"
+ }
+]

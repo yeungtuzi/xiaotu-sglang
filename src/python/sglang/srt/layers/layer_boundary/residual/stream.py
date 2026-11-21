@@ -272,6 +272,18 @@ class ResidualStream:
 
     def input(self, hidden):
         self.check(hidden)
+        try:
+            from sglang.srt.layers.moe.qfnmx_layer_ctx import get_layer as _qc_gl
+
+            if _qc_gl() in (0, 1, 2):
+                from sglang.srt.layers.qfnmx_causal import cmp as _qc_cmp
+
+                _qc_cmp(3000 + 10 * _qc_gl(), hidden)
+                _qc_cmp(3001 + 10 * _qc_gl(), self.residual)
+                if self.pending is not None:
+                    _qc_cmp(3002 + 10 * _qc_gl(), self.pending.value)
+        except Exception as _qc_e:
+            print("[CAUSAL] stream.input probe fail %s" % (_qc_e,), flush=True)
         if self.pending is not None:
             _qfnmx_dbg_stream("input", self.pending.for_boundary(), self.residual)
             return self.pending.for_boundary(), self.residual

@@ -70,6 +70,17 @@ class GatedResidualState:
             )
         hidden_states, residuals = mix(residual)
         residual, self.normed, payload = residuals
+        try:
+            from sglang.srt.layers.moe.qfnmx_layer_ctx import get_layer as _qc_gl
+
+            if _qc_gl() in (0, 1, 2):
+                from sglang.srt.layers.qfnmx_causal import cmp as _qc_cmp
+
+                _qc_cmp(3010 + 10 * _qc_gl(), hidden_states, streams=0)
+                _qc_cmp(3011 + 10 * _qc_gl(), residual, streams=0)
+                _qc_cmp(3012 + 10 * _qc_gl(), payload, streams=0)
+        except Exception as _qc_e:
+            print("[CAUSAL] gated._read probe fail %s" % (_qc_e,), flush=True)
         # The third slot carries decode gate partials, or -- for a folded
         # read that materialized no normed residual -- the per-branch norm
         # factors; the combine distinguishes them by rank.

@@ -107,6 +107,7 @@ class GroupedGemmaRMSNorm(nn.Module):
             self._jit_group_size is not None
             and x.is_cuda
             and x.dtype in (torch.bfloat16, torch.float16)
+            and _os.environ.get("QFNMX_GGN_TORCH", "0") != "1"  # 强制纯 torch 参考路径
         ):
             from sglang.kernels.ops.layernorm.grouped_gemma_rmsnorm import (
                 grouped_gemma_rmsnorm,
@@ -505,6 +506,31 @@ class GatedResidual(HyperConnectionBase):
             assert self.config.hc_per_branch_norm
             assert normalized_input.shape == hyper_input.shape
             hyper_input_normed = normalized_input
+            # QFNMX：normalized_input 是上一层里预算好的 norm；必须等于对当前
+            # residual 现场算的 norm，否则就是"跨层/跨请求的陈旧状态"。
+            try:
+                import os as _qc_os
+
+                if _qc_os.path.exists(
+                    "/home/mccuseradmin/s5000/probe/gates/mix_check"
+                ):
+                    from sglang.srt.layers.moe.qfnmx_layer_ctx import get_layer as _qc_gl3
+                    from sglang.srt.layers.qfnmx_causal import cmp as _qc_cmp3
+                    import torch as _qc_t3
+
+                    if _qc_gl3() in (0, 1, 2):
+                        _fresh = self.hc_norm(hyper_input)
+                        _d = float((_fresh.float() - hyper_input_normed.float()).abs().amax())
+                        print(
+                            "[MIX_CHECK] L%d rows=%d stale_norm_maxdiff=%.3e norm_scale=%.3e"
+                            % (_qc_gl3(), int(hyper_input.shape[0]), _d,
+                               float(_fresh.float().abs().amax())),
+                            flush=True,
+                        )
+                        _qc_cmp3(3020 + 10 * _qc_gl3(), hyper_input_normed, streams=0)
+                        _qc_cmp3(3021 + 10 * _qc_gl3(), _fresh, streams=0)
+            except Exception as _qc_e3:
+                print("[MIX_CHECK] fail %s" % (_qc_e3,), flush=True)
         elif self.config.hc_per_branch_norm:
             hyper_input_normed = self.hc_norm(hyper_input)
         else:
