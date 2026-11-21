@@ -1,0 +1,44 @@
+[
+ {
+  "name": "nofuseq",
+  "ok": true,
+  "log": "ab_1250_nofuseq",
+  "extra": "QFNMX_NO_FUSE_QUANT=1",
+  "client": 15.42502,
+  "trace": "M=51 topk=10 E=512 N=640 w1=(512, 640, 1280)/torch.uint8 w2=(512, 2560, 160)/torch.uint8 block=(0, 32) fp8w8a8=False int8w8a8=False int4w4a16=True act=silu gated=True no_combine=False inplace=False fused_quant=False",
+  "L-1": 0.0,
+  "L100": 0.0,
+  "L101": 0.0,
+  "L104": 0.0,
+  "moe_topk": "topk rows=51 id_diff=508 w_maxdiff=3.800e-01 ❌",
+  "L103": 0.2959
+ },
+ {
+  "name": "noalignjit",
+  "ok": true,
+  "log": "ab_1250_noalignjit",
+  "extra": "QFNMX_ALIGN_JIT=0",
+  "client": 14.0016,
+  "trace": "M=51 topk=10 E=512 N=640 w1=(512, 640, 1280)/torch.uint8 w2=(512, 2560, 160)/torch.uint8 block=(0, 32) fp8w8a8=False int8w8a8=False int4w4a16=True act=silu gated=True no_combine=False inplace=False fused_quant=False",
+  "L-1": 0.0,
+  "L100": 0.0,
+  "L101": 0.0,
+  "L104": 0.0,
+  "moe_topk": "topk rows=51 id_diff=508 w_maxdiff=3.135e-01 ❌",
+  "L103": 0.2959
+ },
+ {
+  "name": "nosumred",
+  "ok": true,
+  "log": "ab_1250_nosumred",
+  "extra": "QFNMX_SUMRED_TORCH=1",
+  "client": 18.02765,
+  "trace": "M=51 topk=10 E=512 N=640 w1=(512, 640, 1280)/torch.uint8 w2=(512, 2560, 160)/torch.uint8 block=(0, 32) fp8w8a8=False int8w8a8=False int4w4a16=True act=silu gated=True no_combine=False inplace=False fused_quant=False",
+  "L-1": 0.0,
+  "L100": 0.0,
+  "L101": 0.0,
+  "L104": 0.0,
+  "moe_topk": "topk rows=51 id_diff=510 w_maxdiff=3.485e-01 ❌",
+  "L103": 0.2959
+ }
+]

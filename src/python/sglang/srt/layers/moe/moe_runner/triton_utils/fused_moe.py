@@ -303,6 +303,87 @@ def fused_experts(
             print("[QFNMX_FE_DUMP] 失败:", _e_fe, flush=True)
 
     topk_weights, topk_ids, _ = topk_output
+    # ==== QFNMX_MOE_TRACE / MOE_CAUSAL（文件门控，免重启）====
+    # 目的：MoE 输入逐位相同（已由 L102/L104 验证）时，逐级判断
+    #       路由 / 对齐 / GEMM1 / 激活+量化 / GEMM2 / 合并 哪一步引入长度依赖。
+    try:
+        import os as _osm
+        import torch as _tsm
+
+        _gd = "/home/mccuseradmin/s5000/probe/gates"
+        _capm = False
+        try:
+            _capm = bool(_tsm.musa.is_current_stream_capturing())
+        except Exception:
+            pass
+        _M = int(hidden_states.shape[0])
+        _chk = _tsm.cuda if False else None  # noqa: F841
+        # (a) 路径画像
+        if _osm.path.exists(_gd + "/moe_trace") and not _capm:
+            _keym = (_M, str(moe_runner_config.activation), tuple(w1.shape))
+            if _keym not in globals().setdefault("_qfnmx_moe_seen", set()):
+                globals()["_qfnmx_moe_seen"].add(_keym)
+                _usefq = (
+                    _is_musa
+                    and str(moe_runner_config.activation) == "silu"
+                    and bool(getattr(moe_runner_config, "is_gated", True))
+                    and bool(use_fp8_w8a8)
+                    and block_shape is not None
+                    and _osm.environ.get("QFNMX_NO_FUSE_QUANT", "1") != "1"
+                )
+                print(
+                    "[MOE_TRACE] M=%d topk=%d E=%d N=%d w1=%s/%s w2=%s/%s block=%s "
+                    "fp8w8a8=%s int8w8a8=%s int4w4a16=%s act=%s gated=%s "
+                    "no_combine=%s inplace=%s fused_quant=%s"
+                    % (
+                        _M, int(topk_ids.shape[1]), int(w1.shape[0]), int(w1.shape[1]),
+                        tuple(w1.shape), w1.dtype, tuple(w2.shape), w2.dtype,
+                        tuple(block_shape) if block_shape is not None else None,
+                        bool(use_fp8_w8a8), bool(use_int8_w8a8), bool(use_int4_w4a16),
+                        str(moe_runner_config.activation),
+                        bool(getattr(moe_runner_config, "is_gated", True)),
+                        bool(moe_runner_config.no_combine), bool(moe_runner_config.inplace),
+                        bool(_usefq),
+                    ),
+                    flush=True,
+                )
+        # (b) 路由因果性：按 (M, layer) 同层配对（layer 号由 model 层循环广播）
+        if _osm.path.exists(_gd + "/moe_causal") and not _capm and _M in (51, 60):
+            from sglang.srt.layers.moe.qfnmx_layer_ctx import get_layer as _gl
+
+            _st = globals().setdefault("_qfnmx_moe_causal", {"buf": {}, "bad": [], "n": 0})
+            _lay = int(_gl())
+            _k = (_lay, "topk")
+            if _M == 51:
+                _st["buf"][_k] = (
+                    topk_ids.detach().to(_tsm.int32).cpu(),
+                    topk_weights.detach().float().cpu(),
+                )
+            else:
+                _ref = _st["buf"].get(_k)
+                if _ref is not None:
+                    _ids1, _w1 = _ref
+                    _n = min(51, int(topk_ids.shape[0]))
+                    _dids = int((_ids1[:_n] != topk_ids[:_n].to("cpu")).sum().item())
+                    _dw = float((_w1[:_n] - topk_weights[:_n].float().to("cpu")).abs().max())
+                    _st["n"] += 1
+                    if _dids or _dw:
+                        _st["bad"].append(_lay)
+                    if _lay in (0, 1, 47) or (_dids == 0 and _lay == 47):
+                        print(
+                            "[MOE_CAUSAL] L%02d rows=%d id_diff=%d w_maxdiff=%.3e %s"
+                            % (_lay, _n, _dids, _dw, "✅" if _dids == 0 and _dw == 0 else "❌"),
+                            flush=True,
+                        )
+                    if _lay == 47:
+                        print(
+                            "[MOE_CAUSAL] 汇总: 比对了 %d 层, 路由不一致层数=%d %s"
+                            % (_st["n"], len(_st["bad"]), _st["bad"][:12]),
+                            flush=True,
+                        )
+    except Exception as _esm:
+        print("[MOE_TRACE] fail %s" % (_esm,), flush=True)
+
     # QFNMX_MOE_PAIR: decode（小 M）走 pair 中心 MXFP4 GEMV
     import os as _os_pair
 

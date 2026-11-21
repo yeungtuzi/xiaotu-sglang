@@ -243,7 +243,7 @@ def _causal_layer(i, hidden_states):
     if not st["on"]:
         return
     h = hidden_states
-    if h is None or getattr(h, "dim", None) is None or h.dim() != 2:
+    if h is None or getattr(h, "dim", None) is None or h.dim() < 2:
         return
     try:
         if _ct.musa.is_current_stream_capturing():
@@ -254,6 +254,8 @@ def _causal_layer(i, hidden_states):
     if rows not in (st["l1"], st["l2"]):
         return
     cur = h.detach().float()
+    if cur.dim() > 2:
+        cur = cur.reshape(cur.shape[0], -1)
     key = (rows, i)
     if rows == st["l1"]:
         if key not in st["buf"]:
@@ -277,6 +279,9 @@ def _causal_layer(i, hidden_states):
         % (_causal_rank(), i, ref.shape[0], cur.shape[0], d, nb, extra),
         flush=True,
     )
+    if 0 < nb < n:
+        _rows = (diff.amax(dim=-1) > 0).nonzero().flatten().tolist()
+        print("[CAUSAL] L%d 差异行=%s" % (i, _rows[:20]), flush=True)
     if i == -1 and d > 0:
         rw = diff.amax(dim=-1)
         top = rw.topk(min(5, n))
@@ -2439,7 +2444,11 @@ class Qwen4ExpLayerExtensionMixin:
     def _run_ffn_stage(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        if getattr(self, "layer_id", -1) in (0, 1, 2, 3):  # QFNMX_CAUSAL_DUMP 子阶段
+            _causal_layer(1002 + 10 * self.layer_id, hidden_states)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        if getattr(self, "layer_id", -1) in (0, 1, 2, 3):  # QFNMX_CAUSAL_DUMP 子阶段
+            _causal_layer(1004 + 10 * self.layer_id, hidden_states)
         if (
             self._decode_moe_comm is not None
             and hidden_states.shape[0] == 1
@@ -2617,6 +2626,8 @@ class Qwen4ExpLinearDecoderLayer(
         hidden_states = self._prepare_attn_stage(
             hidden_states, forward_batch, kwargs.get("ple_batch")
         )
+        if getattr(self, "layer_id", -1) in (0, 1, 2, 3):  # QFNMX_CAUSAL_DUMP 子阶段
+            _causal_layer(1000 + 10 * self.layer_id, hidden_states)
         if getattr(self, "layer_id", -1) in (0, 1, 2, 3, 10, 47):  # QFNMX_STAGE_MULTI
             # QFNMX_ATTN_PROBE: 归一化之后（进入 attention 之前）
             _qfnmx_probe("%s_l0_attn_normed_L0" % getattr(self, "layer_id", -1), hidden_states)
@@ -2649,6 +2660,8 @@ class Qwen4ExpLinearDecoderLayer(
                 except Exception as _egd:
                     print("[GDN_DUMP] fail %s" % (_egd,), flush=True)
                 hidden_states = self.linear_attn(hidden_states, forward_batch)
+                if getattr(self, "layer_id", -1) in (0, 1, 2, 3):  # QFNMX_CAUSAL_DUMP 子阶段
+                    _causal_layer(1001 + 10 * self.layer_id, hidden_states)
                 try:  # QFNMX_GDN_DUMP_OUT
                     import os as _ogo
 
@@ -2671,10 +2684,14 @@ class Qwen4ExpLinearDecoderLayer(
 
         _qk = _qt_begin('boundary')
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        if getattr(self, "layer_id", -1) == 0:  # QFNMX_CAUSAL_DUMP 子阶段102
+            _causal_layer(102, hidden_states)
         _qt_end(_qk)
         _qk = _qt_begin('ffn')
         _qout = self._run_ffn_stage(hidden_states, forward_batch)
         _qt_end(_qk)
+        if getattr(self, "layer_id", -1) in (0, 1, 2, 3):  # QFNMX_CAUSAL_DUMP 子阶段
+            _causal_layer(1003 + 10 * self.layer_id, _qout)
         return _qout
 
 
@@ -3110,6 +3127,12 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         # QFNMX_CAUSAL_DUMP: layer=-1 表示 embedding 之后、第 0 层之前
         _causal_layer(-1, hidden_states)
         for i in range(self.start_layer, self.end_layer):
+            try:  # QFNMX 调试：广播当前层号，供 fused_experts 内的探针同层配对
+                from sglang.srt.layers.moe.qfnmx_layer_ctx import set_layer as _set_layer
+
+                _set_layer(i)
+            except Exception:
+                pass
             layer = self.layers[i]
             if i + 1 < self.end_layer:
                 next_ple = self.layers[i + 1].ple

@@ -1,0 +1,16 @@
+[
+ {
+  "name": "base",
+  "ok": true,
+  "log": "ab_1310_base",
+  "extra": "",
+  "client": 11.05582,
+  "trace": "M=51 topk=10 E=512 N=640 w1=(512, 640, 1280)/torch.uint8 w2=(512, 2560, 160)/torch.uint8 block=(0, 32) fp8w8a8=False int8w8a8=False int4w4a16=True act=silu gated=True no_combine=False inplace=False fused_quant=False",
+  "L-1": 0.0,
+  "L100": 0.0,
+  "L101": 0.0,
+  "L104": 0.0,
+  "moe_topk": "L01 rows=51 id_diff=411 w_maxdiff=2.597e-01 ❌",
+  "L103": 0.2959
+ }
+]

@@ -494,6 +494,14 @@ class TopK(MultiPlatformOp):
         num_token_non_padded: Optional[torch.Tensor] = None,
         expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
     ) -> TopKOutput:
+        # QFNMX_GATE_CAUSAL（文件门控）：判断"路由 logits 是否已随总行数变化"
+        try:
+            import os as _o_gate
+
+            if _o_gate.path.exists("/home/mccuseradmin/s5000/probe/gates/gate_causal"):
+                _qg_cmp(int(getattr(self, "layer_id", -1) or 0), hidden_states, router_logits)
+        except Exception as _e_gate:
+            print("[GATE_CAUSAL] fail %s" % (_e_gate,), flush=True)
         if self.topk_config.output_format is not None:
             output_format = self.topk_config.output_format
         elif get_moe_runner_backend().is_triton_kernels():
@@ -2278,3 +2286,45 @@ def select_experts(
 # ops (and their torch.compile fake impls) were retired here — both CUDA gate
 # paths now route through the unified Triton router (jit_kernel/moe_fused_gate.py),
 # whose Python impl is traceable directly, so no register_fake shim is needed.
+
+
+# ==== QFNMX_GATE_CAUSAL：路由头（gate 线性）输出的长度因果性判据 ====
+def _qg_cmp(layer_id, hidden_states, router_logits):
+    import os
+    import torch
+
+    if layer_id != 0:
+        return
+    try:
+        if torch.musa.is_current_stream_capturing():
+            return
+    except Exception:
+        return
+    M = int(router_logits.shape[0])
+    if M not in (51, 60):
+        return
+    st = globals().setdefault("_qg_state", {})
+    cur = router_logits.detach().float().cpu()
+    hcur = hidden_states.detach().float().cpu()
+    if M == 51:
+        st[51] = (cur, hcur)
+        return
+    ref = st.get(51)
+    if ref is None:
+        return
+    rl, rh = ref
+    n = min(rl.shape[0], cur.shape[0])
+    dl = float((rl[:n] - cur[:n]).abs().max())
+    dh = float((rh[:n] - hcur[:n]).abs().max())
+    print(
+        "[GATE_CAUSAL] L%d rows=%d/%d hidden_maxdiff=%.3e logits_maxdiff=%.3e "
+        "logits_scale=%.3e  argmax_row0 ref=%d cur=%d"
+        % (layer_id, rl.shape[0], cur.shape[0], dh, dl,
+           float(cur[:n].abs().amax()),
+           int(rl[0].argmax()), int(cur[0].argmax())),
+        flush=True,
+    )
+    if dl > 0:
+        # 行错位检查：cur 第 r 行是否等于 ref 第 r+1 行
+        sh = float((rl[1:n] - cur[: n - 1]).abs().max())
+        print("[GATE_CAUSAL] 行错位: ref[r+1] vs cur[r] = %.3e" % sh, flush=True)
