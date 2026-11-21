@@ -200,6 +200,113 @@ def _get_processed_token_count(
 
 
 
+# ---- QFNMX_CAUSAL_DUMP（实验分支 exp/causal-dump）----
+# 判据：同一段 prompt 只改总长度时，前 min(T1,T2) 行的隐状态必须**逐位相同**。
+# 做法：把第 1 次与第 2 次 prefill 批次的逐层隐状态**在本进程内**比对，
+#       每层打印一次最大差 => 第一处非零即病灶层。不落盘、不经过 decode。
+# 旧版缺陷（已在 HANDOFF §8 记录为"L24–L47 缺文件"）：文件名 `L%02d_T%d.pt`
+# 不含 rank/请求号，TP=2 的两个 rank 会互相覆盖同一路径。
+import os as _cos
+import torch as _ct
+
+_CAUSAL_STATE = {
+    "on": _cos.environ.get("QFNMX_CAUSAL_DUMP", "0") == "1",
+    "l1": int(_cos.environ.get("QFNMX_CAUSAL_L1", "51")),
+    "l2": int(_cos.environ.get("QFNMX_CAUSAL_L2", "60")),
+    "buf": {},
+    "rank": -1,
+    "seen": [],
+}
+
+
+def _causal_rank():
+    if _CAUSAL_STATE["rank"] < 0:
+        r = 0
+        try:
+            import torch.distributed as _cd
+
+            if _cd.is_initialized():
+                r = int(_cd.get_rank())
+        except Exception:
+            r = 0
+        _CAUSAL_STATE["rank"] = r
+    return _CAUSAL_STATE["rank"]
+
+
+def _causal_layer(i, hidden_states):
+    """按 seq 长度（行数）配对：L1 的批次存缓冲，L2 的批次与之比对前 L1 行。
+
+    正确实现（因果）下，两者前 L1 行必须**逐位相同**。layer=-1 是 embedding 之后。
+    文件名/键都带 rank（旧实现按 "L%02d_T%d.pt" 落盘会跨 rank 互相覆盖）。
+    """
+    st = _CAUSAL_STATE
+    if not st["on"]:
+        return
+    h = hidden_states
+    if h is None or getattr(h, "dim", None) is None or h.dim() != 2:
+        return
+    try:
+        if _ct.musa.is_current_stream_capturing():
+            return
+    except Exception:
+        pass
+    rows = int(h.shape[0])
+    if rows not in (st["l1"], st["l2"]):
+        return
+    cur = h.detach().float()
+    key = (rows, i)
+    if rows == st["l1"]:
+        if key not in st["buf"]:
+            st["buf"][key] = cur.cpu()
+        return
+    ref = st["buf"].get((st["l1"], i))
+    if ref is None:
+        return
+    n = min(ref.shape[0], cur.shape[0])
+    a = ref[:n].to(cur.device)
+    diff = (a - cur[:n]).abs()
+    d = float(diff.amax())
+    nb = int((diff.amax(dim=-1) > 0).sum().item())
+    w = int(cur.shape[-1])
+    extra = ""
+    if w % 4 == 0 and w > 2560:
+        ps = [float(diff[:, k * (w // 4):(k + 1) * (w // 4)].amax()) for k in range(4)]
+        extra = " perstream=" + ",".join("%.2e" % x for x in ps)
+    print(
+        "[CAUSAL] r%d L%02d rows=%d/%d maxdiff=%.3e diffrows=%d%s"
+        % (_causal_rank(), i, ref.shape[0], cur.shape[0], d, nb, extra),
+        flush=True,
+    )
+    if i == -1 and d > 0:
+        rw = diff.amax(dim=-1)
+        top = rw.topk(min(5, n))
+        print(
+            "[CAUSAL] L-1 行级 top: " + ", ".join(
+                "row%d=%.3e" % (int(k), float(v))
+                for v, k in zip(top.values.tolist(), top.indices.tolist())),
+            flush=True,
+        )
+        fi = int(diff.argmax())
+        r0, c0 = fi // w, fi % w
+        print(
+            "[CAUSAL] L-1 argmax row=%d col=%d  ref=%.6f cur=%.6f  |cur|max=%.3e"
+            % (r0, c0, float(a[r0, c0]), float(cur[r0, c0]), float(cur.abs().amax())),
+            flush=True,
+        )
+        # 行错位假设：cur 的第 r 行是否等于 ref 的第 r+1 行？
+        if n > 2:
+            sh = (ref[1:n].to(cur.device) - cur[: n - 1]).abs().amax().item()
+            sh2 = (ref[: n - 1].to(cur.device) - cur[1:n]).abs().amax().item()
+            print(
+                "[CAUSAL] L-1 行错位检查: ref[r+1]vs cur[r]=%.3e  ref[r]vs cur[r+1]=%.3e"
+                % (float(sh), float(sh2)),
+                flush=True,
+            )
+    if i == 47 and rows == st["l2"]:
+        print("[CAUSAL] 48 层扫描完成（第一处非零 maxdiff 即病灶层）", flush=True)
+        st["buf"].clear()
+
+
 # ---- QFNMX 计时探针（env QFNMX_T=1；后台线程每 5s 打印各段平均值）----
 import os as _qos
 import threading as _qth
@@ -3000,6 +3107,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             )
         aux_hidden_states = AuxHiddenStateList()
         normalized_input = None
+        # QFNMX_CAUSAL_DUMP: layer=-1 表示 embedding 之后、第 0 层之前
+        _causal_layer(-1, hidden_states)
         for i in range(self.start_layer, self.end_layer):
             layer = self.layers[i]
             if i + 1 < self.end_layer:
@@ -3034,35 +3143,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     ),
                 )
 
-            # QFNMX_LAYER_DUMP: 逐层隐状态落盘（仅 prefill，seq>1）。
-            # 用途：同一 prompt 只改长度，前 N 行的隐状态必须逐位相同；
-            # 第一个不一致的层即病灶层，且完全不经过 decode。
-            try:
-                import os as _oldm
-
-                if _oldm.environ.get("QFNMX_LAYER_DUMP", "0") == "1":
-                    import torch as _tld
-
-                    _h = hidden_states
-                    if (
-                        _h is not None
-                        and getattr(_h, "shape", None) is not None
-                        and _h.dim() == 2
-                        and int(_h.shape[0]) > 1
-                        and not _tld.musa.is_current_stream_capturing()
-                    ):
-                        _od = "/home/mccuseradmin/s5000/probe/layers"
-                        _oldm.makedirs(_od, exist_ok=True)
-                        _tld.save(
-                            {
-                                "layer": int(i),
-                                "seq": int(_h.shape[0]),
-                                "h": _h.detach().float().cpu(),
-                            },
-                            "%s/L%02d_T%d.pt" % (_od, int(i), int(_h.shape[0])),
-                        )
-            except Exception as _eld:
-                print("[QFNMX_LAYER_DUMP] fail", _eld, flush=True)
+            # QFNMX_CAUSAL_DUMP: 逐层因果性判据（进程内比对，见文件头 _causal_layer）。
+            _causal_layer(i, hidden_states)
 
             normalized_input = norms.output
             # QFNMX_LAYER_PROBE
