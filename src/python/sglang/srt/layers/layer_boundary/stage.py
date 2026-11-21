@@ -1,3 +1,13 @@
+
+try:  # QFNMX_BUILD：确认运行中的进程加载的是哪一版源码（防 A/B 跑在旧代码上）
+    import hashlib as _qc_h
+    import os as _qc_o
+    _qc_p = _qc_o.path.abspath(__file__)
+    with open(_qc_p, "rb") as _qc_f:
+        _qc_sha = _qc_h.sha1(_qc_f.read()).hexdigest()[:12]
+    print("[QFNMX_BUILD] stage %s sha=%s" % (_qc_p, _qc_sha), flush=True)
+except Exception:
+    pass
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -122,9 +132,47 @@ class StageBoundary:
         if stream.pending is None and stream.residual is not None:
             call["written"] = True
         hidden_states, residual = stream.input(hidden_states)
+        try:
+            from sglang.srt.layers.moe.qfnmx_layer_ctx import get_layer as _qc_gl6
+
+            if _qc_gl6() in (0, 1, 2):
+                from sglang.srt.layers.qfnmx_causal import cmp as _qc_cmp6
+
+                _qc_cmp6(5000 + 10 * _qc_gl6(), residual, streams=0)
+                _qc_cmp6(5001 + 10 * _qc_gl6(), hidden_states, streams=0)
+                import os as _qc_o6
+
+                if _qc_o6.path.exists(
+                    "/home/mccuseradmin/s5000/probe/gates/stage_entry"
+                ):
+                    print(
+                        "[ENTRY] L%d rows=%d prep=%s read=%s resid_id=%d"
+                        % (
+                            _qc_gl6(),
+                            int(residual.shape[0]),
+                            type(entry.prepare).__name__,
+                            type(entry.readout).__name__
+                            if hasattr(entry, "readout")
+                            else "-",
+                            id(residual) % 100000,
+                        ),
+                        flush=True,
+                    )
+        except Exception as _qc_e6:
+            print("[ENTRY] probe fail %s" % (_qc_e6,), flush=True)
         hidden_states, residual = entry.prepare(
             hidden_states, residual, forward_batch, self.norm, **call
         )
+        try:
+            from sglang.srt.layers.moe.qfnmx_layer_ctx import get_layer as _qc_gl7
+
+            if _qc_gl7() in (0, 1, 2):
+                from sglang.srt.layers.qfnmx_causal import cmp as _qc_cmp7
+
+                _qc_cmp7(5002 + 10 * _qc_gl7(), residual, streams=0)
+                _qc_cmp7(5003 + 10 * _qc_gl7(), hidden_states, streams=0)
+        except Exception as _qc_e7:
+            print("[ENTRY] post probe fail %s" % (_qc_e7,), flush=True)
         if entry.input_move is not None:
             hidden_states = entry.input_move(
                 hidden_states=hidden_states,

@@ -882,7 +882,15 @@ class MambaPool:
         self._slot_siblings = [*self._slot_siblings, state]
 
     def _clear_slot_siblings(self, indices) -> None:
+        # QFNMX_PLE_RESET：侧状态必须随槽位一起清空。
+        # 【教训】旧实现只看 `.context`（n-gram），PLE 的 short-conv 池没有
+        # `.context` 属性 ⇒ 永远不被清空；槽位复用后新请求的前
+        # (conv_kernel-1)*dilation = 9 行会读到上一个请求的卷积尾巴。
         for _sib in self._slot_siblings:
+            _reset = getattr(_sib, "reset_slots", None)
+            if _reset is not None:
+                _reset(indices)
+                continue
             _ctx = getattr(_sib, 'context', None)
             if _ctx is not None:
                 _ctx[indices] = _sib.eos_token_id
@@ -917,6 +925,9 @@ class MambaPool:
                 t[:, indices] = 0
             t = self.mamba_cache.temporal
             t[:, indices] = 0
+        # QFNMX_PLE_RESET：非 fused 路径（MUSA 走这条）以前完全没清侧状态——
+        # PLE short-conv 的 9 列历史因此跨请求残留。
+        self._clear_slot_siblings(indices)
 
     def copy_from(self, src_indices: torch.Tensor, dst_indices: torch.Tensor):
         """Clone mamba state (conv + temporal) from src slots into dst slots.

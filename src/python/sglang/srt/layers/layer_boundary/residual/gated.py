@@ -1,3 +1,13 @@
+
+try:  # QFNMX_BUILD：确认运行中的进程加载的是哪一版源码（防 A/B 跑在旧代码上）
+    import hashlib as _qc_h
+    import os as _qc_o
+    _qc_p = _qc_o.path.abspath(__file__)
+    with open(_qc_p, "rb") as _qc_f:
+        _qc_sha = _qc_h.sha1(_qc_f.read()).hexdigest()[:12]
+    print("[QFNMX_BUILD] gated %s sha=%s" % (_qc_p, _qc_sha), flush=True)
+except Exception:
+    pass
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -62,7 +72,7 @@ class GatedResidualState:
     # Set instead of `normed` by a norm-folded read (see above).
     norm_g: Optional[torch.Tensor] = None
 
-    def _read(self, mix, residual, out_norm):
+    def _read(self, mix, residual, out_norm, tag: int = 0):
         if out_norm is not None:
             raise NotImplementedError(
                 "a gated hyper-connection read with a separate norm; the read "
@@ -74,11 +84,36 @@ class GatedResidualState:
             from sglang.srt.layers.moe.qfnmx_layer_ctx import get_layer as _qc_gl
 
             if _qc_gl() in (0, 1, 2):
-                from sglang.srt.layers.qfnmx_causal import cmp as _qc_cmp
+                from sglang.srt.layers.qfnmx_causal import capturing as _qc_capturing, cmp as _qc_cmp
 
-                _qc_cmp(3010 + 10 * _qc_gl(), hidden_states, streams=0)
-                _qc_cmp(3011 + 10 * _qc_gl(), residual, streams=0)
-                _qc_cmp(3012 + 10 * _qc_gl(), payload, streams=0)
+                import os as _qc_o5
+
+                if _qc_o5.path.exists(
+                    "/home/mccuseradmin/s5000/probe/gates/read_stack"
+                ) and not _qc_capturing() and _qc_gl() == 1:
+                    import traceback as _qc_tb
+
+                    _fr = _qc_tb.extract_stack()[-4:-1]
+                    print(
+                        "[RSTACK] tag=%d rows=%d rid=%d <- %s"
+                        % (tag, int(residual.shape[0]), id(residual) % 100000,
+                           " | ".join("%s:%d:%s" % (f.filename.split("/")[-1], f.lineno, f.name) for f in _fr)),
+                        flush=True,
+                    )
+                if _qc_o5.path.exists(
+                    "/home/mccuseradmin/s5000/probe/gates/row_detail"
+                ) and not _qc_capturing():
+                    print(
+                        "[ROW] gated.read L%d tag=%d rows=%d rid=%d r0_11=%s"
+                        % (_qc_gl(), tag, int(residual.shape[0]), id(residual) % 100000,
+                           ",".join("%.5f" % v for v in
+                                    residual[:12, 0].float().tolist())),
+                        flush=True,
+                    )
+                _b = 3000 + 100 * _qc_gl() + 10 * tag
+                _qc_cmp(_b + 1, hidden_states, streams=0)
+                _qc_cmp(_b + 2, residual, streams=0)
+                _qc_cmp(_b + 3, payload, streams=0)
         except Exception as _qc_e:
             print("[CAUSAL] gated._read probe fail %s" % (_qc_e,), flush=True)
         # The third slot carries decode gate partials, or -- for a folded
@@ -93,11 +128,11 @@ class GatedResidualState:
         return hidden_states, residual
 
     def read_attn_input(self, residual, out_norm=None):
-        return self._read(self.attn_mix, residual, out_norm)
+        return self._read(self.attn_mix, residual, out_norm, tag=0)
 
     def update_and_read_ffn_input(self, hidden_states, residual, out_norm=None):
         residual = self.apply_attn_combine(hidden_states, residual)
-        return self._read(self.ffn_mix, residual, out_norm)
+        return self._read(self.ffn_mix, residual, out_norm, tag=1)
 
     def apply_attn_combine(self, hidden_states, residual):
         return self.attn_combine(hidden_states, self._combine_state(residual))

@@ -1,3 +1,13 @@
+
+try:  # QFNMX_BUILD：确认运行中的进程加载的是哪一版源码（防 A/B 跑在旧代码上）
+    import hashlib as _qc_h
+    import os as _qc_o
+    _qc_p = _qc_o.path.abspath(__file__)
+    with open(_qc_p, "rb") as _qc_f:
+        _qc_sha = _qc_h.sha1(_qc_f.read()).hexdigest()[:12]
+    print("[QFNMX_BUILD] hyperconnection %s sha=%s" % (_qc_p, _qc_sha), flush=True)
+except Exception:
+    pass
 from functools import lru_cache
 from typing import Optional
 

@@ -231,3 +231,64 @@ S2000/S2001/S2002/S2003（prepare 入口 hidden / 出口 hidden / 出口 residua
 3. 下一步必须给"attn read / ffn read"两个调用点**分别编号**（本轮 S3010/S3020 的日志顺序
    有歧义），并把 `GatedResidualState` 的 `normed` / `gate_partials` 生命周期打出来
    （怀疑：`clear_coefficients()` 在某些路径上没有调用，导致跨层/跨请求复用陈旧 normed）。
+
+---
+
+## 2026-11-21 14:32  J10 · ★ 病灶 #2 根因找到并修复：PLE short-conv 状态跨请求未复位（prefill 现已逐位因果）
+
+### 根因（代码级，两个缺陷叠加）
+
+`MambaPool.clear_slots()` 负责在槽位复用时把侧状态清零。它有两个问题：
+
+1. **非 fused 路径（MUSA 走的就是这条）完全不调 `_clear_slot_siblings()`** —— 只有 fused 路径调；
+2. `_clear_slot_siblings()` 只处理带 `.context` 属性的兄弟状态（n-gram），
+   而 **PLE 的 `ShortConvPool` 没有 `.context` 属性**（它有 `conv_state` + `reset_slots()`），
+   ⇒ 它的 9 列卷积历史**从来没有被清过**。
+
+后果：槽位复用后，新请求的前 `(conv_kernel-1)*dilation = (4-1)*3 = 9` 行，
+卷积会读到**上一个请求留下的尾巴**。这正好解释了一路查到的"layer1 prepare 前 9 行不因果"、
+"差异行恒为 [0..8]"、"值随上一个请求变化"、"同请求对重跑客户端结果相同"全部现象。
+
+### 修复（本地 src，已 deploy）
+
+`src/python/sglang/srt/mem_cache/memory_pool.py`
+```python
+def _clear_slot_siblings(self, indices):        # 改成：有 reset_slots 就调它
+    for _sib in self._slot_siblings:
+        _reset = getattr(_sib, "reset_slots", None)
+        if _reset is not None:
+            _reset(indices); continue
+        ...
+def clear_slots(self, indices):                  # 非 fused 路径补上清理
+    ...
+    self._clear_slot_siblings(indices)
+```
+
+### 验证（真实服务，两层探针 + 客户端）
+
+`QFNMX_MOE_CFG_MIN_M=0 QFNMX_MOE_CFG=16,32,32,1,4,2` + 本修复：
+
+| 长度对 | 客户端 max\|diff\|（前 n 行 logprob） | 中间层探针 |
+|---|---:|---|
+| 51 / 60 | **0.000000e+00** | S2011、S1010、S10、S11 全 0 |
+| 40 / 60 | **0** | |
+| 51 / 64 | **0** | |
+| 100 / 128 | **0** | |
+| 200 / 256 | **0** | |
+| 51 / 52 | **0** | |
+
+⇒ **prefill 因果性（不同总长度、同前缀逐位一致）已达成**。
+
+### 两处病灶是独立的（实测）
+
+- 只加 PLE 修复、**不加** cfg16：客户端 max|diff| 仍是 14.3 / 13.9 / 14.2 / 7.7（4 组长度对）
+  ⇒ MoE 的 tile 配置问题独立存在，cfg16 仍必需（下一步要做成"自选正确配置"而不是靠环境变量）。
+
+### 工具方法论修正（本轮踩的坑，已固化）
+
+1. `cmp()` 现在按 **(site, 每行形状, 请求内调用序号)** 配对。之前只按 site 配对，
+   而 `stream.input`/`mix` 每层被调多次 ⇒ 会拿"第 2 次调用"和"第 1 次调用"比。
+2. 加了 `[QFNMX_BUILD] ... sha=` 导入标记：每次启动都打印已加载源码的 sha1 前 12 位，
+   **用于证明 A/B 跑在新代码上**（本项目多次出现"改了没生效/跑在旧进程"）。
+3. 探针在捕获期必须跳过（`capturing()`）：`[ROW]` 打印里的 `.tolist()` 曾直接让
+   decode 图捕获失败（报 "MUSA error ... during capture"）。已加统一守卫。

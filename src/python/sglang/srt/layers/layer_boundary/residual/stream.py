@@ -271,17 +271,34 @@ class ResidualStream:
             )
 
     def input(self, hidden):
+        # 注意：捕获期禁止 .item()/.tolist()（MUSA 上会直接让 capture 失败）
         self.check(hidden)
         try:
             from sglang.srt.layers.moe.qfnmx_layer_ctx import get_layer as _qc_gl
 
             if _qc_gl() in (0, 1, 2):
-                from sglang.srt.layers.qfnmx_causal import cmp as _qc_cmp
+                from sglang.srt.layers.qfnmx_causal import capturing as _qc_capturing, cmp as _qc_cmp
 
-                _qc_cmp(3000 + 10 * _qc_gl(), hidden)
-                _qc_cmp(3001 + 10 * _qc_gl(), self.residual)
+                _qc_cmp(4000 + 10 * _qc_gl(), hidden)
+                _qc_cmp(4001 + 10 * _qc_gl(), self.residual)
                 if self.pending is not None:
-                    _qc_cmp(3002 + 10 * _qc_gl(), self.pending.value)
+                    _qc_cmp(4002 + 10 * _qc_gl(), self.pending.value)
+                import os as _qc_o4
+
+                if (
+                    _qc_o4.path.exists("/home/mccuseradmin/s5000/probe/gates/row_detail")
+                    and _qc_gl() in (0, 1)
+                    and self.residual is not None
+                    and not _qc_capturing()
+                ):
+                    _r = self.residual
+                    print(
+                        "[ROW] stream.input L%d rows=%d rid=%d r0_11=%s"
+                        % (_qc_gl(), int(_r.shape[0]), id(_r) % 100000,
+                           ",".join("%.5f" % v for v in
+                                    _r[:12, 0].float().tolist())),
+                        flush=True,
+                    )
         except Exception as _qc_e:
             print("[CAUSAL] stream.input probe fail %s" % (_qc_e,), flush=True)
         if self.pending is not None:
