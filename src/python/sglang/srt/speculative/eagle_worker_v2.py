@@ -404,7 +404,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             or not isinstance(self.draft_extend_attn_backend, QwenSparseAttnBackend)
         ):
             return
-        if get_spec().speculative_adaptive:
+        if getattr(self.server_args, "speculative_adaptive", False):
             logger.warning(
                 "index_share_for_mtp_iteration is disabled under adaptive "
                 "speculative decoding"

@@ -3893,11 +3893,16 @@ def _qfnmx_install_prof_hook():
             return _orig(self, *a, **kw)
         if n == 3:
             try:
+                # QFNMX_PROF_SHAPES / QFNMX_PROF_STACK：定位"神秘形状 kernel"时打开
+                _rec_shape = _os.environ.get("QFNMX_PROF_SHAPES", "0") == "1"
+                _with_stack = _os.environ.get("QFNMX_PROF_STACK", "0") == "1"
                 _st["prof"] = _t.profiler.profile(
                     activities=[
                         _t.profiler.ProfilerActivity.CPU,
                         _t.profiler.ProfilerActivity.CUDA,
-                    ]
+                    ],
+                    record_shapes=_rec_shape,
+                    with_stack=_with_stack,
                 )
                 _st["prof"].__enter__()
                 print("[QFNMX_PROF] profiler started", flush=True)
@@ -3941,6 +3946,15 @@ def _qfnmx_install_prof_hook():
                                 flush=True,
                             )
                             print(ka.table(sort_by=_sort, row_limit=30), flush=True)
+                            if _os.environ.get("QFNMX_PROF_SHAPES", "0") == "1":
+                                try:
+                                    kb = p.key_averages(group_by_input_shape=True)
+                                    print(
+                                        kb.table(sort_by="self_cuda_time_total", row_limit=40),
+                                        flush=True,
+                                    )
+                                except Exception as _e2:
+                                    print(f"[QFNMX_PROF] shape table failed: {_e2}", flush=True)
                         except Exception as e:
                             print(f"[QFNMX_PROF] table {_tag} failed: {e}", flush=True)
                 except Exception as e:

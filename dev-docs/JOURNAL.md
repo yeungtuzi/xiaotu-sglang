@@ -1341,3 +1341,50 @@ fp8 的 194–215 TFLOPS 需要**尺度按 128 块**。本模型正好有 156 �
 2. 剩下能动的是：AR 字节数（24.5%）、`aten::cat`+逐元素 glue（~9%）、`topk_softmax`（2.5%）、
    以及待认领的两个特殊形状 bf16 GEMM（18.6 + 10.4 = 9.8%）；
 3. decode 仍受 **MTP draft 后端缺失**（J22）与 AR 延迟双重限制（12.5 tok/s）。
+
+---
+
+## 2026-11-21 23:10  J31 · **MTP 打通了**：draft 侧 QSA 多步后端补上构造点，decode 12.5 → 22.5 tok/s
+
+### 根因与修法（J22 遗留的最后一个缺口）
+
+J22 查明：`QwenSparseMultiStepDraftBackend` 在整棵树里**只有定义、没有任何构造点**，
+draft 后端由 `draft_utils.DraftBackendFactory` 创建，落到 triton/fa3 ⇒ MTP 前向拿不到
+QSA indexer metadata ⇒ `QSA backend did not provide indexer metadata`。
+
+本轮把 `srt/speculative/draft_utils.py` 纳入本地真源并补上：
+
+* `_qsa_draft()`：draft 模型 `hf_config` 满足 `is_qwen_qsa` 即判真；
+* `create_decode_backend()` 顶部 → `QwenSparseMultiStepDraftBackend(runner, topk, steps)`；
+* `create_draft_extend_backend()` 顶部 → `QwenSparseAttnBackend(runner)`。
+
+顺手修掉 J22 移植残留的 `NameError: get_spec`（改成读 `server_args.speculative_adaptive`）。
+
+启动日志里现在能看到 **两条** `Using QSA for sparse full-attention layers`
+（目标一条、draft 一条），服务正常起来并进入带接受长度的 decode。
+
+### 实测（官方口径，5 次 trimmed）
+
+| 配置 | 1700 prefill / decode | 4096 prefill / decode | 8192 prefill / decode |
+|---|---|---|---|
+| 无投机（默认基线） | 2645.0 / 12.97 | **3548.7 / 12.53** | **3953.6** / 12.52 |
+| **MTP 3 步 / topk1 / 4 draft** | 2386.9 / 13.52 | 3279.0 / **22.52** | 3633.2 / **23.17** |
+| MTP 2 步 / topk1 / 3 draft | 2419.1 / 13.24 | 3288.2 / 19.88 | — |
+
+⇒ **decode 提速 1.8×**（12.53 → 22.52 @4096），代价是 **prefill −7.6%**
+（draft-extend 在 prefill 阶段也要跑一遍 MTP 层，与 steps 数无关：2 步和 3 步的 prefill 一样）。
+
+### 正确性（MTP 打开时的全套复核）
+
+| 闸门 | 结果 |
+|---|---|
+| `ruler` C1 / C2 / C3 | **0.0 / 0.0 / 0.0 PASS**（投机是验证式的，理应无损，实测确认） |
+| 语义闸门（真实源码 4294 token） | 正确（AMD GFX1250 / RMSNorm 融合等要点都在） |
+
+### 结论：两套配置各留各的用途
+
+* **prefill 优先**（默认）：不开投机，4096 → 3548.7、8192 → 3953.6 tok/s；
+* **decode 优先**：`--speculative-algo NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1
+  --speculative-num-draft-tokens 4`，decode 22.5–23.2 tok/s，prefill 3279–3633 tok/s。
+
+MTP 不再是"被阻塞"，而是一个可选的、已验证的加速档位。
