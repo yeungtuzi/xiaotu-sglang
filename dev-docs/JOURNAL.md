@@ -1620,3 +1620,52 @@ host 侧不同步（Python/launch 抖动、日志、调度边界）被直接算�
   `atomic_load` 自旋等对端 flag（**带超时，超时则退回 MCCL**，避免死锁）→ 读对端 staging 相加；
 * 必须可被 CUDA graph 捕获（不能有 host 同步）；
 * 收益预估：decode +25%，prefill 若也能把 2.9 ms 降到 ~1.5 ms 则 +12%。
+
+---
+
+## 2026-11-22 01:15  J39 · "白捡 +8% prefill / +27% decode"是个陷阱：MUSA 自定义 AR 不归约
+
+### 发现
+
+启动日志里一直有一行 **空消息** 的警告（很容易被忽略）：
+
+```
+Setup Custom allreduce failed with .
+```
+
+追下去发现是 `dispatch_custom_allreduce()` 在 MUSA 上走到 `assert _is_hip`（bare assert，消息为空），
+根因是它依赖的 `envs.SGLANG_MUSA_USE_JIT_ALL_REDUCE` **属性在 environ 里不存在**。
+于是全部 all-reduce 退回 MCCL，每次 0.2–0.8 ms 的固定开销一直没被消掉。
+
+把这个开关改成"直接读环境变量"并打开后：
+
+| 指标 | MCCL | JIT custom AR |
+|---|---:|---:|
+| prefill 4096 | 3533.6 | **3827.9 (+8.3%)** |
+| decode | 12.53 | **15.97 (+27.5%)** |
+
+### 但是结果错了
+
+* 语义闸门：总结退化成重复词（`不胜收支持两种模式不胜收不胜收…`）；
+* 隔离校验（`dev-docs/repro/musa_custom_ar_numcheck.py`，rank0=x / rank1=2x，期望 3x）：
+
+```
+2560 (decode)  : rel=6.667e-01 MISMATCH
+2.6M (prefill) : rel=6.673e-01 MISMATCH
+10M            : rel=6.667e-01 MISMATCH
+```
+
+`rel = 2/3` 正好是"只返回自己那份"⇒ **这个 kernel 没有把对端贡献加进来**。
+
+### 处置
+
+* 开关保持默认关（本仓库 patch 成读 `SGLANG_MUSA_USE_JIT_ALL_REDUCE`，默认 False），
+  并在 bug 文档第 9 节完整记录，避免后人再被"decode +27%"诱惑；
+* 恢复 `correct.env` 基线并复核（见下）。
+
+### 一个值得记住的模式
+
+本机已经出现 **三次**"看起来飞快、其实没做归约"的实现：
+MCCL 的 LL128/COLLNET/FCX/PROTOS=16、以及 sglang 的 MusaJitCustomAllreduce。
+⇒ 任何通信相关的"提速"，**必须先用解析可验证的输入（rank0=x, rank1=-x / 2x）验数值**，
+自洽性检查（ruler C1/C2/C3）一律测不出来。

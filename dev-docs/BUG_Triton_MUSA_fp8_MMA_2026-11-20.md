@@ -377,3 +377,55 @@ rt.musaDeviceEnablePeerAccess(1, 0x02)      # rc=0 表示成功
   MCCL SIMPLE all-reduce **42 GB/s wire**（21 MB / 1.0 ms，等效 21 GB/s）；
 * ⇒ **自写 kernel transport 不会比 MCCL SIMPLE 更快**（后者已经是目前最快的可用路径），
   该方向到此为止，除非上游能让 MTLink 真正参与寻址。
+
+---
+
+## 9. 缺陷 4（2026-11-22）：sglang 的 `MusaJitCustomAllreduce` **也不做归约**
+
+### 9.1 现象
+
+启动日志里一直有这一行（异常消息是**空**的，很容易被忽略）：
+
+```
+Setup Custom allreduce failed with . To silence this warning, specify --disable-custom-all-reduce explicitly.
+```
+
+原因链（都在 `custom_all_reduce.py` / `parallel_state.py` 里）：
+
+1. `dispatch_custom_allreduce()` 在 MUSA 上只有 `envs.SGLANG_MUSA_USE_JIT_ALL_REDUCE.get()` 为真才返回
+   `MusaJitCustomAllreduce`；
+2. 而 **`envs.SGLANG_MUSA_USE_JIT_ALL_REDUCE` 这个属性在 `environ.py` 里根本不存在**
+   （`getattr` 都不存在，实测 `exists: False`）⇒ 条件不成立，继续往下走；
+3. 接着 `if _is_cuda: ... ; assert _is_hip` ⇒ MUSA 上 **bare assert 失败（消息为空）**，
+   被 `parallel_state` 的 `except Exception` 捕获 ⇒ 打出上面那行空消息；
+4. 于是**所有 all-reduce 都退回 MCCL**（包括 decode 只有 5 KB 的那些）。
+
+### 9.2 打开它确实快，但结果错
+
+把开关改成直接读环境变量（`SGLANG_MUSA_USE_JIT_ALL_REDUCE=1`）后：
+
+| 指标 | MCCL（原） | JIT custom AR | 变化 |
+|---|---:|---:|---:|
+| prefill 4096 | 3533.6 tok/s | **3827.9** | +8.3% |
+| decode | 12.53 tok/s | **15.97** | +27.5% |
+
+但**语义闸门失败**（真实源码总结退化成重复词）。隔离校验（`dev-docs/repro/musa_custom_ar_numcheck.py`）：
+
+```
+rank0 = x, rank1 = 2x，期望 3x，与 MCCL 结果比较：
+   2560 (decode) : used=True max_err=7.375e+00 rel=6.667e-01 MISMATCH
+   2.6M (prefill): used=True max_err=1.034e+01 rel=6.673e-01 MISMATCH
+   10M           : used=True max_err=1.000e+01 rel=6.667e-01 MISMATCH
+```
+
+`rel = 2/3` 恰好等于"结果 = 自己那份（x）而不是 x+2x=3x"⇒ **kernel 没有把对端的贡献加进来**。
+
+### 9.3 结论
+
+* MUSA 上目前**没有任何可用的快速 all-reduce**：
+  MCCL 的 LL128 系不搬数据（缺陷 1）、`MusaJitCustomAllreduce` 不归约（本缺陷）、
+  MCCL SIMPLE 是唯一正确实现但只有 15–22 GB/s / 每次 0.2–0.8 ms；
+* 因此 `SGLANG_MUSA_USE_JIT_ALL_REDUCE` 必须保持**关闭**（本仓库已把它做成读环境变量、默认关，
+  并在 `JOURNAL.md` J39 记录了打开后的实测数据，避免后人再被"+27% decode"诱惑）；
+* 建议上游修 `MusaJitCustomAllreduce`（或至少让 dispatch 在 MUSA 上给出明确报错，
+  而不是 bare assert 的空消息）。
