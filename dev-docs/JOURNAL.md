@@ -819,3 +819,70 @@ DEV 榜第一是 `mcclKernel_AllReduce_RING_SIMPLE_Sum___mt_bfloat16`，
    MTP 装不下（J18）共同限制；要提速需要 decode 专用 kernel 或 EP。
 2. prefill 上界（无 AR）4679；要再往上必须动 kernel（MoE 仍是大头）：
    TileLang 的 fp8/bf16 GEMM 按已知报告可到 100–300 TFLOPS 量级。
+
+---
+
+## 2026-11-21 18:45  J20 · ⚠️ 更正 J19：LL128/FCX 协议**数值是错的**（自洽测不出来！）
+
+### 事故经过
+
+J19 里我把 `MCCL_PROTOS` 从 2 改成 1（RING_LL128），prefill 3543 → **4460 tok/s**，
+`ruler` 的 C1/C2/C3 **仍然全 0（PASS）**，我据此宣布"达成目标"。
+
+随后跑**真实任务**（真实源码 4294 token 让它总结）才发现输出退化成 **"分页"（2 个字）**。
+把 `MCCL_PROTOS` 改回 2 后同一请求恢复正常（2457 → 3090 字的合理总结）。
+
+### 协议-数值对照（全部实测）
+
+| MCCL_PROTOS | AR kernel | prefill (4096) | 真实总结 | 结论 |
+|---|---|---:|---|---|
+| **2** | `AllReduce_RING_SIMPLE` | 3543 | ✅ 3090 字，内容正确 | **唯一可用** |
+| 1 | `AllReduce_RING_LL128` | 4460 | ❌ "分页"（2 字） | 数值错 |
+| 4 | `AllReduce_COLLNET_LL128` | 4443 | ❌ 退化 | 数值错 |
+| 8 | `AllReduce_FCX_SIMPLE` | — | ❌ `_serialize`（10 字） | 数值错 |
+
+⇒ **本机 MCCL 只有 Simple(2) 协议是正确的**；LL128 / COLLNET_LL128 / FCX 全部算错
+（很可能是 bf16 归约在这几条路径上的实现缺陷）。
+
+### 方法论教训（已写进纪律）
+
+`ruler` 的 C1（确定性）/ C2（因果性）/ C3（prefill↔decode）**都是自洽性检查**：
+它们在"整条链路一致地算错"的情况下**照样全 0**。
+⇒ 任何**改动数值语义**的变更（通信协议、归约顺序、量化路径、kernel 替换），
+必须补一道**语义闸门**：拿真实源码跑一次总结，人看/裁判看输出是否合理。
+`tools/rc.py + sum2.py` 就是这道闸门（本次正是它拦下了错误）。
+
+### 当前真实状态（Simple AR，已复核）
+
+| 项 | 值 |
+|---|---|
+| ruler C1/C2/C3 | 0.0 / 0.0 / 0.0 PASS |
+| 真实总结（4294 token） | 3090 字，内容正确 |
+| prefill 4096 | 3543 tok/s |
+| prefill 8192 | **3995 tok/s** |
+| decode | 12.6 tok/s |
+
+### 附：MTP 装不下的真正原因（已定位，非 PLE）
+
+用户提示"PLE offload 就能放下，记得用 pinned memory"。查证结果：
+
+1. **PLE offload 本来就生效且已经是 pinned**：
+   `[TP0] PLE table: pinned host memory (23.8 GiB, torch.float8_e4m3fn)` ✓
+   （`QFNMX_PLE_OFFLOAD=1`，`Qwen4ExpPinnedHostEmbedding(backend="pinned")`，无 GPU 占用。）
+2. MTP 启动失败的真因是**模型被加载了两遍**：日志里 207 个 shard 的
+   `Multi-thread loading shards: 0% ...` 出现了**两轮**，`PLE table` 也打印了两次。
+   显存：无 MTP 时 load 完 avail=43.4 GB；带 MTP 时 avail=**8.25 GB**（多占约 35 GB＝整模型）。
+3. 根因在 `srt/configs/model_config.py`：draft 模型的架构改写表里**没有
+   `Qwen4ExpForConditionalGeneration` 这一项**（有 Qwen3Next/Qwen3Moe/Qwen3_5/HYV3…）。
+   ⇒ draft 模型按**完整 48 层**构建（config 里 `mtp.num_hidden_layers=1` 但
+   `num_nextn_predict_layers` 为 None），于是把整个 checkpoint 又加载了一遍。
+
+### 下一步
+
+1. 在 `model_config.py` 的 draft 分支里补 `Qwen4ExpForConditionalGeneration`：
+   `num_nextn_predict_layers=1` + `num_hidden_layers=1`（只加载 MTP 那 1 层），
+   腾出 35 GB 后 MTP 才有机会放下 ⇒ decode 才可能靠投机提速；
+2. Simple 协议下 AR 仍占 prefill 24%（3543 vs 禁 AR 上界 4679）：
+   要么等待/修复 MCCL LL128，要么减少 AR 字节（融合/降精度），
+   要么用"TP=1 + 权重切分"之类绕开跨卡归约；
+3. MoE / 注意力换 TileLang kernel（数量级空间仍在这里）。
