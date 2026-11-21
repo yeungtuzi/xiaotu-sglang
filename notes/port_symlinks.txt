@@ -1,0 +1,5 @@
+src/python/sglang/kernels/jit/include/sgl_kernel/quantization/gguf/moe_vec.cuh -> ../../../../../aot/include/sgl_kernel/quantization/gguf/moe_vec.cuh
+src/python/sglang/kernels/jit/include/sgl_kernel/quantization/gguf/device_compat.cuh -> ../../../../../aot/include/sgl_kernel/quantization/gguf/device_compat.cuh
+src/python/sglang/kernels/jit/include/sgl_kernel/quantization/gguf/vecdotq.cuh -> ../../../../../aot/include/sgl_kernel/quantization/gguf/vecdotq.cuh
+src/python/sglang/kernels/jit/include/sgl_kernel/quantization/gguf/quantize_q8_1.cuh -> ../../../../../aot/include/sgl_kernel/quantization/gguf/quantize_q8_1.cuh
+src/python/sglang/kernels/jit/include/sgl_kernel/quantization/gguf/ggml-common.h -> ../../../../../aot/include/sgl_kernel/quantization/gguf/ggml-common.h
