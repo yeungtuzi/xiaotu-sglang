@@ -4818,3 +4818,44 @@ J117 里 `add_local 0.35 µs / copy_to_peer 0.41 µs` 是在**有 "MUSA Graph is
 1. 写最小可见性实验（`ar_cpp/test_peer_vis.py`）：对端写入 1 个 int + 若干数据，
    本端内核分别用 `volatile` / `__ldcg` / `ld.relaxed.sys` 读，打印哪种能看见；
 2. 只有可见性打通后，才谈 0.76 µs 与替换 MCCL。
+
+---
+
+## 2026-11-24 05:30  J119 · 关键定位：**内核普通 store 写不到对端显存**（两种读法都是 0）⇒ AR 必须走"拷贝引擎写 + 内核自旋"
+
+### 最小实验（`ar_cpp/qfnmx_pv.mu` + `test_peer_vis.py`，2 rank，GPU1/2）
+
+rank r 用内核把自己的 256 个 float 写到对端（`__threadfence_system()` 后再写 flag），
+对端用 plain / volatile 两种读法读自己那块缓冲：
+
+```
+[rank0] write=kernel  read=plain     data0=0.00 (期望 11.00) flag=0 ok=False
+[rank0] write=kernel  read=volatile  data0=0.00 (期望 11.00) flag=0 ok=False
+[rank1] write=kernel  read=plain     data0=0.00 (期望 10.00) flag=0 ok=False
+[rank1] write=kernel  read=volatile  data0=0.00 (期望 10.00) flag=0 ok=False
+```
+
+⇒ **内核的普通 store 完全没有落到对端**（数据与 flag 都是 0）。
+这推翻了 `qfnmx_ar2.mu` 里"普通 store 能到对端"的旧结论——那条结论来自
+**同进程 host 侧 readback**（host 看到的是自己卡上被写的缓冲，路径不同）。
+
+这也解释了 J118 里 `ar3` 为什么 `my_flag=0 / peer_recv0=0`。
+
+### 结论：可行的 AR 形态只剩一种
+
+```
+1) 拷贝引擎（musaMemcpyPeerAsync / tensor.copy_）把数据与 flag 写到对端  ← 已实测可用(28–34 GB/s)
+2) 内核自旋读**自己的** flag（等对端拷贝引擎写进来）
+3) 内核做相加
+```
+这正是 `qfnmx_ar2.mu` 的结构；`ar3` 的贡献（设备态 seq/seen，让图里可重复回放）要**叠加到它上面**。
+
+### 未完成
+
+`test_peer_vis.py` 的 memcpy 分支报错但 torchrun 吞掉了子进程 stderr（`error_file: <N/A>`），
+需要下一轮用"两个进程直接起、不经 torchrun"的方式拿到真实异常；重点是确认
+`musaMemcpyPeerAsync` 在**图捕获内**的可用性（拷贝节点是否可捕获）。
+
+### 当前线上状态（未变）
+
+decode 17.31（`NO_AR` 26.98）、MTP 23.40/28.00、并发 8 66.30、prefill 3644/4021。
