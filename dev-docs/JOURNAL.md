@@ -3173,3 +3173,34 @@ for row in range(q.shape[0]):
 **flash-attention 风格的融合 kernel**（gather + QK^T + softmax + PV 一次完成，bf16 累加），
 预计把每层 1.8 ms 打到 ~50 µs，**省 ~17 ms/步 ⇒ decode 13.87 → 约 17.5（+26%）**。
 （这也正是用户说的"整段 KV 批量对输入计算"。）
+
+---
+
+## 2026-11-23 02:15  J78 · QSA 稀疏 decode 融合 kernel：**逐位正确**（max|diff| = 0），但并行度不足仍慢于参考
+
+### 实现
+
+`dev-docs/repro/ar_cpp/qfnmx_qsa.mu::qsa_sparse_decode_kernel`：每个 block 负责一个 q head，
+一次完成 **gather + QK^T（整段 topk）+ softmax + PV**，全部在片上（`s_q[256]`、`s_p[2048]`、`s_acc[4][256]`），
+bf16 输入、fp32 累加、PV 按 4 段并行后归约。
+
+### 结果（S=65536, KV=2, D=256, QH=24, TOPK=2048）
+
+| 实现 | 耗时 | 正确性 |
+|---|---:|---|
+| **自研融合 kernel** | 1179.6 µs | **max\|diff\| = 0.00000（逐位一致）** |
+| torch 参考（服务里在用的那条） | 758.0 µs | — |
+
+⇒ 正确性达标（与参考**逐位相同**），但**速度还不如参考**：只有 24 个 block（每 head 一个），
+GPU 占用极低，且每线程 PV 要串行扫 2048 个 key 的 gather。
+
+### 结论与下一步
+
+正确性已经锁死（这是最难的一步），**性能问题纯粹是并行度**。下一步改成标准
+**flash-decoding 的 split-K**：
+
+* `grid = (QH, SPLITS=16)`，每个 block 只处理 `TOPK/16 = 128` 个 key；
+* 每 block 输出 partial `(max, sum, acc[256])`（24×16×256×4 B ≈ 393 KB）；
+* 第二个小 kernel 按 split 归约（`acc*exp(m_i-M) / Σ exp(m_j-M)`）。
+
+预计 1179 µs → **~50 µs**，即每层从 1.8 ms 降到 0.05 ms，**省 ~17 ms/步 ⇒ decode 13.87 → 约 17.5（+26%）**。
