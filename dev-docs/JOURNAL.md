@@ -3052,3 +3052,34 @@ QSA 池配置（启动日志）：`topk=2048`、`compress_ratio=4`、`cpage=16`�
    （indexer 打分 / top-k 选择 / 稀疏注意力 / 稀疏 KV 读取）的 kernel 名字与耗时逐个列出来；
 2. 按耗时降序决定：是自研 indexer+topk 融合 kernel，还是把稀疏注意力改成整段批量；
 3. 另一个方向（需质量验证）：decode 时把 `topk=2048` 降到 512/1024，看语义与速度的交换比。
+
+---
+
+## 2026-11-23 00:25  J75 · QSA 的 30% **不在 kernel 时间里**（profile 里 QSA kernel 进不了前 25）；缓存 out 缓冲无效果
+
+### 关键观测
+
+用 `QFNMX_PROF=1` + 关图跑纯 decode 窗口（512 prompt + 12 新 token），设备总时间仅
+**221 ms / 10 步 = 22 ms/步**，而墙钟是 105 ms/步（关图）——**80% 是 host/bubble**。
+前 25 名里**没有任何 QSA kernel**（`_sparse_gqa_*` 一次都没出现），最大项是
+AR 43.8 ms（19.8%）、`aten::mm` 41.2 ms（18.6%）、自研 `moe_dn/gu` 23.9 ms（10.8%）、
+`deep_gemm` 11.1、GDN 10.6、`_copy_from` 8.3、`topk_softmax` 7.3、`cat` 7.1。
+
+⇒ 但端到端置零实验明确显示 QSA 值 **21.6 ms/步（+46%）**。
+两者只能这样统一：**QSA 的成本不在 kernel 执行，而在每步的 host 侧 prepare/同步**
+（QSA 很可能没有被完整收进 CUDA 图，或者图内每层有额外的 host 往返）。
+
+### 试过的修法（无效）
+
+`sparse_decode.py` 里 `out = torch.empty(...)` 是**每次调用都分配**（图捕获期分配本应失败），
+已改成按 `rows` 缓存复用（scratch 三元组）。结果：decode **13.83**（基线 13.87）⇒ **无变化**，
+说明分配不是根因（图的私有内存池本来就能兜住）。
+
+### 下一步（下轮）
+
+1. 在 `sparse_decode_attention` / indexer 上加**可选的 CUDA 事件计时**（`QFNMX_QSA_TIMER=1`，
+   非捕获期生效），直接量出每层 QSA 的 kernel 时间与 host 时间的比例；
+2. 查 QSA decode 是否被排除在 decode 图之外（`decode_cuda_graph_runner` 的
+   capture/skip 名单，或 `graph_capture_supported` 之类判定）；
+3. 若确认在图外：把 QSA decode 做成"零分配 + 无 host 同步"以进图，这是目前
+   单笔最大的一块（30%）。

@@ -357,7 +357,7 @@ def sparse_decode_attention(
     heads_p = triton.next_power_of_2(h_per_kv)
     splits = max(1, min(_MAX_SPLITS, triton.cdiv(topk, _CHUNK)))
     splits_p = triton.next_power_of_2(splits)
-    part_o, part_ml = scratch.get(rows, (None, None))
+    part_o, part_ml, out = scratch.get(rows, (None, None, None))
     if part_o is None or part_o.shape[2] < splits:
         part_o = torch.empty(
             (rows, kv_heads, splits, heads_p, head_dim),
@@ -367,8 +367,11 @@ def sparse_decode_attention(
         part_ml = torch.empty(
             (rows, kv_heads, splits, heads_p, 2), dtype=torch.float32, device=q.device
         )
-        scratch[rows] = (part_o, part_ml)
-    out = torch.empty((rows, q_heads, head_dim), dtype=torch.bfloat16, device=q.device)
+        # QFNMX：out 也复用（原来每次 torch.empty ⇒ 图捕获期分配，QSA 无法进图）
+        out = None
+    if out is None or out.shape != (rows, q_heads, head_dim):
+        out = torch.empty((rows, q_heads, head_dim), dtype=torch.bfloat16, device=q.device)
+    scratch[rows] = (part_o, part_ml, out)
     per_split = triton.cdiv(triton.cdiv(topk, splits), _CHUNK) * _CHUNK
     _sparse_decode_split[(rows, kv_heads, splits)](
         q,
