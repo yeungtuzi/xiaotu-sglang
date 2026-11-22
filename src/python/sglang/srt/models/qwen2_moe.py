@@ -259,8 +259,8 @@ def _qfnmx_moe_fast(hidden_states, experts, topk_output):
     if st["bad"] or os.environ.get("QFNMX_MOE_KERNEL", "1") != "1":
         return None
     M = int(hidden_states.shape[0])
-    # 只有 M==1 通过验收（M>1 的 MTP verify 路径产出退化，见 JOURNAL J67）
-    _maxm = int(os.environ.get("QFNMX_MOE_MAXM", "1"))
+    # M<=8 已验收（微基准 + 与厂商逐元素对照 rel≈bf16 精度 + 长输出语义闸门，见 J68）
+    _maxm = int(os.environ.get("QFNMX_MOE_MAXM", "8"))
     if M < 1 or M > _maxm or hidden_states.dtype is not torch.bfloat16:
         return None
     w13 = getattr(experts, "w13_weight", None)
