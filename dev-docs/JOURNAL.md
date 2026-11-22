@@ -3783,3 +3783,40 @@ decode 从本轮起点 **12.5 → 17.20 tok/s（+37.6%）**；
 
 `QFNMX_NO_AR=1` 与 `QFNMX_NO_AR=1 QFNMX_SKIP_SHARED=1` 两次启动的零探针对照，
 用来钉死 shared expert 的真实成本（审计表里写作 9.0 ms 的那部分，原本是反推值）。
+
+---
+
+## 2026-11-23 12:45  J94 · **修正审计表两处数字**：shared expert 只占 1.5 ms（不是 9.0）；**AR 实测 18.5 ms/步**
+
+### 两次启动的零探针（`QFNMX_NO_AR=1` 为基线，避免 MoE 的 AR 被重复计入）
+
+| 配置 | prefill 4096 | decode 4096 | 步时间 |
+|---|---:|---:|---:|
+| `NO_AR=1`（关掉 TP all-reduce） | 4818.2 | **25.24** | 39.6 ms |
+| `NO_AR=1 + SKIP_SHARED=1` | 4997.2 | **26.75** | 37.4 ms |
+| 参考：正常配置（含 AR） | 3630.2 | 17.20 | 58.1 ms |
+
+### 两个结论
+
+1. **shared expert（gate_up+act+down，48 层）只花 1.5 ms**，
+   审计表 J89 里写的"router + shared expert 9.0 ms"是**错的**（那 9 ms 分散在 router/累加/其它胶水里）。
+   ⇒ P0"融合 shared expert 省 6–7 ms"这条**作废**，按实测只值 1.5 ms。
+2. **AR 实测 18.5 ms/步**（58.1 − 39.6），比审计表写的 13.9 ms 更大，占 **32%**。
+   `NO_AR=1` 时 decode 直接到 **25.24 tok/s** —— 这就是"AR 一旦解决"能立刻拿到的东西。
+
+### 对后续排序的影响
+
+按"实测成本"重排（58.1 ms/步，含 AR）：
+
+| 段 | 实测 ms/步 | 状态 |
+|---|---:|---|
+| TP all-reduce | **18.5** | 待厂家（用户已定调），但可先做**非侵入式配置排查**（MCCL 算法/同步方式） |
+| QSA 其余（indexer 打分 + expand + 稀疏注意力） | ~9 | 已优化一轮（topk 7×），还可再压 |
+| HC（hyperconnection） | ~5.6 | 待实测复核（本轮批量探针在做） |
+| GDN | ~4.9 | 待实测复核 |
+| MoE routed | ~3.4 | 182 GB/s，TileLang 化目标 800+ |
+| shared expert | **1.5** | 低优先 |
+| 其它（norm/GEMM/胶水） | ~15 | 需再拆 |
+
+批量探针（`SKIP_MOE` / `SKIP_LINATTN` / `SKIP_FULLATTN` / `HC_SKIP_ALL`，均带 `NO_AR=1`）
+已在后台顺序跑，下一轮用它们把剩余段全部钉死，再决定 TileLang 化的先后。
