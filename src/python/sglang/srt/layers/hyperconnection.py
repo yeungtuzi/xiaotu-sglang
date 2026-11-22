@@ -212,8 +212,8 @@ def _qfnmx_hc_down(normed_input, w_down, out_dim):
     try:
         if st["lib"] is None:
             lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_hc.so")
-            lib.qfnmx_hc_down_r1_run.restype = ctypes.c_int
-            lib.qfnmx_hc_down_r1_run.argtypes = [ctypes.c_uint64] * 4 + [ctypes.c_int] * 2
+            lib.qfnmx_hc_down_r1b_run.restype = ctypes.c_int
+            lib.qfnmx_hc_down_r1b_run.argtypes = [ctypes.c_uint64] * 4 + [ctypes.c_int] * 2
             st["lib"] = lib
         x, w = normed_input, w_down
         if (
@@ -231,9 +231,9 @@ def _qfnmx_hc_down(normed_input, w_down, out_dim):
         key = (x.device, int(out_dim), int(x.shape[1]))
         buf = st["buf"].get(key)
         if buf is None:
-            buf = torch.empty(out_dim, dtype=torch.float32, device=x.device)
+            buf = torch.empty(out_dim, dtype=torch.bfloat16, device=x.device)
             st["buf"][key] = buf
-        rc = st["lib"].qfnmx_hc_down_r1_run(
+        rc = st["lib"].qfnmx_hc_down_r1b_run(
             torch.musa.current_stream().musa_stream,
             x.data_ptr(), w.data_ptr(), buf.data_ptr(), int(x.shape[1]), int(out_dim),
         )
@@ -456,9 +456,7 @@ class GatedResidual(HyperConnectionBase):
                 )
             if _dn is not None:
                 input_mix_weight = F.silu(_dn / hc)
-                input_mix_weight = F.linear(
-                    input_mix_weight.to(hyper_input_normed.dtype), input_mix_weight_up
-                )
+                input_mix_weight = F.linear(input_mix_weight, input_mix_weight_up)
             else:
                 input_mix_weight = F.silu(
                     F.linear(hyper_input_normed, input_mix_weight_down) / hc
