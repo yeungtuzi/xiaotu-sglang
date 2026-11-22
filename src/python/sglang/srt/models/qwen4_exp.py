@@ -3870,7 +3870,10 @@ EntryClass = [Qwen4ExpForConditionalGeneration]
 def _qfnmx_install_prof_hook():
     import os as _os
 
-    if _os.environ.get("QFNMX_PROF", "0") != "1":
+    # QFNMX_STEP_LOG=1：只打 per-step CPU 时间，不启 torch.profiler（避免 profiler 自身开销）
+    _want_prof = _os.environ.get("QFNMX_PROF", "0") == "1"
+    _want_log = _os.environ.get("QFNMX_STEP_LOG", "0") == "1"
+    if not (_want_prof or _want_log):
         return
     import functools as _ft
     import time as _time
@@ -3891,7 +3894,7 @@ def _qfnmx_install_prof_hook():
         n = _st["n"]
         if n <= 2:
             return _orig(self, *a, **kw)
-        if n == 3:
+        if n == 3 and _want_prof:
             try:
                 # QFNMX_PROF_SHAPES / QFNMX_PROF_STACK：定位"神秘形状 kernel"时打开
                 _rec_shape = _os.environ.get("QFNMX_PROF_SHAPES", "0") == "1"
@@ -3926,7 +3929,7 @@ def _qfnmx_install_prof_hook():
             % (n, (t1 - t0) * 1e3, (t2 - t1) * 1e3, (t2 - t0) * 1e3),
             flush=True,
         )
-        if n >= 8 and not _st["printed"]:
+        if _want_prof and n >= 8 and not _st["printed"]:
             _st["printed"] = True
             p = _st.get("prof")
             if p is not None:

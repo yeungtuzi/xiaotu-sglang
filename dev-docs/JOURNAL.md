@@ -2216,3 +2216,52 @@ Of the allocated memory 78.10 GiB is ...
 ### 服务状态
 
 `base37`：prefill **3589.2 @4096 / 3967.9 @8192**，decode **13.31 / 13.32**。
+
+---
+
+## 2026-11-22 11:20  J53 · 重要修正：CUDA graph 让 decode **2.1×**；AR 的 52% 是"关图窗口"造成的假象
+
+### 1. AR 真实延迟：连续 96 次（不插 host 同步）只有 **46–56 µs**
+
+新探针 `dev-docs/repro/mccl_ar_lat.py`：连续做 96 次 `[1,2560] bf16` all-reduce、事件计时。
+
+| MCCL 配置 | AR 5 KB |
+|---|---:|
+| `PROTOS=2`（当前） | 56.5 µs |
+| `PROTOS=2 NCHANNELS=1` | **46.3 µs** |
+| `PROTOS=2 GRAPH_MIXING=1` | **45.9 µs** |
+| `PROTOS=2 BUFFSIZE=1M` | **45.9 µs** |
+| `PROTOS=2 NCHANNELS=8` | 53.6 µs |
+
+（此前 118–126 µs 的"独立延迟"是每次插 `dist.barrier()` 测出来的，含同步开销。）
+
+### 2. 但把这套配置搬到服务里：**没有任何变化**
+
+| 配置 | prefill 4096 | prefill 8192 | decode 4096 | decode 8192 |
+|---|---:|---:|---:|---:|
+| `base37/38` | 3573.9–3589.2 | 3967.9 | 13.31–13.49 | 13.32 |
+| `NCHANNELS=1 + GRAPH_MIXING=1 + BUFFSIZE=1M` | 3555.9 | 3916.8 | 13.32 | 13.39 |
+
+⇒ AR 的"220 µs/次"**不是搬运时间**，而是**等对端**的时间（进图后也无法再压）。
+
+### 3. 决定性 A/B：关掉 decode 图，decode 从 13.3 → **6.33 tok/s**
+
+| 配置 | decode 4096 | 并发1（512/128） |
+|---|---:|---:|
+| `--cuda-graph-backend-decode full` | **13.49** | 14.57 |
+| `--cuda-graph-backend-decode disabled` | **6.33** | 6.23 |
+
+⇒ **CUDA graph 值 2.1×**，所以"关图 + profiler"看到的 52% AR 占比是**失真**的：
+关图后 host 派发把 GPU 拖慢一倍，AR 的相对占比被放大。
+（同时说明 J52 里"decode 是 CPU-bound"的推断方向正确：图外仍有大量 host 开销。）
+
+### 4. 方法论教训（写进纪律）
+
+* 任何占比分析都必须在**与线上相同的图配置**下做；torch.profiler 与图捕获冲突时，
+  应该用"关图 vs 开图"的端到端 A/B 来校正，而不是直接采信关图的占比；
+* 事件计时测 AR 时**不要每次插 barrier**，否则测到的是同步开销（118 vs 46 µs 差 2.5×）。
+
+### 5. 当前最好成绩
+
+`base38`：prefill **3573.9 @4096**，decode **13.49**（图开）。
+下一步方向：把"图外 host 开销"找出来（约 35 ms/步），以及 MTP 档位（decode 22.5）在同样口径下复核。
