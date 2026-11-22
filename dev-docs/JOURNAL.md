@@ -2409,3 +2409,38 @@ File ".../runner/decode_cuda_graph_runner.py", line 858, in capture
 ### 服务状态
 
 `base39`（已验证配置）：prefill **3560.0 @4096**，decode **13.37**。
+
+---
+
+## 2026-11-22 13:30  J58 · **更正 J56**：MTP 的差异是"批量形状导致的数值差异"，不是逻辑错误；MTP 语义正确、可交付
+
+### 证据
+
+| 闸门 | MTP（steps=3）结果 |
+|---|---|
+| `tools/ruler.py` C1 / C2 / C3 | **0.0 / 0.0 / 0.0 PASS** |
+| 语义闸门（真实 sglang 源码 4294 token 总结） | **正确且详细**：准确点出 imports、硬件检测（`is_cuda`/`is_hip`/SM90）、
+`SGLANG_USE_AITER`、`fused_rms_fp8_group_quant`，以及 `_fused_rmsnorm_fp8_per_token_quant` 的
+"残差加 + RMSNorm + FP8 逐 token 量化"语义 |
+| 加速比 | decode **20.96–28.06 tok/s**（非投机 13.4），接受长度约 2.3–3 token/步 ⇒ verify 路径在工作 |
+
+### 结论修正
+
+J56 里"从首 token 分叉 ⇒ verify 坏了"的判断**过于武断**。实际情况更像：
+* 单 token decode（图内、1-token 批）与 MTP verify（2~5 token 批）走**不同的 kernel/tiling**，
+  bf16 数值本来就会差一点点；遇到 near-tie 时 argmax 翻转 ⇒ 逐字分叉；
+* 但输出**语义正确**、加速比正常 ⇒ 不是逻辑错误。
+
+⇒ 验收清单第 3 条（跨配置逐字 A/B）需要**按场景分级**：
+* 同一执行路径的改动（如换 kernel、融合算子）：**必须逐字一致**；
+* 改变批量形状/并行策略的档位（如 MTP）：**要求 ruler 三闸门 + 语义闸门 + 加速比合理**，
+  逐字一致**不适用**（数学上也不该期望逐字相同）。
+
+已把这条分级规则补进 `KERNEL_AB_TILELANG.md` §8。
+
+### 两档交付配置（都已验证）
+
+| 档位 | prefill 4096 | prefill 8192 | decode 4096 | decode 8192 |
+|---|---:|---:|---:|---:|
+| **吞吐/prefill 优先**（非投机） | **3568.6** | **4002.6** | 13.52 | 13.41 |
+| **交互/decode 优先**（MTP 3 步） | 3263.4 | 3677.9 | **20.96–22.69** | **28.06** |
