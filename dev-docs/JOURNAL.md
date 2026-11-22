@@ -3664,3 +3664,39 @@ ctypes 的 MUSA kernel 与 Triton kernel 在实现、语言、调度上完全不
 理由：indexer 的三个 kernel（`qsa_mqa_decode` / `fast_topk` / `expand_qsa_block_indices`）
 都是本树自带 Triton，形状固定（bs=1, 2048 行, 12 头），而且我们已有完整验收链路
 （ruler + 语义 + md5 + 零探针），比重新造一个 TileLang GEMV 风险低、收益也实（−2.5 ms）。
+
+---
+
+## 2026-11-23 10:35  J91 · **indexer 的真凶是 `fast_topk`：206 µs/层**（`torch.sort` 只要 35 µs）
+
+### 实测（bs=1，eager + 发射开销基线 12.5 µs）
+
+| 段 | keys=1024, topk=512 | 净耗时 |
+|---|---:|---:|
+| `fast_topk`（生产在用） | 218.1 µs | **205.6 µs** |
+| `expand_qsa_block_indices` | 32.6 µs | 20.0 µs |
+| `torch.sort(logits)`（参考） | 46.7 µs | 34.2 µs |
+
+⇒ **`fast_topk` 比"整段排序"还慢 6 倍**，12 层 × 206 µs ≈ **2.5 ms/步**，
+正好对上 `QFNMX_SKIP_INDEXER` 测出的 ~4 ms（剩下的是打分 kernel 与 expand）。
+
+原因：`fast_topk` 是为"bs 最多 512 行、每行 topk 很小"设计的 radix-select，
+在 **bs=1、k=512/1024**（要选一半）时退化成大量迭代。
+
+### 但"直接用 torch.sort"不行：**图捕获期会挂**
+
+按最省事的改法（bs==1 时用 `torch.sort` + 设备侧长度截断 + pad），服务在
+**capture 阶段失败**（`Received sigquit from a child process`）。原因：
+
+1. `compressed_lengths[0].item()` 是 **host 同步**，捕获期不允许；
+2. `torch.full/cat/sort` 在捕获期**分配内存**，MUSA 不支持。
+
+### 下一轮：写 **capture-safe 的单行 top-k Triton kernel**
+
+要求（全部满足才能进图）：
+1. 输出缓冲**预分配**（`out_idx` 传入，返回 None）；
+2. 长度从**设备张量**读（`tl.load(lengths_ptr)`），不做 host 同步；
+3. 算法用 **位级基数选择**（2 遍 pass：先定阈值、再收集），或直接对 1024 个值做 bitonic；
+   目标 ≤ 30 µs/层（对照 `torch.sort` 的 35 µs 净耗时，还有 6× 空间）。
+
+预期：**−2.0 ~ −2.3 ms/步**（16.12 → ~16.5）。

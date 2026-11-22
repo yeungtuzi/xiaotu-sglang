@@ -666,12 +666,27 @@ class QSAIndexer(MultiPlatformOp):
             # env kill-switch is off the fold is off and behavior matches
             # SORT_TOPK=0 exactly.
             fold_sort = envs.SGLANG_QSA_SORT_TOPK.get()
-            topk_indices = fast_topk(
-                logits,
-                compressed_lengths.to(torch.int32),
-                topk=self.block_topk,
-                row_starts=None,
-            )
+            import os as _os_st
+            _sort_topk = _os_st.environ.get("QFNMX_QSA_SORTTOPK", "0") == "1"
+            if _sort_topk and logits.shape[0] == 1:
+                # MUSA 实测：fast_topk(512/1024) ~206 µs，而 torch.sort 只 ~35 µs。
+                _vals, _idx = torch.sort(logits, dim=-1, descending=True)
+                _len = compressed_lengths.to(torch.int32)[0].item()
+                _k = min(int(self.block_topk), int(_len))
+                topk_indices = _idx[:, :_k].to(torch.int32)
+                if _k < int(self.block_topk):
+                    _pad = torch.full(
+                        (1, int(self.block_topk) - _k), -1,
+                        dtype=torch.int32, device=logits.device,
+                    )
+                    topk_indices = torch.cat([topk_indices, _pad], dim=1)
+            else:
+                topk_indices = fast_topk(
+                    logits,
+                    compressed_lengths.to(torch.int32),
+                    topk=self.block_topk,
+                    row_starts=None,
+                )
             block_indices = (
                 topk_indices if fold_sort else _sort_qsa_topk_indices(topk_indices)
             )
