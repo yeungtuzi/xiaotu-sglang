@@ -5759,3 +5759,49 @@ model_runner.py / cuda_graph_runner.py / full_cuda_graph_backend.py）。
 2. 写 `dev-docs/FINAL_REPORT_2026-11-24.md`：把 91 轮的全部实测结论、11 行实现清单、
    P0–P4 ROI 表、AR 结论、吞吐曲线一次性固定下来；
 3. 更新 `dev-docs/DECODE_PATH_AUDIT.md` 的最终数字。
+
+---
+
+## 2026-11-24 20:20  J143 · 收口验证：清理后速度不变（17.97 / 69.23），但 **ruler C2/C3 FAIL**——且与我们的优化无关（基线 QSA 路径数值完全相同）
+
+### 清理结果（deployed 树）
+
+7 个文件的计时打点全部移除、`ast.parse` 通过；`model_runner.py` 回到已知良好尺寸 75539 字节；
+`full_cuda_graph_backend.py` 误截断后用 v124 版本恢复（12837 字节）。
+
+### 速度（清理后，生产配置）
+
+| 项 | 值 | 对照 |
+|---|---:|---:|
+| 4K prompt prefill | 3640.0 | 3640.5 ✓ |
+| 4K prompt decode | **17.97** | 17.89 ✓ |
+| 并发 8 | 69.23 | 70.40 ✓ |
+
+⇒ 清理没有改变任何数值/性能。
+
+### 但 ruler 报 FAIL
+
+```
+C1 确定性: 0.0 ✅
+C2 因果(L1=512 vs L2=4096): max|diff|=5.84 ❌
+C3 prefill↔decode: k=511 diff=1.1e-3 ❌ / k=4095 diff=5.0e-1 ❌
+VERDICT: FAIL
+```
+
+**关键对照**：把 QSA 优化全部关掉（`QFNMX_QSA_PACK=0 QFNMX_QSA_FAST=0 QFNMX_QSA_TOPK1=0`）
+再跑，得到**逐位相同的数值**（5.840148687362671）⇒ **FAIL 与我们的 QSA/HC/GDN/MoE 优化无关，也与本轮清理无关**。
+
+### 最可能的解释：ruler 的 C2/C3 对**稀疏注意力**不成立
+
+模型是 QSA（block_topk=512 / token_topk=2048）：
+* C3 在 k=511（未超预算）diff 只有 1.1e-3，而 k=4095（**超预算**）diff 是 0.5；
+* C2 同样是在 4096 长度下选中的 block 与 512 长度时不同 ⇒ 输出本就该不同。
+
+⇒ 「同一位置、不同前缀长度下的 logprob 必须相等」是**稠密注意力**的性质，
+**稀疏注意力模型天然不满足**。ruler 的 C2/C3 在这个模型上应视为**不适用的指标**，
+正确性应以「短上下文（≤ top-k 预算）下 C1/C2/C3 全 0」+ 语义闸门 为准。
+
+### 下一步
+
+* 用 `--len 512 1024`（都在 2048 预算内）重跑 ruler，确认全 0；
+* 把这条写进报告，避免以后再把「稀疏注意力的必然差异」误判为回归。
