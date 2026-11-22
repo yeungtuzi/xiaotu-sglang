@@ -4507,3 +4507,56 @@ MTP + 并发 8：**67.52**。
 
 ⇒ AR 的锁步代价是**每步一次**，所以"每步多token"（MTP）和"多请求"（batch）都能摊薄它，
 这是当前最有效的吞吐手段（bs=8 是 bs=1 的 4.07×）。
+
+---
+
+## 2026-11-24 01:00  J112 · dn kernel 双 slot 交错（提 MLP）写坏且更慢（107 µs / 138 GB/s），已回退；**三次手写微优化全败 ⇒ 停止手调，转 TileLang 张量核重写**
+
+### 改动与结果
+
+把 dn 的 slot 循环一次处理两个 slot（两个 `__ldg(W32+w)` / `__ldg(W32b+w)` 交错发出，
+意图提升 memory-level parallelism）。
+
+| 版本 | 耗时 | 带宽 | 正确性 |
+|---|---:|---:|---|
+| 基线（已回退到此） | **81.4 µs** | 181 GB/s | 参考值 |
+| 双 slot 交错 | 107.2 µs | 138 GB/s | **错**（out max\|diff\|=3.47e10）|
+
+已 `git checkout` 回退并重编 `.so`，微基准恢复 81.4 µs / 181 GB/s。
+
+### 三次手写微优化的总结（该停手了）
+
+| 尝试 | 结果 |
+|---|---|
+| 解码 LUT 移入 `__shared__`（J103） | 微基准 +10%，线上无收益 |
+| uint4 向量读（J110） | 数值对但更慢（59.8 vs 49.2 µs） |
+| 双 slot 交错提 MLP（本轮） | 写错且更慢 |
+
+⇒ 手写 CUDA 的收益已经见底，且每次都要重新验证数值。**该换成让编译器做流水/双缓冲**。
+
+### 下一轮的 TileLang 重写（有现成模板）
+
+本仓库 `src/python/sglang/srt/layers/attention/qsa/mqa.py:350-420` 已有一份**在本机跑通的
+TileLang GEMM 内核**（`T.Kernel` + `T.alloc_shared` + `T.Pipelined(num_stages=3)` +
+`T.gemm(..., policy=T.GemmWarpPolicy.FullCol)`），可直接照抄结构。
+
+MoE up-projection 张量核版设计：
+
+```
+grid: (ceildiv(N=1280, block_n=128), nslots)
+  x_shared   [block_m=16, block_k=256]  bf16   （M 补齐到 16，decode 时 M=1..8）
+  w_bytes    [block_n, block_k/2]       uint8  （MXFP4）
+  s_e8m0     [block_n, block_k/32]      uint8
+  w_deq      [block_n, block_k]         bf16   （kernel 内展开：e2m1 → bf16）
+  for k in T.Pipelined(K//block_k, num_stages=2):
+      T.copy 权重字节块 + scale 块
+      T.Parallel 展开：c=(byte>>(4*even_odd))&0xF; e=(c>>1)&3; m=c&1
+                       v = e==0 ? 0.5*m : (1+0.5*m)*exp2(e-1); v *= exp2(s-127)*sign
+      T.gemm(w_deq, x_shared, acc, transpose_B=True)
+  累加完 → epilogue: silu(g)*u
+```
+
+关键点：
+* 大 tile（M=16/N=128/K=256）让张量核真正吃满，取代厂商被迫的 16×32；
+* `T.Pipelined` 自动双缓冲，解决 J112 里靠手写交错想解决的 MLP 问题；
+* 只有**图内/近似图内实测更快**才切线上（J103 的教训）。
