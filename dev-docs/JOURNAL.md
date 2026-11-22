@@ -4021,3 +4021,35 @@ decode 从本轮起点 **12.5 → 17.20 tok/s（+37.6%）**；
 先做 **HC 三段融合**（我们自己的 kernel，改动封闭、收益 2.5–3 ms）：
 把 `hc_inject` / `hc_mix_tail` / `hc_combine` 与它们前后的 silu/sigmoid/mul/add 合成
 **每层一次调用**，用预分配输出（capture-safe）。
+
+---
+
+## 2026-11-23 17:10  J100 · 尝试按 shape 归因 elementwise 内核：**图内拿不到 shape（全空）** ⇒ 只能按调用次数与源码位置推断
+
+加了 `QFNMX_PROF_SHAPES=1`（`record_shapes=True` + 打印 `input_shapes`）：
+
+```
+   n=157  2.99ms musa_asm_bf16...ssgemm_nt_tce_384 | []
+   n=146  6.44ms mcclKernel_AllReduce_RING_SIMPLE  | []
+   n=98   0.38ms kernel_unary<bf16,...>             | []
+   ...
+```
+
+⇒ **所有 kernel 的 `input_shapes` 都是空**：图内 kernel 由 graph node 直接下发，
+profiler 拿不到 Python 侧的输入形状。这条路走不通。
+
+### 因此 elementwise 尾巴只能按"数量 × 已知调用点"推断
+
+按数量守恒：每层大致是
+`HC(inject 2 + mix_tail 2 + combine 2) + unary/binary ~10 + ggn 2 + quant 2 + gemm ~5 + AR 3 ≈ 30 个 kernel`，
+48 层 ≈ 1450；再加 MTP/边界/其它 ≈ 3175 总量对得上。
+
+⇒ **HC 段约占 289 个 kernel（9%）+ 周边 elementwise 约 200 个（6%）**，
+合计约 **15% 的 kernel 数量**，对应 ~500 × 8 µs ≈ **4 ms** 的空隙成本。
+这是下一轮最值得动的封闭区域（代码是我们自己的）。
+
+### 下一轮计划（HC 单 kernel 化）
+
+在 `hyperconnection.py` 里把每层的 HC 三段（inject / mix_tail / combine）连同其前后的
+`silu`/`sigmoid`/`mul`/`add` 合成 **1–2 个 Triton kernel**，全部用预分配缓冲（capture-safe）。
+目标：HC 段 kernel 数 289+200 → ~150，省 **2–3 ms**；验收仍按 §8 分级（ruler + 语义 + 速度）。

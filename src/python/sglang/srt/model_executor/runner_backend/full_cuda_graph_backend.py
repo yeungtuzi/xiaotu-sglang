@@ -203,7 +203,8 @@ def _qfnmx_replay_profiled(graph, tag=""):
     from torch.profiler import ProfilerActivity, profile
 
     acts = [ProfilerActivity.CPU, ProfilerActivity.CUDA]
-    with profile(activities=acts, record_shapes=False) as prof:
+    _rec_shapes = os.environ.get("QFNMX_PROF_SHAPES", "0") == "1"
+    with profile(activities=acts, record_shapes=_rec_shapes) as prof:
         graph.replay()
         torch.musa.synchronize()
     print("[QFNMX_GRAPH_PROF] === top by CUDA self time ===", flush=True)
@@ -281,6 +282,23 @@ def _qfnmx_replay_profiled(graph, tag=""):
     _rows = sorted(agg.items(), key=lambda kv: -kv[1][0])[:_topn]
     for k, (d, c) in _rows:  # QFNMX_PROF_TOPN
         print(f"   {d/1e3:8.2f}ms n={c:<5d} avg={d/max(c,1):7.1f}us  {k[:62]}", flush=True)
+    if _rec_shapes:
+        _shp = {}
+        for e in prof.events():
+            d = getattr(e, "self_device_time_total", 0) or 0
+            if d <= 0:
+                continue
+            ish = getattr(e, "input_shapes", None)
+            key = (e.key, str(ish)[:120])
+            v = _shp.get(key)
+            if v is None:
+                _shp[key] = [d, 1]
+            else:
+                v[0] += d
+                v[1] += 1
+        print("[QFNMX_GRAPH_PROF_SHAPES] === kernel + input shapes ===", flush=True)
+        for (k, sh), (d, c) in sorted(_shp.items(), key=lambda kv: -kv[1][1])[:20]:
+            print(f"   n={c:<5d} {d/1e3:7.2f}ms {k[:40]} | {sh[:70]}", flush=True)
     _by_n = sorted(agg.items(), key=lambda kv: -kv[1][1])[:25]
     print("[QFNMX_GRAPH_PROF_BYN] === top by kernel COUNT ===", flush=True)
     for k, (d, c) in _by_n:
