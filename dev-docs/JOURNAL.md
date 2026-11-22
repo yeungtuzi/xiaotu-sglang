@@ -3438,3 +3438,41 @@ capture 期数值与生产逐位一致；但 **replay 期下游读到的内容�
    `wait_stream`（让我的 kernel 等待当前流上已入队的工作），看 md5 是否恢复；
 2. 若不行，把 `qsa_split/combine` **改写成 Triton**（本树里 `_qfnmx_hc_mix_tail`、
    `topk_softmax` 等 Triton kernel 在图内都正常），用 Triton 的 stream 语义绕开 ctypes 的流问题。
+
+---
+
+## 2026-11-23 06:25  J85 · 探针实验：图模式下**没有 per-step Python**，无法用回调读探针 ⇒ 停止 ctypes 二分，转 Triton
+
+### 探针设计（`QFNMX_QSA_PROBE`）
+
+在 fast 路径里调一次 `libqfnmx_empty.so::tiny_kernel`（把 1280 个 float 每次乘 1.000001），
+再把该缓冲乘进输出：
+
+* **PROBE=0**：md5 `99949e6…`（480）
+* **PROBE=1**：md5 `efe5e3d…`（890） ⇒ 探针**确实影响了图**，说明这条 ctypes 发射**被记录进了图**
+
+但这**不能区分**"capture 时跑一次"还是"每次 replay 都跑"（两种都会改变文本）。
+
+### 想读探针数值时发现的事实
+
+我在 `ModelRunner.forward` 里加了 `QFNMX_QSA_PROBE_READ` 打印探针值——**一行都没打出来**。
+结合之前 `QFNMX_STEP_LOG` 的现象（只打印到 step=6）：**图模式下 decode 步根本不走 Python**，
+所以任何"per-step Python 回调"式的观测手段都不可用。
+
+### 决定：停止在 ctypes 捕获语义上继续二分，改用 Triton 重写
+
+理由：
+1. 本树里 **Triton kernel 在图内工作正常**（`_qfnmx_hc_mix_tail`、`topk_softmax`、MoE 的 Triton 尾都在图里跑）；
+2. ctypes 发射 + 早先的 IPC 原子经验都说明：**MUSA 的 ctypes/驱动交互在捕获语义上不可靠**；
+3. 已有算法（split-K + online softmax）可以直接照搬，Triton 只是换语言。
+
+### 下一轮计划（Triton 版）
+
+* `qsa_decode_split`（grid=(QH,SPLITS)）：`tl.load` 收集槽位 → `tl.sum(q[None,:]*k, 1)` 求分数 →
+  分段 `m/l/acc`；`qsa_decode_combine`：按 split 归约；
+* 依赖：`tl.arange`、`tl.load`（gather）、`tl.sum`、`tl.exp` —— 都是本树已验证可用的算子；
+* 验收：与现状同样的三闸门 + md5（FAST=0 基线）+ 速度。
+
+### 状态
+
+`QFNMX_QSA_FAST` 默认关；服务回 `base53`。

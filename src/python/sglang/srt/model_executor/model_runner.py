@@ -1855,6 +1855,17 @@ def _qfnmx_install_cprof():
         dt = (_time.perf_counter() - t0) * 1e3
         if 3 <= n < 20:
             _st["t"].append(dt)
+        import os as _os_pv
+        if _os_pv.environ.get("QFNMX_QSA_PROBE_READ") == "1" and n >= 3 and n <= 24:
+            try:
+                import sys as _sys
+
+                _m = _sys.modules.get("sglang.srt.layers.attention.qwen_sparse_attn_backend")
+                _pb = getattr(_m, "_QFNMX_QSAK", {}).get("probe")
+                if _pb is not None:
+                    print(f"[QFNMX_PROBE_READ] step={n} probe0={float(_pb[0]):.8f}", flush=True)
+            except Exception:
+                pass
         if n == 60 and not _st["done"]:
             _st["done"] = True
             try:

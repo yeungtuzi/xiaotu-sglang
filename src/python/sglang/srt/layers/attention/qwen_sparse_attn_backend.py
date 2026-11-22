@@ -295,6 +295,28 @@ def _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, scale, layer_id=-1):
         if b["slots"].numel() != TOPK:
             b["slots"] = torch.zeros(TOPK, dtype=torch.int32, device=q.device)
         b["slots"].copy_(slots[0].reshape(-1).to(torch.int32))
+        # QFNMX_QSA_PROBE=1：用空库里的 tiny_kernel 给探针缓冲每次乘 1.000001，
+        # 若图 replay 时我的 kernel 真的在跑，探针值会持续增长（capture 只跑一次则停在 ~1.000012）。
+        import os as _os_pb
+        if _os_pb.environ.get("QFNMX_QSA_PROBE") == "1":
+            _lib2 = st.get("lib2")
+            if _lib2 is None:
+                import ctypes as _ct
+
+                _lib2 = _ct.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_empty.so")
+                _lib2.qfnmx_tiny_run.restype = _ct.c_int
+                _lib2.qfnmx_tiny_run.argtypes = [
+                    _ct.c_uint64, _ct.c_uint64, _ct.c_int32, _ct.c_int32
+                ]
+                st["lib2"] = _lib2
+                st["probe"] = torch.ones(1280, dtype=torch.float32, device=q.device)
+            _lib2.qfnmx_tiny_run(
+                torch.musa.current_stream().musa_stream,
+                st["probe"].data_ptr(), 1280, 10,
+            )
+            # 把探针值乘进输出：若我的 kernel 在 replay 时才跑，probe 会逐步变大，
+            # 输出文本就会与 PROBE=0 的跑法不同（否则两者逐字相同）。
+            b["out"].reshape(-1)[:1280].mul_(st["probe"])
         import os as _os_ao
         if _os_ao.environ.get("QFNMX_QSA_ALLOC_OUT") == "1":
             b["out"] = torch.empty((1, QH, D), dtype=q.dtype, device=q.device)
