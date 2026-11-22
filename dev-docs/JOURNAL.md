@@ -4859,3 +4859,50 @@ rank r 用内核把自己的 256 个 float 写到对端（`__threadfence_system(
 ### 当前线上状态（未变）
 
 decode 17.31（`NO_AR` 26.98）、MTP 23.40/28.00、并发 8 66.30、prefill 3644/4021。
+
+---
+
+## 2026-11-24 06:10  J120 · **自研图内 AR 这条路走不通**：内核 store 不落地 + 拷贝引擎**不可被图捕获**
+
+### 决定性证据（`ar_cpp/test_ar4.py`，两进程直起，避免 torchrun 吞 stderr）
+
+```
+[dbg] rc_copy=0 rc_wait=0 mine0=9.18e-41 flag_src=1 my_flag=0
+RuntimeError: MUSA error: operation not permitted when stream is capturing
+```
+
+1. **`musaMemcpyPeerAsync` 在捕获中被拒绝**：`operation not permitted when stream is capturing`
+   ⇒ **拷贝引擎路径无法进 CUDA graph**。
+2. 内核普通 store 路径：J119 已证 **数据与 flag 都到不了对端**（plain/volatile 读都是 0）。
+3. `my_flag` 一直为 0 ⇒ 对端确实没写进来（与 1/2 一致）。
+
+### 结论（对项目的硬约束）
+
+在 MUSA 4.3.5 上，自定义跨卡 all-reduce **只能二选一**：
+
+| 方案 | 能否落地 | 能否进图 |
+|---|---|---|
+| 内核普通 store 写对端 | ❌（不落地） | — |
+| 内核原子写对端 | ❌（旧结论已证） | — |
+| 拷贝引擎（memcpyPeerAsync / copy_） | ✅（28–34 GB/s） | ❌ **不可捕获** |
+| MCCL | ✅ | ✅（但 43.7 µs/次） |
+
+⇒ **decode 的图内 AR 只能依赖 MCCL。** 自研 AR 需要把 AR 挪到图外，
+那会与图 replay 串行化（每层一次 host 往返），代价远大于收益，不可行。
+
+### 这也彻底解释了为什么 MCCL 的 43.7 µs 无法被我们绕开
+
+不是"我们没写好"，而是**平台只允许"不可见的内核写"或"不可捕获的拷贝引擎"二选一**；
+能在图内跑的跨卡通信只有 MCCL。
+
+### 交给厂家的两个具体问题（可直接复现）
+
+1. 为什么内核的普通 store 写不到对端显存（`qfnmx_pv.mu`/`test_peer_vis.py`，2 rank，GPU1/2）？
+   是否有 MUSA 侧的 system-scope store 指令或 `musaStreamMemOp` 的正确用法？
+2. 为什么 `musaMemcpyPeerAsync` 在 stream capture 中非法？是否有可捕获的 peer 拷贝 API
+   （类似 `cudaMemcpyAsync` 在 peer 间的 D2D 变体）？
+   只要能捕获，我们就可以把 AR 从 43.7 µs 降到个位数 µs。
+
+### 线上状态（未变）
+
+decode 17.31（`NO_AR` 26.98）、MTP 23.40/28.00、并发 8 66.30、prefill 3644/4021。
