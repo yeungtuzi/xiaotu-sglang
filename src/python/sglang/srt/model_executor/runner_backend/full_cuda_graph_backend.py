@@ -209,6 +209,56 @@ def _qfnmx_replay_profiled(graph, tag=""):
     print("[QFNMX_GRAPH_PROF] === top by CUDA self time ===", flush=True)
     tbl = prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=18)
     print(tbl, flush=True)
+    _tr = os.environ.get("QFNMX_GRAPH_TRACE")
+    if _tr:
+        try:
+            import os as _os_tr2
+
+            _abs = _os_tr2.path.abspath(_tr)
+            prof.export_chrome_trace(_abs)
+            print(
+                f"[QFNMX_GRAPH_TRACE] wrote {_abs} cwd={_os_tr2.getcwd()} "
+                f"exists={_os_tr2.path.exists(_abs)} size={_os_tr2.path.getsize(_abs) if _os_tr2.path.exists(_abs) else -1}",
+                flush=True,
+            )
+            # 服务进程的文件系统视图与 rc.py 的 shell 不同 ⇒ 就在这里分析并打印
+            try:
+                import collections as _col_tr
+                import json as _json_tr
+
+                with open(_abs) as _f_tr:
+                    _trdata = _json_tr.load(_f_tr)
+                _ks = []
+                for _e in _trdata.get("traceEvents", []):
+                    if _e.get("ph") != "X":
+                        continue
+                    _c = str(_e.get("cat", "")).lower()
+                    if "kernel" not in _c and "gpu_op" not in _c:
+                        continue
+                    _d = _e.get("dur", 0) or 0
+                    if _d > 0:
+                        _ks.append((_e["ts"], _d, _e.get("name", "?")))
+                _ks.sort()
+                _gaps = _col_tr.defaultdict(lambda: [0.0, 0])
+                for (_t0, _d0, _n0), (_t1, _d1, _n1) in zip(_ks, _ks[1:]):
+                    _g = _t1 - (_t0 + _d0)
+                    if _g > 0:
+                        _gaps[_n0][0] += _g
+                        _gaps[_n0][1] += 1
+                _tot = sum(v[0] for v in _gaps.values())
+                print(
+                    f"[QFNMX_GRAPH_GAP] kernels={len(_ks)} total_gap={_tot/1000:.2f}ms",
+                    flush=True,
+                )
+                for _name, (_g, _c) in sorted(_gaps.items(), key=lambda kv: -kv[1][0])[:15]:
+                    print(
+                        f"   {_g/1000:7.2f}ms n={_c:<5d} avg={_g/_c:7.1f}us after {_name[:58]}",
+                        flush=True,
+                    )
+            except Exception as _eg:
+                print(f"[QFNMX_GRAPH_GAP] failed: {_eg}", flush=True)
+        except Exception as _etr:
+            print(f"[QFNMX_GRAPH_TRACE] failed: {_etr}", flush=True)
     print("[QFNMX_GRAPH_PROF] === top by CPU self time ===", flush=True)
     tbl2 = prof.key_averages().table(sort_by="self_cpu_time_total", row_limit=14)
     print(tbl2, flush=True)

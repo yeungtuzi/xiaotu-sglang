@@ -3907,3 +3907,40 @@ decode 从本轮起点 **12.5 → 17.20 tok/s（+37.6%）**；
 
 `QFNMX_GRAPH_PROF=1` 这条路可用且**在图内**（不是早先那种 off-graph 高估 3.5× 的 profiler），
 后续所有归因都应该用它，而不是靠 SKIP_* 反推。
+
+---
+
+## 2026-11-23 15:10  J97 · AR 按调用点拆开：**144 次/步，平均 39–54 µs**；另有 1 次 **237 µs** 的异常调用
+
+### `QFNMX_AR_HIST=1`（fork 自带，按调用点统计墙钟）
+
+```
+[QFNMX_AR_HIST] ops.py:218:48x54us  qwen2_moe.py:761:48x46us  utils.py:791:48x39us  vocab_parallel_embedding.py:576:1x237us
+```
+
+| 调用点 | 次数/步 | 单次 | 小计 |
+|---|---:|---:|---:|
+| `ops.py:218` | 48 | 54 µs | 2.59 ms |
+| `qwen2_moe.py:761` | 48 | 46 µs | 2.21 ms |
+| `utils.py:791` | 48 | 39 µs | 1.87 ms |
+| `vocab_parallel_embedding.py:576` | **1** | **237 µs** | 0.24 ms |
+| 合计 | **145** | — | **6.9 ms** |
+
+⇒ AR 调用自身的墙钟只有 6.9 ms，但 `NO_AR` 端到端省 18.5 ms
+⇒ **~11.6 ms 是"等对端"造成的下游停顿**（AR 期间 GPU 空转，不记在任何 kernel 的 self time 里）。
+这解释了 J96 里"kernel 33.65 ms vs 步 58.9 ms"的 25 ms 空隙的**近一半**。
+
+### 已找到可用的重叠机制（sglang 自带）
+
+`Qwen2MoeSparseMoeBlock` 有 `forward_normal_dual_stream()`：
+**shared expert 走默认流、routed experts 走 `alt_stream`**，正是"计算与计算重叠"。
+它在 `alt_stream is not None and get_is_capture_mode()` 时启用（decode 图捕获正是这个分支）。
+下一轮要确认：我们这条链路上 `alt_stream` 到底有没有传进来（模型 init 里是否给 MoE 传了 stream），
+若没有就补上；若有，则把**MoE 的 AR 也挪到 alt_stream**，让它与下一层的前半段重叠。
+
+### 工具链现状（记录，避免重复踩坑）
+
+* `prof.export_chrome_trace()` 写出的文件**在服务进程的文件系统视图里**，
+  而 `tools/rc.py` 的 shell 在另一个视图 ⇒ 无法直接把 trace 拷回来分析；
+  解决方式是"在服务进程内部分析完直接 print"（`QFNMX_GRAPH_GAP` 已加，但本次 export 后立即读文件失败，
+  推测 export 是延迟落盘）。这条路暂时搁置，改用 `QFNMX_AR_HIST` 这类**自带统计**更省事。
