@@ -4679,3 +4679,55 @@ TileLang 版 w8a8 block-fp8 GEMV（`dev-docs/repro/test_tl_fp8_gemv.py`）仍然
 ⇒ TileLang 在这个 fork 上的 fragment 累加写法需要换成 `T.gemm(..., clear_accum=False)`
 直接累加到同一 fragment，再用**外层 `T.Parallel` 只做最后一次缩放**。
 这条留给下一轮（GEMM 版不涉及解包，优先打通）。
+
+---
+
+## 2026-11-24 03:20  J116 · 事故：`deploy.py` 中断把线上 `hyperconnection.py` 写坏（45775 → 48899 字节）；已用 base64 单发恢复
+
+### 经过
+
+回退 parts 版时 `tools/deploy.py --files .../hyperconnection.py` 在 `put` 阶段超时（远程 daemon
+会话被上一条长命令占住），客户端被杀。事后核对：
+
+| | 字节 | md5 |
+|---|---:|---|
+| 本地（正确） | 45775 | `9f611b9f…` |
+| 线上（被写坏） | 48899 | `d39efa9c…` |
+
+线上文件多了 3124 字节。服务本身没受影响（它在启动时已把正确版本读进内存），但**下次启动会炸**。
+
+### 处置
+
+1. 确认 `tools/rc.py` 的 daemon 卡死（`BlockingIOError`/`ConnectionRefused`）→
+   按项目 runbook 重启 `tmp/s5000-access/bssh_daemon.py`（旧 pid 3413157 → 新 3453881）；
+2. 用**单条 base64 写入**恢复线上文件（`base64 -w0 | rc "base64 -d > ..."`），
+   校验 md5 = 本地、且 `ast.parse` 通过；
+3. 结论：**改线上 Python 文件必须用单发 base64 + md5 校验**，不要在大文件上依赖分块 put
+   （daemon 一超时就会留下半截文件）。
+
+---
+
+## 2026-11-24 03:25  下一步：**用户已批准改 `parallel_state.py` 的 AR 协议**（"go"）
+
+### 关键未知（必须先测）
+
+图内 profiler 显示 MCCL 的 all-reduce **内核本身**就要 **43.7 µs**
+（147 次 × 43.7 = 6.42 ms）。而我们的 IPC 版 AR 之前只测过 **Python 循环里的 46–56 µs**，
+那个数字**包含了每步 ~10–20 µs 的发射开销**，所以：
+
+> **我们自研 kernel 的"图内设备时间"从未被测过。** 它很可能只有 5–10 µs。
+
+如果成立，替换后不只是省 5 ms 内核时间，更重要的是**锁步等待会随延迟一起缩小**
+（24 ms 的端到端代价里 ~17 ms 是等对端）。
+
+### 计划
+
+1. **先测**：把 `ar_cpp` 的 IPC AR 放进 CUDA 图（capture 100 次），读设备的每步时间；
+   与 MCCL 的 43.7 µs 对比；
+2. 若显著更快，接进 `parallel_state._qfnmx_ar_impl`（`QFNMX_AR_OWN=1` 开关）：
+   - 初始化时 `musaDeviceEnablePeerAccess` + 交换 IPC handle（沿用它 `test_ar2.py` 已验证的做法）；
+   - 图内安全：捕获区内零分配；用"拷贝引擎写对端 + 内核自旋读自己 flag"的两段式
+     （`qfnmx_ar2.mu` 已验证内核原子跨卡不通、普通 store 与拷贝引擎通）；
+   - **大张量自动回退 MCCL**（prefill 的 AR 是几十 MB，自研版只对 ≤ 64 KB 的小消息启用）；
+3. 验收：与 MCCL 同输入的 max|diff| + ruler + 语义闸门 + 速度；
+   并单独回归 MTP 与 prefill（两者也走 AR）。
