@@ -125,10 +125,18 @@ _is_hip = is_hip()
 _is_xpu = is_xpu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 _hip_use_alt_stream = get_bool_env_var("SGLANG_ALT_STREAM") and _is_hip
-_gdn_use_alt_stream = _is_cuda or (
+# QFNMX_ALT_STREAM：MUSA 上也启用 alt stream（否则 indexer/qkv、shared/routed MoE、
+# GDN qkvz/ba 三处重叠全部关闭）。
+try:
+    from sglang.srt.utils import is_musa as _is_musa_fn
+
+    _musa_use_alt_stream = _is_musa_fn() and get_bool_env_var("QFNMX_ALT_STREAM", "0")
+except Exception:
+    _musa_use_alt_stream = False
+_gdn_use_alt_stream = _is_cuda or _musa_use_alt_stream or (
     get_bool_env_var("SGLANG_GDN_QKVZ_BA_ALT_STREAM", "False") and _hip_use_alt_stream
 )
-_qknorm_use_alt_stream = _is_cuda or (
+_qknorm_use_alt_stream = _is_cuda or _musa_use_alt_stream or (
     get_bool_env_var("SGLANG_QK_NORM_ALT_STREAM", "False") and _hip_use_alt_stream
 )
 _is_amx_available = cpu_has_amx_support()
@@ -1282,7 +1290,11 @@ class Qwen3_5ForCausalLM(nn.Module):
         if _is_hip:
             self._maybe_autodisable_shared_experts_fusion(config, quant_config)
 
-        alt_stream = get_stream("alt") if _is_cuda or _hip_use_alt_stream else None
+        alt_stream = (
+            get_stream("alt")
+            if (_is_cuda or _hip_use_alt_stream or _musa_use_alt_stream)
+            else None
+        )
 
         # Embedding layer
         if self.pp_group.is_first_rank:

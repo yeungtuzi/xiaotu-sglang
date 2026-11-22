@@ -3944,3 +3944,37 @@ decode 从本轮起点 **12.5 → 17.20 tok/s（+37.6%）**；
   而 `tools/rc.py` 的 shell 在另一个视图 ⇒ 无法直接把 trace 拷回来分析；
   解决方式是"在服务进程内部分析完直接 print"（`QFNMX_GRAPH_GAP` 已加，但本次 export 后立即读文件失败，
   推测 export 是延迟落盘）。这条路暂时搁置，改用 `QFNMX_AR_HIST` 这类**自带统计**更省事。
+
+---
+
+## 2026-11-23 15:55  J98 · 在 MUSA 上打开 alt_stream：**numerics 变了但速度没变（17.19 vs 17.20）** ⇒ 默认关闭
+
+### 发现
+
+`qwen3_5.py:1285`：`alt_stream = get_stream("alt") if _is_cuda or _hip_use_alt_stream else None`
+—— 在 MUSA 上 `_is_cuda` 为 False ⇒ **alt_stream = None**，于是三处重叠全部关闭：
+
+1. `self_attention` 里 **QSA indexer 与 qkv 投影重叠**（`overlap_indexer`）；
+2. `Qwen2MoeSparseMoeBlock.forward_normal_dual_stream` 里 **shared expert 与 routed experts 重叠**；
+3. GDN 的 **qkvz / ba 双流**（`_gdn_use_alt_stream`）。
+
+### 改动与结果（`QFNMX_ALT_STREAM=1`）
+
+把 MUSA 也纳入 `_musa_use_alt_stream`，三处 gate 都放行：
+
+| 配置 | prefill | decode |
+|---|---:|---:|
+| 基线 | 3630.2 | **17.20** |
+| `QFNMX_ALT_STREAM=1` | 3613.5 | **17.19** |
+
+⇒ **速度没有变化**（在噪声内），但 md5 从 `4bd9b360…` 变成 `87c01d22…`（输出仍切题）。
+说明重叠**确实生效了**（数值路径变了），但**没有收益**：
+原因是这些重叠只覆盖"计算 vs 计算"，而当前瓶颈是 **AR 等对端的空闲**（J97：11.6 ms），
+两者不相交。
+
+### 处置
+
+代码保留（`QFNMX_ALT_STREAM` 默认 **0**）。要在 AR 上拿到收益，必须让 **AR 与计算重叠**：
+把 MoE 的 `tensor_model_parallel_all_reduce` 挪进 `alt_stream` 的工作块，
+让它与 shared expert / HC 的计算并行，再在 join 处等待。
+下一轮就做这件事（预期吃回 11.6 ms 等待中的一部分，乐观 3–5 ms）。
