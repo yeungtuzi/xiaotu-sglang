@@ -234,6 +234,79 @@ class QSAMTPSharedSparseIndices:
         return out
 
 
+# ==================== QFNMX_QSA_FAST：稀疏 decode 融合 kernel（split-K flash decoding）====================
+_QFNMX_QSAK = {"lib": None, "part": {}, "bad": False}
+_QFNMX_QSA_SPLITS = 16
+
+
+def _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, scale):
+    """rows=1 的 QSA 稀疏注意力，替代 torch 参考实现。失败返回 None 回退。"""
+    import ctypes
+    import os
+
+    import torch
+
+    if os.environ.get("QFNMX_QSA_FAST", "1") != "1":
+        return None
+    if os.environ.get("QFNMX_QSA_TRACE") == "1":
+        _c = globals().get("_qsa_fast_calls", 0) + 1
+        globals()["_qsa_fast_calls"] = _c
+        if _c <= 3 or _c % 50 == 0:
+            print(f"[QFNMX_QSA_FAST] call={_c} q={tuple(q.shape)}:{q.dtype} "
+                  f"k={tuple(k_buffer.shape)}:{k_buffer.dtype} slots={tuple(slots.shape)} "
+                  f"scale={scale}", flush=True)
+    st = _QFNMX_QSAK
+    if st["bad"]:
+        return None
+    try:
+        if q.shape[0] != 1 or q.dim() != 3:
+            return None
+        QH, D = int(q.shape[1]), int(q.shape[2])
+        if q.dtype is not torch.bfloat16 or k_buffer.dtype is not torch.bfloat16:
+            return None
+        if D != 256 or k_buffer.dim() != 3:
+            return None
+        KV = int(k_buffer.shape[1])
+        TOPK = int(slots.shape[-1])
+        if TOPK > 2048 or KV <= 0 or QH % KV != 0:
+            return None
+        if st["lib"] is None:
+            lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_qsa2.so")
+            U, I32, F = ctypes.c_uint64, ctypes.c_int32, ctypes.c_float
+            lib.qfnmx_qsa2_run.restype = ctypes.c_int
+            lib.qfnmx_qsa2_run.argtypes = [U, U, U, U, U, U, U, I32, I32, I32, I32, I32, F, I32]
+            st["lib"] = lib
+        sp = _QFNMX_QSA_SPLITS
+        key = (q.device, QH, D, sp)
+        b = st["part"].get(key)
+        if b is None:
+            b = {
+                "out": torch.zeros((1, QH, D), dtype=torch.bfloat16, device=q.device),
+                "part": torch.zeros(
+                    QH * sp * D + QH * sp * 2, dtype=torch.float32, device=q.device
+                ),
+                "slots": torch.zeros(TOPK, dtype=torch.int32, device=q.device),
+            }
+            st["part"][key] = b
+        if b["slots"].numel() != TOPK:
+            b["slots"] = torch.zeros(TOPK, dtype=torch.int32, device=q.device)
+        b["slots"].copy_(slots[0].reshape(-1).to(torch.int32))
+        rc = st["lib"].qfnmx_qsa2_run(
+            torch.musa.current_stream().musa_stream,
+            q.data_ptr(), k_buffer.data_ptr(), v_buffer.data_ptr(), b["slots"].data_ptr(),
+            b["out"].data_ptr(), b["part"].data_ptr(), QH, KV, D, TOPK,
+            int(k_buffer.stride(0)), float(scale), sp,
+        )
+        if rc != 0:
+            st["bad"] = True
+            return None
+        return b["out"]
+    except Exception as e:
+        st["bad"] = True
+        print(f"[QFNMX_QSA_FAST] fallback: {e}", flush=True)
+        return None
+
+
 class QwenSparseAttnBackend(AttentionBackend):
     """QSA backend using trtllm-gen decode with a packed FA2/FA4 fallback."""
 
@@ -2722,6 +2795,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             else:
                 k_buffer = pool.get_key_buffer(layer.layer_id)
                 v_buffer = pool.get_value_buffer(layer.layer_id)
+            _fast = _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, layer.scaling)
+            if _fast is not None:
+                return _fast.reshape(q.shape[0], -1)
             output = qsa_sparse_attention(q, k_buffer, v_buffer, slots, layer.scaling)
             return output.reshape(q.shape[0], -1)
         topk_indices = topk_indices.to(torch.int32).contiguous()

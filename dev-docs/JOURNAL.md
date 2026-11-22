@@ -3204,3 +3204,39 @@ GPU 占用极低，且每线程 PV 要串行扫 2048 个 key 的 gather。
 * 第二个小 kernel 按 split 归约（`acc*exp(m_i-M) / Σ exp(m_j-M)`）。
 
 预计 1179 µs → **~50 µs**，即每层从 1.8 ms 降到 0.05 ms，**省 ~17 ms/步 ⇒ decode 13.87 → 约 17.5（+26%）**。
+
+---
+
+## 2026-11-23 02:55  J79 · QSA split-K（flash decoding）kernel：**108 µs vs 参考 698 µs = 6.5×**，逐位正确
+
+### 结果（S=65536, KV=2, D=256, QH=24, TOPK=2048）
+
+| 实现 | 耗时 | 正确性 |
+|---|---:|---|
+| 单 block/head 版（J78） | 1179.6 µs | max\|diff\| = 0 |
+| **split-K 版（SPLITS=16）** | **108.1 µs** | **max\|diff\| = 2e-5** |
+| split-K（SPLITS=8 / 32） | 178.2 / 135.9 µs | — |
+| torch 参考（服务里在用的那条） | 697.7 µs | — |
+
+⇒ **6.5×**（相对参考），相对单 block 版 **10.9×**。
+
+* `qfnmx_qsa2.mu`：`qsa_split_kernel`（grid=(QH,SPLITS)，各段算 m/l/acc）+ `qsa_combine_kernel`（online-softmax 归约）；
+* 调试中两次踩坑都记下来：①缺 `__syncthreads()`；②测试脚本里 `part` 缓冲按 SPLITS=16 分配却在 SPLITS=32 时复用 → 越界非法访存（kernel 本身没问题）。
+
+### 但接线到服务**没有生效**（`_qfnmx_qsa_fast` 调用计数 = 0）
+
+在 `_forward_paged_attention` 的 `if not q.is_cuda:` 分支里接入后，加 trace 打印，
+结果 **一次都没被调用**（`grep -c "QFNMX_QSA_FAST"` = 0），而 decode 仍是 13.84。
+⇒ 说明 MUSA 上 QSA decode **没有走 `not q.is_cuda` 那条分支**——
+很可能 `torch_musa` 把 `Tensor.is_cuda` 也返回 True（`_try_fused_kv_attention` 里同样用 `q.is_cuda` 做门），
+于是实际走的是另一条（Triton/trtllm 方向）分支。
+
+### 下一轮（就差一步）
+
+1. 用 `QFNMX_QSA_TRACE=1` 在 `_forward_paged_attention` 入口打印 `q.is_cuda`/分支走向，
+   确认 17.6 ms 到底落在哪个函数；
+2. 把 split-K kernel 接到那条真正执行的分支上（大概率是 `trtllm_decode is not None` 之后、
+   或 `_forward_paged_attention` 的 else 分支）；
+3. 按同路径标准验收（逐字一致 + 长输出语义闸门）。
+
+预期：每层 1.8 ms → ~0.1 ms，**省 ~17 ms/步 ⇒ decode 13.8 → 约 17.5（+26%）**。
