@@ -2653,6 +2653,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                 except Exception:
                     _cap = "?"
                 print(f"[QFNMX_QSA_TRACE] decode calls={_c} capturing={_cap}", flush=True)
+        import os as _os_kvskip
+        if _os_kvskip.environ.get("QFNMX_SKIP_KVSTORE") == "1":
+            save_kv_cache = False  # 诊断：跳过 KV 写入（输出错，只测时间）
         if save_kv_cache:
             fused_output = self._try_fused_kv_attention(
                 q, k, v, layer, forward_batch, topk_indices

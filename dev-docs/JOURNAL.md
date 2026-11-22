@@ -3123,3 +3123,53 @@ AR 43.8 ms（19.8%）、`aten::mm` 41.2 ms（18.6%）、自研 `moe_dn/gu` 23.9 
 3. 打分矩阵如果被物化成 [1, 4096] 再算，考虑直接在 KV 遍历里做分块 argmax。
 
 （附：`QFNMX_QSA_TOPK` 的覆盖能力保留，方便以后做质量/速度的交换实验。）
+
+---
+
+## 2026-11-23 01:40  J77 · **根因找到：MUSA 上 QSA decode 走的是纯 PyTorch 参考实现**（`q.is_cuda` 为 False）
+
+### 探针拆分（QSA 的 21.6 ms/步）
+
+| 探针 | decode 4096 | 该段成本 |
+|---|---:|---:|
+| 基线 | 13.87 | — |
+| `QFNMX_SKIP_INDEXER=1`（跳过打分+选点，用常数块索引） | **14.54** | **~4.0 ms/步** |
+| `QFNMX_SKIP_KVSTORE=1`（跳过 KV 写入） | 13.87 | **0** |
+| `QFNMX_SKIP_FULLATTN=1`（整段跳过） | 20.25 | ~21.6 ms/步 |
+| `QFNMX_QSA_TOPK=512`（块 topk 512→128） | 13.67 | **0** |
+
+⇒ 剩下 ~17.6 ms 全在**"取 topk 行 + 做注意力"**这段，而且它与 topk 大小无关。
+
+### 根因
+
+`qwen_sparse_attn_backend.py::_forward_paged_attention`：
+
+```python
+if not q.is_cuda:                      # ← MUSA 的 tensor 满足这个条件
+    slots = self._logical_to_physical(topk_indices, metadata)
+    ...
+    output = qsa_sparse_attention(q, k_buffer, v_buffer, slots, layer.scaling)
+    return output.reshape(q.shape[0], -1)
+```
+
+而 `qsa_sparse_attention`（`qsa/kernel.py:416`）**直接转到 `qsa_sparse_attention_reference`** ——
+一个**逐行 Python 循环**的 torch 参考实现：
+
+```python
+for row in range(q.shape[0]):
+    keys = k_cache.index_select(0, slots).repeat_interleave(repeats, dim=1)
+    values = v_cache.index_select(0, slots).repeat_interleave(repeats, dim=1)
+    scores = torch.einsum("hd,khd->hk", q[row].float(), keys.float()) * scale
+    probabilities = torch.softmax(scores, dim=-1)
+    outputs.append(torch.einsum("hk,khd->hd", probabilities, values.float()))
+```
+
+它每层要：**gather 2048 行 K/V（各 ~2 MB）→ 升 fp32 → 24 头 × 2048 × 256 的 einsum → softmax → 再 einsum**。
+12 层合计 21.6 ms ⇒ 每层 1.8 ms。理论量级只有 ~12.6M MAC × 2（~几十 µs），**差 ~40×**。
+
+### 这就是本轮最大的可攻关点
+
+修法：为 decode（rows=1，kv_heads=2，head_dim=256，q_heads=24，topk≤2048）写一个
+**flash-attention 风格的融合 kernel**（gather + QK^T + softmax + PV 一次完成，bf16 累加），
+预计把每层 1.8 ms 打到 ~50 µs，**省 ~17 ms/步 ⇒ decode 13.87 → 约 17.5（+26%）**。
+（这也正是用户说的"整段 KV 批量对输入计算"。）

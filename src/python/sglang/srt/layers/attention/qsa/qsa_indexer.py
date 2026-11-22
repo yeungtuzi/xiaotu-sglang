@@ -618,6 +618,25 @@ class QSAIndexer(MultiPlatformOp):
         sequence_lengths: torch.Tensor,
         defer_expansion: bool = False,
     ) -> torch.Tensor:
+        # QFNMX_SKIP_INDEXER=1：诊断用——跳过打分+选点，直接用常数块索引（输出错，只测时间）
+        import os as _os_ix
+        if _os_ix.environ.get("QFNMX_SKIP_INDEXER") == "1":
+            _cache = globals().setdefault("_qfnmx_fake_idx", {})
+            _key = (q.device, self.block_topk)
+            _idx = _cache.get(_key)
+            if _idx is None:
+                _idx = torch.arange(self.block_topk, dtype=torch.int32, device=q.device)
+                _cache[_key] = _idx
+            if defer_expansion:
+                return _idx.unsqueeze(0)
+            return expand_qsa_block_indices(
+                _idx.unsqueeze(0),
+                query_positions,
+                sequence_lengths,
+                compress_ratio=self.compress_ratio,
+                token_topk=self.token_topk,
+                sort_input=False,
+            )
         # fast_topk (k = 512) writes 0..length-1 for rows that fit k without reading
         # their scores, and never reads past a row's length.
         use_fast_topk = (
