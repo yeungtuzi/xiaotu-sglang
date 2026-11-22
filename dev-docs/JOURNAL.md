@@ -2364,3 +2364,48 @@ AR 在关图窗口里那 ~16 ms/步的"自旋"，更可能是**关图时 host �
 
 任何"跨配置"的速度档位，**必须做逐字输出 A/B**（不能只跑同配置的 ruler/语义闸门）。
 本条已写入 `KERNEL_AB_TILELANG.md` 的"验收清单"。
+
+---
+
+## 2026-11-22 13:00  J57 · MTLink 深查（按官方 GMI 文档的命令）+ `--enable-torch-compile` 与图解不兼容
+
+官方文档：`https://docs.mthreads.com/gmc/gmi/version-2.1.0/gmi-doc-online/user_manual/`
+
+### 新增检查结果
+
+| 命令 | 结果 |
+|---|---|
+| `mthreads-gmi topo -p2p r` / 隐含的写能力 | 8 卡两两 **全部 OK** |
+| `mthreads-gmi topo -p -i 1,2` | **"Device 1 is connected to device 2 by way of NODE"** ⇒ 工具报告的**直连（PCIe）路径**走的是 NUMA 节点，不是 MTLink |
+| `mthreads-gmi mtlink -la -i 1,2` | 最短 MTLink 路径 = 端口 `(5,12),(6,13)`（2 条） |
+| `mthreads-gmi mtlink -e -i 1 -l 5/6` | `0 replay errors`、`0 recovery errors`、framing `N/A`；**FEC 纠正 507.8M / 120.0M** |
+| 全部 11 条链路 FEC | 100M–2.3B（**每条都在大量纠正**，不是个别链路坏） |
+| IPC 打开 flag 0x01/0x02/0x03/0x04/0x05/0x06（MTLink/PCIe 交织） | 实测 **35.2 / 35.7 / 35.3 / 35.5 / 35.4 / 35.3 GB/s** ⇒ 交织 flag **完全无效** |
+
+### 结论（这一轮把 MTLink 这条线彻底钉死）
+
+* 链路逻辑上健康（UP、0 replay/recovery error、P2P r/w 全 OK）；
+* 但**所有软件路径（IPC flag、MCCL、内核、官方 mccl_test with mpiexec）都只有 ~30–35 GB/s**，
+  而 PCIe Gen5 x16 的现实带宽正是这个量级 ⇒ **实际走的极可能是 PCIe，MTLink 没参与搬运**；
+* FEC 计数在所有链路上都是天文数字（100M–2.3B，机器已运行 100 天），说明**信号质量整体偏差**，
+  这本身就是该找售后的证据；
+* 交织 flag（0x02–0x06）在驱动里**没有产生任何带宽变化**，说明这条“MTLink 聚合”路径没有生效。
+
+⇒ 建议提交售后的证据链（四条）：`topo -p` 报 NODE、`mtlink -la` 有 2 条 MTLink、
+`mtlink -e` 的 FEC 巨量、以及"任何 flag/工具都只能跑 30–35 GB/s"。
+
+### `--enable-torch-compile` 与 decode 图解不兼容
+
+启动即失败：
+
+```
+File ".../runner/decode_cuda_graph_runner.py", line 858, in capture
+    self._capture_one_stream()
+```
+
+⇒ 编译后的函数无法被图解捕获。因为图值 2.1×（J53），**不建议为了 compile 关图**。
+（可以另行评估"关图 + compile"是否划算，但按 J53 的数据大概率不划算。）
+
+### 服务状态
+
+`base39`（已验证配置）：prefill **3560.0 @4096**，decode **13.37**。
