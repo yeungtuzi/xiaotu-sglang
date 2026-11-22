@@ -667,6 +667,36 @@ class QSAIndexer(MultiPlatformOp):
             # SORT_TOPK=0 exactly.
             fold_sort = envs.SGLANG_QSA_SORT_TOPK.get()
             import os as _os_st
+            _topk1 = _os_st.environ.get("QFNMX_QSA_TOPK1", "1") == "1"
+            if _topk1 and logits.shape[0] == 1:
+                # 自研单行 top-k（capture-safe：输出预分配、长度读设备张量）。
+                # MUSA 实测 fast_topk(512/1024) 218 µs → 本实现 31 µs。
+                from sglang.srt.layers.attention.qsa.qfnmx_topk import (
+                    qfnmx_topk_single_row,
+                )
+
+                _cache = globals().setdefault("_qfnmx_topk1_buf", {})
+                _key = (logits.device, int(self.block_topk))
+                _buf = _cache.get(_key)
+                if _buf is None:
+                    _buf = torch.empty(
+                        (1, int(self.block_topk)), dtype=torch.int32, device=logits.device
+                    )
+                    _cache[_key] = _buf
+                topk_indices = qfnmx_topk_single_row(
+                    logits, compressed_lengths.to(torch.int32), _buf, int(self.block_topk)
+                )
+                block_indices = topk_indices
+                if defer_expansion:
+                    return block_indices
+                return expand_qsa_block_indices(
+                    block_indices,
+                    query_positions,
+                    sequence_lengths,
+                    compress_ratio=self.compress_ratio,
+                    token_topk=self.token_topk,
+                    sort_input=False,
+                )
             _sort_topk = _os_st.environ.get("QFNMX_QSA_SORTTOPK", "0") == "1"
             if _sort_topk and logits.shape[0] == 1:
                 # MUSA 实测：fast_topk(512/1024) ~206 µs，而 torch.sort 只 ~35 µs。
