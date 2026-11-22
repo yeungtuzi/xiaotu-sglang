@@ -299,6 +299,35 @@ def _qfnmx_replay_profiled(graph, tag=""):
         print("[QFNMX_GRAPH_PROF_SHAPES] === kernel + input shapes ===", flush=True)
         for (k, sh), (d, c) in sorted(_shp.items(), key=lambda kv: -kv[1][1])[:20]:
             print(f"   n={c:<5d} {d/1e3:7.2f}ms {k[:40]} | {sh[:70]}", flush=True)
+    # QFNMX_PROF_CAT：按类别聚合设备时间，给出非 AR 侧的权威预算
+    _cats = {
+        "AR(mccl)": ("mccl",),
+        "gemm(musa_asm)": ("musa_asm",),
+        "moe(ours)": ("moe_gu", "moe_dn"),
+        "gdn": ("fused_recurrent", "causal_conv", "gdn"),
+        "qsa": ("qsa_", "_topk1", "sparse", "fa2", "fast_topk"),
+        "hc": ("hc_", "_qfnmx_hc"),
+        "norm/quant": ("rms", "layernorm", "ggn", "per_token_group_quant", "quant"),
+        "elementwise(dnn)": ("musa::dnn",),
+        "copy": ("Copy",),
+        "misc": (),
+    }
+    _cat_sum = {}
+    for k, (d, c) in agg.items():
+        kl = k.lower()
+        hit = "misc"
+        for name, pats in _cats.items():
+            if name == "misc":
+                continue
+            if any(pt.lower() in kl for pt in pats):
+                hit = name
+                break
+        e = _cat_sum.setdefault(hit, [0.0, 0])
+        e[0] += d
+        e[1] += c
+    print("[QFNMX_GRAPH_PROF_CAT] === device time by category ===", flush=True)
+    for name, (d, c) in sorted(_cat_sum.items(), key=lambda kv: -kv[1][0]):
+        print(f"   {d/1e3:8.2f}ms n={c:<5d}  {name}", flush=True)
     _by_n = sorted(agg.items(), key=lambda kv: -kv[1][1])[:25]
     print("[QFNMX_GRAPH_PROF_BYN] === top by kernel COUNT ===", flush=True)
     for k, (d, c) in _by_n:
