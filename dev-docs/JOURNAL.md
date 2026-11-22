@@ -4222,3 +4222,49 @@ MoE 自研 kernel 只有 182 GB/s（`dn` 段 196 GB/s、`gu` 段 473 GB/s）。
 2. 用 `fp8_e4m3` 起服务，量 decode/prefill，跑 ruler + 语义闸门 + md5；
 3. 若 lm_head 的 fp8 apply 路径在 MUSA 上不可用，就退而改 **shared_expert → fp8**
    （`fp8_shared_expert.py` 已有 SM120 版本，需加 MUSA 分支）。
+
+---
+
+## 2026-11-23 20:45  J105 · `--lm-head-dtype` 在本树**不存在**；fork 的 `lm_head_quant.py` 是**死代码** ⇒ lm_head FP8 需要我们自己实现
+
+### 实测
+
+```
+$ tools/launch.sh lmh1 ... --lm-head-dtype fp8_e4m3
+usage: ... [--dtype ...] [--kv-cache-dtype ...] [--enable-fp32-lm-head] [--modelopt-quant ...]
+```
+
+⇒ 本树（sglang 0.5.16-musa）**没有** `--lm-head-dtype` 这个参数（只有 `--enable-fp32-lm-head`）。
+
+### 进一步查证：`lm_head_quant.py` 在本树是死代码
+
+```python
+try:
+    from sglang.srt.layers.fp6_lm_head import quantize_lm_head_to_fp6_b32
+except ImportError:
+    return None          # ← 本树没有 fp6_lm_head ⇒ quantize_lm_head() 永远返回 None
+from sglang.srt.layers.fp8_lm_head import (...)   # 本树也没有 fp8_lm_head.py
+```
+
+* `srt/layers/` 下只有 `lm_head_quant.py`，**没有** `fp8_lm_head.py` / `fp6_lm_head.py`；
+* 所以 `QFNMX` 那行注释说的"0.5.16 无 fp6_lm_head"是对的，但**连带把 fp8 路径也短路了**。
+
+### 实现路径（下一轮）
+
+`logits_processor.py::_compute_lm_head` 已经有这个分支：
+
+```python
+elif ... should_apply_lm_head_quant_method(lm_head, quant_method):
+    logits = quant_method.apply(lm_head, hidden_states, embedding_bias)
+```
+
+⇒ 只要在 `qwen4_exp.py::_maybe_quantize_lm_head()` 里（**本地仓库里存在的文件**）：
+
+1. `QFNMX_LM_HEAD_FP8=1` 时，在加载期把 `lm_head.weight`（bf16，[vocab/TP, 2560]，每 rank 1.27 GB）
+   量化成 fp8 e4m3 + 128×128 block scales；
+2. 给 `self.lm_head` 挂一个自定义 `quant_method`（带 `.apply(lm_head, x, bias)`）；
+3. 内部用本树已有的 `w8a8_block_fp8_linear(x, w_fp8, block_size=(128,128), weight_scale=scale)`。
+
+预期：lm_head 每步 1.27 GB → 0.64 GB，**省 ~0.5–1.0 ms/步**（占 58 ms 的 1–2%，但它是**图外串行**时间，
+不在 AR 的等待阴影里，所以是实打实的）。
+验收：ruler + 语义闸门 + md5（fp8 量化会改变 logits，属可控数值变化，需质量闸门守住）。
