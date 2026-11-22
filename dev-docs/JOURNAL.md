@@ -2932,3 +2932,39 @@ J67 那次实验时，容器里的 `libqfnmx_moe.so` 还是**旧签名**（`dn` 
 
 1. 用 `QFNMX_HC_MIX_MUSA=1` 复测**真正的**持久化 hc_mix（这次 `is_cuda` 也放开了）；
 2. 把 GDN short-conv 融合 kernel 接到 decode 路径（`QFNMX_GDN_CONV=1` 门控），按同路径标准验收。
+
+---
+
+## 2026-11-22 22:40  J72 · 上游 `fused_hc_mix` 持久化 kernel 在 MUSA 上**负收益**（13.87 → 10.67），已回退
+
+### 三道门依次排掉
+
+要让上游的持久化 hc_mix 生效，得同时越过三道门：
+
+| # | 门 | 处理 |
+|---|---|---|
+| 1 | `fused_hc_mix_supported()` 里 `if is_musa(): return False` | 用 `QFNMX_HC_MIX_MUSA=1` 放开 |
+| 2 | 同一函数里 `hyper_input_normed.is_cuda`（MUSA tensor 的 `is_cuda` 是 **False**） | 改成 `is_cuda or (is_musa and device.type=="musa")` |
+| 3 | `envs.SGLANG_HC_MIX_TRITON.get()`——这个变量在本树的 `environ.py` 里**根本没注册**，取到假值 | MUSA + 上述 env 时强制为真 |
+
+三道德开后，kernel 真的进去了（`_qfnmx_hc_mix_tail` 消失）。
+
+### 结果：**明显变慢**
+
+| 配置 | decode 4096 |
+|---|---:|
+| 基线（`_mix_compute`，5 个 op） | **13.87** |
+| 上游持久化 `fused_hc_mix`（设备原子 + 网格屏障） | **10.67** |
+
+⇒ 这个 kernel 的核心手段是"**设备原子累加 + 跨 CTA 网格屏障**"，而本机正好在**这类原语上特别慢**
+（与我们在 AR 上踩到的"IPC 映射内存上的原子静默失效/极慢"同源）。
+所以 xtier 里"16.3→13.4 µs"的优化，在 MUSA 上不成立。
+
+处置：三门都保留为 **env 门控且默认关闭**（`QFNMX_HC_MIX_MUSA` 未设时行为与之前完全一致），
+服务已回退到 `base43`：prefill 3572.2，decode **13.87**。
+
+### 教训
+
+**跨平台的 kernel 优化不能只看算法**：xtier/lsglang 的重叠技巧建立在"设备原子便宜、网格屏障便宜"的前提上，
+这正是 MUSA 当前的短板。以后凡是"持久化 + 原子 + 屏障"的方案，先做一次**原语成本标定**
+（本机：空 kernel 图内 0.03 µs，但一次图 replay ~28 µs；小 kernel 图内 ~28 µs 量级）。

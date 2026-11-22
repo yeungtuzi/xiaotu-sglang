@@ -198,7 +198,9 @@ def fused_hc_mix_supported(
         return False
     from sglang.srt.environ import envs
 
-    if not envs.SGLANG_HC_MIX_TRITON.get():
+    import os as _os_hm2
+    _force = _os_hm2.environ.get("QFNMX_HC_MIX_MUSA", "0") == "1" and is_musa()
+    if not (_force or envs.SGLANG_HC_MIX_TRITON.get()):
         return False
     _dev_ok = hyper_input_normed.is_cuda or (
         is_musa() and hyper_input_normed.device.type == "musa"
@@ -442,7 +444,9 @@ def fused_hc_mix_fold_supported(
     # only reach this guard from inside that latched path, so no env re-check.
     from sglang.srt.environ import envs
 
-    if not envs.SGLANG_HC_MIX_TRITON.get():
+    import os as _os_hm2
+    _force = _os_hm2.environ.get("QFNMX_HC_MIX_MUSA", "0") == "1" and is_musa()
+    if not (_force or envs.SGLANG_HC_MIX_TRITON.get()):
         return False
     return (
         hyper_input.is_cuda
