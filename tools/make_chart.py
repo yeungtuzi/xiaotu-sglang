@@ -63,9 +63,9 @@ svg += series(PREFILL, 512, 10921, x0, w, y0, h, 4500, "#1f6fb2")
 x1 = 660
 svg += panel(x1, y0, w, h, "Decode throughput vs concurrency", "concurrent requests (log scale)",
              "aggregate decode tok/s", 1, 256, [1, 2, 4, 8, 16, 32, 64, 128, 256],
-             420, [0, 100, 200, 300, 400])
-svg += series(DEC_E2E, 1, 256, x1, w, y0, h, 420, "#c0392b")
-svg += series(DEC_MARG, 1, 256, x1, w, y0, h, 420, "#1f6fb2", dash="6,4")
+             700, [0, 100, 200, 300, 400, 500, 600, 700])
+svg += series(DEC_E2E, 1, 256, x1, w, y0, h, 700, "#c0392b")
+svg += series(DEC_MARG, 1, 256, x1, w, y0, h, 700, "#1f6fb2", dash="6,4")
 svg.append(f"<line x1='{x1+34}' y1='{y0+16}' x2='{x1+72}' y2='{y0+16}' stroke='#c0392b' stroke-width='2.2'/>")
 svg.append(f"<text x='{x1+80}' y='{y0+20}' font-size='11.5' fill='#222' {FONT}>end-to-end aggregate (incl. prefill)</text>")
 svg.append(f"<line x1='{x1+34}' y1='{y0+36}' x2='{x1+72}' y2='{y0+36}' stroke='#1f6fb2' stroke-width='2.2' stroke-dasharray='6,4'/>")

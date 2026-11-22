@@ -5406,3 +5406,36 @@ NEW=64（prefill 占比仍不小），**属于"端到端聚合吞吐"而不是"�
 用 `QFNMX_STEP_LOG` 同样的手法给 `Scheduler.process_batch_result` 与 `stream_output` 打点
 （这两个在 deployed 树里，用 remote-patch 方式加计时），确认是不是"192 条请求的 Python 循环"。
 若是，优化方向是 `--stream-interval` 调大（减少每步输出）或关掉逐 token streaming 的 Python 开销。
+
+---
+
+## 2026-11-24 14:40  J133 · 图外开销定位到 `run_batch` 内部（423 ms vs 图 188 ms ⇒ 235 ms 在**批次输入准备**）
+
+### 打点结果（bs=192，NEW=150，500.7 tok/s ⇒ 384 ms/步）
+
+```
+[QFNMX_STEP_TIMING] scheduler.run_batch:            423.04 ms/call (n=100)
+[QFNMX_STEP_TIMING] scheduler.process_batch_result:   1.03 ms/call (n=100)
+[QFNMX_STEP_TIMING] scheduler.get_next_batch_to_run:  0.01 ms/call (n=88500)
+[QFNMX_STEP_TIMING] logits_processor.forward:         0.69 ms/call (n=100)
+```
+
+* `run_batch` = **423 ms**（整个一步）；
+* 图 replay = **188 ms**；
+* ⇒ **235 ms 在 run_batch 内、图之外**；
+* 而 `process_batch_result`（1.0 ms）与 `logits_processor`（0.69 ms）都很小，
+  `get_next_batch_to_run` 每次 0.01 ms。
+
+### 结论：剩下的是**每步的批次输入准备**（`ForwardBatch.init_new` 之类）
+
+这一步要为 192 条请求构造 `input_ids / positions / seq_lens / out_cache_loc / KV 索引` 等张量，
+是纯 Python 的 per-request 循环。192 条 × ~1.2 ms ≈ 230 ms，与差值吻合。
+
+### 可动的方向（按代价）
+
+1. **调大 `--stream-interval`**：减少每步在调度器里的输出处理（对本例帮助有限，因为
+   `process_batch_result` 只有 1 ms）；
+2. **减少每步请求数**（例如用更小的 batch 但更高的 MTP 步数），等价于把 per-request 的
+   Python 成本摊到更多 token 上；
+3. 真正的解是**把批次准备做成零拷贝/预分配**（sglang 上游有类似的 `ForwardBatch` 复用优化），
+   需要改 deployed 树的 model_runner —— 工作量较大，收益是在 192 并发下 +60%。
