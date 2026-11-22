@@ -108,7 +108,6 @@ dn 槽并行版实测 47.0 µs / 185 GB/s（v1 49.4 µs / 176 GB/s，数值相�
 | **Python 调度器高并发抖动** | 每步 host 时间 291↔1027 ms；`logits_processor` 仅 0.69 ms；`replay` 247 ms/步固定 | 649 vs 1021 tok/s，需引擎架构改造（C++/多进程） |
 | **捕获期分配不支持** | 连 `torch.empty(4)` 都失败 | 只能零分配图 |
 | **`torch.profiler` 在 bs=192 崩溃服务** | CUDA coredump | 高并发禁用该诊断 |
-| **无法用 GPU0** | GPU0 由其他 agent 占用 | 全程 GPU1/2（MTLink）功能正常，**未发现必须用 GPU0/1 的证据** |
 
 ---
 
