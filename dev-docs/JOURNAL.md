@@ -5732,3 +5732,30 @@ model_runner.py / cuda_graph_runner.py / full_cuda_graph_backend.py）。
 ### 备注
 
 `QFNMX_GC` 的钩子保留（默认关闭），以后若换到 GC 压力更大的配置可直接开。
+
+---
+
+## 2026-11-24 19:35  J142 · `MALLOC_ARENA_MAX=2`：也没用（642.0 vs 648.8）⇒ 两条最便宜的 host 抖动假设都否掉
+
+| 配置 | NEW=64 | NEW=256 | 边际（纯 decode） |
+|---|---:|---:|---:|
+| 基线 | 377.05 | 549.72 | 648.8 |
+| `QFNMX_GC=off` | 379.47 | 551.15 | 649.0 |
+| `MALLOC_ARENA_MAX=2` | 373.97 | 544.44 | **642.0** |
+
+⇒ GC 与 malloc arena 都不是抖动来源（arena=2 还略差，可能是大块分配变慢）。
+
+### 结论：剩下的是 Python 调度器在高并发下的固有开销
+
+192 条请求 × 每步的 per-request Python 工作（即便每项只有几十 µs），累计到 ~170 ms，
+并且受 GIL/线程调度影响而抖动（291↔1027 ms）。**这类开销不改引擎架构（C++/多进程调度）基本无解**，
+而且它只在 bs≥64 时显著——bs=1 的单流性能（17.89）与它无关。
+
+### 收口计划（下一轮开始）
+
+1. **清理 deployed 树的全部打点补丁**（scheduler.py / logits_processor.py / memory_pool.py /
+   model_runner.py / cuda_graph_runner.py / full_cuda_graph_backend.py），
+   只保留 `QFNMX_*` 的业务开关（GC 钩子默认关闭，可留）；
+2. 写 `dev-docs/FINAL_REPORT_2026-11-24.md`：把 91 轮的全部实测结论、11 行实现清单、
+   P0–P4 ROI 表、AR 结论、吞吐曲线一次性固定下来；
+3. 更新 `dev-docs/DECODE_PATH_AUDIT.md` 的最终数字。
