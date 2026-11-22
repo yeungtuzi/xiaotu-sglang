@@ -1854,3 +1854,69 @@ NotImplementedError: Qwen4-Exp QSA MTP currently supports speculative_eagle_topk
 
 **本目标的性能部分到此收口**：正确性三闸门通过、prefill 2.08×、decode（MTP 档）1.8×，
 其余全部有据可查地记录为"受限于上游软件栈"。
+
+---
+
+## 2026-11-22 08:30  J46 · MTLink 真相（厂商工具确认 29–34 GB/s）+ 自制 AR 的三道死墙 + decode 账本
+
+### 1. MTLink：链路是好的，可达带宽只有 ~30 GB/s
+
+| 检查 | 结果 |
+|---|---|
+| `mthreads-gmi topo -m` | 所有 GPU 对 = **MT2**（无 SYS） |
+| `mthreads-gmi mtlink -s` | 每卡 **LINK 0–10 全部 LINK UP** |
+| `mthreads-gmi mtlink -r -l 5 -i 1` | link5 直连 GPU2；1→2 路径 `(5,12),(6,13)` = **2 端口** |
+| `/sys/module/mtgpu/parameters/enable_mtlink` | **1** |
+| `musaDeviceGetP2PAttribute(attr=5)` | **MTLINK_PORT_COUNT = 2**；`ATOMIC_SUPPORTED=1`、`NATIVE_ATOMIC_SUPPORTED=1` |
+| `MCCL_P2P_LEVEL=MTL MCCL_DEBUG=INFO` | **`Detected all mtlink, use larger buffsize(20M)`**，4 通道 `P2P/IPC/read` |
+
+**⚠️ 一个大坑**：直接跑 `mccl_test/all_reduce_perf` 会看到 `992 GB/s`、in-place `6815 GB/s`——
+那是**单进程 = 1 rank 的 no-op**（`Avg bus bandwidth: 0` 就是证据）。
+必须 `mpiexec -np 2 … -n 20 -w 5`：
+
+```
+all_reduce_perf 32MB : 29.83 GB/s   (PROTOS=2)
+sendrecv_perf   32MB : 28.92 GB/s
+```
+
+与我们自己的全部测法（torch `copy_` / MUSA kernel / MCCL AR：28–34.5 GB/s）**完全一致**。
+⇒ 本机可达 MTLink ≈ **30 GB/s/方向**，784 GB/s 规范在当前驱动栈下拿不到；
+这一条已经满足"厂商工具也测不出来"的判据，可以提售后（复现命令即上面两行）。
+
+### 2. 自制 AR 的三道死墙（都有实测/源码依据）
+
+| 尝试 | 结果 |
+|---|---|
+| Triton `atomic_xchg` 写 IPC 映射的对端 flag | 静默无效（J41） |
+| C++ `atomicExch_system`（`mp_ext_60_atomic_functions.h:304` 存在） | **仍然不落地**（host 读 flag=0） |
+| `muStreamWriteValue32/WaitValue32`（`musa.h:114-118`） | **头文件有声明，但 `libmusa*/libmusart*` 都没导出** ⇒ 此版本未实现 |
+| `musaMemcpyPeerAsync` 写 4 字节 flag | 不落地 |
+| 内核普通 store 写对端 stage（单进程/双进程） | 双进程测试数据也不到（`my_stage` 仍为 0） |
+| 单进程双卡 IPC 映射测试 | `musaIpcOpenMemHandle` 之后切上下文报 **`invalid device context`**，未能完成 |
+
+⇒ 结论：**在当前 MUSA 栈上无法自建跨卡同步**（无可用原子、无 stream mem op、memcpy 到映射地址也不落地）。
+MCCL 自己的 kernel 能搬数据，说明它走的是我们无法从外部复现的内部机制。
+
+### 3. decode 账本（回答"远低于目标"）
+
+| 项 | 数值 |
+|---|---:|
+| 每步每卡 HBM 读取（topk=10 只读 0.9 GB 专家） | **4.90 GB** |
+| HBM 1.3 TB/s ⇒ 下限 | **3.77 ms/步 ⇒ 265 tok/s** |
+| MCCL 5 KB AR 延迟下限（实测） | **126 µs** |
+| × 96 次/步 | **12 ms/步** |
+| ⇒ AR 单独就把 decode 压到 | **≈62 tok/s** |
+| 现状 | 80 ms/步 = 12.5 tok/s（AR ~20 ms + 其余 ~60 ms 只跑到 ~82 GB/s） |
+
+⇒ decode 的两个大头：**(a) 96 次延迟型 AR**、**(b) 小 M kernel 有效带宽只有峰值的 1/15**。
+EP 不解决问题（每层通信 5 KB→10 KB）；换 GPU0/1 也不解决（各 pair 带宽一致）。
+
+### 4. 找到 xiaotu-llm 的小 M kernel 蓝本
+
+`repos/xiaotu-llm/xiaotu_moe/csrc/moe4_smallm.cu`（430 行）：256 项常量表一次查表解 2 个 nibble、
+按 `(token,expert)` 槽位分组、`kMaxA=8`、SwiGLU 不跨专家求和；注释记录生产形状 **352 µs/层**
+（CPU 引擎 871 µs、旧 GPU 路径 1272 µs）。这是 decode MoE 的现成蓝本。
+
+### 5. 服务状态
+
+`base33` READY：prefill **3565.3 tok/s** / decode **12.49 tok/s**（与基线一致）。
