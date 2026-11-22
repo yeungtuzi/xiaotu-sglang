@@ -4560,3 +4560,47 @@ grid: (ceildiv(N=1280, block_n=128), nslots)
 * 大 tile（M=16/N=128/K=256）让张量核真正吃满，取代厂商被迫的 16×32；
 * `T.Pipelined` 自动双缓冲，解决 J112 里靠手写交错想解决的 MLP 问题；
 * 只有**图内/近似图内实测更快**才切线上（J103 的教训）。
+
+---
+
+## 2026-11-24 01:40  J113 · TileLang MoE 张量核版：**卡在 tile 内 MXFP4 解包**（layout 反演失败），错误与原因已定位
+
+### 已完成
+
+`dev-docs/repro/test_tl_moe.py` 写出完整骨架（对照 `mqa.py:350-420` 模板）：
+
+* `T.Kernel(I // block_n, nslots)`，每 block 同时算 **g/u 两半**（各 1 次 `T.gemm(transpose_B=True)`），
+  epilogue 直接 `silu(g)*u` 写 `ACT[slot]`；
+* 参考反量化（LUT + `exp2(s-127)`）与计时（eager 200 次）都已就位。
+
+### 阻塞点（TileLang 编译器内部断言）
+
+```
+tvm.error.InternalError: Check failed: (analyzer_->CanProveEqual(abs(source->scale), 1)) is false:
+  ... LowerTileOpPass → LowerParallelLoop → FragmentNode::InverseWithLevel → InverseAffineIterMap
+```
+
+原因：`T.Parallel` 的**写入索引不是单位步长**就无法做 layout 反演。我试过两种写法都失败：
+
+| 写法 | 失败原因 |
+|---|---|
+| `for i,j in T.Parallel(block_n, block_k): wd[i,j] = f(wb[i, j//2])` | 读索引 `j//2` 是 floor-div，非仿射 |
+| `for i,j in T.Parallel(block_n, block_k//2): wd[i, j*2+t] = f(wb[i,j])` | 写索引步长 =2，`abs(scale)!=1` |
+
+### 下一轮的解法（按可能性排序）
+
+1. **先解包到 uint8，再统一乘 scale**：`T.Parallel(block_n, block_k)` 里
+   `nib = (wb[i, j >> 1] >> ((j & 1) * 4)) & 15`——写索引是单位步长，只需让
+   `j>>1` / `j&1` 通过 analyzer（可尝试 `T.floordiv`/`T.floormod` 显式写法，或把
+   `block_k` 维拆成 `(j//32, j%32)` 两层 `T.Parallel(block_n, block_k//32)` +
+   内层 `T.serial(32)` 且**写索引 `j*32+t` 改为先 `T.copy` 到连续 buffer**）；
+2. **改用 `T.copy` 做两段**：把 `wb` 通过 `T.copy` 展开成 `[block_n, block_k]` 的 uint8
+   （每个字节重复 2 次，用 `T.reshape`/`T.view` 技巧），再在单位步长上做位运算和乘 scale；
+3. **干脆放弃 kernel 内解包**：改为"每层把 topk 个专家的权重**离线预展开成 fp8 到 scratch**"
+   （10 × 3.3 MB = 33 MB），再用纯 fp8 `T.gemm`。代价是多一次 33 MB 的写+读
+   （约 0.05 ms/层，可接受），好处是彻底绕开位解包 —— **这条最稳，优先试**。
+
+### 判断
+
+TileLang 在这个 fork 上的位运算/layout 支持有限，issue 1 可能在一天内搞定也可能搞不定；
+**方案 3（离线展开成 fp8 + 纯 fp8 T.gemm）风险最低**，而且顺带满足用户"tensor fp8 化"的要求。
