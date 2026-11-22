@@ -2334,3 +2334,33 @@ AR 在关图窗口里那 ~16 ms/步的"自旋"，更可能是**关图时 host �
 ⇒ MTP 档位在 inject 之后仍有 **22.69 tok/s**（此前 22.52），代价是 prefill −8.2%。
 按"每 token 成本"算：MTP 4.0 s/64 token = 62.5 ms 出 ~3.3 token ⇒ **19 ms/token**，
 而不开投机是 74 ms/token ⇒ **投机是当前最划算的一档**。
+
+---
+
+## 2026-11-22 12:30  J56 · **重要**：MTP 档位的输出与不开投机**不一致** ⇒ 撤下推荐，只有非投机档是已验证正确的
+
+### 证据（同 prompt、greedy、temperature=0）
+
+同一段源码（`ids_src.json` 前 2000 token）、`max_new_tokens=96`、`temperature=0.0`：
+
+| 配置 | 输出首 160 字符 | md5 |
+|---|---|---|
+| **MTP steps=3** | `public_obj_classes = filter(lambda m: isinstance(m, type), ...` | `6c362ec8…` |
+| **不开投机** | `public_methods = ["forward"]\n\n</parameter>…` | `549795fe…` |
+
+**从第一个 token 就分叉**。两者都"读起来合理"（都在总结同一个源文件的不同部分），
+所以只有**跨配置逐字比对**才能发现——ruler 的 C1/C2/C3 全部在同配置内比较，抓不到。
+
+### 结论与处置
+
+* **MTP 档位（22.69 tok/s）不能作为交付配置**：它比非投机快 1.68×，但输出不是目标模型的输出；
+* 已验证正确的配置只有 **非投机 + decode 图**：**prefill 3568.6 @4096 / 4002.6 @8192，decode 13.52 / 13.41**；
+* 推断根因（未验证）：投机 verify 阶段把 `1+steps` 个 token 放在一个 batch 里过 QSA，
+  我们移植的 QSA 稀疏索引/元数据在这条多 token-per-req 路径上不保证正确
+  ⇒ target logits 与单 token decode 不一致 ⇒ 接受/拒绝判断错位。
+* 这条与之前"`--speculative-adaptive` 缺 `config_bag(spec)`"是同一类问题：**MTP 在本移植里没有打通到"正确"**。
+
+### 记进纪律
+
+任何"跨配置"的速度档位，**必须做逐字输出 A/B**（不能只跑同配置的 ruler/语义闸门）。
+本条已写入 `KERNEL_AB_TILELANG.md` 的"验收清单"。

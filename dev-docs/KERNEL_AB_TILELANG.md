@@ -398,3 +398,14 @@ PROTOS=1 同一进程内重复 3 次：
 * **prefill 优先**：不开投機，4096 = 3.5–3.6k、8192 = 4.0k tok/s，decode 12.3–12.6；
 * **decode 优先**：`--speculative-algo NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1
   --speculative-num-draft-tokens 4`，decode 22.5–23.2 tok/s，prefill −7.6%。
+
+
+### 8. 验收清单（2026-11-22 增补，来自 MTP 翻车）
+
+任何会改变执行路径的改动/档位，交付前必须同时满足：
+
+1. `tools/ruler.py` C1/C2/C3 全 0（同配置内自洽）；
+2. **语义闸门**：真实源码总结内容正确；
+3. **跨配置逐字 A/B**：与"已验证基线"在同一 prompt、`temperature=0`、同一 `max_new_tokens` 下
+   比对输出 md5，必须**逐字一致**（MTP 档位就是在这一步暴露的：从第一个 token 就分叉）；
+4. 速度用 `tools/bench.py` 官方口径（预热 2 + 5 次去最高最低）。
