@@ -4268,3 +4268,43 @@ elif ... should_apply_lm_head_quant_method(lm_head, quant_method):
 预期：lm_head 每步 1.27 GB → 0.64 GB，**省 ~0.5–1.0 ms/步**（占 58 ms 的 1–2%，但它是**图外串行**时间，
 不在 AR 的等待阴影里，所以是实打实的）。
 验收：ruler + 语义闸门 + md5（fp8 量化会改变 logits，属可控数值变化，需质量闸门守住）。
+
+---
+
+## 2026-11-23 21:20  J106 · lm_head FP8 化**跑通**（124160×2560 → fp8 e4m3 + 128×128 block scales），质量闸门通过，但速度在噪声内
+
+### 实现（全部在本地文件的 `qwen4_exp.py` 里）
+
+* `Qwen4ExpForCausalLM._qfnmx_maybe_quantize_lm_head_fp8()`：
+  `QFNMX_LM_HEAD_FP8=1` 时在**加载期**把 `lm_head.weight`（bf16，每 rank 124160×2560 = 0.64 GB）
+  按 128×128 block 量化成 fp8 e4m3（`scale = amax/448`），并把原 weight 换成 fp8 Parameter；
+* 新增 `_QfnmxLmHeadFp8Method`（`.apply` → 本树已有的 `triton_w8a8_block_fp8_linear`，
+  `.process_weights_after_loading` 为空实现）；
+* 挂到 `lm_head.quant_method`，`logits_processor._compute_lm_head` 的
+  `quant_method.apply(...)` 分支会自然走到。
+
+### 踩坑与修复
+
+```
+AttributeError: '_QfnmxLmHeadFp8Method' object has no attribute 'process_weights_after_loading'
+```
+
+`model_loader.load_weights_and_postprocess` 会对每个模块的 `quant_method` 调用
+`process_weights_after_loading`，补一个空实现即可。
+
+### 结果
+
+```
+[QFNMX_LM_HEAD_FP8] quantized lm_head 124160x2560 -> fp8 e4m3 (每步 0.64 GB -> 0.32 GB)
+decode 4096: 17.37（基线 17.31）
+```
+
+* **权重显存/带宽减半**：每 rank 0.64 GB → 0.32 GB；
+* **速度 +0.06 tok/s（在噪声内）**；说明 lm_head 的 bf16→fp8 在当前链路上只值 ~0.05 ms
+  （之前估的 0.5–1.0 ms 偏乐观：图外那 3 ms 主要不是 lm_head）；
+* **质量**：ruler **PASS**，4294 载荷输出切题连贯（`get_attention_lm_head` 相关代码总结）。
+
+### 处置
+
+代码保留，**默认关闭**（`QFNMX_LM_HEAD_FP8=0`）：收益在噪声内，不改数值路径。
+但它已验证**可用且正确**，需要省 0.32 GB/rank 显存或后续再压 lm_head 时可直接打开。

@@ -3006,6 +3006,28 @@ ALL_DECODER_LAYER_TYPES = {
 }
 
 
+class _QfnmxLmHeadFp8Method:
+    """lm_head 的 fp8 block-quant 应用器（给 LogitsProcessor 的 quant_method.apply 用）。"""
+
+    def __init__(self, weight_fp8, scale_inv, block):
+        self.weight = weight_fp8
+        self.scale = scale_inv
+        self.block = block
+
+    def process_weights_after_loading(self, layer):
+        # 权重在 _qfnmx_maybe_quantize_lm_head_fp8 里已经量化并挂好，这里无需再做
+        return None
+
+    def apply(self, layer, x, bias=None):
+        from sglang.srt.layers.quantization.fp8_utils import (
+            triton_w8a8_block_fp8_linear,
+        )
+
+        return triton_w8a8_block_fp8_linear(
+            x, self.weight, self.block, self.scale, None, bias
+        )
+
+
 class Qwen4ExpModel(Qwen3_5ForCausalLM):
     decoder_layer_types = ALL_DECODER_LAYER_TYPES
 
@@ -3847,6 +3869,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 if _fin is not None:
                     _fin()
 
+        self._qfnmx_maybe_quantize_lm_head_fp8()
         self._maybe_quantize_lm_head()
         if get_exec().features.enable_fp8_shared_expert:
             n = quantize_shared_experts_fp8_block128(self)
@@ -3905,6 +3928,45 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         return loaded_params
 
 
+
+    def _qfnmx_maybe_quantize_lm_head_fp8(self) -> None:
+        """QFNMX_LM_HEAD_FP8=1：把 bf16 lm_head 权重压成 fp8 e4m3 + 128x128 block scales。
+
+        lm_head 每步都要整表读（bf16 时每 rank 1.27 GB），是图外串行时间里的大头。
+        量化在**加载期一次性**完成，对 decode CUDA 图捕获安全。
+        """
+        import os as _os_lmh
+
+        if _os_lmh.environ.get("QFNMX_LM_HEAD_FP8", "0") != "1":
+            return
+        try:
+            import torch as _t
+
+            head = getattr(self, "lm_head", None)
+            if head is None or not hasattr(head, "weight"):
+                return
+            w = head.weight
+            if w.dtype != _t.bfloat16 or getattr(head, "_qfnmx_fp8", None) is not None:
+                return
+            N, K = int(w.shape[0]), int(w.shape[1])
+            blk = 128
+            if N % blk or K % blk:
+                print(f"[QFNMX_LM_HEAD_FP8] skip: shape {N}x{K} not divisible by {blk}", flush=True)
+                return
+            w3 = w.detach().view(N // blk, blk, K // blk, blk)
+            amax = w3.abs().amax(dim=(1, 3)).clamp(min=1e-8)
+            scale = (amax / 448.0).to(_t.float32)
+            q = (w3 / scale[:, None, :, None]).to(_t.float8_e4m3fn).view(N, K)
+            head.weight = _t.nn.Parameter(q, requires_grad=False)
+            head._qfnmx_fp8 = True
+            head.quant_method = _QfnmxLmHeadFp8Method(q, scale, [blk, blk])
+            print(
+                f"[QFNMX_LM_HEAD_FP8] quantized lm_head {N}x{K} -> fp8 e4m3 "
+                f"(每步 {N * K * 2 / 1e9:.2f} GB -> {N * K / 1e9:.2f} GB)",
+                flush=True,
+            )
+        except Exception as _e_lmh:
+            print(f"[QFNMX_LM_HEAD_FP8] failed: {_e_lmh}", flush=True)
 
     def _maybe_quantize_lm_head(self) -> None:
         # One-shot swap at load time, never lazy: the decode CUDA graphs must
