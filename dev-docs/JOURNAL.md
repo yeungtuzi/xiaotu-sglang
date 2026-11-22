@@ -4773,3 +4773,48 @@ TileLang 版 w8a8 block-fp8 GEMV（`dev-docs/repro/test_tl_fp8_gemv.py`）仍然
 * 跨卡普通 store 的**可见性保证**：`qfnmx_ar2.mu` 的注释已实测"普通 store 能到、原子不能"，
   但需要在**图内反复 100+ 次**的稳态下再验一次（下一轮第一件事）；
 * 两 rank 同时 spin 的活锁风险：用"写-再写 flag"的顺序 + `__threadfence_system()` 规避（已有实现）。
+
+---
+
+## 2026-11-24 04:50  J118 · AR v3（设备态序号）能进图（`send_seq=101` 证明捕获生效），但 **flag/数据都没落到对端**，跨卡可见性仍未打通
+
+### 进展（重要）
+
+* 新写 `qfnmx_ar3.mu`：`ar3_send`（单 block 写对端 + `__threadfence_system()` + `send_seq++` 后写对端 flag）
+  + `ar3_wait_add`（自旋读**自己的** flag，再 `out = mine + peer_recv`）；
+* 关键设计点解决了"图里 seq 是常量"的问题：**序号与 seen 都在显存里自增**；
+* 实测 `send_seq = 101`（1 次单调用 + 图内 100 次）⇒ **图确实捕获并重复执行了我们的 kernel**，
+  这条路径是通的。
+
+### 但没打通的地方
+
+```
+[rank0] ok=False out0=0.000 ref0=3.000 send_seq=101 my_flag=0 seen=0 peer_recv0=0.000
+```
+
+* `my_flag` 一直是 0 ⇒ **对端写过来的 flag 没有落地**；
+* `peer_recv0 = 0` ⇒ 对端的数据也没落地；
+* `out0 = 0`（连 `mine[0]+0 = 1.0` 都没有）⇒ `ar3_wait_add` 的行为需要单独确认；
+* 图内 0.54 µs/次 —— 因为自旋没真的发生（否则 4M 次 volatile 读会非常慢）。
+
+### 判断：卡在**跨卡写-读的内存序/作用域**
+
+`qfnmx_ar2.mu` 的注释曾记"普通 store 能到对端"，但那次是**同一进程内、host 侧读 flag** 的验证；
+现在是 **另一张卡的内核去读**，需要：
+1. 写侧：`__threadfence_system()`（已有）；
+2. 读侧：**system 作用域的加载**（`ld.global.cg`/`ld.relaxed.sys` 或 `__ldcg`），
+   单纯 `volatile` 可能只到 device scope，读到的是自己 L2 的旧行；
+3. MUSA 上跨卡是否真的做了 L2 一致性，需要**最小实验**验证（写 1 个 int → 对端内核按不同
+   load 限定符读，看哪种能看见）。
+
+### 因此对 J117 的修正（诚实记录）
+
+J117 里 `add_local 0.35 µs / copy_to_peer 0.41 µs` 是在**有 "MUSA Graph is empty" 警告**的
+情况下测的，存在"图是空的、只测到 replay 开销"的可能。**0.76 µs 这个数字不可靠**，
+需要在"捕获确实非空"（用 `send_seq` 自增来证明）的前提下重测。
+
+### 下一轮
+
+1. 写最小可见性实验（`ar_cpp/test_peer_vis.py`）：对端写入 1 个 int + 若干数据，
+   本端内核分别用 `volatile` / `__ldcg` / `ld.relaxed.sys` 读，打印哪种能看见；
+2. 只有可见性打通后，才谈 0.76 µs 与替换 MCCL。
