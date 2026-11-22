@@ -5702,3 +5702,33 @@ model_runner.py / cuda_graph_runner.py / full_cuda_graph_backend.py）。
 
 下一轮就做最便宜的一条：**启动时 `gc.freeze()` + 定期 `gc.disable()`**，看 bs=192 的
 纯 decode 是否从 649 提升并变得更稳定。
+
+---
+
+## 2026-11-24 19:00  J141 · `gc.freeze()+gc.disable()`：**对 bs=192 的纯 decode 没有任何影响**（649.0 vs 648.8）⇒ host 抖动不是 GC
+
+### 改动
+
+`qwen4_exp.py` 新增 `_qfnmx_maybe_gc_tune()`（加载完成后调用）：
+`QFNMX_GC=freeze|off` ⇒ `gc.collect(); gc.freeze()`（off 再 `gc.disable()`）。
+
+### 实测（bs=192）
+
+| NEW | GC off | 基线（GC 默认） |
+|---:|---:|---:|
+| 64 | 379.47 | 377.05 |
+| 256 | 551.15 | 549.72 |
+| **边际（纯 decode）** | **649.0** | **648.8** |
+
+⇒ **完全没差别**。所以 J140 里那 291↔1027 ms 的抖动**不是 Python GC**。
+
+### 这条线索的下一步（按成本）
+
+1. `MALLOC_ARENA_MAX=2`（glibc 多 arena 在小对象高频分配时会造成锁竞争与 RSS 膨胀）；
+2. 检查 scheduler 的 **tokenizer/detokenizer 线程**与主线程的 GIL 竞争（上游有
+   `--tokenizer-worker-num` / `--detokenizer-worker-num`，本树可能没有）；
+3. 确认抖动是否来自**页错误/首次触碰内存**（可在压测前把 KV 池与工作缓冲预热一遍）。
+
+### 备注
+
+`QFNMX_GC` 的钩子保留（默认关闭），以后若换到 GC 压力更大的配置可直接开。

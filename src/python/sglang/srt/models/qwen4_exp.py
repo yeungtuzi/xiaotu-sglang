@@ -3872,6 +3872,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         self._qfnmx_maybe_quantize_lm_head_fp8()
         self._qfnmx_maybe_quantize_shared_expert_fp8()
         self._maybe_quantize_lm_head()
+        self._qfnmx_maybe_gc_tune()
         if get_exec().features.enable_fp8_shared_expert:
             n = quantize_shared_experts_fp8_block128(self)
             if n:
@@ -4012,6 +4013,27 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 )
         except Exception as _e_se2:
             print(f"[QFNMX_SHARED_FP8] failed: {_e_se2}", flush=True)
+
+    def _qfnmx_maybe_gc_tune(self) -> None:
+        """QFNMX_GC=freeze|off：加载完成后冻结/关闭 Python GC（降低高并发 host 抖动）。"""
+        import gc as _gc
+        import os as _os_gc
+
+        mode = _os_gc.environ.get("QFNMX_GC", "")
+        if mode not in ("freeze", "off"):
+            return
+        try:
+            _gc.collect()
+            _gc.freeze()
+            if mode == "off":
+                _gc.disable()
+            print(
+                f"[QFNMX_GC] mode={mode} frozen={_gc.get_freeze_count()} "
+                f"enabled={_gc.isenabled()}",
+                flush=True,
+            )
+        except Exception as _e_gc:
+            print(f"[QFNMX_GC] failed: {_e_gc}", flush=True)
 
     def _maybe_quantize_lm_head(self) -> None:
         # One-shot swap at load time, never lazy: the decode CUDA graphs must
