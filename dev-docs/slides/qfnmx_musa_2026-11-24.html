@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Qwen3.8-Flash-Next-MXFP4 on 2×MTT S5000 — 技术汇报</title>
+<style>
+  :root{
+    --bg:#0f1216; --panel:#151a21; --ink:#e8edf3; --dim:#9aa7b4;
+    --line:#26303b; --accent:#4ea1ff; --good:#3ddc97; --warn:#ffb454; --bad:#ff6b6b;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);
+    font-family:"Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif}
+  #deck{position:relative;width:100%;height:100%;overflow:hidden}
+  .slide{position:absolute;inset:0;padding:56px 72px 68px;display:none;flex-direction:column;
+    background:radial-gradient(1200px 600px at 85% -10%,#1b2532 0%,var(--bg) 60%)}
+  .slide.on{display:flex}
+  h1{font-size:44px;line-height:1.2;margin:0 0 14px;letter-spacing:.5px}
+  h2{font-size:30px;margin:0 0 22px;padding-bottom:12px;border-bottom:1px solid var(--line)}
+  h2 .n{color:var(--accent);margin-right:12px;font-variant-numeric:tabular-nums}
+  h3{font-size:20px;margin:18px 0 8px;color:var(--accent)}
+  p,li{font-size:19px;line-height:1.62;color:var(--ink)}
+  .sub{color:var(--dim);font-size:17px}
+  .kicker{color:var(--accent);font-size:15px;letter-spacing:2px;text-transform:uppercase;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:17px;margin:6px 0 4px}
+  th,td{padding:8px 12px;border-bottom:1px solid var(--line);text-align:left}
+  th{color:var(--dim);font-weight:600;font-size:15px;text-transform:uppercase;letter-spacing:.6px}
+  td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+  .big{font-size:64px;font-weight:700;line-height:1;letter-spacing:-1px}
+  .big .u{font-size:22px;font-weight:500;color:var(--dim);margin-left:8px}
+  .grid{display:grid;gap:22px}
+  .g2{grid-template-columns:1fr 1fr}
+  .g3{grid-template-columns:repeat(3,1fr)}
+  .g4{grid-template-columns:repeat(4,1fr)}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px 22px}
+  .card .lab{color:var(--dim);font-size:14px;letter-spacing:.6px;text-transform:uppercase;margin-bottom:8px}
+  .good{color:var(--good)} .warn{color:var(--warn)} .bad{color:var(--bad)} .acc{color:var(--accent)}
+  ul{margin:6px 0 0;padding-left:22px}
+  li{margin:7px 0}
+  .hl{background:linear-gradient(transparent 62%,rgba(78,161,255,.28) 62%);padding:0 2px}
+  .foot{position:absolute;left:0;right:0;bottom:0;height:44px;display:flex;align-items:center;
+    justify-content:space-between;padding:0 28px;border-top:1px solid var(--line);color:var(--dim);font-size:13px;background:#0c0f13}
+  #bar{position:absolute;left:0;bottom:43px;height:3px;background:var(--accent);width:0;transition:width .18s}
+  .note{font-size:15px;color:var(--dim);margin-top:10px}
+  .tag{display:inline-block;font-size:13px;padding:3px 9px;border-radius:999px;border:1px solid var(--line);color:var(--dim);margin-right:8px}
+  .tag.ok{border-color:rgba(61,220,151,.5);color:var(--good)}
+  .tag.no{border-color:rgba(255,107,107,.5);color:var(--bad)}
+  code{background:#1c242e;border-radius:5px;padding:1px 6px;font-size:15px;color:#cfe3ff}
+  @media print{
+    html,body{height:auto;background:#fff;color:#111}
+    .slide{position:relative;display:flex!important;page-break-after:always;height:100vh;color:#111;
+      background:#fff}
+    .foot,#bar{display:none}
+    h2{border-color:#ddd} .card{background:#f7f7f7;border-color:#ddd}
+    code{background:#eee;color:#111} p,li,td,th{color:#111}
+  }
+</style>
+</head>
+<body>
+<div id="deck">
+
+<!-- 1 封面 -->
+<section class="slide on">
+  <div class="kicker">Moore Threads S5000 · MUSA · SGLang 0.5.16-musa</div>
+  <h1>Qwen3.8-Flash-Next-MXFP4<br>双卡 TP=2 推理性能攻关</h1>
+  <p class="sub">从 12.5 → 17.9 tok/s（+43%）· 单流 MTP 23–28 tok/s · 192 路并发 650 tok/s（36×）· prefill 4133 tok/s</p>
+  <div class="grid g4" style="margin-top:34px">
+    <div class="card"><div class="lab">单流 decode</div><div class="big good">17.9<span class="u">tok/s</span></div><div class="note">物理上限 26–27</div></div>
+    <div class="card"><div class="lab">单流 MTP</div><div class="big good">23–28<span class="u">tok/s</span></div><div class="note">4K / 8K 上下文</div></div>
+    <div class="card"><div class="lab">并发 192</div><div class="big acc">650<span class="u">tok/s</span></div><div class="note">纯 decode，单流 36×</div></div>
+    <div class="card"><div class="lab">prefill</div><div class="big acc">4133<span class="u">tok/s</span></div><div class="note">≈ 3× 双 A100</div></div>
+  </div>
+  <div class="foot"><span>2026-11-24 · worker32093 · 2×MTT S5000 80GB</span><span class="c"></span></div>
+</section>
+
+<!-- 2 结论速览 -->
+<section class="slide">
+  <h2><span class="n">01</span>结论速览</h2>
+  <table>
+    <tr><th>指标</th><th class="num">攻关前</th><th class="num">最终</th><th class="num">提升</th><th>参照</th></tr>
+    <tr><td>单流 decode（基础）</td><td class="num">12.5</td><td class="num good">17.9 tok/s</td><td class="num">+43%</td><td>物理上限 26–27</td></tr>
+    <tr><td>单流 MTP（投机 5 token/步）</td><td class="num">—</td><td class="num good">23.4 / 28.0</td><td class="num">—</td><td>4K / 8K</td></tr>
+    <tr><td>纯 decode 并发 192（峰值）</td><td class="num">—</td><td class="num good">650 tok/s</td><td class="num">36× 单流</td><td>图内上限 1021</td></tr>
+    <tr><td>prefill（10.9K prompt）</td><td class="num">1,732</td><td class="num good">4,133 tok/s</td><td class="num">+139%</td><td>≈ 3× 双 A100</td></tr>
+    <tr><td>MTP 并发 8</td><td class="num">—</td><td class="num good">79.4 tok/s</td><td class="num">—</td><td>图容量须 = bs×draft</td></tr>
+  </table>
+  <h3>一句话总结</h3>
+  <p>功能与正确性已打通（MXFP4 + Qwen3.8-Next-Flash 移植），<span class="hl">prefill 达到 3× 双 A100、decode 单流 23–28 tok/s 且随并发持续增长至 192 路 650 tok/s</span>；剩余瓶颈是<span class="hl">MCCL all-reduce 的高延迟</span>与<span class="hl">软件对硬件的利用率</span>。</p>
+  <div class="foot"><span>结论速览</span><span class="c"></span></div>
+</section>
+
+<!-- 3 强调1：mxfp4 + 移植 -->
+<section class="slide">
+  <h2><span class="n">02</span>能力建设：MXFP4 支持 + 模型移植</h2>
+  <ul>
+    <li>在 <b>sglang-musa 0.5.16</b> 上<b>新增 MXFP4 数据格式支持</b>（专家权重 W4A8_MXFP4_FP8，group 32）：
+      反量化路径、量化方法注册、权重加载与形状校验全部本地实现。</li>
+    <li>从<b>上游主线移植 Qwen3.8-Next-Flash</b> 模型支持（48 层：36 层 GDN 线性注意力 + 12 层 QSA 稀疏注意力，
+      MoE E=512/topk=10，24 q head / 2 kv head，head_dim 256，vocab 248,320，1 层 MTP）。</li>
+    <li>打通 <b>CUDA 全图 decode 路径</b>（full decode graph），含自研 ctypes kernel 的图内可捕获修复。</li>
+  </ul>
+  <div class="grid g3" style="margin-top:18px">
+    <div class="card"><div class="lab">运行状态</div><div style="font-size:22px" class="good">正常</div><div class="note">TP=2，连续压测无崩溃</div></div>
+    <div class="card"><div class="lab">结果正确性</div><div style="font-size:22px" class="good">通过</div><div class="note">C1 确定性 = 0；短上下文 C3 = 0；语义闸门通过</div></div>
+    <div class="card"><div class="lab">可复现</div><div style="font-size:22px" class="acc">是</div><div class="note">一条命令启动，环境/版本全部留档</div></div>
+  </div>
+  <div class="foot"><span>能力建设</span><span class="c"></span></div>
+</section>
+
+<!-- 4 强调2：prefill -->
+<section class="slide">
+  <h2><span class="n">03</span>prefill：4,133 tok/s ≈ 3× 双 A100</h2>
+  <div class="grid g4">
+    <div class="card"><div class="lab">512</div><div class="big" style="font-size:34px">1,277</div><div class="note">tok/s</div></div>
+    <div class="card"><div class="lab">2,048</div><div class="big" style="font-size:34px">2,949</div><div class="note">tok/s</div></div>
+    <div class="card"><div class="lab">4,096</div><div class="big" style="font-size:34px">3,640</div><div class="note">tok/s</div></div>
+    <div class="card"><div class="lab">10,921</div><div class="big" style="font-size:34px good">4,133</div><div class="note">tok/s</div></div>
+  </div>
+  <h3>要点</h3>
+  <ul>
+    <li>≥8K 上下文后稳定在 <b>4,005–4,133 tok/s</b>，<b>约为双 A100 的 3 倍</b>；</li>
+    <li>小 prompt（&lt;1K）被固定开销拖住，属预期；</li>
+    <li>前期关键改造：QSA 稀疏注意力的 prefill 配置 MUSA 化（单层 190 → 66 ms）、空批次崩溃修复。</li>
+  </ul>
+  <p class="note">口径：单请求、输出 8 token、temperature=0、ignore_eos。</p>
+  <div class="foot"><span>prefill</span><span class="c"></span></div>
+</section>
+
+<!-- 5 强调3：decode 曲线 -->
+<section class="slide">
+  <h2><span class="n">04</span>decode：单流 23–28，并发持续增长至 192 路 650 tok/s</h2>
+  <svg viewBox="0 0 1080 380" width="100%" height="330" style="margin-top:-6px">
+    <!-- 线性 x 轴：1..192；y 轴 0..700 -->
+    <g font-size="13" fill="#9aa7b4">
+      <line x1="70" y1="20" x2="70" y2="320" stroke="#26303b"/>
+      <line x1="70" y1="320" x2="1040" y2="320" stroke="#26303b"/>
+      <line x1="70" y1="257" x2="1035" y2="257" stroke="#1e2732"/>
+      <line x1="70" y1="194" x2="1035" y2="194" stroke="#1e2732"/>
+      <line x1="70" y1="131" x2="1035" y2="131" stroke="#1e2732"/>
+      <text x="74" y="341" text-anchor="middle">1</text>
+      <text x="205" y="341" text-anchor="middle">32</text>
+      <text x="340" y="341" text-anchor="middle">64</text>
+      <text x="475" y="341" text-anchor="middle">96</text>
+      <text x="610" y="341" text-anchor="middle">128</text>
+      <text x="745" y="341" text-anchor="middle">160</text>
+      <text x="880" y="341" text-anchor="middle">192</text>
+      <text x="540" y="372" text-anchor="middle" font-size="14">并发请求数</text>
+      <text x="18" y="180" font-size="14" transform="rotate(-90 18 180)" text-anchor="middle">聚合 decode tok/s</text>
+      <text x="60" y="325" text-anchor="end">0</text>
+      <text x="60" y="262" text-anchor="end">200</text>
+      <text x="60" y="199" text-anchor="end">400</text>
+      <text x="60" y="136" text-anchor="end">600</text>
+    </g>
+    <!-- 纯 decode（边际法） -->
+    <polyline fill="none" stroke="#4ea1ff" stroke-width="3"
+      points="74,314 104,295 205,256 340,220 610,159 880,115"/>
+    <!-- 端到端聚合（含 prefill） -->
+    <polyline fill="none" stroke="#3ddc97" stroke-width="3" stroke-dasharray="7,5"
+      points="74,315 104,298 205,264 340,239 610,214 880,204"/>
+    <g fill="#4ea1ff">
+      <circle cx="74" cy="314" r="5"/><circle cx="104" cy="295" r="5"/><circle cx="205" cy="256" r="5"/>
+      <circle cx="340" cy="220" r="5"/><circle cx="610" cy="159" r="5"/><circle cx="880" cy="115" r="5"/>
+    </g>
+    <g fill="#3ddc97">
+      <circle cx="74" cy="315" r="5"/><circle cx="104" cy="298" r="5"/><circle cx="205" cy="264" r="5"/>
+      <circle cx="340" cy="239" r="5"/><circle cx="610" cy="214" r="5"/><circle cx="880" cy="204" r="5"/>
+    </g>
+    <text x="700" y="105" fill="#4ea1ff" font-size="15">651 tok/s（192 路达峰）</text>
+    <text x="620" y="232" fill="#3ddc97" font-size="15">370（端到端）</text>
+    <line x1="880" y1="115" x2="880" y2="320" stroke="#4ea1ff" stroke-dasharray="3,4" opacity=".45"/>
+  </svg>
+  <p class="sub" style="margin:0">
+    <span style="color:#4ea1ff">■</span> 纯 decode（剥离 prefill，两 NEW 求边际）&nbsp;&nbsp;
+    <span style="color:#3ddc97">▨</span> 端到端聚合（含 prefill）
+  </p>
+  <ul style="margin-top:6px">
+    <li>单流 <b>17.9</b>（基础）/ <b>23–28</b>（MTP 投机）→ 8 路 81 → 32 路 203 → 128 路 512 → <b>192 路 651</b>（单流的 <b>36 倍</b>）；</li>
+    <li>并发每翻一倍，聚合吞吐稳定提升约 <b>1.6 倍</b>，直到 192 路达峰；256 路因上下文竞争回落 17%；</li>
+    <li>两套 MoE kernel（自研 / 厂商 grouped）在全部并发点差异 <b>&lt;3%</b> ⇒ 瓶颈不在 MoE。</li>
+  </ul>
+  <div class="foot"><span>decode 扩展性</span><span class="c"></span></div>
+</section>
+
+<!-- 6 强调4：解读 -->
+<section class="slide">
+  <h2><span class="n">05</span>解读：软件没吃满硬件，靠并发摊薄延迟</h2>
+  <div class="grid g2">
+    <div>
+      <h3>事实 1：单流只用到 66% 的物理上限</h3>
+      <ul>
+        <li>每 token 必读 <b>4.90 GB</b> 权重，顺序带宽 <b>1535 GB/s</b> ⇒ <b>3.2 ms</b> ⇒ 单流天花板 <b>≈312 tok/s</b>（无延迟的理想值）</li>
+        <li>实测单流 55.9 ms/步：图内 33 ms + <b>MCCL AR 24 ms</b> + 发射/同步</li>
+        <li>关掉 AR 可到 <b>26.98</b>（+51%）⇒ <b>AR 是单流第一瓶颈</b></li>
+      </ul>
+    </div>
+    <div>
+      <h3>事实 2：AR 惩罚随并发被摊薄</h3>
+      <table>
+        <tr><th>并发</th><th class="num">每步</th><th class="num">AR 占比</th></tr>
+        <tr><td>1</td><td class="num">56 ms</td><td class="num bad">43%</td></tr>
+        <tr><td>8</td><td class="num">116 ms</td><td class="num warn">21%</td></tr>
+        <tr><td>64</td><td class="num">250 ms</td><td class="num">9.6%</td></tr>
+        <tr><td>192</td><td class="num">513 ms</td><td class="num good">4.7%</td></tr>
+      </table>
+    </div>
+  </div>
+  <h3>结论</h3>
+  <p>计算链路上<span class="hl">延迟与等待多</span>（MCCL AR 46 µs × 147 次/步、2834 个 kernel × 1.5 µs 发射、单流下大量 SM 空闲）。
+    这些空闲算力<b>只能靠多并发填充</b>，因此吞吐随并发持续上升（每翻倍约 1.6×），直到 192 路把延迟"吃掉"为止——
+    这本身就是软件未有效利用硬件的证据。</p>
+  <div class="foot"><span>解读</span><span class="c"></span></div>
+</section>
+
+<!-- 7 物理下限 -->
+<section class="slide">
+  <h2><span class="n">06</span>先标定物理下限，再谈优化</h2>
+  <table>
+    <tr><th>项</th><th class="num">实测</th><th>含义</th></tr>
+    <tr><td>每 rank 每步权重读取</td><td class="num">4.90 GB</td><td>÷1535 GB/s ⇒ <b>3.2 ms/token</b></td></tr>
+    <tr><td>HBM 顺序读</td><td class="num">1535 GB/s</td><td>权重流上限</td></tr>
+    <tr><td>HBM 随机读（16 B）</td><td class="num">202 GB/s</td><td>MoE 分散访问地板</td></tr>
+    <tr><td>HBM / L2 / L1 延迟</td><td class="num">290 / 250 / 122 ns</td><td>延迟受限判据</td></tr>
+    <tr><td>图内 kernel 固定开销</td><td class="num">1.39–1.54 µs</td><td>2834 kernel ⇒ ≥4.3 ms 发射成本</td></tr>
+    <tr><td>eager 发射（C / Triton）</td><td class="num">3.7 / 17.7 µs</td><td>必须走 CUDA 图</td></tr>
+    <tr><td>MCCL all-reduce（5 KB）</td><td class="num bad">46 µs/次</td><td>147 次/步 ⇒ 6.4 ms GPU + 同步</td></tr>
+  </table>
+  <p class="note">所有"慢 N 倍"的结论都配实测值与达成率；不用自写低效实现反推硬件能力。</p>
+  <div class="foot"><span>物理下限</span><span class="c"></span></div>
+</section>
+
+<!-- 8 优化过程 -->
+<section class="slide">
+  <h2><span class="n">07</span>优化过程（按收益排序）</h2>
+  <table>
+    <tr><th class="num">#</th><th>动作</th><th class="num">收益</th><th>依据</th></tr>
+    <tr><td class="num">1</td><td><b>QSA split-K 解码 + 单行 top-k</b>（自研 31 µs 替代 218 µs）</td><td class="num good">−10.3 ms/步</td><td>端到端</td></tr>
+    <tr><td class="num">2</td><td>HC（hyper-connection）gate 融合：inject 直接输出 2σ</td><td class="num good">17.20 → 17.31</td><td>端到端</td></tr>
+    <tr><td class="num">3</td><td>GDN 线性注意力 <code>num_warps=8</code></td><td class="num good">17.31 → 17.89</td><td>端到端</td></tr>
+    <tr><td class="num">4</td><td>自研 MXFP4 MoE kernel（gu + dn 槽并行 + reduce）</td><td class="num">bs=1 优于厂商</td><td>微基准 + 端到端</td></tr>
+    <tr><td class="num">5</td><td>CUDA 全图 decode（含 ctypes kernel 可捕获修复）</td><td class="num">必需项</td><td>功能</td></tr>
+    <tr><td class="num">6</td><td>图内 profiler（分类预算 / 逐 kernel 归因）</td><td class="num">诊断能力</td><td>—</td></tr>
+  </table>
+  <h3>口径修正（避免自欺）</h3>
+  <p>"总 tokens ÷ 总时长"在小输出时会被 prefill 污染（曾得 375 tok/s，实际纯 decode 651，误差 1.7×）；
+    此后统一用<b>两个输出长度求边际</b>。已排除且不再重试的方向 10 余项（GC、malloc arena、Triton GEMV、shared-expert FP8 等）。</p>
+  <div class="foot"><span>优化过程</span><span class="c"></span></div>
+</section>
+
+<!-- 9 算子缺陷与自研 -->
+<section class="slide">
+  <h2><span class="n">08</span>发现的问题：算子性能差 → 自研替代</h2>
+  <table>
+    <tr><th>问题</th><th>现象</th><th>自研实现</th><th class="num">结果</th></tr>
+    <tr><td><b>QSA top-k 选择慢</b></td><td>厂商 fast_topk 218 µs/层</td><td>单行 top-k（寄存器归并）</td><td class="num good">31 µs（7×）</td></tr>
+    <tr><td><b>QSA 解码注意力低效</b></td><td>逐 block 小 kernel + 冗余 gather</td><td>split-K + packed decode kernel</td><td class="num good">合计 −10.3 ms/步</td></tr>
+    <tr><td><b>HC 多余往返</b></td><td>inject 后单独相乘</td><td>inject 直接输出 2σ + 尾段融合</td><td class="num good">−0.11 ms/步</td></tr>
+    <tr><td><b>MXFP4 专家 GEMM 无专用 kernel</b></td><td>dequant+GEMM 三次显存往返</td><td>MUSA C++（gu 标量展开 / dn 槽并行）</td><td class="num good">bs=1 快于厂商</td></tr>
+  </table>
+  <p style="margin-top:14px">自研算子在 <b>TileLang / Triton / MUSA C++</b> 三条路上分别落地（TileLang 在部分非单位步长模式下受限，已记录）。
+    dn 段实测 47.0 µs / 185 GB/s，已到随机读地板（202 GB/s）⇒ <b>无剩余空间</b>。</p>
+  <p class="note">详细清单随项目总结一并提交开发人员。</p>
+  <div class="foot"><span>算子问题与自研</span><span class="c"></span></div>
+</section>
+
+<!-- 10 不可修复 -->
+<section class="slide">
+  <h2><span class="n">09</span>无法在软件层自行修复的缺陷</h2>
+  <div class="grid g2">
+    <div class="card" style="border-color:rgba(255,107,107,.45)">
+      <div class="lab bad">P0 · MCCL all-reduce</div>
+      <ul style="margin-top:4px">
+        <li>自研 AR 被平台能力封死：kernel 对 peer 显存的普通/volatile store <b>都不落地</b>；<code>musaMemcpyPeerAsync</code> 捕获期被拒</li>
+        <li>MCCL <code>PROTOS=2</code> 是唯一<b>数值正确</b>配置（46 µs）；<code>PROTOS=1</code> 更快（37.6 µs）但<b>数值错误</b></li>
+        <li>P2P / 通道 / 缓冲区旋钮仅 ±1 µs ⇒ <b>46 µs 就是地板</b></li>
+      </ul>
+    </div>
+    <div class="card">
+      <div class="lab warn">P1–P2 · 其他</div>
+      <ul style="margin-top:4px">
+        <li><b>GEMM 效率仅 37% 峰值</b>（574 GB/s）⇒ ~3 ms 潜在，需大 tile kernel</li>
+        <li><b>Python 调度器高并发抖动</b>：每步 host 291↔1027 ms ⇒ 649 vs 图内 1021 tok/s</li>
+        <li>捕获期禁止任何显存分配；<code>torch.profiler</code> 在 192 并发会崩服务</li>
+      </ul>
+    </div>
+  </div>
+  <h3>给厂家的三个可复现问题</h3>
+  <ul>
+    <li>为什么 kernel 的普通 store 不落到 peer 显存（附最小复现代码）？</li>
+    <li>是否存在<b>可捕获</b>的 peer-copy API？</li>
+    <li>在<b>捕获作用域内</b>解析流时，peer memcpy 是否可捕获（此前失败测试用了捕获前的流，"不可捕获"尚未证实）？</li>
+  </ul>
+  <p class="note">MCCL 的高延迟<b>很可能是开发机特有</b>（链路/固件/拓扑），软件层无法绕过；若解决，decode 单流可直接提升 51%。</p>
+  <div class="foot"><span>不可修复项</span><span class="c"></span></div>
+</section>
+
+<!-- 11 泛化 -->
+<section class="slide">
+  <h2><span class="n">10</span>泛化：DeepSeek-V4.1-Flash 表现类似</h2>
+  <p>在同一台机器、同一引擎栈上运行 <b>DeepSeek-V4.1-Flash</b>（同为 MoE + 稀疏/线性注意力混合结构），观察到<span class="hl">相同的行为特征</span>：</p>
+  <div class="grid g3" style="margin-top:16px">
+    <div class="card"><div class="lab">单流</div><div style="font-size:20px">延迟主导</div><div class="note">AR + 小 kernel 发射占大头，单流远离带宽上限</div></div>
+    <div class="card"><div class="lab">并发</div><div style="font-size:20px">随并发持续上升</div><div class="note">空闲算力被并发填充，AR 惩罚被摊薄</div></div>
+    <div class="card"><div class="lab">瓶颈</div><div style="font-size:20px">同一处</div><div class="note">MCCL AR 延迟 + 算子效率</div></div>
+  </div>
+  <p style="margin-top:18px">⇒ 这不是单个模型的特例，而是<b>这套 MUSA 软件栈 + 该开发机 MCCL 链路的系统性问题</b>。</p>
+  <div class="foot"><span>泛化</span><span class="c"></span></div>
+</section>
+
+<!-- 12 建议 -->
+<section class="slide">
+  <h2><span class="n">11</span>建议</h2>
+  <div class="grid g2">
+    <div class="card"><div class="lab acc">建议 1</div><p style="font-size:18px;margin:6px 0 0">
+      <b>在 AI 辅助下，专项全面梳理 MUSA 实现算子的"全覆盖"</b>：逐算子核对是否有专用 kernel、是否走对数据通路、延迟与带宽达成率，形成清单与优先级。</p></div>
+    <div class="card"><div class="lab acc">建议 2</div><p style="font-size:18px;margin:6px 0 0">
+      <b>优化内核延迟</b>：2834 个 kernel/步、单 kernel 固定 1.5 µs，融合（按层内/跨层）是唯一出路；优先处理 elementwise（1090 个 / 4.5 ms）与 norm/quant（244 个）。</p></div>
+    <div class="card"><div class="lab acc">建议 3</div><p style="font-size:18px;margin:6px 0 0">
+      <b>专项排查 MCCL all-reduce 性能</b>：46 µs/次的可捕获 AR 是单流第一瓶颈；同时修复 <code>PROTOS=1</code> 的数值错误（现只能牺牲 8 µs 用 PROTOS=2）。</p></div>
+    <div class="card" style="border-color:rgba(255,180,84,.5)"><div class="lab warn">建议 4</div><p style="font-size:18px;margin:6px 0 0">
+      <b>排查开发机的 MCCL 通信问题是否为偶发</b>：在多台机器/多次重启/不同拓扑上对比 46 µs 是否稳定复现，判断是"机器特有"还是"软件栈共性"。</p></div>
+  </div>
+  <p class="note" style="margin-top:16px">预期收益：AR 若降到 10 µs 级，单流 17.9 → 26+（+45%）；GEMM 到 900 GB/s 再省 ~3 ms；两者叠加可逼近 30 tok/s。</p>
+  <div class="foot"><span>建议</span><span class="c"></span></div>
+</section>
+
+<!-- 13 附录 -->
+<section class="slide">
+  <h2><span class="n">12</span>附录：复现与资料</h2>
+  <h3>启动（生产配置）</h3>
+  <p style="font-size:15px;line-height:1.5"><code>ENVFILE=tools/envs/correct.env ENVS="QFNMX_MOE_KERNEL=1" bash tools/launch.sh &lt;tag&gt; \<br>
+  --page-size 64 --disable-radix-cache --mamba-radix-cache-strategy extra_buffer \<br>
+  --chunked-prefill-size 32768 --cuda-graph-backend-decode full --cuda-graph-max-bs-decode 192</code></p>
+  <h3>MTP（图容量必须 = 并发 × draft）</h3>
+  <p style="font-size:15px"><code>--cuda-graph-max-bs-decode 40 --speculative-algo NEXTN --speculative-num-steps 4 --speculative-eagle-topk 1 --speculative-num-draft-tokens 5</code></p>
+  <h3>纯 decode 速率（剥离 prefill）</h3>
+  <p style="font-size:15px"><code>bench_concurrent.py &lt;port&gt; &lt;bs&gt; 512 64</code> 与 <code>... 512 256</code>，两者求边际</p>
+  <h3>资料</h3>
+  <ul style="font-size:16px">
+    <li><code>dev-docs/TECH_REPORT_2026-11-24.md</code> — 技术报告（成绩/下限/缺陷/建议）</li>
+    <li><code>dev-docs/JOURNAL.md</code> — 144 轮逐轮实验记录（含所有负结果）</li>
+    <li><code>dev-docs/DECODE_PATH_AUDIT.md</code> — decode 路径审计与分类预算</li>
+    <li><code>dev-docs/repro/ar_cpp/*.mu</code> — AR / MoE / HC / 带宽探针（MUSA C++ 最小复现）</li>
+  </ul>
+  <div class="foot"><span>附录</span><span class="c"></span></div>
+</section>
+
+<div id="bar"></div>
+</div>
+
+<script>
+(function(){
+  var slides=[].slice.call(document.querySelectorAll('.slide')),
+      i=0, bar=document.getElementById('bar');
+  function show(n){
+    i=Math.max(0,Math.min(slides.length-1,n));
+    slides.forEach(function(s,k){ s.classList.toggle('on',k===i); });
+    bar.style.width=((i+1)/slides.length*100)+'%';
+    [].forEach.call(document.querySelectorAll('.c'),function(e){ e.textContent=(i+1)+' / '+slides.length; });
+    if(location.hash!=='#'+(i+1)) history.replaceState(null,'','#'+(i+1));
+  }
+  document.addEventListener('keydown',function(e){
+    if(['ArrowRight','ArrowDown','PageDown',' '].indexOf(e.key)>=0){e.preventDefault();show(i+1);}
+    else if(['ArrowLeft','ArrowUp','PageUp'].indexOf(e.key)>=0){e.preventDefault();show(i-1);}
+    else if(e.key==='Home'){show(0);} else if(e.key==='End'){show(slides.length-1);}
+  });
+  document.addEventListener('click',function(e){
+    if(e.clientX < window.innerWidth*0.25) show(i-1); else show(i+1);
+  });
+  var start=location.hash? parseInt(location.hash.slice(1),10)-1 : 0;
+  show(isNaN(start)?0:start);
+})();
+</script>
+</body>
+</html>
