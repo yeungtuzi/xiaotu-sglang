@@ -3626,3 +3626,41 @@ ctypes 的 MUSA kernel 与 Triton kernel 在实现、语言、调度上完全不
 
 1. 用零探针把 #9（router+shared）的 9.0 ms 钉死（`QFNMX_SKIP_SHARED` / `QFNMX_SKIP_GATE` + `QFNMX_NO_AR=1`）；
 2. 开始 **P0**：router+shared expert 融合 TileLang kernel（先做 shared expert 的 FP8 GEMV 验证带宽）。
+
+---
+
+## 2026-11-23 09:50  J90 · 用户定调：AR 交给厂家（8 卡集群能跑 TP=8 ⇒ 不是硬件硬限制）；预算 +100 轮；转"其余部分 TileLang/FP8 化"
+## 并发现微基准的**计时方法有坑**：eager 循环测到的是 Python 发射开销
+
+### 用户指示（2026-11-22 14:13）
+
+> "S5000 已经大量使用 8 卡机组建集群，我相信 ar 不是问题，否则 tp=8 根本没法用"
+> "AR 部分作为问题先记着，我等厂家答复解决，先把剩下的尽可能 tilelang/tensor fp8 化"
+> "预算增加 100 轮"（goal max_rounds 60 → **160**，已 update）
+
+⇒ **AR 13.9 ms 不再作为本轮攻关项**（等厂家答复），但审计表里保留；
+并且这条信息反过来支持"13.9 ms 大概率是**我们这侧的配置/同步方式**问题，而非 PCIe 物理极限"，
+将来可回头查 MCCL 的算法选择/流同步/是否每次都在等 host。
+
+### 计时方法学的坑（重要）
+
+写 TileLang 版 M=1 GEMV 时，`eager 循环 + CUDA event` 测出来：
+`[2560x640] fp8 36.7 µs / 44.6 GB/s`、`[1280x2560] fp8 40.0 µs / 82.0 GB/s`。
+但 GPU 上真正的工作只有 ~1.2–1.6 µs（1.6 MB ÷ 1.3 TB/s），
+说明**测到的是 Python/驱动的发射开销**（每次 ~20 µs），不是 kernel 时间。
+
+⇒ **规则**：M=1 的小 kernel 微基准必须 **包进 CUDA graph 重复 50 次再计时**
+（`dev-docs/repro/test_tl_gemv3.py` 已按此改造：capture 50 次 + replay 5 次求均值）。
+这条对之前"MoE 182 GB/s"之类的数字同样适用复核（不过那些是在图内测的，可信）。
+
+### 本轮未完成
+
+`test_tl_gemv3.py` 在远端跑（24 个配置 × TileLang 编译）时卡在第 4 次编译，
+进程无输出、无报错 ⇒ 推测 TileLang 在 MUSA 上编译某些 `(bn, bk, threads)` 组合会挂。
+下一轮改为"**每个配置单独一个进程 + 超时**"的跑法，避免一个卡住拖死整批。
+
+### 下一轮改攻"QSA indexer 三合一"（比 shared-expert GEMV 更可控）
+
+理由：indexer 的三个 kernel（`qsa_mqa_decode` / `fast_topk` / `expand_qsa_block_indices`）
+都是本树自带 Triton，形状固定（bs=1, 2048 行, 12 头），而且我们已有完整验收链路
+（ruler + 语义 + md5 + 零探针），比重新造一个 TileLang GEMV 风险低、收益也实（−2.5 ms）。
