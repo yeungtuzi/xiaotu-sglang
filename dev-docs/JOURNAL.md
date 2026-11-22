@@ -3820,3 +3820,39 @@ decode 从本轮起点 **12.5 → 17.20 tok/s（+37.6%）**；
 
 批量探针（`SKIP_MOE` / `SKIP_LINATTN` / `SKIP_FULLATTN` / `HC_SKIP_ALL`，均带 `NO_AR=1`）
 已在后台顺序跑，下一轮用它们把剩余段全部钉死，再决定 TileLang 化的先后。
+
+---
+
+## 2026-11-23 13:20  J95 · AR 代码路径查清：MUSA 上没有专用 communicator，全部落到 `torch.distributed.all_reduce`（MCCL）
+
+### 静态分析结论
+
+`parallel_state.py`：
+
+* `all_reduce()` 的加速分支依次尝试 `ca_comm`（custom AR，NV 专用）/ `qr_comm` / `pymscclpp` /
+  `torch_symm_mem` / `pynccl` —— **这些在 MUSA 上都不存在**；
+* 最终 `_all_reduce_in_place()` 落到 `torch.distributed.all_reduce(input_, group=self.device_group)`，
+  即 **MCCL** 的通用 all_reduce；
+* 帧内的注释表也写明：`torch.distributed` 在 **Graph 模式下是 disabled** 的
+  （"torch.distributed | Eager enabled | Graph disabled"）——但我们实测图内 AR 仍然生效，
+  说明 MUSA 分支没有遵守这张表（或另有 graph-safe 包装）。
+
+### 成本与可疑点
+
+* 实测 **193 µs/次**（18.5 ms ÷ 96 次），而 payload 只有 5–10 KB
+  ⇒ 完全是**延迟**问题，不是带宽问题：5 KB ÷ 1.3 TB/s = 0.004 µs；
+* 早期我们用自建 IPC + 轮询 kernel 做过 **pipelined AR：46–56 µs/次**（同样 payload，跨 GPU1/2），
+  比 MCCL 快 **4 倍**。若把 96 次换成这条路：96×50 µs ≈ 4.8 ms，**可省 ~13.7 ms/步（+31%）**。
+
+### 因此 AR 有两条路（都不依赖厂家答复）
+
+1. **配置/调用方式**（低风险）：用 fork 里已有的 `QFNMX_AR_HIST` 按调用点统计，
+   确认是否某些调用点在等同步、是否可以把两路 5 KB 合成一次 10 KB；
+2. **自研 AR**（高风险高收益）：沿用已验证的三条经验——IPC 句柄（`mtlink -la` 拿到的端口）、
+   我们的 MUSA kernel 做轮询/写入、图内零分配 —— 目标 50 µs/次。
+   早期实验已证明 35.2–35.7 GB/s 可用，且 pipelined 模式 46–56 µs/call 稳定。
+
+### 本轮批量探针仍在跑
+
+`SKIP_MOE` / `SKIP_LINATTN` / `SKIP_FULLATTN` / `HC_SKIP_ALL`（均 `NO_AR=1`），
+每个约 8 分钟，四个跑完约 35 分钟。结果用于把 39.6 ms（无 AR）的剩余成本全部钉死。
