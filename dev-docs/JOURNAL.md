@@ -1920,3 +1920,52 @@ EP 不解决问题（每层通信 5 KB→10 KB）；换 GPU0/1 也不解决（�
 ### 5. 服务状态
 
 `base33` READY：prefill **3565.3 tok/s** / decode **12.49 tok/s**（与基线一致）。
+
+---
+
+## 2026-11-22 09:05  J47 · decode 阶段的 kernel 占比实测（含 CUDA graph 已在用的确认）
+
+### 1. CUDA graph（full decode）确实是开着的
+
+`base33.log`：
+
+```
+Capture target decode CUDA graph begin. backend=full, num_tokens_per_req=1, bs=[1], avail mem=16.01 GB
+Capture target decode CUDA graph end. elapsed=9.79 s, mem usage=0.96 GB
+Decode batch, ... musa graph: True, gen through ...
+```
+
+⇒ 子目标 (2)「必须实现 CUDA（full decode）」在现状下**已满足**：decode 走 `backend=full` 的图，
+`musa graph: True`。瓶颈不在"有没有图"，而在**图里那些 kernel 本身慢**（见下）。
+
+### 2. decode 窗口的 kernel 占比（`QFNMX_PROF=1`，小 prompt + 10 新 token）
+
+设备总时间 396.1 ms，前几名：
+
+| kernel | 设备时间 | 占比 | 调用数 | 平均 |
+|---|---:|---:|---:|---:|
+| `mccl:all_reduce`（RING_SIMPLE） | **113.4 ms** | **28.6%** | 96/步 | ~118 µs |
+| **`_gemv`**（厂商 GEMV） | **74.5 ms** | **18.8%** | **576** | **129.3 µs** |
+| MoE bf16 GEMM 三件套（`128_64x64`+`384_64x16`+`128_32x128`） | 65.4 ms | 16.5% | — | — |
+| `aten::_copy_from` + `CopyLastConti` | 29.8 ms | 7.5% | 4176 + 3174 | 4.2 / 3.9 µs |
+| GDN 解码 kernel | 12.1 ms | 3.1% | — | — |
+| `deep_gemm_fp8_fp8_bf16_nt` | 11.6 ms | 2.9% | — | — |
+| `aten::sigmoid` / `aten::cat` / `aten::mul` | 14.7 / 9.1 / 8.5 ms | 8.1% | — | — |
+| `musa_topk_softmax` | 7.2 ms | 1.8% | 48/步 | 25 µs |
+
+### 3. 由此得到的 decode 攻坚顺序
+
+1. **AR 28.6%**：96 次/步 × ~118 µs，受驱动限制（J46 三道死墙），暂无解；
+2. **`_gemv` 18.8%**：576 次 × 129 µs ⇒ 每层 2 次（96 次/步）。
+   129 µs 对应的数据量若按 bf16 15–31 MB 算，有效带宽只有 **120–240 GB/s**（峰值 1300）
+   ⇒ 这是**可以打的**：自写 fp8/bf16 融合 GEMV（或者把小投影合并成一次批量 GEMV）；
+3. **MoE 16.5%**：蓝本 `moe4_smallm.cu`（J46 §4），移植后目标 352 µs/层 → 目前约 270 µs/层·卡
+   的总和里还有解包开销，需实测再定；
+4. **拷贝 + glue 15.6%**（copy 7.5% + cat/mul/sigmoid 8.1%）：可融合/可省，属"体力活"。
+
+### 4. 说明
+
+* 本轮 profiler 窗口里每步 CPU 时间被 profiler 自身放大到 157–228 ms，**不能**用于绝对速度；
+  只用它做占比分析（绝对速度以 `tools/bench.py` 为准：decode 12.49 tok/s）。
+* 未开 `QFNMX_PROF_SHAPES`，所以 `_gemv` 的具体形状没拿到；下一轮补一次带形状的窗口，
+  确认这 2 次/层的 GEMV 到底是 HC 混合还是 GDN 的小投影，再决定"合并"还是"重写"。
