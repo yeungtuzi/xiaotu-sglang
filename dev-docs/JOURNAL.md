@@ -5627,3 +5627,40 @@ attn_backend.init_forward_metadata_replay_cuda_graph(...)   # 每个 attention b
 （GDN backend 与 QSA backend 各一份），确认 171 ms 落在谁身上；然后：
 * 若能缓存（同形状、同 seq_lens 的连续步可复用），直接省掉；
 * 或把 per-request 的 Python 循环改成批量张量操作。
+
+---
+
+## 2026-11-24 17:55  J139 · `replay_prepare` 打点**没打印** ⇒ MUSA fork 走的不是那条路；171 ms 仍未归因（host 侧）
+
+### 实测（bs=192，NEW=150，499.1 tok/s）
+
+```
+ModelRunner.forward:            418.47 ms/call (n=100)
+[QFNMX_REPLAY_COUNT] backend.replay: 247.47 ms/call (calls=100)
+（没有 QFNMX_RP_TIMING 输出）
+```
+
+* `replay_prepare`（`cuda_graph_runner.py:1253`，含 `init_forward_metadata_replay_cuda_graph`）
+  **没有被调用** ⇒ 这个 fork 的 decode 图路径不经过它（`execute` 在
+  `model_executor/runner/decode_cuda_graph_runner.py:1211`，body 里只有
+  `backend.replay(...)` + 几个事件，很干净）；
+* 所以那 **171 ms 仍是 host 侧、位置未定**的黑盒。
+
+### 目前的确定结论（这轮的净收获）
+
+1. 每步 **1 次** replay，单次 247 ms（含同步）；
+2. `execute` 本体很轻；
+3. 171 ms 的候选已经收窄到 `_forward_raw` 的其余部分（`forward_context` 上下文、
+   `can_run_graph`、`ModelRunnerOutput` 构造）与 `forward()` 外层（`profile_range`、
+   `canary_manager`、`expert_distribution_recorder` 这些观测 wrapper）。
+
+### 下一轮
+
+用**排除法**而不是继续堆打点：分别用环境变量关掉 `canary_manager` / `expert_distribution_recorder`
+（若它们默认开着）以及 `profile_range`，看 `ModelRunner.forward` 是否立刻降到 ~250 ms。
+
+### 另外
+
+deployed 树现在带着我加的若干打点补丁（scheduler.py / logits_processor.py / memory_pool.py /
+model_runner.py / cuda_graph_runner.py / full_cuda_graph_backend.py）。
+它们都由 `QFNMX_STEP_LOG=1` 控制，**默认关闭时零影响**，但下一轮结束前应清掉，避免污染。
