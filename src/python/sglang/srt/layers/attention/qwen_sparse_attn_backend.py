@@ -246,7 +246,7 @@ def _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, scale):
 
     import torch
 
-    if os.environ.get("QFNMX_QSA_FAST", "1") != "1":
+    if os.environ.get("QFNMX_QSA_FAST", "0") != "1":
         return None
     if os.environ.get("QFNMX_QSA_TRACE") == "1":
         _c = globals().get("_qsa_fast_calls", 0) + 1
@@ -268,7 +268,8 @@ def _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, scale):
             return None
         KV = int(k_buffer.shape[1])
         TOPK = int(slots.shape[-1])
-        if TOPK > 2048 or KV <= 0 or QH % KV != 0:
+        # per = ceil(TOPK/SPLITS) 必须 <= 256（kernel 的 s_p 大小）
+        if TOPK > 4096 or KV <= 0 or QH % KV != 0:
             return None
         if st["lib"] is None:
             lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_qsa2.so")
@@ -300,6 +301,20 @@ def _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, scale):
         if rc != 0:
             st["bad"] = True
             return None
+        if os.environ.get("QFNMX_QSA_VERIFY", "0") == "1" and globals().get("_qsa_vf", 0) < 8:
+            try:
+                from sglang.srt.layers.attention.qsa.kernel import qsa_sparse_attention_reference
+
+                globals()["_qsa_vf"] = globals().get("_qsa_vf", 0) + 1
+                ref = qsa_sparse_attention_reference(
+                    q, k_buffer, v_buffer, slots, scale
+                )
+                d = (b["out"].float() - ref.float()).abs().max().item()
+                sc = ref.float().abs().max().item()
+                print(f"[QFNMX_QSA_VERIFY] QH={QH} KV={KV} TOPK={TOPK} max|diff|={d:.5f} 量级={sc:.4f}",
+                      flush=True)
+            except Exception as _ev:
+                print(f"[QFNMX_QSA_VERIFY] failed: {_ev}", flush=True)
         return b["out"]
     except Exception as e:
         st["bad"] = True
@@ -2778,6 +2793,19 @@ class QwenSparseAttnBackend(AttentionBackend):
         k_buffer = pool.get_key_buffer(layer.layer_id)
         v_buffer = pool.get_value_buffer(layer.layer_id)
         metadata = self._resolve_metadata(forward_batch)
+        import os as _os_pa
+        if _os_pa.environ.get("QFNMX_QSA_TRACE") == "1" and not globals().get("_qfnmx_pa_dbg"):
+            globals()["_qfnmx_pa_dbg"] = True
+            print(
+                f"[QFNMX_QSA_PA] q.is_cuda={q.is_cuda} q_device={q.device} "
+                f"kv_offload={self._kv_offload is not None} "
+                f"k_buf={tuple(k_buffer.shape)}:{k_buffer.dtype} "
+                f"quant={self.kv_cache_quant_method is not None} "
+                f"topk_shape={tuple(topk_indices.shape)} "
+                f"trtllm={_resolve_trtllm_sparse_decode() is not None} "
+                f"fused_fp4={getattr(self, '_fused_fp4_gather', None)}",
+                flush=True,
+            )
         topk_indices = self._expand_block_indices(topk_indices, metadata)
         quantized = self.kv_cache_quant_method is not None
         if not q.is_cuda:
@@ -2831,6 +2859,12 @@ class QwenSparseAttnBackend(AttentionBackend):
                 gathered_rows=quantized,
             )
 
+        # QFNMX_QSA_FAST：rows=1、非量化、bf16 时走自研 split-K 稀疏注意力
+        if not quantized:
+            _slots = self._logical_to_physical(topk_indices, metadata)
+            _fast = _qfnmx_qsa_fast(q, k_buffer, v_buffer, _slots, layer.scaling)
+            if _fast is not None:
+                return _fast.reshape(q.shape[0], -1)
         return self._forward_varlen_sparse(
             q, k_buffer, v_buffer, layer, forward_batch, metadata, topk_indices
         )

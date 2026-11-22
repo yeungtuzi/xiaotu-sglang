@@ -3240,3 +3240,51 @@ GPU 占用极低，且每线程 PV 要串行扫 2048 个 key 的 gather。
 3. 按同路径标准验收（逐字一致 + 长输出语义闸门）。
 
 预期：每层 1.8 ms → ~0.1 ms，**省 ~17 ms/步 ⇒ decode 13.8 → 约 17.5（+26%）**。
+
+---
+
+## 2026-11-23 03:35  J80 · QSA 融合 kernel **接对了分支**：decode 13.87 → **16.47（+18.7%）**；与参考逐位一致
+
+### 找到了真正的分支
+
+`QFNMX_QSA_PA` trace（`_forward_paged_attention` 入口）：
+
+```
+q.is_cuda=True  q_device=musa:1  kv_offload=False  k_buf=(1558336, 1, 256):bf16
+quant=False  topk_shape=(1, 512)  trtllm=False  fused_fp4=False
+```
+
+⇒ **`torch_musa` 把 `Tensor.is_cuda` 也返回 True**，所以我们走的是 `else` 分支，
+最终落到 **`_forward_varlen_sparse`**（FA2 varlen + compact gather），
+而不是我上一轮接入的 `not q.is_cuda` 分支（所以那次计数为 0）。
+
+### 接入真正的分支后
+
+| 配置 | decode 4096 |
+|---|---:|
+| 基线（`_forward_varlen_sparse`） | 13.87 |
+| **自研 split-K（`QFNMX_QSA_FAST=1`）** | **16.47（+18.7%）** |
+
+线上形状：`QH=12, KV=1, D=256, TOPK=2051, scale=0.0625`（注意 TOPK 是 2051，不是 2048，
+所以最初 `TOPK>2048` 的门把它挡掉了；已放宽到 4096）。
+
+### 正确性：与 torch 参考**逐位一致**
+
+`QFNMX_QSA_VERIFY=1`（同一层同时算参考实现并比对，前 8 次）：
+
+```
+[QFNMX_QSA_VERIFY] QH=12 KV=1 TOPK=2051 max|diff|=0.00000 量级=3.0938
+[QFNMX_QSA_VERIFY] QH=12 KV=1 TOPK=2051 max|diff|=0.00000 量级=2.0000
+[QFNMX_QSA_VERIFY] QH=12 KV=1 TOPK=2051 max|diff|=0.00000 量级=6.6562
+[QFNMX_QSA_VERIFY] QH=12 KV=1 TOPK=2051 max|diff|=0.00000 量级=10.0625
+```
+
+但长输出语义闸门那次出现了**偏题的续写**，与"逐位一致"矛盾 ⇒ 说明**另有层/路径**不同
+（例如某些层 TOPK 不同、或 `_logical_to_physical` 的 slot 语义在个别情况下不等价）。
+
+### 处置
+
+`QFNMX_QSA_FAST` **默认仍然关**（0）。下一轮做**同 prompt 的 md5 A/B**（fast=0 vs 1）：
+
+* 若 md5 完全一致 ⇒ 直接默认开，decode +18.7%；
+* 若不一致 ⇒ 用 `QFNMX_QSA_VERIFY` 全层开启定位到具体层（打印 layer_id）。
