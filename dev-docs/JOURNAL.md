@@ -1969,3 +1969,53 @@ Decode batch, ... musa graph: True, gen through ...
   只用它做占比分析（绝对速度以 `tools/bench.py` 为准：decode 12.49 tok/s）。
 * 未开 `QFNMX_PROF_SHAPES`，所以 `_gemv` 的具体形状没拿到；下一轮补一次带形状的窗口，
   确认这 2 次/层的 GEMV 到底是 HC 混合还是 GDN 的小投影，再决定"合并"还是"重写"。
+
+---
+
+## 2026-11-22 09:40  J48 · HC mix 的"M 行补零"优化：micro-bench 37×，但**线上无收益**（已记录为默认关闭）
+
+### 动机
+
+J47 里 `_gemv` 占 decode 18.8%（576 次 × 129 µs，2 次/层）。HC mix 的形状实测为
+down `[320, 10240]` + up `[10240, 320]`（bf16），正是"行数极少"的小 GEMM，
+于是怀疑厂商 GEMV 退化。
+
+### micro-bench（`dev-docs/repro/ar_cpp/test_hc_pad.py`）
+
+| M（行数） | 每个 mix 耗时 | 权重带宽 |
+|---:|---:|---:|
+| **4** | **1377.3 µs** | 9.5 GB/s |
+| 8 | 36.9 µs | 355.0 GB/s |
+| 16 | 37.0 µs | 354.6 GB/s |
+| 32 | 37.1 µs | 353.2 GB/s |
+| 64 | 42.3 µs | 309.6 GB/s |
+
+⇒ **M=4 时厂商 kernel 退化 37×**，补零到 16 立即恢复。于是实现了
+`QFNMX_HC_PAD`（在 `hyperconnection.py::_mix_compute` 里补零行、算完切回；
+低秩两条 GEMM 逐行独立，补零行输出为 0，**数值完全不变**）。
+
+### 线上结果：没有收益（甚至略降）
+
+| 配置 | prefill 4096 | decode |
+|---|---:|---:|
+| 基线 `base34` | 3555.9 | **12.40** |
+| `QFNMX_HC_PAD=16` | 3539.8 | 12.11 |
+
+⇒ 说明**线上的 HC mix 不是 M=4**（decode 时 rows=1，厂商 GEMV 在 M=1 上没退化），
+那 576 次 `_gemv` 另有其人。代码保留但**默认关闭**（`QFNMX_HC_PAD=0`），
+micro-bench 与结论都留在台账里。
+
+### 顺带排除 PLE
+
+`QFNMX_DISABLE_PLE=1` 跑基线：decode **12.51**（与基线 12.40 同噪声内）、prefill 3599.6
+⇒ **PLE 也不是那 18.8%**。
+
+### 下一步（下一轮第一件事）
+
+那 576 次 `_gemv` 必须**按形状**抓出来：用 `QFNMX_PROF=1 QFNMX_PROF_SHAPES=1` 起服务，
+**并且真的发请求**（上一轮 dshape 日志只有 171 KB、没发请求，所以没有 shape 表），
+然后从 `by input shape` 表里找 call 数为 96/192/576 的 aten 算子及其输入形状。
+
+### 服务状态
+
+已恢复 `base34`：prefill **3555.9 @4096 / 3967.9 @8192**，decode **12.40 / 12.50**（与基线一致）。

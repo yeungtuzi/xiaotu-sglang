@@ -310,6 +310,42 @@ class GatedResidual(HyperConnectionBase):
                     tuple(input_mix_weight_up.shape),
                     input_mix_weight_down.dtype,
                 )
+            # === QFNMX_HC_PAD ===
+            # MUSA 实测（本题：down [320,10240] + up [10240,320]，权重 bf16）：
+            #   M=4  : 1377 µs/mix  (9.5 GB/s)   ← decode 就是 M=4，厂商 _gemv 退化
+            #   M=8  :   36.9 µs/mix (355 GB/s)  ← 37×
+            #   M=16 :   37.0 µs/mix (355 GB/s)
+            # 把行数补零到 16 再算、算完切回来：低秩两条 GEMM 都是逐行独立，
+            # 补零行输出为 0 ⇒ 数值完全不变（只是多读几十 KB 激活）。
+            _pad = int(_os_hc.environ.get("QFNMX_HC_PAD", "0") or 0)
+            _rows = hyper_input_normed.shape[0]
+            if (
+                _pad > 0
+                and _rows < _pad
+                and hyper_input_normed.is_cuda
+                and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
+            ):
+                _padded = F.pad(hyper_input_normed, (0, 0, 0, _pad - _rows))
+                _t = F.silu(F.linear(_padded, input_mix_weight_down) / hc)
+                _t = torch.sigmoid(F.linear(_t, input_mix_weight_up))[:_rows]
+                input_mix_weight = _t.unflatten(-1, (hc, hs))
+                if _os_hct.environ.get("QFNMX_HC_TRITON", "1") == "1":
+                    output = _qfnmx_hc_mix_tail_impl(
+                        input_mix_weight.reshape(_rows, -1),
+                        hyper_input_normed.reshape(_rows, -1),
+                        hc,
+                        hs,
+                    )
+                else:
+                    output = (
+                        input_mix_weight * hyper_input_normed.unflatten(-1, (hc, hs))
+                    ).mean(dim=-2)
+                if _timed:
+                    torch.musa.synchronize()
+                    _stats["mix"] += _t_hc.perf_counter() - _t0_hc
+                    _stats["n"] += 1
+                return output
+            # === end QFNMX_HC_PAD ===
             input_mix_weight = F.silu(
                 F.linear(hyper_input_normed, input_mix_weight_down) / hc
             )
