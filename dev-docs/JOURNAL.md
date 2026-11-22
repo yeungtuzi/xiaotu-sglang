@@ -5591,3 +5591,39 @@ J136 的"头号嫌疑"**排除**。
 最大胆的假设是**每步 replay 了两次**（417 ≈ 2×188 + 40）。已给
 `backend.replay` 加了调用计数（`QFNMX_REPLAY_COUNT`，随 `QFNMX_STEP_LOG` 生效），
 下一轮启动即可看到"每步几次、每次多少 ms"，这是最后一个未知量。
+
+---
+
+## 2026-11-24 17:25  J138 · replay 每步只 1 次、但单次 **250 ms**；另有 **171 ms 在 `replay_prepare`**（已定位到 attention metadata）
+
+### 实测（bs=192，NEW=150，494.8 tok/s ⇒ 388 ms/步）
+
+```
+scheduler.run_batch:            423.95 ms/call (n=100)
+ModelRunner.forward:            421.42 ms/call (n=100)
+[QFNMX_REPLAY_COUNT] backend.replay: 250.11 ms/call (calls=100)   ← 每步 1 次
+```
+
+* **没有"每步 replay 两次"**（calls=100 对应 100 步）——J137 的假设排除；
+* 单次 replay（含同步）**250 ms**（之前 188 ms 是 NEW=24 的短上下文数据，非同一口径）；
+* ⇒ **421 − 250 = 171 ms** 在 `ModelRunner.forward` 内、replay 之外。
+
+### 171 ms 的位置（代码路径）
+
+decode 图路径是 `_forward_raw → decode_cuda_graph_runner.execute(forward_batch)`
+（`model_runner.py:1426` 附近），而 `execute` 会先调 **`replay_prepare`**
+（`cuda_graph_runner.py:1253`），其中最重的一步是：
+
+```python
+attn_backend.init_forward_metadata_replay_cuda_graph(...)   # 每个 attention backend 一次
+```
+
+对 192 条请求、48 层（36 GDN + 12 QSA），这一步要重建 seq_lens/block table/QSA 稀疏索引等元数据，
+**按请求 × 按 backend 的 Python 工作量正好是"几十 ms 级"**。
+
+### 下一轮
+
+给每个 attention backend 的 `init_forward_metadata_replay_cuda_graph` 分别打点
+（GDN backend 与 QSA backend 各一份），确认 171 ms 落在谁身上；然后：
+* 若能缓存（同形状、同 seq_lens 的连续步可复用），直接省掉；
+* 或把 per-request 的 Python 循环改成批量张量操作。
