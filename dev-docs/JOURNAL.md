@@ -3326,3 +3326,41 @@ quant=False  topk_shape=(1, 512)  trtllm=False  fused_fp4=False
 与生产一致的"设备侧有效计数"用法，再跑 md5。
 
 （注：本轮 +18.7% 的提升是真实的，但**在正确性没锁死前不上默认**——这是纪律。）
+
+---
+
+## 2026-11-23 04:45  J82 · QSA_FAST：**关图时完全正确，开图时才错** ⇒ 问题锁定为"kernel 没被真正捕获"
+
+### 决定性对照
+
+| 配置 | 输出 | 判定 |
+|---|---|---|
+| `QFNMX_QSA_FAST=1` + **关图** | "The user has shared code … speculative decoding implementation called **Qwen4-Exp MTP** …" | **正确** |
+| `QFNMX_QSA_FAST=1` + **开图** | "The user wants me to rewrite a Python file … n-th term of a sequence" | **错误** |
+
+⇒ 自研 kernel 本身**没有数值问题**（关图完全正确、capture 期与生产路径比对 `max|diff|=0`），
+问题只出在**图捕获/回放**这一层。
+
+### 已排除的原因（都实测过、无效）
+
+1. `q` 的非连续视图 —— trace 显示 `q_stride=(3072,256,1)`、`k_stride=(256,256,1)`，**都是连续的**；
+2. 输出缓冲跨层覆盖 —— 已按 `layer_id` 分开，md5 未变；
+3. 生产路径的 `metadata.fa2_*` 副作用 —— 已补上 `qwen_sparse_fa2_cu_seqlens_triton` 调用，md5 未变。
+
+### 最可能的根因
+
+`qfnmx_qsa2_run` 通过 **ctypes** 在 `torch.musa.current_stream()` 上发射两个 kernel。
+MoE 的自研 kernel 用同样写法是**正确**的，但 QSA 这条路径在捕获期间可能用的是**非捕获流**
+（例如 sglang 在 side stream 上做 capture，而 `current_stream()` 返回的是默认流），
+于是这两个 kernel **根本没被记进图里**：捕获期算了一次，replay 时不再执行，
+下游读到的是捕获期那份"一次性"结果 ⇒ 确定性但错误。
+
+### 下一轮验证方法（便宜且决定性）
+
+在 `_qfnmx_qsa_fast` 里打印 `torch.musa.is_current_stream_capturing()` 与
+`torch.musa.current_stream().musa_stream` 的指针，与 sglang 捕获流的指针对比；
+若不一致，改成显式使用传入的 `forward_batch`/stream（或 `torch.musa.graph_pool_handle` 语义下的捕获流）。
+
+### 状态
+
+`QFNMX_QSA_FAST` 默认关；服务回 `base50`。

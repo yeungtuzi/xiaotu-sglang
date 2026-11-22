@@ -287,14 +287,28 @@ def _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, scale, layer_id=-1):
                     QH * sp * D + QH * sp * 2, dtype=torch.float32, device=q.device
                 ),
                 "slots": torch.zeros(TOPK, dtype=torch.int32, device=q.device),
+                "qb": torch.zeros((1, QH, D), dtype=q.dtype, device=q.device),
+                "kb": None,
+                "vb": None,
             }
             st["part"][key] = b
         if b["slots"].numel() != TOPK:
             b["slots"] = torch.zeros(TOPK, dtype=torch.int32, device=q.device)
         b["slots"].copy_(slots[0].reshape(-1).to(torch.int32))
+        # q 在 graph 模式下可能是非连续视图；统一拷进持久缓冲（capture 安全）
+        b["qb"].copy_(q)
+        _q = b["qb"]
+        if os.environ.get("QFNMX_QSA_TRACE") == "1":
+            globals()["_qsa_contig"] = globals().get("_qsa_contig", [])
+            if len(globals()["_qsa_contig"]) < 4:
+                globals()["_qsa_contig"].append(
+                    f"q_contig={q.is_contiguous()} q_stride={tuple(q.stride())} "
+                    f"k_contig={k_buffer.is_contiguous()} k_stride={tuple(k_buffer.stride())}"
+                )
+                print("[QFNMX_QSA_CNT] " + globals()["_qsa_contig"][-1], flush=True)
         rc = st["lib"].qfnmx_qsa2_run(
             torch.musa.current_stream().musa_stream,
-            q.data_ptr(), k_buffer.data_ptr(), v_buffer.data_ptr(), b["slots"].data_ptr(),
+            _q.data_ptr(), k_buffer.data_ptr(), v_buffer.data_ptr(), b["slots"].data_ptr(),
             b["out"].data_ptr(), b["part"].data_ptr(), QH, KV, D, TOPK,
             int(k_buffer.stride(0)), float(scale), sp,
         )
@@ -2861,6 +2875,21 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         # QFNMX_QSA_FAST：rows=1、非量化、bf16 时走自研 split-K 稀疏注意力
         if not quantized:
+            # 重要：生产路径会写 metadata.fa2_* 缓冲（其它消费者/后续层要用），
+            # 自研路径必须先把这个副作用做掉，否则 replay 时这些缓冲是捕获期的旧值。
+            try:
+                from sglang.srt.layers.attention.qsa.sparse_attn import (
+                    qwen_sparse_fa2_cu_seqlens_triton as _fa2cu,
+                )
+
+                _seq = (
+                    metadata.sequence_lengths
+                )
+                if metadata.fa2_valid_counts is not None:
+                    _fa2cu(_seq, topk_indices, metadata.fa2_valid_counts,
+                           metadata.fa2_cu_seqlens_k)
+            except Exception:
+                pass
             _slots = self._logical_to_physical(topk_indices, metadata)
             _fast = _qfnmx_qsa_fast(q, k_buffer, v_buffer, _slots, layer.scaling, layer.layer_id)
             if _fast is not None:
