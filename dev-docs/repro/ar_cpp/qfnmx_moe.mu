@@ -43,92 +43,82 @@ __device__ __forceinline__ float gemv_one(const uint8_t* __restrict__ Wr,
     return acc;  // 只有 lane0 有效
 }
 
-// ---------------- gate_up：gu[slots, N]，N = 2*I ----------------
+// ---------------- gate_up + SwiGLU 融合：act[slots, I] ----------------
 extern "C" __global__ void moe_gu_kernel(const __mt_bfloat16* __restrict__ x, const uint8_t* __restrict__ W,
                                          const uint8_t* __restrict__ S, const int* __restrict__ ids,
-                                         float* __restrict__ gu, int K, int N) {
-    extern __shared__ __mt_bfloat16 smem_x[];  // K 个 bf16
+                                         float* __restrict__ act, int K, int N) {
+    extern __shared__ __mt_bfloat16 smem_x[];
     for (int i = threadIdx.x; i < K; i += blockDim.x) smem_x[i] = x[i];
     __syncthreads();
+    const int I = N >> 1;
     const int slot = blockIdx.y;
     const int e = __ldg(ids + slot);
     const int warp = threadIdx.x >> 5;
-    const int n = blockIdx.x * (blockDim.x >> 5) + warp;
-    if (e < 0 || n >= N) return;
-    const int64_t base = (int64_t)e * N * (K / 2) + (int64_t)n * (K / 2);
-    const float v = gemv_one<0>(W + base, S + (int64_t)e * N * (K / 32) + (int64_t)n * (K / 32),
-                                smem_x, K / 2);
-    if ((threadIdx.x & 31) == 0) gu[(int64_t)slot * N + n] = v;
+    const int n = blockIdx.x * (blockDim.x >> 5) + warp;   // 0..I-1
+    if (e < 0 || n >= I) return;
+    const int64_t rowW = (int64_t)e * N * (K / 2);
+    const int64_t rowS = (int64_t)e * N * (K / 32);
+    const float g = gemv_one<0>(W + rowW + (int64_t)n * (K / 2),
+                                S + rowS + (int64_t)n * (K / 32), smem_x, K / 2);
+    const float u = gemv_one<0>(W + rowW + (int64_t)(n + I) * (K / 2),
+                                S + rowS + (int64_t)(n + I) * (K / 32), smem_x, K / 2);
+    if ((threadIdx.x & 31) == 0) act[(int64_t)slot * I + n] = (g / (1.f + expf(-g))) * u;
 }
 
-// SwiGLU：gu[slots, 2I] -> act[slots, I]
-extern "C" __global__ void moe_swiglu_kernel(const float* __restrict__ gu, float* __restrict__ act,
-                                             int I) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= I) return;
-    const int slot = blockIdx.y;
-    const float g = gu[(int64_t)slot * 2 * I + i];
-    const float u = gu[(int64_t)slot * 2 * I + I + i];
-    act[(int64_t)slot * I + i] = (g / (1.f + expf(-g))) * u;
-}
-
-// ---------------- down：out[H] += wts[slot] * act[slot,:] @ W2[e,:,:] ----------------
+// ---------------- down：out[H]（warp 内循环 slots，无原子） ----------------
 extern "C" __global__ void moe_dn_kernel(const float* __restrict__ act, const uint8_t* __restrict__ W,
                                          const uint8_t* __restrict__ S, const int* __restrict__ ids,
                                          const float* __restrict__ wts, float* __restrict__ out,
-                                         int I, int H) {
-    extern __shared__ float smem_a[];  // I 个 float
-    const float* ar_g = act + (int64_t)blockIdx.z * I;
-    for (int i = threadIdx.x; i < I; i += blockDim.x) smem_a[i] = ar_g[i];
+                                         int I, int H, int nslots) {
+    extern __shared__ float smem_a[];   // nslots * I
+    for (int i = threadIdx.x; i < nslots * I; i += blockDim.x) smem_a[i] = act[i];
     __syncthreads();
-    const int e = __ldg(ids + blockIdx.z);
     const int warp = threadIdx.x >> 5;
     const int n = blockIdx.x * (blockDim.x >> 5) + warp;
-    if (e < 0 || n >= H) return;
-    const uint8_t* Wr = W + (int64_t)e * H * (I / 2) + (int64_t)n * (I / 2);
-    const uint8_t* Sr = S + (int64_t)e * H * (I / 32) + (int64_t)n * (I / 32);
-    // 复用 gemv_one：x 换成 float 不方便，这里单独实现（把 act 转 bf16 会掉精度）
+    if (n >= H) return;
     const int lane = threadIdx.x & 31;
-    const float* ar = smem_a;
-    float acc = 0.f;
-    for (int w = lane; w < (I / 2) / 4; w += 32) {
-        const uint32_t v = __ldg(reinterpret_cast<const uint32_t*>(Wr) + w);
-        const float sc = e8m0(__ldg(Sr + (w >> 2)));
-        const int k0 = w * 8;
-        float p = 0.f;
+    float total = 0.f;
+    for (int sl = 0; sl < nslots; ++sl) {
+        const int e = __ldg(ids + sl);
+        if (e < 0) continue;
+        const uint8_t* Wr = W + (int64_t)e * H * (I / 2) + (int64_t)n * (I / 2);
+        const uint8_t* Sr = S + (int64_t)e * H * (I / 32) + (int64_t)n * (I / 32);
+        const float* ar = smem_a + (int64_t)sl * I;
+        float acc = 0.f;
+        for (int w = lane; w < (I / 2) / 4; w += 32) {
+            const uint32_t v = __ldg(reinterpret_cast<const uint32_t*>(Wr) + w);
+            const float sc = e8m0(__ldg(Sr + (w >> 2)));
+            const int k0 = w * 8;
+            float p = 0.f;
 #pragma unroll
-        for (int q = 0; q < 8; ++q) p = fmaf(c_e2m1[(v >> (4 * q)) & 0xF], ar[k0 + q], p);
-        acc = fmaf(sc, p, acc);
+            for (int q = 0; q < 8; ++q) p = fmaf(c_e2m1[(v >> (4 * q)) & 0xF], ar[k0 + q], p);
+            acc = fmaf(sc, p, acc);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        total += __ldg(wts + sl) * acc;
     }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
-    if (lane == 0) atomicAdd(&out[n], __ldg(wts + blockIdx.z) * acc);
+    if (lane == 0) out[n] = total;
 }
 
 static constexpr int WARPS = 8;  // 每 block 8 个输出列
 
 extern "C" int qfnmx_moe_gu_run(uintptr_t stream_, uintptr_t x, uintptr_t w, uintptr_t s,
                                 uintptr_t ids, uintptr_t gu, int K, int N, int nslots) {
-    dim3 grid((N + WARPS - 1) / WARPS, nslots);
+    dim3 grid((N / 2 + WARPS - 1) / WARPS, nslots);
     moe_gu_kernel<<<grid, 32 * WARPS, K * 2, (musaStream_t)stream_>>>(
         (const __mt_bfloat16*)x, (const uint8_t*)w, (const uint8_t*)s, (const int*)ids, (float*)gu,
         K, N);
     return (int)musaGetLastError();
 }
 
-extern "C" int qfnmx_moe_swiglu_run(uintptr_t stream_, uintptr_t gu, uintptr_t act, int I,
-                                    int nslots) {
-    dim3 grid((I + 127) / 128, nslots);
-    moe_swiglu_kernel<<<grid, 128, 0, (musaStream_t)stream_>>>((const float*)gu, (float*)act, I);
-    return (int)musaGetLastError();
-}
 
 extern "C" int qfnmx_moe_dn_run(uintptr_t stream_, uintptr_t act, uintptr_t w, uintptr_t s,
                                 uintptr_t ids, uintptr_t wts, uintptr_t out, int I, int H,
                                 int nslots) {
-    dim3 grid((H + WARPS - 1) / WARPS, 1, nslots);
-    moe_dn_kernel<<<grid, 32 * WARPS, I * 4, (musaStream_t)stream_>>>(
+    dim3 grid((H + WARPS - 1) / WARPS, 1, 1);
+    moe_dn_kernel<<<grid, 32 * WARPS, I * 4 * nslots, (musaStream_t)stream_>>>(
         (const float*)act, (const uint8_t*)w, (const uint8_t*)s, (const int*)ids, (const float*)wts,
-        (float*)out, I, H);
+        (float*)out, I, H, nslots);
     return (int)musaGetLastError();
 }

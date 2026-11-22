@@ -2647,3 +2647,45 @@ packed u8（MXFP4），走 `_qfnmx_moe_fast()`（3 段 kernel + 持久缓冲，�
 ### 状态
 
 服务 `mk2`（`QFNMX_MOE_KERNEL=1`）在跑：prefill 3571.9/3975.1，decode **13.93/13.91**。
+
+---
+
+## 2026-11-22 17:50  J64 · MoE kernel 融合优化（SwiGLU 融入 gu、dn 去原子）：decode **13.95/13.93**；
+## 并用"图内微基准"测出真实成本 34.7 µs/层 ⇒ 下一步要查 **shared expert + router**
+
+### 改动
+
+1. **SwiGLU 融进 gate_up**：同一个 warp 同时算 gate 列 `n` 与 up 列 `n+I`，直接写 act
+   ⇒ 每层少 1 次 kernel 启动、少一块 `gu` 缓冲；
+2. **dn 去掉原子**：warp 内循环 10 个 slot 累加后一次写出（`grid.z` 消失，无 atomicAdd）；
+3. gate_up 的 `x` 走共享内存 staging。
+
+微基准（6 slot）：53.1 µs / 7.40 MB = **139 GB/s**；精度 act/out 相对误差 1.6e-7 / 3.8e-7。
+
+### 关键测量：把 kernel 放进 **CUDA graph** 再测（10 slot，线上形状）
+
+| 方式 | 每层耗时 |
+|---|---:|
+| eager | 70.0 µs |
+| **graph replay** | **34.7 µs** |
+
+⇒ 线上真实成本 ≈ **34.7 µs × 48 = 1.67 ms/步**。
+
+### 但端到端只快 3 ms：说明"MoE 块"的大头不在路由专家
+
+| 配置 | decode 4096 | decode 8192 |
+|---|---:|---:|
+| 基线（厂商路由专家） | 13.26–13.44 | 13.32 |
+| **自研路由专家（本次）** | **13.95** | **13.93** |
+| 整个 MoE 块跳过 | 17.84 | — |
+
+自研 kernel 只花 1.67 ms/步，却只换来 3.1 ms 提升 ⇒ 被它替换掉的厂商"路由专家"本身也只要 ~4.7 ms/步；
+而"整个 MoE 块"值 19.4 ms/步 ⇒ **剩下约 14 ms 在 router(topk) + shared expert + 两次 add 上**。
+
+⇒ 下一轮目标改为：对 **shared expert**（dense fp8 GEMM，M=1）与 **router** 做同样的置零探针，
+先把 14 ms 的归属测清楚，再决定是融合还是自研。
+
+### 状态
+
+`mk3`（`QFNMX_MOE_KERNEL=1`）：prefill **3582.5 / 3979.4**，decode **13.95 / 13.93**；
+`ruler` C1/C2/C3 全 0 PASS。

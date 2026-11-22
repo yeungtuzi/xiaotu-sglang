@@ -278,8 +278,6 @@ def _qfnmx_moe_fast(hidden_states, experts, topk_output):
             U, I32 = ctypes.c_uint64, ctypes.c_int32
             lib.qfnmx_moe_gu_run.restype = ctypes.c_int
             lib.qfnmx_moe_gu_run.argtypes = [U, U, U, U, U, U, I32, I32, I32]
-            lib.qfnmx_moe_swiglu_run.restype = ctypes.c_int
-            lib.qfnmx_moe_swiglu_run.argtypes = [U, U, U, I32, I32]
             lib.qfnmx_moe_dn_run.restype = ctypes.c_int
             lib.qfnmx_moe_dn_run.argtypes = [U, U, U, U, U, U, U, I32, I32, I32]
             st["lib"] = lib
@@ -295,7 +293,6 @@ def _qfnmx_moe_fast(hidden_states, experts, topk_output):
             b = {
                 "ids": torch.zeros(nslots, dtype=torch.int32, device=dev),
                 "wts": torch.zeros(nslots, dtype=torch.float32, device=dev),
-                "gu": torch.zeros(nslots * N13, dtype=torch.float32, device=dev),
                 "act": torch.zeros(nslots * I_loc, dtype=torch.float32, device=dev),
                 "out": torch.zeros(H, dtype=torch.float32, device=dev),
                 "outb": torch.zeros((1, H), dtype=torch.bfloat16, device=dev),
@@ -307,9 +304,7 @@ def _qfnmx_moe_fast(hidden_states, experts, topk_output):
         stream = torch.musa.current_stream().musa_stream
         rc = st["lib"].qfnmx_moe_gu_run(
             stream, hidden_states.data_ptr(), w13.data_ptr(), s13.data_ptr(),
-            b["ids"].data_ptr(), b["gu"].data_ptr(), K, N13, nslots)
-        rc |= st["lib"].qfnmx_moe_swiglu_run(stream, b["gu"].data_ptr(), b["act"].data_ptr(),
-                                            I_loc, nslots)
+            b["ids"].data_ptr(), b["act"].data_ptr(), K, N13, nslots)
         rc |= st["lib"].qfnmx_moe_dn_run(
             stream, b["act"].data_ptr(), w2.data_ptr(), s2.data_ptr(), b["ids"].data_ptr(),
             b["wts"].data_ptr(), b["out"].data_ptr(), I_loc, H, nslots)

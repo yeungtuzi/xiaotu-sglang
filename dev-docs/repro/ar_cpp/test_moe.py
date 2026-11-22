@@ -8,8 +8,7 @@ LIB = "/home/mccuseradmin/s5000/transfer/libqfnmx_moe.so"
 lib = ctypes.CDLL(LIB)
 U, I32 = ctypes.c_uint64, ctypes.c_int32
 for fn, sig in (
-    ("qfnmx_moe_gu_run", [U, U, U, U, U, U, I32, I32, I32]),      # stream,x,w,s,ids,y,K,N,slots
-    ("qfnmx_moe_swiglu_run", [U, U, U, I32, I32]),                  # stream,gu,act,I,slots
+    ("qfnmx_moe_gu_run", [U, U, U, U, U, U, I32, I32, I32]),      # stream,x,w,s,ids,act,K,N,slots
     ("qfnmx_moe_dn_run", [U, U, U, U, U, U, U, I32, I32, I32]),     # stream,act,w,s,ids,wts,out,I,H,slots
 ):
     getattr(lib, fn).restype = ctypes.c_int
@@ -54,8 +53,8 @@ out = torch.zeros(H, dtype=torch.float32, device=dev)
 stream = torch.musa.current_stream().musa_stream
 
 rc1 = lib.qfnmx_moe_gu_run(stream, x_d.data_ptr(), w13_d.data_ptr(), s13_d.data_ptr(),
-                           ids_d.data_ptr(), gu.data_ptr(), K, N13, slots)
-rc2 = lib.qfnmx_moe_swiglu_run(stream, gu.data_ptr(), act.data_ptr(), I, slots)
+                           ids_d.data_ptr(), act.data_ptr(), K, N13, slots)
+rc2 = 0
 rc3 = lib.qfnmx_moe_dn_run(stream, act.data_ptr(), w2_d.data_ptr(), s2_d.data_ptr(),
                            ids_d.data_ptr(), wts_d.data_ptr(), out.data_ptr(), I, H, slots)
 torch.musa.synchronize()
@@ -71,7 +70,6 @@ with torch.no_grad():
     d2 = dequant(w2, s2, H, I)[ids].to(dev)               # [slots, H, I]
     ref_out = (torch.einsum("shk,sk->sh", d2.float(), ref_act) * wts_d[:, None]).sum(0)
 
-print(f"gu   max|diff| = {(gu - ref_gu).abs().max().item():.5f}  (量级 {ref_gu.abs().max():.3f})")
 print(f"act  max|diff| = {(act - ref_act).abs().max().item():.5f}  (量级 {ref_act.abs().max():.3f})")
 print(f"out  max|diff| = {(out - ref_out).abs().max().item():.5f}  (量级 {ref_out.abs().max():.3f})")
 
@@ -89,8 +87,7 @@ def bench(fn, n=50):
 
 t_all = bench(lambda: (
     lib.qfnmx_moe_gu_run(stream, x_d.data_ptr(), w13_d.data_ptr(), s13_d.data_ptr(),
-                         ids_d.data_ptr(), gu.data_ptr(), K, N13, slots),
-    lib.qfnmx_moe_swiglu_run(stream, gu.data_ptr(), act.data_ptr(), I, slots),
+                         ids_d.data_ptr(), act.data_ptr(), K, N13, slots),
     lib.qfnmx_moe_dn_run(stream, act.data_ptr(), w2_d.data_ptr(), s2_d.data_ptr(),
                          ids_d.data_ptr(), wts_d.data_ptr(), out.data_ptr(), I, H, slots),
 ))
