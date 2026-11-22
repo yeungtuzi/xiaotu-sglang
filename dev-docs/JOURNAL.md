@@ -3517,3 +3517,34 @@ ctypes 的 MUSA kernel 与 Triton kernel 在实现、语言、调度上完全不
 把 `_forward_varlen_sparse` 的 `valid_counts`/`cu_seqlens_k` 与"slots 中 -1 的分布"打出来对比：
 * 若无效项不在尾部、或 `valid_counts` ≠ 有效数，则我必须在 kernel 里**按 compact 语义**处理；
 * 若 `metadata.fa2_*` 在捕获期是 None（我的补丁因此跳过），就改用生产路径同样的分配方式。
+
+---
+
+## 2026-11-23 07:40  J87 · 捕获期 dump：**捕获用的假请求 seq_len=1**（2051 个 slot 里 2050 个是 -1）
+## ⇒ 之前所有"capture 期逐位一致"的验证都建立在这个退化输入上，参考价值有限
+
+```
+[QFNMX_QSA_SLOT] layer=3 topk=(1, 2051) n_neg=2050 last_neg_idx=2050 tail_all_neg=True
+                topk_idx_neg=2050 valid_counts=[1] seq_len=[1]
+```
+
+⇒ 图捕获时用的是 **seq_len=1 的 dummy batch**，只有 1 个有效 slot；
+所以 `VERIFY=1/2` 在捕获期得到的 `max|diff|=0` 只是"1 个 token 的注意力"相等，
+**根本没验证到 2048 个 token 的真实负载**。这解释了为什么"逐位一致"和"端到端错"能同时成立。
+
+### 由此得出的新判断
+
+差异不在 slot 语义（有效项确实在尾部、`valid_counts` 与有效数一致），
+而在于 **replay 时我的 kernel 读到的 `slots` 与生产路径读到的不一致**，
+或者我的 kernel 在 replay 时根本没被重放（探针实验只能证明"进图"，不能证明"重放"）。
+
+### 下一轮换一个更安全的接入点（不再绕开生产路径）
+
+不替换整个 `_forward_varlen_sparse`，而是**只替换它的注意力那一步**：
+
+* 保留生产的 metadata 计算 + compact gather（`scratch` 里已经是 `[1, valid, D]` 连续行）；
+* 把最后一跳 FA2 varlen 换成我的 Triton kernel（对 `[valid, D]` 连续行做 split-K + online softmax）。
+
+这样 slot 语义、`valid_counts`、图内缓冲全部沿用生产路径，
+只剩"注意力数学"被替换 —— 风险面从"整条路径"缩到"一个算子"，
+而且 `valid` 通常等于 2048（固定），Triton 的分块也更简单。

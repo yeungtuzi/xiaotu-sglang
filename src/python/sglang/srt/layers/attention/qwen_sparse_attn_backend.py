@@ -2962,6 +2962,30 @@ class QwenSparseAttnBackend(AttentionBackend):
                     globals()["_fa2_err"] = _c + 1
                     print(f"[QFNMX_QSA_FAST] fa2 metadata skip: {_e_fa2}", flush=True)
             _slots = self._logical_to_physical(topk_indices, metadata)
+            import os as _os_sd
+            if _os_sd.environ.get("QFNMX_QSA_SLOTDUMP") == "1":
+                _nc = globals().get("_qsa_sd", 0)
+                if _nc < 3:
+                    globals()["_qsa_sd"] = _nc + 1
+                    _s = _slots[0]
+                    _neg = (_s < 0)
+                    _nneg = int(_neg.sum().item())
+                    _last_neg = int(_neg.nonzero().max().item()) if _nneg else -1
+                    _vc = metadata.fa2_valid_counts
+                    _vcs = None
+                    if _vc is not None:
+                        try:
+                            _vcs = _vc[:4].tolist()
+                        except Exception:
+                            _vcs = "?"
+                    print(
+                        f"[QFNMX_QSA_SLOT] layer={layer.layer_id} topk={tuple(_slots.shape)} "
+                        f"n_neg={_nneg} last_neg_idx={_last_neg} "
+                        f"tail_all_neg={bool(_neg[_last_neg:].all().item()) if _nneg else True} "
+                        f"topk_idx_neg={(topk_indices[0] < 0).sum().item()} "
+                        f"valid_counts={_vcs} seq_len={metadata.sequence_lengths[:2].tolist()}",
+                        flush=True,
+                    )
             _fast = _qfnmx_qsa_fast(q, k_buffer, v_buffer, _slots, layer.scaling, layer.layer_id)
             if _fast is not None:
                 import os as _os_v2
