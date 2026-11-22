@@ -537,6 +537,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     ):
         shared_output = None
         if self.shared_expert is not None:
+            # QFNMX_SKIP_SHARED=1：诊断用（输出错，只测时间）
+            import os as _os_ss
+            if _os_ss.environ.get("QFNMX_SKIP_SHARED", "0") == "1":
+                return torch.zeros_like(hidden_states)
             shared_output = self.shared_expert(hidden_states)
             if self.shared_expert_gate is not None and apply_gate:
                 if use_intel_amx_backend(self.shared_expert_gate):

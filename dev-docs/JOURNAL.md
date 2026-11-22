@@ -2689,3 +2689,40 @@ packed u8（MXFP4），走 `_qfnmx_moe_fast()`（3 段 kernel + 持久缓冲，�
 
 `mk3`（`QFNMX_MOE_KERNEL=1`）：prefill **3582.5 / 3979.4**，decode **13.95 / 13.93**；
 `ruler` C1/C2/C3 全 0 PASS。
+
+---
+
+## 2026-11-22 18:30  J65 · 修正账本：`SKIP_MOE` 把 **MoE 的 all-reduce 也一起删了**；真实 AR = 13.9 ms/步（19%）
+
+### 新探针
+
+| 配置 | decode 4096 | 相对 13.93 |
+|---|---:|---:|
+| 自研 MoE kernel（基准） | 13.90–13.95 | — |
+| `QFNMX_SKIP_SHARED=1`（shared expert 置零） | **14.19** | +1.9%（≈1.4 ms/步） |
+| `QFNMX_NO_AR=1`（去掉所有 all-reduce） | **18.97** | **+36%（≈13.9 ms/步）** |
+| `QFNMX_SKIP_MOE=1`（整个 MoE 块置零，J61） | 17.84 | +34%（≈19.4 ms/步） |
+
+### 结论：`SKIP_MOE` 与 `NO_AR` 几乎等价 ⇒ 那 19.4 ms 里含 **MoE 的 AR**
+
+`SKIP_MOE` = 17.84（56 ms/步）、`NO_AR` = 18.97（52.7 ms/步）——两者只差 3 ms，
+说明"跳过整个 MoE 块"时**顺带把 MoE 输出后的那次 all-reduce 也跳过了**。
+⇒ J61 的"MoE = 19 ms"是**高估**，里面约 7 ms 是 AR。
+
+### 修正后的真实预算（以 72.7 ms/步 为基准）
+
+| 项 | 成本 | 占比 |
+|---|---:|---:|
+| **all-reduce（2 次/层 × 48 = 96 次）** | **~13.9 ms** | **19%** |
+| MoE 块（扣掉它的 AR） | ~12.4 ms | 17% |
+| ├ 路由专家（已换自研） | ~1.7 ms | 2.3% |
+| ├ shared expert | ~1.4 ms | 1.9% |
+| ├ router / topk / add | ~9 ms | 12% |
+| HC mix（2 次/层） | ~5.6 ms | 7.5% |
+| 其余（GDN、QSA、glue…） | ~40 ms | 55% |
+
+⇒ **router/topk/add 这 9 ms 和"其余 40 ms"是下一步的两块大肉**，AR 已确认不可再压（J53/J57）。
+
+### 状态
+
+`mk4`：prefill **3582.7 @4096**，decode **13.90**（自研 MoE kernel 开启，三闸门已过）。
