@@ -59,6 +59,10 @@ def prepare_qwen4_decode_comm(
 def qwen4_decode_moe(
     hidden: torch.Tensor, mlp: Qwen2MoeSparseMoeBlock, comm: WorkspaceLease
 ) -> torch.Tensor:
+    # QFNMX_SKIP_DECODE_MOE=1：诊断用（输出错，只测时间）
+    import os as _os_skipm
+    if _os_skipm.environ.get("QFNMX_SKIP_DECODE_MOE", "0") == "1":
+        return torch.zeros_like(hidden)
     if mlp.alt_stream is not None and get_is_capture_mode():
         current = torch.cuda.current_stream()
         mlp.alt_stream.wait_stream(current)

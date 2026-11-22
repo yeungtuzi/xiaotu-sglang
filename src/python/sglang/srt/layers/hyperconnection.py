@@ -465,6 +465,12 @@ class GatedResidual(HyperConnectionBase):
                 _dn = _qfnmx_hc_down(
                     hyper_input_normed, input_mix_weight_down, input_mix_weight_up.shape[1]
                 )
+            if _os_hct.environ.get("QFNMX_HC_SKIP_ALL", "0") == "1" and hyper_input_normed.shape[0] == 1:
+                # 诊断：整个 mix 跳过（输出错，只测时间）
+                return torch.zeros(
+                    (1, hyper_input_normed.shape[-1] // hc), dtype=torch.bfloat16,
+                    device=hyper_input_normed.device,
+                )
             if (
                 _os_hct.environ.get("QFNMX_HC_DOWN_ZERO", "0") == "1"
                 and input_mix_weight_down.shape[0] == 320

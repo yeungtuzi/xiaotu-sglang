@@ -2528,3 +2528,45 @@ J56 里"从首 token 分叉 ⇒ verify 坏了"的判断**过于武断**。实际
 ### 服务状态
 
 `base41`：prefill **3594.8 @4096**，decode **13.33**。
+
+---
+
+## 2026-11-22 15:40  J61 · **MoE 占 decode 25%**（置零探针实测）；顺带发现 `qwen4_decode_moe` 在 MUSA 上是死代码
+
+### 探针结果（都是"跳过该段、输出故意错、只测时间"）
+
+| 探针 | decode 4096 | 相对基线 | 该段真实成本 |
+|---|---:|---:|---:|
+| 基线 `base41/42` | 13.26–13.44 | — | — |
+| `QFNMX_HC_DOWN_ZERO=1`（down 置零） | 13.81 | +2.8% | ~0.4 ms/步 |
+| `QFNMX_SKIP_MOE=1`（**整个 MoE 跳过**） | **17.84** | **+34%** | **~19 ms/步（25%）** |
+| `QFNMX_SKIP_MOE=1`（打在错的位置） | 13.37 | 0 | 这段代码没被调用 |
+
+### 关键发现 1：`qwen4_decode_moe` 在 MUSA 上是**死代码**
+
+`qwen4_exp.py:2148 _prepare_decode_moe_comm()` 第一行就 `if not (_is_cuda and ...): return None`
+⇒ MUSA 上 `_decode_moe_comm = None` ⇒ 那条"Blackwell decode 专用 MoE"分支永远不走，
+真正执行的是 `self.mlp(hidden_states, forward_batch, ...)`。
+（这也解释了为什么第一次把 skip 打在 `qwen4_decode_moe` 里毫无效果。）
+
+### 关键发现 2：MoE 是 decode 的**第二大项（25%）**，且离带宽下限差 20×
+
+每层 MoE 读：10 个专家 × 3 个矩阵 ×（TP 后 320 的中间维）≈ **24.5 MB/层**
+⇒ 48 层 = 1.18 GB/步 ⇒ 理论上限 **0.9 ms/步**（1.3 TB/s）。
+实测 **19 ms/步** ⇒ 达成率 **4.7%**，即单层 400 µs vs 理论 19 µs。
+
+⇒ **这是目前最值得攻的点**：有现成蓝本（`repos/xiaotu-llm` 的 `moe4_smallm.cu`：
+per-(token,expert) 槽位、LUT 解 nibble、split-K 原子累加），目标把 19 ms 打到 4–6 ms。
+
+### 更新后的真实预算（75 ms/步）
+
+| 项 | 成本 | 占比 |
+|---|---:|---:|
+| **MoE** | **~19 ms** | **25%** |
+| AR（96 次 + 同步等待） | ~15 ms | 20% |
+| HC mix（down+up+tail） | ~5.6 ms | 7.5% |
+| 其余（GDN、QSA、router、glue…） | ~35 ms | 47% |
+
+### 服务状态
+
+`base42`：prefill **3579.9 @4096**，decode **13.26**。

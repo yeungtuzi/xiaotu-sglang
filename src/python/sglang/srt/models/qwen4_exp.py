@@ -2358,9 +2358,14 @@ class Qwen4ExpLayerExtensionMixin:
         ):
             from sglang.srt.layers.moe.qwen4_decode import qwen4_decode_moe
 
-            hidden_states = qwen4_decode_moe(
-                hidden_states, self.mlp, self._decode_moe_comm
-            )
+            # QFNMX_SKIP_DECODE_MOE=1：诊断用，跳过 MoE 计算（输出错，只测时间）
+            import os as _os_skip
+            if _os_skip.environ.get("QFNMX_SKIP_DECODE_MOE", "0") == "1":
+                hidden_states = torch.zeros_like(hidden_states)
+            else:
+                hidden_states = qwen4_decode_moe(
+                    hidden_states, self.mlp, self._decode_moe_comm
+                )
             return self.ffn_boundary.complete_now(
                 hidden_states, forward_batch, already_reduced=True
             )
@@ -2413,11 +2418,16 @@ class Qwen4ExpLayerExtensionMixin:
                             ),
                         )
                 else:
-                    hidden_states = self.mlp(
-                        hidden_states,
-                        forward_batch,
-                        defer_finalize=ffn_exit.defer_moe_finalize,
-                    )
+                    # QFNMX_SKIP_MOE=1：诊断用，跳过 MoE（输出错，只测时间）
+                    import os as _os_skipmoe
+                    if _os_skipmoe.environ.get("QFNMX_SKIP_MOE", "0") == "1":
+                        hidden_states = torch.zeros_like(hidden_states)
+                    else:
+                        hidden_states = self.mlp(
+                            hidden_states,
+                            forward_batch,
+                            defer_finalize=ffn_exit.defer_moe_finalize,
+                        )
             else:
                 try:  # QFNMX_MOE_DUMP
                     import os as _omd
