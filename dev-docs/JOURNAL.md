@@ -4906,3 +4906,44 @@ RuntimeError: MUSA error: operation not permitted when stream is capturing
 ### 线上状态（未变）
 
 decode 17.31（`NO_AR` 26.98）、MTP 23.40/28.00、并发 8 66.30、prefill 3644/4021。
+
+---
+
+## 2026-11-24 06:55  J121 · 共享专家 FP8 化（96 个投影）**跑通但更慢**：16.30 vs 17.31（−5.8%）⇒ 默认关闭
+
+### 动机
+
+共享专家是 bf16（`ignore` 列表里），每步每 rank 读 ~629 MB（48 层 × 13 MB，复制而非分片）。
+按 574 GB/s 折算约 1.1 ms，压成 fp8 后应减半 ⇒ 预计省 ~0.5 ms。
+
+### 实现（本地 `qwen4_exp.py`，env `QFNMX_SHARED_FP8`）
+
+复用 lm_head 那套：加载期把 `*.shared_expert.*` 的 2 个投影（48 层 × 2 = **96 个**）
+按 128×128 block 压成 fp8 e4m3，并给模块挂 `_QfnmxLmHeadFp8Method`
+（`.apply` → `triton_w8a8_block_fp8_linear`）。
+
+```
+[QFNMX_SHARED_FP8] quantized 96 shared-expert projections to fp8 e4m3
+```
+
+### 结果
+
+| 配置 | decode 4096 | prefill |
+|---|---:|---:|
+| 基线（bf16 共享专家） | **17.31** | 3644 |
+| 共享专家 FP8 | **16.30（−5.8%）** | 3579 |
+
+⇒ **更慢了**。原因推断：`triton_w8a8_block_fp8_linear` 在 M=1 是"per_token_group_quant +
+block matmul"两个 kernel，而原来的 bf16 路径是**一个已融合的厂商 GEMM**；
+省下的 315 MB 带宽（~0.5 ms）抵不过多出来的量化 kernel + Triton 在 MUSA 上的低效。
+
+### 处置
+
+代码保留、**默认关闭**（`QFNMX_SHARED_FP8=0`），线上仍是 bf16 共享专家。
+这条也顺带修正了 J104 的一个估计：共享专家在端到端里并没有 1.1 ms 那么多
+（与 J94 的 "shared expert 1.5 ms 含 gate" 一致）。
+
+### 教训（第 N 次）
+
+**"少读一半字节"不等于更快**：当替代路径的 kernel 数/效率更差时，带宽收益会被吃掉。
+后面再动 FP8 化，必须先用**图内 profiler** 确认替代路径的 kernel 时间，而不是只看字节数。

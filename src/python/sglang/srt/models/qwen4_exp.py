@@ -3870,6 +3870,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     _fin()
 
         self._qfnmx_maybe_quantize_lm_head_fp8()
+        self._qfnmx_maybe_quantize_shared_expert_fp8()
         self._maybe_quantize_lm_head()
         if get_exec().features.enable_fp8_shared_expert:
             n = quantize_shared_experts_fp8_block128(self)
@@ -3967,6 +3968,50 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             )
         except Exception as _e_lmh:
             print(f"[QFNMX_LM_HEAD_FP8] failed: {_e_lmh}", flush=True)
+
+    def _qfnmx_maybe_quantize_shared_expert_fp8(self) -> None:
+        """QFNMX_SHARED_FP8=1：把共享专家的两个投影压成 fp8 e4m3 + 128x128 block scales。
+
+        共享专家是 bf16（不在 quant 配置里），每步每 rank 要读 ~629 MB（48 层 × 13 MB，
+        且是复制而非分片）。压成 fp8 后减半，按 574 GB/s 折算约省 0.5 ms/步。
+        加载期一次性完成，对 decode 图捕获安全；apply 复用 triton_w8a8_block_fp8_linear
+        （MUSA 可用，与 lm_head 的 fp8 化同一套）。
+        """
+        import os as _os_se
+
+        if _os_se.environ.get("QFNMX_SHARED_FP8", "0") != "1":
+            return
+        try:
+            import torch as _t
+
+            n_done = 0
+            for name, mod in self.named_modules():
+                if ".shared_expert" not in name and ".shared_expert_gate" not in name:
+                    continue
+                w = getattr(mod, "weight", None)
+                if w is None or w.dtype != _t.bfloat16 or w.dim() != 2:
+                    continue
+                if getattr(mod, "_qfnmx_fp8", None) is not None:
+                    continue
+                N, K = int(w.shape[0]), int(w.shape[1])
+                blk = 128
+                if N % blk or K % blk:
+                    continue
+                w3 = w.detach().view(N // blk, blk, K // blk, blk)
+                amax = w3.abs().amax(dim=(1, 3)).clamp(min=1e-8)
+                scale = (amax / 448.0).to(_t.float32)
+                q = (w3 / scale[:, None, :, None]).to(_t.float8_e4m3fn).view(N, K)
+                mod.weight = _t.nn.Parameter(q, requires_grad=False)
+                mod._qfnmx_fp8 = True
+                mod.quant_method = _QfnmxLmHeadFp8Method(q, scale, [blk, blk])
+                n_done += 1
+            if n_done:
+                print(
+                    f"[QFNMX_SHARED_FP8] quantized {n_done} shared-expert projections to fp8 e4m3",
+                    flush=True,
+                )
+        except Exception as _e_se2:
+            print(f"[QFNMX_SHARED_FP8] failed: {_e_se2}", flush=True)
 
     def _maybe_quantize_lm_head(self) -> None:
         # One-shot swap at load time, never lazy: the decode CUDA graphs must
