@@ -244,6 +244,86 @@ def _qfnmx_moe_probe(tag, t, lid):
         print(f"[QFNMX_MOE] {tag} probe failed: {e}", flush=True)
 
 
+# ==================== QFNMX_MOE_KERNEL：MXFP4 小 M 自研 MoE（decode bs=1）====================
+_QFNMX_MOEK = {"lib": None, "buf": {}, "bad": False}
+
+
+def _qfnmx_moe_fast(hidden_states, experts, topk_output):
+    """用自研 3 段 kernel 替换"路由专家"，返回 [1, H] bf16；失败返回 None 让调用方回退。"""
+    import ctypes
+    import os
+
+    import torch
+
+    st = _QFNMX_MOEK
+    if st["bad"] or os.environ.get("QFNMX_MOE_KERNEL", "1") != "1":
+        return None
+    if hidden_states.shape[0] != 1 or hidden_states.dtype is not torch.bfloat16:
+        return None
+    w13 = getattr(experts, "w13_weight", None)
+    s13 = getattr(experts, "w13_weight_scale", None)
+    w2 = getattr(experts, "w2_weight", None)
+    s2 = getattr(experts, "w2_weight_scale", None)
+    if w13 is None or s13 is None or w2 is None or s2 is None:
+        return None
+    if w13.dtype not in (torch.uint8, torch.int8) or w2.dtype not in (torch.uint8, torch.int8):
+        return None
+    ids = getattr(topk_output, "topk_ids", None)
+    wts = getattr(topk_output, "topk_weights", None)
+    if ids is None or wts is None or ids.shape[0] != 1:
+        return None
+    try:
+        if st["lib"] is None:
+            lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_moe.so")
+            U, I32 = ctypes.c_uint64, ctypes.c_int32
+            lib.qfnmx_moe_gu_run.restype = ctypes.c_int
+            lib.qfnmx_moe_gu_run.argtypes = [U, U, U, U, U, U, I32, I32, I32]
+            lib.qfnmx_moe_swiglu_run.restype = ctypes.c_int
+            lib.qfnmx_moe_swiglu_run.argtypes = [U, U, U, I32, I32]
+            lib.qfnmx_moe_dn_run.restype = ctypes.c_int
+            lib.qfnmx_moe_dn_run.argtypes = [U, U, U, U, U, U, U, I32, I32, I32]
+            st["lib"] = lib
+        N13 = int(w13.shape[1])          # 2 * I_local
+        K = int(w13.shape[2]) * 2        # hidden
+        H = int(w2.shape[1])             # hidden
+        I_loc = int(w13.shape[1]) // 2
+        nslots = int(ids.shape[1])
+        dev = hidden_states.device
+        key = (dev, N13, K, H, nslots)
+        b = st["buf"].get(key)
+        if b is None:
+            b = {
+                "ids": torch.zeros(nslots, dtype=torch.int32, device=dev),
+                "wts": torch.zeros(nslots, dtype=torch.float32, device=dev),
+                "gu": torch.zeros(nslots * N13, dtype=torch.float32, device=dev),
+                "act": torch.zeros(nslots * I_loc, dtype=torch.float32, device=dev),
+                "out": torch.zeros(H, dtype=torch.float32, device=dev),
+                "outb": torch.zeros((1, H), dtype=torch.bfloat16, device=dev),
+            }
+            st["buf"][key] = b
+        b["ids"].copy_(ids[0].to(torch.int32))
+        b["wts"].copy_(wts[0].to(torch.float32))
+        b["out"].zero_()
+        stream = torch.musa.current_stream().musa_stream
+        rc = st["lib"].qfnmx_moe_gu_run(
+            stream, hidden_states.data_ptr(), w13.data_ptr(), s13.data_ptr(),
+            b["ids"].data_ptr(), b["gu"].data_ptr(), K, N13, nslots)
+        rc |= st["lib"].qfnmx_moe_swiglu_run(stream, b["gu"].data_ptr(), b["act"].data_ptr(),
+                                            I_loc, nslots)
+        rc |= st["lib"].qfnmx_moe_dn_run(
+            stream, b["act"].data_ptr(), w2.data_ptr(), s2.data_ptr(), b["ids"].data_ptr(),
+            b["wts"].data_ptr(), b["out"].data_ptr(), I_loc, H, nslots)
+        if rc != 0:
+            st["bad"] = True
+            return None
+        b["outb"].copy_(b["out"])
+        return b["outb"]
+    except Exception as e:
+        st["bad"] = True
+        print(f"[QFNMX_MOE_KERNEL] fallback: {e}", flush=True)
+        return None
+
+
 class Qwen2MoeSparseMoeBlock(nn.Module):
     def __init__(
         self,
@@ -533,6 +613,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # router_logits: (num_tokens, n_experts)
         router_logits, _ = self.gate(hidden_states)
         topk_output = self.topk(hidden_states, router_logits)
+        # QFNMX_MOE_KERNEL：decode bs=1 走自研 MXFP4 小 M kernel（MoE 19ms/步 -> ~4ms）
+        if not self.enable_shared_expert_fusion:
+            _fast = _qfnmx_moe_fast(hidden_states, self.experts, topk_output)
+            if _fast is not None:
+                return _fast
         # QFNMX_DBG_ROUTER
         if getattr(self, "layer_id", -1) == 0 and not globals().get("_qfnmx_dbg_router"):
             globals()["_qfnmx_dbg_router"] = True

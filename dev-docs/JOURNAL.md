@@ -2608,3 +2608,42 @@ per-(token,expert) 槽位、LUT 解 nibble、split-K 原子累加），目标把
 在 `Qwen2MoeSparseMoeBlock.forward` 的 decode(bs=1) 分支里，用这三个 kernel 替换"路由专家"部分，
 保留 shared expert 与 TP all-reduce 不动；然后按"同路径改动"标准要求**逐字一致**，
 再做 5 次去极值的速度对比。
+
+---
+
+## 2026-11-22 17:10  J63 · 自研 MoE kernel **接线成功**：decode 13.26→**13.93**（+4%），ruler+语义闸门通过
+
+### 接线位置
+
+`qwen2_moe.py::Qwen2MoeSparseMoeBlock._forward_router_experts`：topk 之后若 bs=1 且专家权重是
+packed u8（MXFP4），走 `_qfnmx_moe_fast()`（3 段 kernel + 持久缓冲，图内可捕获、零分配），
+否则回退原路径。shared expert 与 TP all-reduce 保持不变。
+
+### 结果（官方口径，预热 2 + 5 次去极值）
+
+| 配置 | prefill 4096 | prefill 8192 | decode 4096 | decode 8192 |
+|---|---:|---:|---:|---:|
+| 基线 `base42` | 3579.9 | ~3975 | 13.26–13.44 | 13.32 |
+| **自研 MoE kernel** | 3571.9 | 3975.1 | **13.93** | **13.91** |
+
+正确性：`ruler` **C1/C2/C3 = 0.0 PASS**；语义闸门输出正确（准确识别
+`Qwen4ExpForCausalLMMTP` + speculative decoding + MTP 架构）。
+
+### 为什么只有 +4%（预期 +26%）
+
+跳过 MoE 是 17.84（+34%），换自研后只有 13.93（+4%）⇒ 自研 MoE 在**线上**约 **11 ms/步**，
+而微基准换算应只有 ~3.8 ms/步。差距来自：
+
+1. **每层 3 次 kernel 启动 × 48 层 = 144 次**，外加 3 次 `copy_`（ids/wts/outb）；
+2. `dn` kernel 用 `grid.z = nslots` + `atomicAdd`，10 个 slot 串行写同一批 2560 个输出；
+3. 共享内存 staging 对微基准无提升（51.2 vs 47.4 µs）⇒ W 的读取才是瓶颈，不是 x。
+
+### 下一轮的三个机械优化（不改算法，只减往返）
+
+1. **把 SwiGLU 融进 gate_up kernel**：gate 列 n 与 up 列 n+I 由同一 warp 算完直接写 act（少 48 次启动 + 少 gu 缓冲）；
+2. **dn 去掉原子**：一个 block 内循环 10 个 slot 累加（grid.z 消失）；
+3. **ids/wts 合并成一次拷贝**（或直接在 kernel 里读 topk 张量）。
+
+### 状态
+
+服务 `mk2`（`QFNMX_MOE_KERNEL=1`）在跑：prefill 3571.9/3975.1，decode **13.93/13.91**。

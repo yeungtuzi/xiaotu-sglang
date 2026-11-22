@@ -22,7 +22,7 @@ __device__ __forceinline__ float e8m0(unsigned b) { return exp2f((float)((int)b 
 template <int WARPS>
 __device__ __forceinline__ float gemv_one(const uint8_t* __restrict__ Wr,
                                           const uint8_t* __restrict__ Sr,
-                                          const __mt_bfloat16* __restrict__ x, int npk) {
+                                          const __mt_bfloat16* __restrict__ sx, int npk) {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     float acc = 0.f;
@@ -34,7 +34,7 @@ __device__ __forceinline__ float gemv_one(const uint8_t* __restrict__ Wr,
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
             const unsigned nib = (v >> (4 * q)) & 0xF;  // 每个 uint32 内 k 递增
-            p = fmaf(c_e2m1[nib], QB2F(x[k0 + q]), p);
+            p = fmaf(c_e2m1[nib], QB2F(sx[k0 + q]), p);
         }
         acc = fmaf(sc, p, acc);
     }
@@ -47,14 +47,17 @@ __device__ __forceinline__ float gemv_one(const uint8_t* __restrict__ Wr,
 extern "C" __global__ void moe_gu_kernel(const __mt_bfloat16* __restrict__ x, const uint8_t* __restrict__ W,
                                          const uint8_t* __restrict__ S, const int* __restrict__ ids,
                                          float* __restrict__ gu, int K, int N) {
+    extern __shared__ __mt_bfloat16 smem_x[];  // K 个 bf16
+    for (int i = threadIdx.x; i < K; i += blockDim.x) smem_x[i] = x[i];
+    __syncthreads();
     const int slot = blockIdx.y;
     const int e = __ldg(ids + slot);
     const int warp = threadIdx.x >> 5;
     const int n = blockIdx.x * (blockDim.x >> 5) + warp;
     if (e < 0 || n >= N) return;
     const int64_t base = (int64_t)e * N * (K / 2) + (int64_t)n * (K / 2);
-    const float v = gemv_one<0>(W + base, S + (int64_t)e * N * (K / 32) + (int64_t)n * (K / 32), x,
-                                K / 2);
+    const float v = gemv_one<0>(W + base, S + (int64_t)e * N * (K / 32) + (int64_t)n * (K / 32),
+                                smem_x, K / 2);
     if ((threadIdx.x & 31) == 0) gu[(int64_t)slot * N + n] = v;
 }
 
@@ -74,6 +77,10 @@ extern "C" __global__ void moe_dn_kernel(const float* __restrict__ act, const ui
                                          const uint8_t* __restrict__ S, const int* __restrict__ ids,
                                          const float* __restrict__ wts, float* __restrict__ out,
                                          int I, int H) {
+    extern __shared__ float smem_a[];  // I 个 float
+    const float* ar_g = act + (int64_t)blockIdx.z * I;
+    for (int i = threadIdx.x; i < I; i += blockDim.x) smem_a[i] = ar_g[i];
+    __syncthreads();
     const int e = __ldg(ids + blockIdx.z);
     const int warp = threadIdx.x >> 5;
     const int n = blockIdx.x * (blockDim.x >> 5) + warp;
@@ -82,7 +89,7 @@ extern "C" __global__ void moe_dn_kernel(const float* __restrict__ act, const ui
     const uint8_t* Sr = S + (int64_t)e * H * (I / 32) + (int64_t)n * (I / 32);
     // 复用 gemv_one：x 换成 float 不方便，这里单独实现（把 act 转 bf16 会掉精度）
     const int lane = threadIdx.x & 31;
-    const float* ar = act + (int64_t)blockIdx.z * I;
+    const float* ar = smem_a;
     float acc = 0.f;
     for (int w = lane; w < (I / 2) / 4; w += 32) {
         const uint32_t v = __ldg(reinterpret_cast<const uint32_t*>(Wr) + w);
@@ -103,7 +110,7 @@ static constexpr int WARPS = 8;  // 每 block 8 个输出列
 extern "C" int qfnmx_moe_gu_run(uintptr_t stream_, uintptr_t x, uintptr_t w, uintptr_t s,
                                 uintptr_t ids, uintptr_t gu, int K, int N, int nslots) {
     dim3 grid((N + WARPS - 1) / WARPS, nslots);
-    moe_gu_kernel<<<grid, 32 * WARPS, 0, (musaStream_t)stream_>>>(
+    moe_gu_kernel<<<grid, 32 * WARPS, K * 2, (musaStream_t)stream_>>>(
         (const __mt_bfloat16*)x, (const uint8_t*)w, (const uint8_t*)s, (const int*)ids, (float*)gu,
         K, N);
     return (int)musaGetLastError();
@@ -120,7 +127,7 @@ extern "C" int qfnmx_moe_dn_run(uintptr_t stream_, uintptr_t act, uintptr_t w, u
                                 uintptr_t ids, uintptr_t wts, uintptr_t out, int I, int H,
                                 int nslots) {
     dim3 grid((H + WARPS - 1) / WARPS, 1, nslots);
-    moe_dn_kernel<<<grid, 32 * WARPS, 0, (musaStream_t)stream_>>>(
+    moe_dn_kernel<<<grid, 32 * WARPS, I * 4, (musaStream_t)stream_>>>(
         (const float*)act, (const uint8_t*)w, (const uint8_t*)s, (const int*)ids, (const float*)wts,
         (float*)out, I, H);
     return (int)musaGetLastError();
