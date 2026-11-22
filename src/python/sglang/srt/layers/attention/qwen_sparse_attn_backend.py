@@ -282,7 +282,7 @@ def _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, scale, layer_id=-1):
         b = st["part"].get(key)
         if b is None:
             b = {
-                "out": torch.zeros((1, QH, D), dtype=torch.bfloat16, device=q.device),
+                "out": None,
                 "part": torch.zeros(
                     QH * sp * D + QH * sp * 2, dtype=torch.float32, device=q.device
                 ),
@@ -295,9 +295,14 @@ def _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, scale, layer_id=-1):
         if b["slots"].numel() != TOPK:
             b["slots"] = torch.zeros(TOPK, dtype=torch.int32, device=q.device)
         b["slots"].copy_(slots[0].reshape(-1).to(torch.int32))
+        import os as _os_ao
+        if _os_ao.environ.get("QFNMX_QSA_ALLOC_OUT") == "1":
+            b["out"] = torch.empty((1, QH, D), dtype=q.dtype, device=q.device)
         # q 在 graph 模式下可能是非连续视图；统一拷进持久缓冲（capture 安全）
         b["qb"].copy_(q)
         _q = b["qb"]
+        if b["out"] is None:
+            b["out"] = torch.zeros((1, QH, D), dtype=torch.bfloat16, device=q.device)
         if os.environ.get("QFNMX_QSA_TRACE") == "2":
             _cap = torch.musa.is_current_stream_capturing()
             _st2 = globals().setdefault("_qsa_cap", {"t": 0, "f": 0})
@@ -2850,6 +2855,12 @@ class QwenSparseAttnBackend(AttentionBackend):
                 v_buffer = pool.get_value_buffer(layer.layer_id)
             _fast = _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, layer.scaling, layer.layer_id)
             if _fast is not None:
+                import os as _os_rp
+                if _os_rp.environ.get("QFNMX_QSA_RETPROD") == "1":
+                    # 副作用测试：算我的 kernel，但返回生产路径结果
+                    return self._forward_varlen_sparse(
+                        q, k_buffer, v_buffer, layer, forward_batch, metadata, topk_indices
+                    )
                 return _fast.reshape(q.shape[0], -1)
             output = qsa_sparse_attention(q, k_buffer, v_buffer, slots, layer.scaling)
             return output.reshape(q.shape[0], -1)
@@ -2928,6 +2939,12 @@ class QwenSparseAttnBackend(AttentionBackend):
                         )
                     except Exception as _e2:
                         print(f"[QFNMX_QSA_V2] failed: {_e2}", flush=True)
+                import os as _os_rp
+                if _os_rp.environ.get("QFNMX_QSA_RETPROD") == "1":
+                    # 副作用测试：算我的 kernel，但返回生产路径结果
+                    return self._forward_varlen_sparse(
+                        q, k_buffer, v_buffer, layer, forward_batch, metadata, topk_indices
+                    )
                 return _fast.reshape(q.shape[0], -1)
         return self._forward_varlen_sparse(
             q, k_buffer, v_buffer, layer, forward_batch, metadata, topk_indices

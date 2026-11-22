@@ -3402,3 +3402,39 @@ MoE 的自研 kernel 用同样写法是**正确**的，但 QSA 这条路径在�
    若仍错误，说明问题在生产路径被判据绕过（即"调用生产路径"这件事本身有副作用）。
 2. **参数快照**：捕获期把 `slots` 的前 8 个值 + `k_buffer` 里对应行的 checksum 打出来，
    再和关图模式同一 prompt 的同一层比对，确认捕获期看到的 `slots` 是否就不是真实值。
+
+---
+
+## 2026-11-23 05:55  J84 · 二分收敛：**算我的 kernel 但返回生产结果 ⇒ 完全正确**（md5 与基线一致）
+## ⇒ 问题在"下游消费我的输出"，不在 kernel 计算本身
+
+### 关键实验（`QFNMX_QSA_RETPROD=1`）
+
+```
+[retprod] 算我的 kernel，但 return 生产 varlen 的结果
+          → md5 ed84233…（584）= **基线 md5，完全一致**
+[fast]    直接 return 我的 kernel 结果
+          → md5 99949e6…（480）= 错误
+```
+
+⇒ 我的 kernel **在图里正常执行且不破坏其它状态**；一旦让下游读它的输出，结果就错。
+
+### 又排除一个原因
+
+"持久缓冲 vs 每次分配"：加 `QFNMX_QSA_ALLOC_OUT=1`（每次调用新分配输出）后 **md5 不变**（仍 99949e6）
+⇒ 不是输出缓冲复用的问题。
+
+### 现在的结论（已经把可能性压到一条）
+
+我的 kernel 被捕获、参数被捕获、输入缓冲都是图内更新的同一批张量；
+capture 期数值与生产逐位一致；但 **replay 期下游读到的内容不对**。
+唯一还能解释的就是**图内的执行/依赖顺序**：我的两个 kernel 与它前面
+`_store_kv`（写 KV）之间没有被记录跨流依赖，replay 时可能在我的 kernel 之后才写 KV
+（capture 期是即时执行、天然有序，所以看不出来）。
+
+### 下一轮（两条并行验证）
+
+1. 在 fast 路径里，捕获期用 `torch.musa.current_stream()` 的 Stream 对象做一次
+   `wait_stream`（让我的 kernel 等待当前流上已入队的工作），看 md5 是否恢复；
+2. 若不行，把 `qsa_split/combine` **改写成 Triton**（本树里 `_qfnmx_hc_mix_tail`、
+   `topk_softmax` 等 Triton kernel 在图内都正常），用 Triton 的 stream 语义绕开 ctypes 的流问题。
