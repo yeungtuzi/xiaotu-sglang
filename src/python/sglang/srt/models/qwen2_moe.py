@@ -260,7 +260,8 @@ def _qfnmx_moe_fast(hidden_states, experts, topk_output):
         return None
     M = int(hidden_states.shape[0])
     # 只有 M==1 通过验收（M>1 的 MTP verify 路径产出退化，见 JOURNAL J67）
-    if M != 1 or hidden_states.dtype is not torch.bfloat16:
+    _maxm = int(os.environ.get("QFNMX_MOE_MAXM", "1"))
+    if M < 1 or M > _maxm or hidden_states.dtype is not torch.bfloat16:
         return None
     w13 = getattr(experts, "w13_weight", None)
     s13 = getattr(experts, "w13_weight_scale", None)
@@ -274,6 +275,7 @@ def _qfnmx_moe_fast(hidden_states, experts, topk_output):
     wts = getattr(topk_output, "topk_weights", None)
     if ids is None or wts is None or ids.shape[0] != M:
         return None
+    _verify = os.environ.get("QFNMX_MOE_VERIFY", "0") == "1"
     try:
         if st["lib"] is None:
             lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_moe.so")
@@ -316,6 +318,23 @@ def _qfnmx_moe_fast(hidden_states, experts, topk_output):
             st["bad"] = True
             return None
         b["outb"].copy_(b["out"])
+        if _verify:
+            # 与厂商路径逐元素对照（只用于定位 M>1 的退化）
+            try:
+                ref = experts(hidden_states, topk_output)
+                d = (b["outb"].float() - ref.float()).abs()
+                scale = ref.float().abs().max().clamp(min=1e-6)
+                rel = (d.max() / scale).item()
+                if rel > 1e-3 or not torch.isfinite(torch.tensor(rel)):
+                    print(
+                        f"[QFNMX_MOE_VERIFY] layer={getattr(experts, 'layer_id', '?')} M={M} "
+                        f"topk={topk} rel={rel:.3e} ids[:8]={ids.reshape(-1)[:8].tolist()} "
+                        f"wts[:4]={[round(float(v), 4) for v in wts.reshape(-1)[:4]]} "
+                        f"wsum={float(wts.reshape(-1).float().sum()):.4f}",
+                        flush=True,
+                    )
+            except Exception as _ev:
+                print(f"[QFNMX_MOE_VERIFY] failed: {_ev}", flush=True)
         return b["outb"]
     except Exception as e:
         st["bad"] = True
