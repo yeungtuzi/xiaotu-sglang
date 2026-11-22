@@ -1818,3 +1818,66 @@ class ModelRunner:
             load_format=load_format,
         )
         self.load_config = load_config
+
+
+# ===================== QFNMX_CPROF =====================
+def _qfnmx_install_cprof():
+    """QFNMX_CPROF=1：量 decode 每步的 **host 时间**，并用 cProfile 找热点。
+
+    动机：J53 的 A/B 显示关掉 decode 图就掉到 6.33 tok/s（图值 2.1×），
+    说明图外仍有大量 host 开销；需要知道那 ~35 ms/步 具体花在哪。
+    计时窗口（n=3..19）不启 profiler，避免 profiler 自身开销污染数字；
+    profiler 只在 n=20..59 开启，只用来看**相对热点**。
+    """
+    import cProfile
+    import functools as _ft
+    import io
+    import os as _os
+    import pstats
+    import time as _time
+
+    if _os.environ.get("QFNMX_CPROF", "0") != "1":
+        return
+
+    cls = ModelRunner
+    _orig = cls.forward
+    _st = {"n": 0, "prof": None, "t": [], "done": False}
+
+    @_ft.wraps(_orig)
+    def _wrapper(self, *a, **kw):
+        _st["n"] += 1
+        n = _st["n"]
+        if n == 20 and not _st["done"]:
+            _st["prof"] = cProfile.Profile()
+            _st["prof"].enable()
+        t0 = _time.perf_counter()
+        out = _orig(self, *a, **kw)
+        dt = (_time.perf_counter() - t0) * 1e3
+        if 3 <= n < 20:
+            _st["t"].append(dt)
+        if n == 60 and not _st["done"]:
+            _st["done"] = True
+            try:
+                _st["prof"].disable()
+                s = io.StringIO()
+                pstats.Stats(_st["prof"], stream=s).sort_stats("tottime").print_stats(25)
+                print("[QFNMX_CPROF]\n" + s.getvalue()[:7000], flush=True)
+            except Exception as e:
+                print(f"[QFNMX_CPROF] dump failed: {e}", flush=True)
+            if _st["t"]:
+                ts = sorted(_st["t"])
+                print(
+                    "[QFNMX_CPROF] forward host ms(未受 profiler 污染): "
+                    f"p50={ts[len(ts)//2]:.2f} min={ts[0]:.2f} max={ts[-1]:.2f} n={len(ts)}",
+                    flush=True,
+                )
+        return out
+
+    cls.forward = _wrapper
+
+
+try:
+    _qfnmx_install_cprof()
+except Exception as _e_cprof:  # pragma: no cover
+    print(f"[QFNMX_CPROF] install skipped: {_e_cprof}", flush=True)
+# ===================== end QFNMX_CPROF =====================

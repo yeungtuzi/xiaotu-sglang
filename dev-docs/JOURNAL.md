@@ -2265,3 +2265,41 @@ Of the allocated memory 78.10 GiB is ...
 
 `base38`：prefill **3573.9 @4096**，decode **13.49**（图开）。
 下一步方向：把"图外 host 开销"找出来（约 35 ms/步），以及 MTP 档位（decode 22.5）在同样口径下复核。
+
+---
+
+## 2026-11-22 11:45  J54 · decode 是 **GPU-bound**（62 ms/步），不是 host-bound；AR 的余量是"等对端"
+
+### 新工具：`QFNMX_CPROF=1`
+
+在 `ModelRunner.forward` 上挂 cProfile + 干净计时（n=3..19 不计 profiler 开销，n=20..59 才启 profiler）。
+
+### 结果
+
+```
+forward host ms(未受 profiler 污染): p50=61.83  min=51.92  max=884.52  n=17
+tottime 第一名: torch_musa._MUSAC._musa_synchronize  41 次  2.467 s  (每次 60.2 ms)
+```
+
+⇒ 每步 forward 的 host 时间 **61.8 ms 里有 60 ms 是在 `_musa_synchronize` 里等 GPU**。
+即 **decode 是 GPU-bound**（图内 kernel 就是 ~62 ms），host 侧（采样、元数据）只占 ~13 ms/步。
+（J53 里"图外 host 开销 ~35 ms"的猜测**被推翻**。）
+
+### 与 AR 的关系（关键推理）
+
+* 连续 AR 的纯搬运是 46–56 µs/次 ⇒ 96 次 = **4.4–5.4 ms/步**；
+* 但关图 profiler 把 AR 记成 ~21 ms/步 ⇒ 其中 **~16 ms 是 AR kernel 在自旋等对端**；
+* 等对端的根因是**两个 rank 每层的到达时刻不同**（MoE 专家命中的 rank 间不均衡、
+  以及每步 host 抖动 ~13 ms 导致的相位差）。
+
+⇒ 结论：**AR 的"搬运"已经不是瓶颈，剩下的成本是同步/不均衡**。
+要再快，方向不是"更快搬运"，而是：
+1. 减少每步的 host 抖动（13 ms/步 ⇒ 相位差 ⇒ 每次都变成 AR 自旋）；
+2. 让两 rank 的每层工作量更均衡（MoE 专家分片不均衡）。
+
+### 当前成绩（`base38`，图开）
+
+| prompt | prefill | decode |
+|---|---:|---:|
+| 4096 | 3573.9 | **13.49** |
+| 8192 | 3967.9 | 13.32 |
