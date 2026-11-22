@@ -2862,3 +2862,39 @@ J67 那次实验时，容器里的 `libqfnmx_moe.so` 还是**旧签名**（`dn` 
 
 正确性：`ruler` C1/C2/C3 全 0 PASS；语义闸门（**180 token 长输出**）连贯且准确
 （正确识别 `Qwen4ExpForCausalLMMTP`、MTP head、SGLang 框架）。
+
+---
+
+## 2026-11-22 21:30  J70 · decode 随上下文的伸缩：**固定成本 62 ms/步**，attention 在 4096 只占 ~9 ms
+
+### 实测（非投机档 + 自研 MoE，同一服务）
+
+| prompt | decode tok/s | ms/步 |
+|---:|---:|---:|
+| 512 | 15.78 | 63.4 |
+| 1024 | 15.14 | 66.0 |
+| 2048 | 13.96 | 71.6 |
+| 4096 | 13.83 | 72.3 |
+| 8192 | 13.76 | 72.7 |
+
+⇒ 上下文从 512 到 4096，每步只多 **8.9 ms**（≈2.5 µs/千 token）。
+**62 ms 是与上下文无关的固定成本**（48 层 × ~1.3 ms 的 kernel 延迟链 + 13.9 ms 的 AR）。
+
+⇒ 结论：**优化 attention/KV 的天花板只有 ~9 ms（12%）**；
+真正的战场仍是"每层 1.3 ms 固定延迟"（理论 41 µs/层，差 30×）。
+
+### 顺带确认：`use_decode_fast_path` 分支在这棵树里跑不到
+
+`sglang.kernels.ops.mamba.qwen4_short_conv`（提供 `fused_qwen4_short_conv_state`）
+在本树的 `kernels/ops/mamba/` 下**不存在**（只有 `causal_conv1d_triton.py` 等），
+而调用点在 `if batch.use_decode_fast_path:` 内 ⇒ GDN 走的是
+`index_select + torch.cat` 的通用路径（对应 profiler 里的 `aten::cat`）。
+要真正省掉这次 cat，需要么把 `use_decode_fast_path` 打开（条件未查清），
+么自己在解码路径写环状 conv（卷积核 4，状态 3 列）。
+
+### 吞吐档复核（MAXM 默认改 8 之后，无回归）
+
+| prompt | prefill | decode |
+|---|---:|---:|
+| 4096 | 3583.5 | 13.83 |
+| 8192 | 3960.5 | 13.76 |
