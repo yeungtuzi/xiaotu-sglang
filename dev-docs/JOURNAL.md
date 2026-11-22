@@ -2303,3 +2303,34 @@ tottime 第一名: torch_musa._MUSAC._musa_synchronize  41 次  2.467 s  (每次
 |---|---:|---:|
 | 4096 | 3573.9 | **13.49** |
 | 8192 | 3967.9 | 13.32 |
+
+---
+
+## 2026-11-22 12:05  J55 · **更正**：TP=2 的 MoE 不存在"专家不均衡"（用户质疑成立）；MTP 档位复测
+
+### 更正：MoE 是 TP 切分，不是 EP 切分 ⇒ 天然均衡
+
+用户的质疑（"热专家也是两卡一起算啊"）**是对的**。代码依据：
+
+* `parallel_state.py:2371-2373`
+  `moe_ep_size = expert_model_parallel_size`（我们没传 `--ep-size`，默认 **1**），
+  `moe_tp_size = tensor_model_parallel_size // moe_ep_size // moe_dp_size` ⇒ **moe_tp_size = 2**；
+* 因此每个 rank 都计算**全部命中的 10 个专家**，只是各自算 `moe_intermediate/2` 那半边；
+* down_proj 的 all-reduce 是**标准 TP 规约**，不是 EP 的部分专家合并。
+
+⇒ J54 里"MoE 专家分片不均衡导致 AR 等对端"的推测**撤回**。
+AR 在关图窗口里那 ~16 ms/步的"自旋"，更可能是**关图时 host 派发抖动造成的相位差**，
+而不是负载不均衡（图开时派发是紧凑的，所以这部分很可能根本不存在）。
+
+这条也说明：**不能用关图窗口的 AR 占比去推断图内行为**（J53 已记录过一次同类错误）。
+
+### MTP 档位复测（含自研 inject kernel）
+
+| 配置 | prefill 4096 | prefill 8192 | decode 4096 | decode 8192 | 并发1 |
+|---|---:|---:|---:|---:|---:|
+| 不开投机 `base38` | 3573.9 | 3967.9 | 13.49 | 13.32 | 14.57 |
+| **MTP steps=3** | 3279.9 | 3679.8 | **22.69** | 20.71 | **22.74** |
+
+⇒ MTP 档位在 inject 之后仍有 **22.69 tok/s**（此前 22.52），代价是 prefill −8.2%。
+按"每 token 成本"算：MTP 4.0 s/64 token = 62.5 ms 出 ~3.3 token ⇒ **19 ms/token**，
+而不开投机是 74 ms/token ⇒ **投机是当前最划算的一档**。
