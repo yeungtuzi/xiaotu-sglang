@@ -247,3 +247,64 @@ extern "C" int qfnmx_hc_down_run(uintptr_t stream_, uintptr_t x, uintptr_t w, ui
                                            (float*)out, rows, K, L);
     return (int)musaGetLastError();
 }
+
+// ===== HC mix 的 down 投影，**rows=1 特化**（decode）：只要 8 个累加器，避免寄存器 spill =====
+extern "C" __global__ void hc_down_r1_kernel(const __mt_bfloat16* __restrict__ x,   // [K]
+                                             const __mt_bfloat16* __restrict__ w,   // [L, K]
+                                             float* __restrict__ out,               // [L]
+                                             int K, int L)
+{
+    const int t = threadIdx.x;
+    const int j0 = blockIdx.x * DN_JB;
+    const int per = K / DN_TB;
+    const int k0 = t * per;
+    float acc[DN_JB];
+#pragma unroll
+    for (int j = 0; j < DN_JB; ++j) acc[j] = 0.f;
+
+    int i = 0;
+    for (; i + 8 <= per; i += 8) {
+        float xv[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) xv[u] = b2f(x[k0 + i + u]);
+#pragma unroll
+        for (int j = 0; j < DN_JB; ++j) {
+            const __mt_bfloat16* wr = w + (j0 + j) * K + k0 + i;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) acc[j] = fmaf(b2f(wr[u]), xv[u], acc[j]);
+        }
+    }
+    for (; i < per; ++i) {
+        const float xv = b2f(x[k0 + i]);
+#pragma unroll
+        for (int j = 0; j < DN_JB; ++j) acc[j] = fmaf(b2f(w[(j0 + j) * K + k0 + i]), xv, acc[j]);
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+        for (int j = 0; j < DN_JB; ++j) acc[j] += __shfl_down_sync(0xffffffffu, acc[j], off);
+    }
+    __shared__ float sm[DN_JB * (DN_TB / 32)];
+    const int warp = t >> 5, lane = t & 31;
+    if (lane == 0) {
+#pragma unroll
+        for (int j = 0; j < DN_JB; ++j) sm[j * (DN_TB / 32) + warp] = acc[j];
+    }
+    __syncthreads();
+    if (t < DN_JB && j0 + t < L) {
+        float sum = 0.f;
+        for (int q = 0; q < DN_TB / 32; ++q) sum += sm[t * (DN_TB / 32) + q];
+        out[j0 + t] = sum;
+    }
+}
+
+extern "C" int qfnmx_hc_down_r1_run(uintptr_t stream_, uintptr_t x, uintptr_t w, uintptr_t out,
+                                    int K, int L)
+{
+    musaStream_t s = (musaStream_t)stream_;
+    int grid = (L + DN_JB - 1) / DN_JB;
+    hc_down_r1_kernel<<<grid, DN_TB, 0, s>>>((const __mt_bfloat16*)x, (const __mt_bfloat16*)w,
+                                             (float*)out, K, L);
+    return (int)musaGetLastError();
+}

@@ -196,6 +196,56 @@ def _qfnmx_hc_inject(normed_residual, block_inject_weight, hc):
         return None
 
 
+# ===== QFNMX_HC_DOWN：HC mix 的 down 投影 [1,K]@[K,L]（厂商 GEMV 线上 55 µs，自研 21 µs）=====
+_QFNMX_HC_DN = {"lib": None, "buf": {}, "bad": False}
+
+
+def _qfnmx_hc_down(normed_input, w_down, out_dim):
+    """返回 [1, L] float32（未除以 hc、未 silu）；失败返回 None 让调用方走 torch。"""
+    import ctypes
+
+    import torch
+
+    st = _QFNMX_HC_DN
+    if st["bad"]:
+        return None
+    try:
+        if st["lib"] is None:
+            lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_hc.so")
+            lib.qfnmx_hc_down_r1_run.restype = ctypes.c_int
+            lib.qfnmx_hc_down_r1_run.argtypes = [ctypes.c_uint64] * 4 + [ctypes.c_int] * 2
+            st["lib"] = lib
+        x, w = normed_input, w_down
+        if (
+            x.shape[0] != 1
+            or w.shape[0] != out_dim
+            or w.shape[1] != x.shape[1]
+            or x.shape[1] % 256 != 0
+            or out_dim % 8 != 0
+            or x.dtype is not torch.bfloat16
+            or w.dtype is not torch.bfloat16
+            or not x.is_contiguous()
+            or not w.is_contiguous()
+        ):
+            return None
+        key = (x.device, int(out_dim), int(x.shape[1]))
+        buf = st["buf"].get(key)
+        if buf is None:
+            buf = torch.empty(out_dim, dtype=torch.float32, device=x.device)
+            st["buf"][key] = buf
+        rc = st["lib"].qfnmx_hc_down_r1_run(
+            torch.musa.current_stream().musa_stream,
+            x.data_ptr(), w.data_ptr(), buf.data_ptr(), int(x.shape[1]), int(out_dim),
+        )
+        if rc != 0:
+            st["bad"] = True
+            return None
+        return buf.view(1, out_dim)
+    except Exception:
+        st["bad"] = True
+        return None
+
+
 class HyperConnectionBase(nn.Module):
     def __init__(
         self,
@@ -398,10 +448,22 @@ class GatedResidual(HyperConnectionBase):
                     _stats["n"] += 1
                 return output
             # === end QFNMX_HC_PAD ===
-            input_mix_weight = F.silu(
-                F.linear(hyper_input_normed, input_mix_weight_down) / hc
-            )
-            input_mix_weight = F.linear(input_mix_weight, input_mix_weight_up)
+            # QFNMX_HC_DOWN：rows=1 时用自研 kernel 取代厂商 GEMV 做 down 投影
+            _dn = None
+            if _os_hct.environ.get("QFNMX_HC_DOWN", "0") == "1":
+                _dn = _qfnmx_hc_down(
+                    hyper_input_normed, input_mix_weight_down, input_mix_weight_up.shape[1]
+                )
+            if _dn is not None:
+                input_mix_weight = F.silu(_dn / hc)
+                input_mix_weight = F.linear(
+                    input_mix_weight.to(hyper_input_normed.dtype), input_mix_weight_up
+                )
+            else:
+                input_mix_weight = F.silu(
+                    F.linear(hyper_input_normed, input_mix_weight_down) / hc
+                )
+                input_mix_weight = F.linear(input_mix_weight, input_mix_weight_up)
             input_mix_weight = torch.sigmoid(input_mix_weight)
             input_mix_weight = input_mix_weight.unflatten(-1, (hc, hs))
             if _os_hct.environ.get("QFNMX_HC_TRITON", "1") == "1":
