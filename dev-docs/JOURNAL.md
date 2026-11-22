@@ -4731,3 +4731,45 @@ TileLang 版 w8a8 block-fp8 GEMV（`dev-docs/repro/test_tl_fp8_gemv.py`）仍然
    - **大张量自动回退 MCCL**（prefill 的 AR 是几十 MB，自研版只对 ≤ 64 KB 的小消息启用）；
 3. 验收：与 MCCL 同输入的 max|diff| + ruler + 语义闸门 + 速度；
    并单独回归 MTP 与 prefill（两者也走 AR）。
+
+---
+
+## 2026-11-24 04:05  J117 · **决定性发现：自研 AR 的两个 kernel 在图内只要 0.76 µs，而 MCCL 是 43.7 µs（57×）**
+
+### 测量（单进程，graph capture 100 次，`test_ar_min.py`）
+
+| kernel | 图内成本 |
+|---|---:|
+| `add_local`（5 KB 相加，n=2560 fp32） | **0.35 µs** |
+| `copy_to_peer`（5 KB 普通 store 写"对端"，本地同址）+ flag | **0.41 µs** |
+| **合计** | **0.76 µs** |
+| **对照：MCCL all_reduce 图内设备时间** | **43.7 µs** |
+
+⇒ **MCCL 的 43.7 µs 里，绝大部分是它自己的协议/同步开销，不是链路物理延迟。**
+（5 KB 在 30 GB/s 的链路上只要 0.17 µs；即使加上 MTLink 往返几 µs，也远小于 43.7 µs。）
+
+### 这意味着什么
+
+| 项 | 现在 | 自研后（估计） |
+|---|---:|---:|
+| 147 次 AR 的设备时间 | 6.42 ms | **0.1–0.5 ms** |
+| AR 端到端代价（含锁步等待） | **24 ms** | **~1–3 ms** |
+| decode 4096（单流） | 17.31 | **24–26**（`NO_AR` 上限 26.98） |
+
+### 落地方案（下一轮，用户已批准改 `parallel_state.py`）
+
+1. **seq 必须是设备态**：图里捕获的常量 seq 无法区分第 N 次调用。
+   做法：kernel 里 `int s = ++(*my_send_seq); write peer_stage; write *peer_flag = s;`，
+   自旋侧 `while (*my_flag == *recv_seen); *recv_seen = *my_flag;` —— 两个计数器都在显存，图内安全；
+2. **只在 ≤64 KB 小消息启用**（decode 的 5 KB）；prefill 的大 AR 继续走 MCCL；
+3. IPC handle 交换放进 `parallel_state` 初始化（沿用 `test_ar2.py` 已验证的
+   `musaIpcGetMemHandle/OpenMemHandle` + `dist.broadcast`）；
+4. 捕获区零分配（缓冲在初始化时一次分配好）；
+5. **验收**：与 MCCL 同输入 max|diff|（fp32 求和顺序不同，允许 ~1e-6 相对差）、
+   ruler、语义闸门、速度；并单独回归 MTP 与 prefill。
+
+### 风险
+
+* 跨卡普通 store 的**可见性保证**：`qfnmx_ar2.mu` 的注释已实测"普通 store 能到、原子不能"，
+  但需要在**图内反复 100+ 次**的稳态下再验一次（下一轮第一件事）；
+* 两 rank 同时 spin 的活锁风险：用"写-再写 flag"的顺序 + `__threadfence_system()` 规避（已有实现）。

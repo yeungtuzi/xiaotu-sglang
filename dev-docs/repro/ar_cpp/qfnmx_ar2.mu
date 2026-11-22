@@ -67,3 +67,15 @@ extern "C" int qfnmx_ar2_run(uintptr_t stream_, uintptr_t mine, uintptr_t my_sta
     add_local<<<nblk, block, 0, s>>>((const float*)mine, (const float*)my_stage, (float*)out, n);
     return (int)musaGetLastError();
 }
+
+extern "C" int qfnmx_ar2_add(uintptr_t stream_, uintptr_t a, uintptr_t b, uintptr_t out, int n, int block) {
+    int nblk = (n + block - 1) / block;
+    add_local<<<nblk, block, 0, (musaStream_t)stream_>>>((const float*)a, (const float*)b, (float*)out, n);
+    return (int)musaGetLastError();
+}
+
+extern "C" int qfnmx_ar2_copy(uintptr_t stream_, uintptr_t src, uintptr_t dst, uintptr_t flag, int n, int block, int seq) {
+    int nblk = (n + block - 1) / block;
+    copy_to_peer<<<nblk, block, 0, (musaStream_t)stream_>>>((const float*)src, (float*)dst, n, (int*)flag, seq);
+    return (int)musaGetLastError();
+}
