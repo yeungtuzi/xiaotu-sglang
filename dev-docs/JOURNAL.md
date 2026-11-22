@@ -3548,3 +3548,42 @@ ctypes 的 MUSA kernel 与 Triton kernel 在实现、语言、调度上完全不
 这样 slot 语义、`valid_counts`、图内缓冲全部沿用生产路径，
 只剩"注意力数学"被替换 —— 风险面从"整条路径"缩到"一个算子"，
 而且 `valid` 通常等于 2048（固定），Triton 的分块也更简单。
+
+---
+
+## 2026-11-23 08:30  J88 · **收口：只替换 FA2 那一步 ⇒ QSA 加速正确落地：decode 13.87 → 16.12（+16.2%）**
+
+### 接入点改成"最小替换"
+
+不再绕开 `_forward_varlen_sparse`，而是保留生产的
+`valid_counts` / `cu_seqlens` / compact gather（`packed_k/packed_v` 已是连续 `[cap, KV, D]`），
+**只把最后的 `sparse_gqa_packed_decode_triton` 换成我们的 split-K Triton kernel**
+（`qsa_packed_decode_triton`，valid 数由设备侧 `valid_counts` 读取，图内动态）。
+
+### 验收
+
+| 项目 | 结果 |
+|---|---|
+| **ruler** | **VERDICT: PASS**（C0–C3 全 0.0） |
+| 语义（4294 载荷 / 160 token） | “The user has shared a Python file containing an implementation of a speculative decoding model class called `Qwen4ExpForCausalLMMTP`. They haven't asked a specific question yet…” —— **准确、切题** |
+| 语义（2000 载荷） | 连贯续写 `fused_rms_fp8_group_quant` 代码 |
+| md5 vs 基线 | 不同（`b9ff8c8…` vs `ed84233…`）——注意力求和顺序不同导致的 bf16 级差异，符合 batch-shape 类改动的验收口径 |
+
+### 速度（默认开启，未加任何环境变量）
+
+| 指标 | 改动前 | 改动后 | 变化 |
+|---|---:|---:|---:|
+| prefill 4096 | 3566–3583 | **3598.4** | +0.5% |
+| prefill 8192 | 3960–4003 | **4020.6** | +0.5% |
+| **decode 4096** | 13.83 | **16.12** | **+16.6%** |
+| **decode 8192** | 13.76 | **16.14** | **+17.3%** |
+
+⇒ 这是本 session 单笔最大收益（72.3 ms/步 → 62.0 ms/步，少 10.3 ms/步），
+且**根因清晰**：MUSA 上 QSA decode 原本走 `sparse_gqa_packed_decode_triton`
+（对 2048 行 × 12 头做非分块的打包注意力），换成 flash-decoding 分块（splits=16）后单层 1.8 ms → ~0.8 ms。
+
+### 复现要点
+
+* `qsa/qfnmx_triton.py::qsa_packed_decode_triton`（`QFNMX_QSA_PACK` 默认 **1**）；
+* 关键工程细节：**valid 数必须从设备张量 `valid_counts` 读**（捕获期是 seq_len=1 的假请求，写死会错）；
+* 全无效块要防 `exp(-inf − -inf) = nan`（`-1e30` 兜底）。

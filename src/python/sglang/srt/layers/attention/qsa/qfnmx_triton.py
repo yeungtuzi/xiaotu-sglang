@@ -130,3 +130,94 @@ def qsa_sparse_decode_triton(
         num_warps=8, num_stages=1,
     )
     return b["out"]
+
+
+# ==================== packed 版本：输入是生产路径已 compact 的 [capacity, KV, D] ====================
+
+@triton.jit
+def _packed_split_kernel(
+    q_ptr, k_ptr, v_ptr, valid_ptr, pacc_ptr, pm_ptr, pl_ptr,
+    QH, KV, D, SLOT_STRIDE, scale, SPLITS,
+    BLOCK_D: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    h = tl.program_id(0)
+    sp = tl.program_id(1)
+    d = tl.arange(0, BLOCK_D)
+    q = tl.load(q_ptr + h * D + d).to(tl.float32)
+    kv = h // (QH // KV)
+
+    valid = tl.load(valid_ptr).to(tl.int32)
+    per = tl.cdiv(valid, SPLITS)
+    k0 = sp * per
+    k1 = tl.minimum(valid, k0 + per)
+
+    m = -float("inf")
+    l = 0.0
+    acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+
+    for base in range(k0, k1, BLOCK_K):
+        ks = base + tl.arange(0, BLOCK_K)
+        mask = ks < k1
+        kk = tl.load(
+            k_ptr + ks[:, None] * SLOT_STRIDE + kv * D + d[None, :],
+            mask=mask[:, None], other=0.0,
+        ).to(tl.float32)
+        s = tl.sum(kk * q[None, :], axis=1) * scale
+        s = tl.where(mask, s, -float("inf"))
+        m_new = tl.maximum(m, tl.max(s, axis=0))
+        m_c = tl.maximum(m, -1e30)
+        mn_c = tl.maximum(m_new, -1e30)
+        p = tl.where(mask, tl.exp(s - mn_c), 0.0)
+        alpha = tl.exp(m_c - mn_c)
+        l = l * alpha + tl.sum(p, axis=0)
+        vv = tl.load(
+            v_ptr + ks[:, None] * SLOT_STRIDE + kv * D + d[None, :],
+            mask=mask[:, None], other=0.0,
+        ).to(tl.float32)
+        acc = acc * alpha + tl.sum(p[:, None] * vv, axis=0)
+        m = m_new
+
+    idx = (h * SPLITS + sp) * D + d
+    tl.store(pacc_ptr + idx, acc)
+    tl.store(pm_ptr + h * SPLITS + sp, m)
+    tl.store(pl_ptr + h * SPLITS + sp, l)
+
+
+def qsa_packed_decode_triton(
+    q: torch.Tensor,
+    packed_k: torch.Tensor,
+    packed_v: torch.Tensor,
+    valid_counts: torch.Tensor,
+    scale: float,
+    splits: int = 16,
+    block_k: int = 16,
+    scratch: Optional[dict] = None,
+) -> torch.Tensor:
+    """q [1, QH, D]；packed_k/packed_v [cap, KV, D]（前 valid_counts[0] 行有效）。"""
+    assert q.shape[0] == 1 and q.dim() == 3
+    QH, D = int(q.shape[1]), int(q.shape[2])
+    KV = int(packed_k.shape[1])
+    scratch = scratch if scratch is not None else {}
+    key = (q.device, QH, D, splits)
+    b = scratch.get(key)
+    if b is None:
+        b = {
+            "out": torch.empty((1, QH, D), dtype=q.dtype, device=q.device),
+            "pacc": torch.empty(QH * splits * D, dtype=torch.float32, device=q.device),
+            "pm": torch.empty(QH * splits, dtype=torch.float32, device=q.device),
+            "pl": torch.empty(QH * splits, dtype=torch.float32, device=q.device),
+        }
+        scratch[key] = b
+    _packed_split_kernel[(QH, splits)](
+        q, packed_k, packed_v, valid_counts, b["pacc"], b["pm"], b["pl"],
+        QH, KV, D, int(packed_k.stride(0)), float(scale), splits,
+        BLOCK_D=triton.next_power_of_2(D), BLOCK_K=block_k,
+        num_warps=8, num_stages=1,
+    )
+    _combine_kernel[(QH,)](
+        b["pacc"], b["pm"], b["pl"], b["out"],
+        QH, D, splits,
+        BLOCK_D=triton.next_power_of_2(D), SPLITS_P=triton.next_power_of_2(splits),
+        num_warps=8, num_stages=1,
+    )
+    return b["out"]

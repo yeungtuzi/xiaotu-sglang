@@ -3123,6 +3123,24 @@ class QwenSparseAttnBackend(AttentionBackend):
             relative_indices = relative_indices.masked_fill(
                 relative_indices >= valid_counts[:, None], -1
             ).contiguous()
+            import os as _os_pk
+            if _os_pk.environ.get("QFNMX_QSA_PACK", "1") == "1":
+                try:
+                    from sglang.srt.layers.attention.qsa.qfnmx_triton import (
+                        qsa_packed_decode_triton as _qp,
+                    )
+
+                    _o = _qp(
+                        q, packed_k, packed_v, valid_counts, float(layer.scaling),
+                        splits=16, block_k=16,
+                        scratch=_QFNMX_QSAK.setdefault("pack", {}),
+                    )
+                    return _o.reshape(q.shape[0], -1)
+                except Exception as _ep:
+                    _c = globals().get("_pk_err", 0)
+                    if _c < 3:
+                        globals()["_pk_err"] = _c + 1
+                        print(f"[QFNMX_QSA_PACK] fallback: {_ep}", flush=True)
             output = sparse_gqa_packed_decode_triton(
                 q.contiguous(),
                 packed_k,
