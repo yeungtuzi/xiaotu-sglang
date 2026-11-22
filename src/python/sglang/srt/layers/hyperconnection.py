@@ -144,6 +144,58 @@ class GroupedGemmaRMSNorm(nn.Module):
         return (x_norm * (1.0 + self.weight.float())).to(input_dtype)
 
 
+# ===== QFNMX_HC_INJECT：HC combine 门控投影 [1,10240]@[10240,4] 的自研 kernel =====
+# 实测（`dev-docs/repro/ar_cpp/test_inject.py`）：厂商 GEMV 242 µs/次（只读 80 KB!），
+# 自研 8.3 µs/次（29.4×），逐位一致（max|diff|=0）。线上每次 ~67 µs、每层 2 次 ⇒ 约省 5.7 ms/step。
+_QFNMX_HC_INJ = {"lib": None, "buf": {}, "bad": False}
+
+
+def _qfnmx_hc_inject(normed_residual, block_inject_weight, hc):
+    """返回 [1,4] 的 logits（已经除以 hc），失败返回 None 让调用方走 torch。"""
+    import ctypes
+
+    import torch
+
+    st = _QFNMX_HC_INJ
+    if st["bad"]:
+        return None
+    try:
+        if st["lib"] is None:
+            lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_hc.so")
+            lib.qfnmx_hc_inject_run.restype = ctypes.c_int
+            lib.qfnmx_hc_inject_run.argtypes = [ctypes.c_uint64] * 4 + [ctypes.c_int] * 2
+            st["lib"] = lib
+        x = normed_residual
+        w = block_inject_weight
+        if (
+            x.shape[0] != 1
+            or w.shape[0] != 4
+            or w.shape[1] != x.shape[1]
+            or x.shape[1] % 256 != 0
+            or x.dtype is not torch.bfloat16
+            or w.dtype is not torch.bfloat16
+            or not x.is_contiguous()
+            or not w.is_contiguous()
+        ):
+            return None
+        key = (x.device, x.shape[1])
+        out = st["buf"].get(key)
+        if out is None:
+            out = torch.empty(4, dtype=torch.float32, device=x.device)
+            st["buf"][key] = out
+        rc = st["lib"].qfnmx_hc_inject_run(
+            torch.musa.current_stream().musa_stream,
+            x.data_ptr(), w.data_ptr(), out.data_ptr(), int(x.shape[1]), int(hc),
+        )
+        if rc != 0:
+            st["bad"] = True
+            return None
+        return out.view(1, 4)
+    except Exception:
+        st["bad"] = True
+        return None
+
+
 class HyperConnectionBase(nn.Module):
     def __init__(
         self,
@@ -385,9 +437,16 @@ class GatedResidual(HyperConnectionBase):
             hc: int,
             hs: int,
         ) -> torch.Tensor:
-            block_inject_weight_out = 2 * torch.sigmoid(
-                F.linear(normed_residual, block_inject_weight) / hc
-            )
+            # QFNMX_HC_INJECT：rows=1（decode）时用自研 kernel 取代厂商 GEMV（8.3 vs 242 µs/次）
+            _inj = None
+            if _os_hct.environ.get("QFNMX_HC_INJECT", "1") == "1":
+                _inj = _qfnmx_hc_inject(normed_residual, block_inject_weight, hc)
+            if _inj is not None:
+                block_inject_weight_out = 2 * torch.sigmoid(_inj)
+            else:
+                block_inject_weight_out = 2 * torch.sigmoid(
+                    F.linear(normed_residual, block_inject_weight) / hc
+                )
             if _os_hct.environ.get("QFNMX_HC_TRITON", "1") == "1":
                 return _qfnmx_hc_combine_impl(
                     residual, block_output, block_inject_weight_out, hc, hs

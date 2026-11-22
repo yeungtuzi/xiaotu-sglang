@@ -3979,6 +3979,17 @@ def _qfnmx_install_prof_hook():
                                         pass
                         except Exception as e:
                             print(f"[QFNMX_PROF] table {_tag} failed: {e}", flush=True)
+                        # QFNMX_PROF_SHAPES=1：按输入形状分组，用来把 kernel 归因到具体算子
+                        if _os.environ.get("QFNMX_PROF_SHAPES", "0") == "1":
+                            try:
+                                kb = p.key_averages(group_by_input_shape=True)
+                                print("[QFNMX_PROF] === by input shape ===", flush=True)
+                                print(
+                                    kb.table(sort_by="self_cuda_time_total", row_limit=40),
+                                    flush=True,
+                                )
+                            except Exception as _e3:
+                                print(f"[QFNMX_PROF] shape table failed: {_e3}", flush=True)
                 except Exception as e:
                     print(f"[QFNMX_PROF] key_averages failed: {e}", flush=True)
         return out

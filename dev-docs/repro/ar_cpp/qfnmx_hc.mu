@@ -99,3 +99,151 @@ extern "C" int qfnmx_hc_mix_run(uintptr_t stream_, uintptr_t x, uintptr_t w_down
     }
     return (int)musaGetLastError();
 }
+
+// ===== HC combine 的门控投影：[1, K] @ [K, 4]（厂商 GEMV 在 N=4 上实测 67 µs/次，只读 80 KB!）=====
+#define INJ_TB 256
+extern "C" __global__ void hc_inject_kernel(const __mt_bfloat16* __restrict__ x,
+                                            const __mt_bfloat16* __restrict__ w,  // [4, K]
+                                            float* __restrict__ out,            // [4]
+                                            int K, int inv_hc)
+{
+    const int t = threadIdx.x;
+    // 每个线程处理**连续**的一段 K（原来按 stride 跳，40 次串行 2 字节读，纯延迟受限）
+    const int per = K / INJ_TB;
+    const int k0 = t * per;
+    float acc[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) acc[r] = 0.f;
+
+    int i = 0;
+    for (; i + 8 <= per; i += 8) {
+        float xv[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) xv[u] = b2f(x[k0 + i + u]);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const __mt_bfloat16* wr = w + r * K + k0 + i;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) acc[r] = fmaf(b2f(wr[u]), xv[u], acc[r]);
+        }
+    }
+    for (; i < per; ++i) {
+        const float xv = b2f(x[k0 + i]);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) acc[r] = fmaf(b2f(w[r * K + k0 + i]), xv, acc[r]);
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) acc[r] += __shfl_down_sync(0xffffffffu, acc[r], off);
+    }
+    __shared__ float sm[4 * (INJ_TB / 32)];
+    const int warp = t >> 5, lane = t & 31;
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) sm[r * (INJ_TB / 32) + warp] = acc[r];
+    }
+    __syncthreads();
+    if (t < 4) {
+        float s = 0.f;
+        for (int j = 0; j < INJ_TB / 32; ++j) s += sm[t * (INJ_TB / 32) + j];
+        out[t] = s / (float)inv_hc;
+    }
+}
+
+extern "C" int qfnmx_hc_inject_run(uintptr_t stream_, uintptr_t x, uintptr_t w, uintptr_t out,
+                                   int K, int hc)
+{
+    musaStream_t s = (musaStream_t)stream_;
+    hc_inject_kernel<<<1, INJ_TB, 0, s>>>((const __mt_bfloat16*)x, (const __mt_bfloat16*)w,
+                                          (float*)out, K, hc);
+    return (int)musaGetLastError();
+}
+
+// ===== HC mix 的 down 投影：[rows, K] @ [K, L]，rows<=4（decode 时 rows=1）=====
+// 与 inject 同样的手法：每线程处理**连续** K 段 + warp 归约（原来 stride 版 40 次串行 2B 读，延迟受限）
+#define DN_JB 8
+#define DN_TB 256
+extern "C" __global__ void hc_down_kernel2(const __mt_bfloat16* __restrict__ x,
+                                           const __mt_bfloat16* __restrict__ w,   // [L, K]
+                                           float* __restrict__ out,              // [rows, L]
+                                           int rows, int K, int L)
+{
+    const int t = threadIdx.x;
+    const int j0 = blockIdx.x * DN_JB;
+    const int per = K / DN_TB;
+    const int k0 = t * per;
+    float acc[DN_JB][4];
+#pragma unroll
+    for (int j = 0; j < DN_JB; ++j)
+#pragma unroll
+        for (int r = 0; r < 4; ++r) acc[j][r] = 0.f;
+
+    int i = 0;
+    for (; i + 8 <= per; i += 8) {
+        float xv[4][8];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r < rows) {
+#pragma unroll
+                for (int u = 0; u < 8; ++u) xv[r][u] = b2f(x[r * K + k0 + i + u]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < DN_JB; ++j) {
+            const __mt_bfloat16* wr = w + (j0 + j) * K + k0 + i;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const float wv = b2f(wr[u]);
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    if (r < rows) acc[j][r] = fmaf(wv, xv[r][u], acc[j][r]);
+            }
+        }
+    }
+    for (; i < per; ++i) {
+#pragma unroll
+        for (int j = 0; j < DN_JB; ++j) {
+            const float wv = b2f(w[(j0 + j) * K + k0 + i]);
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+                if (r < rows) acc[j][r] = fmaf(wv, b2f(x[r * K + k0 + i]), acc[j][r]);
+        }
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+        for (int j = 0; j < DN_JB; ++j)
+#pragma unroll
+            for (int r = 0; r < 4; ++r) acc[j][r] += __shfl_down_sync(0xffffffffu, acc[j][r], off);
+    }
+    __shared__ float sm[DN_JB * 4 * (DN_TB / 32)];
+    const int warp = t >> 5, lane = t & 31;
+    if (lane == 0) {
+#pragma unroll
+        for (int j = 0; j < DN_JB; ++j)
+#pragma unroll
+            for (int r = 0; r < 4; ++r) sm[(j * 4 + r) * (DN_TB / 32) + warp] = acc[j][r];
+    }
+    __syncthreads();
+    if (t < DN_JB * 4) {
+        const int j = t / 4, r = t % 4;
+        if (r < rows && j0 + j < L) {
+            float sum = 0.f;
+            for (int q = 0; q < DN_TB / 32; ++q) sum += sm[(j * 4 + r) * (DN_TB / 32) + q];
+            out[r * L + j0 + j] = sum;
+        }
+    }
+}
+
+extern "C" int qfnmx_hc_down_run(uintptr_t stream_, uintptr_t x, uintptr_t w, uintptr_t out,
+                                 int rows, int K, int L)
+{
+    musaStream_t s = (musaStream_t)stream_;
+    int grid = (L + DN_JB - 1) / DN_JB;
+    hc_down_kernel2<<<grid, DN_TB, 0, s>>>((const __mt_bfloat16*)x, (const __mt_bfloat16*)w,
+                                           (float*)out, rows, K, L);
+    return (int)musaGetLastError();
+}
