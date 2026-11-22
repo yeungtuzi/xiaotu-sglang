@@ -2898,3 +2898,37 @@ J67 那次实验时，容器里的 `libqfnmx_moe.so` 还是**旧签名**（`dn` 
 |---|---:|---:|
 | 4096 | 3583.5 | 13.83 |
 | 8192 | 3960.5 | 13.76 |
+
+---
+
+## 2026-11-22 22:10  J71 · 融合 GDN short-conv（micro 20.5×）+ 读 xtier/lsglang 得到的关键线索
+
+### 1) GDN short-conv 融合 kernel（新）
+
+`dev-docs/repro/ar_cpp/qfnmx_gdn_conv.mu`：把"index_select(状态) + cat + conv1d + silu + 状态移位"
+**合成一次 kernel**（卷积核 4、状态 3 列 ⇒ 每个 (slot,c) 只出一个输出，状态原地移位）。
+
+| 实现 | 耗时 |
+|---|---:|
+| 融合 kernel（1 次） | **5.16 µs** |
+| torch 链（3 个 kernel） | 105.80 µs |
+
+**20.5×**；`state max|diff| = 0`（状态更新逐位一致），`out` 相对误差 3.3e-3（bf16 输入舍入量级）。
+36 个 GDN 层 × 2 次/层 ⇒ 潜在省 ~7 ms/步（若线上同样比例）。**尚未接线**（下一轮）。
+
+### 2) 用户提示的 xtier 项目（`repos/xtier`）——三条可直接借鉴的线索
+
+1. **上游 SGLang 自带 `fused_hc_mix` 持久化 kernel**（`sglang/kernels/ops/gemm/hc_mix.py`），
+   一次 kernel 完成 down + gate + up（我们却是 5 个 op）。xtier 的 `packs/qwen4_exp/hc_mix.py`
+   还做了**重叠版**：去掉清零 pass 与第一个 grid barrier、CTA 提前做 `W_up` 的 TMA L2 预取，
+   在 4 行时 **16.3 → 13.4 µs/次**（生产上投机步 -1.7%），并注明"ported from lsglang_q3.8fn 的 hc_mix_triton.py"。
+2. **为什么我们一直没用上**：`fused_hc_mix_supported()` 里两道硬门——`if is_musa(): return False`、
+   以及 `hyper_input_normed.is_cuda`（MUSA tensor 的 `is_cuda` 是 False）。两道门都已放开（env 门控
+   `QFNMX_HC_MIX_MUSA=1`），但第一次试跑没生效（就是被 `is_cuda` 拦住，日志里仍是 `_qfnmx_hc_mix_tail`）。
+3. xtier 的 `packs/speculative` 提到"EAGLE 热词表 + 无损拒绝采样 + 草稿温度 + 按置信度截断"，
+   正是我们 MTP 档要继续调的方向（提高接受长度）。
+
+### 3) 待办（下一轮）
+
+1. 用 `QFNMX_HC_MIX_MUSA=1` 复测**真正的**持久化 hc_mix（这次 `is_cuda` 也放开了）；
+2. 把 GDN short-conv 融合 kernel 接到 decode 路径（`QFNMX_GDN_CONV=1` 门控），按同路径标准验收。

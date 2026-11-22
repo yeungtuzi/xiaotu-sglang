@@ -188,7 +188,10 @@ def fused_hc_mix_supported(
     from sglang.srt.utils.device import is_musa
 
     if is_musa():
-        return False
+        # QFNMX_HC_MIX_MUSA=1：允许在 MUSA 上尝试持久化 hc_mix kernel（设备原子 + 网格屏障）
+        import os as _os_hm
+        if _os_hm.environ.get("QFNMX_HC_MIX_MUSA", "0") != "1":
+            return False
     # The persistent kernel accumulates the down projection with
     # device-scope atomics, so summation order varies across replays.
     if _deterministic_inference():
@@ -197,8 +200,11 @@ def fused_hc_mix_supported(
 
     if not envs.SGLANG_HC_MIX_TRITON.get():
         return False
+    _dev_ok = hyper_input_normed.is_cuda or (
+        is_musa() and hyper_input_normed.device.type == "musa"
+    )
     return (
-        hyper_input_normed.is_cuda
+        _dev_ok
         and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
         and w_down.dtype == hyper_input_normed.dtype
         and w_up.dtype == hyper_input_normed.dtype
