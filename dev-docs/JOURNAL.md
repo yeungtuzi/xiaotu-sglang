@@ -5474,3 +5474,46 @@ NEW=64（prefill 占比仍不小），**属于"端到端聚合吞吐"而不是"�
 * 在 `ForwardBatch.init_new` 的**内部**插入计时（改函数体而不是替换属性）；
 * 或者更轻量：用 `QFNMX_STEP_LOG` 只在 `ModelRunner.forward` 的**函数体首尾**打点
   （普通方法，替换安全）。
+
+---
+
+## 2026-11-24 15:50  J135 · bs 的峰就是 192（256 的纯 decode 反而降到 535）；那 228 ms 在 `ModelRunner.forward` 内部、图之外
+
+### 一、bs=256 的纯 decode 边际速率**更低**
+
+| 并发 | NEW=64 | NEW=256 | 边际（纯 decode） |
+|---:|---:|---:|---:|
+| 192 | 377.05 | 549.72 | **648.8 tok/s** |
+| 256 | 340.47 | 468.34 | **535.4 tok/s** |
+
+⇒ **峰值在 192；256 反而降 17%**（KV 变长 + per-request 的固定成本 + 上下文竞争）。
+这也印证了"并发再大没有意义，反而互相打架"。
+
+### 二、图外的 228 ms 在 `ModelRunner.forward` **内部**
+
+新打点（只包装普通方法 `ModelRunner.forward`，避免上次的 classmethod 事故）：
+
+```
+ModelRunner.forward:            416.62 ms/call (n=100)
+scheduler.run_batch:            419.12 ms/call (n=100)
+scheduler.process_batch_result:   1.02 ms/call (n=100)
+图 replay (QFNMX_GRAPH_TIME):    188 ms
+```
+
+* `run_batch` 419 ms ≈ `ModelRunner.forward` 417 ms ⇒ **批次准备（ForwardBatch.init_new）只占 ~2.6 ms**，
+  之前把它猜成 235 ms 是**错的**；
+* 但 `ModelRunner.forward` 内部只有 188 ms 是图 replay ⇒ **228 ms 在 forward 内、图之外**。
+
+### 三、这 228 ms 是什么（下一轮要定位的最后一个黑盒）
+
+decode 的 `ModelRunner.forward` 在图模式下只做两件事：
+1. **把本步的输入张量拷进图的静态缓冲**（`input_ids / positions / seq_lens / out_cache_loc` 等，
+   都是 per-request 的 192 元素小张量）；
+2. `graph.replay()`（188 ms）。
+
+192 条请求 ≈ 1.19 ms/条，对几个小张量拷贝来说**异常大**，怀疑是：
+* `mrrope`/positions 的 Python 计算；
+* `out_cache_loc` 的构造（`req_to_token` 的 gather）；
+* 或者 static buffer 每次 `copy_` 前有 `.contiguous()` / dtype 转换。
+
+下一轮就在 forward 内部逐项打点（这些是普通方法体内的语句，插入安全）。
