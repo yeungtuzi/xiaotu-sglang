@@ -1,4 +1,9 @@
-# Qwen3.8-Flash-Next-MXFP4 @ 2×MTT S5000 技术报告
+# xiaotu-sglang MUSA 开发报告
+
+**主线**：xiaotu-sglang 在 MUSA 上的软件栈开发（格式支持 / 模型移植 / 算子 / 性能）。
+**案例**：Qwen3.8-Flash-Next-MXFP4（2×MTT S5000，TP=2）——用于跑通与调优的载体。
+**为什么特意选 MXFP4**：DeepSeek 系列已大量使用 FP4 专家权重；我方判断未来推理模型会大量采用 FP4/MXFP4
+（显存与带宽收益最大、精度可用分组缩放控制）。因此优先打通 MXFP4 通路，而非只调一个模型——打通后可复用于后续 FP4 模型。
 
 **环境**：worker32093 / 容器 `sgltest` / MUSA_VISIBLE_DEVICES=1,2（TP=2）/ 端口 31004
 MTT S5000 80 GB ×2 · driver 5.2.0-server · MUSA 4.3.5 · torch_musa 2.9.0
