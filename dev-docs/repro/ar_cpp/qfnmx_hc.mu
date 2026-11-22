@@ -101,7 +101,7 @@ extern "C" int qfnmx_hc_mix_run(uintptr_t stream_, uintptr_t x, uintptr_t w_down
 }
 
 // ===== HC combine 的门控投影：[1, K] @ [K, 4]（厂商 GEMV 在 N=4 上实测 67 µs/次，只读 80 KB!）=====
-#define INJ_TB 256
+#define INJ_TB 1024
 extern "C" __global__ void hc_inject_kernel(const __mt_bfloat16* __restrict__ x,
                                             const __mt_bfloat16* __restrict__ w,  // [4, K]
                                             float* __restrict__ out,            // [4]

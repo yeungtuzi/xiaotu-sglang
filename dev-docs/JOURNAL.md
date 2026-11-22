@@ -4640,3 +4640,42 @@ TileLang 在这个 fork 上的位运算/layout 支持有限，issue 1 可能在�
 | 纯内核时间 | 6.7 ms | 不可优化 |
 | **端到端 AR 代价** | **24 ms** | 其中 **~17 ms 是"等对端"** = 两 rank 逐层锁步的抖动 |
 | 摊薄手段 | MTP 5 token/步 → 23.4~28.0 tok/s；并发 8 → 66.3 tok/s | **已用尽** |
+
+---
+
+## 2026-11-24 02:50  J115 · HC inject 内核线程数 256→1024（单 kernel 7.1 µs，逐位一致），线上仍无收益（17.28 vs 17.31）
+
+### 依据
+
+图内 profiler 显示 `hc_inject_kernel` 96 次 × **9.0 µs = 0.87 ms**，而它一次只读
+4×10240 bf16 = 20 KB ⇒ **2.2 GB/s**，是典型的"单 block（grid=1）+ 串行 40 次读"的延迟受限。
+把它当低成本尝试：`#define INJ_TB 256 → 1024`（K=10240 时每线程 10 个元素）。
+
+### 结果
+
+| 指标 | 改前 | 改后 |
+|---|---:|---:|
+| 单 kernel（`test_inject.py`） | 8.3 µs | **7.1 µs** |
+| 数值 | — | **max\|diff\| = 0（逐位一致）** |
+| 线上 decode 4096 | 17.31 | **17.28**（噪声内） |
+
+⇒ 只有 1.2 µs/kernel 提升（0.12 ms/步），被 AR 等待吸收。改动保留（逐位一致、隔离更快）。
+
+### 但这条线索说明 HC inject 还有 6× 空间
+
+20 KB 读一次要 7 µs，说明**单 block 完全没能利用多 SM**。真正的做法是：
+把 10240 维的 4 个点积分给 **N 个 block** 各算一段，写 partials `[N,4]`；
+再让 `_qfnmx_hc_combine` 读 partials、求和后**在 combine 内核里做 `2*sigmoid`**
+（本来就已经把 gate 融进去了）——这样仍然是 2 个 kernel，但 inject 从 7 µs 降到 ~1.5 µs，
+96 次可省 **~0.5 ms**。下一轮做。
+
+### 本轮另一个未完成的尝试
+
+TileLang 版 w8a8 block-fp8 GEMV（`dev-docs/repro/test_tl_fp8_gemv.py`）仍然撞同一个
+`InverseAffineIterMap` 断言（`abs(scale)==1`）。已排除 scale 索引（改成 `WS[bn, ko]` 常量索引）
+后依旧失败 ⇒ 触发点是 **`T.Parallel(block_n, block_m)` 里对 `tot` 的读改写**
+（fragment 到 fragment 的累加），不是索引问题。
+
+⇒ TileLang 在这个 fork 上的 fragment 累加写法需要换成 `T.gemm(..., clear_accum=False)`
+直接累加到同一 fragment，再用**外层 `T.Parallel` 只做最后一次缩放**。
+这条留给下一轮（GEMM 版不涉及解包，优先打通）。
