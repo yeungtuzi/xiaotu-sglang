@@ -4176,3 +4176,49 @@ MoE 自研 kernel 只有 182 GB/s（`dn` 段 196 GB/s、`gu` 段 473 GB/s）。
 ⇒ 后续要么：
 1. 做**量级更大**的非 AR 优化（例如把 7.8 ms 的稠密 GEMM 打到 2×），
 2. 要么等 AR 解决后再回来捡这些 0.3–0.5 ms 的碎片。
+
+---
+
+## 2026-11-23 20:05  J104 · 量化地图查清：**lm_head / shared_expert / HC / router 全是 bf16（被 ignore）**，这是"全路径 FP8 化"最实的一块
+
+### checkpoint 的 quant 配置（`config.json.quantization_config`）
+
+| 模块 | 精度 |
+|---|---|
+| `*.mlp.experts`（48 层 + MTP） | **W4A8_MXFP4_FP8**（group 32） |
+| `linear_attn.in_proj_qkv / in_proj_z / out_proj`（36 层） | FP8_PB_WO |
+| `self_attn.q/k/v/o_proj`（12 层） | FP8_PB_WO |
+| **`lm_head`** | **bf16（在 ignore 列表里）** |
+| **`*.mlp.shared_expert.*` + `shared_expert_gate`** | **bf16** |
+| **`*hyper_connection*`** | **bf16** |
+| **`*.mlp.gate*`（router）** | **bf16** |
+| `*.self_attn.indexer*` / `*.ple.*` / `embed_tokens` | bf16 |
+
+### 每步要读多少（`model_weight_bytes.py` 权威数字）
+
+* 权重总量 54.21 GB；**单卡每步 4.90 GB**；HBM 1.3 TB/s ⇒ **3.77 ms 硬下限**（265 tok/s）。
+* 其中"全局"（embed/lm_head 等）4.53 GB：
+
+  - **`lm_head` bf16 = 1.27 GB，而且 decode 每步都必须整表读**（要出 logits）；
+  - `embed_tokens` 同为 1.27 GB，但每步只查 1 行（几乎不读）；
+  - `shared_expert` 543 MB、`hyper_connection` 52 MB、router 少量。
+
+⇒ **把 `lm_head` 换成 FP8 直接把每步 1.27 GB 砍到 0.64 GB，理论上省 ~0.5 ms/步（约 3%）**；
+再把 `shared_expert`（543 MB → 271 MB）也 FP8 化，再省 ~0.2 ms。
+
+两件加起来约 **0.7–0.9 ms/步（4–5%）**，是当前**最大的非 AR 单项**，且正好是用户要求的"全路径 FP8 化"。
+
+### 好消息：fork 里已有现成实现
+
+`src/python/sglang/srt/layers/lm_head_quant.py::quantize_lm_head(lm_head, "fp8_e4m3")`
+（128×128 block scales）+ `fp8_blockwise_lm_head_apply`；
+`qwen4_exp.py::_maybe_quantize_lm_head()` 在**加载期一次性**完成（对图捕获安全），
+由 `get_exec().features.lm_head_dtype` 触发。
+
+### 下一轮
+
+1. 先确认 `--lm-head-dtype` 这个 server arg 在本树里的注册位置（本地 repo 是部分镜像，
+   `features` 类不在 `srt/` 下），确认可用值；
+2. 用 `fp8_e4m3` 起服务，量 decode/prefill，跑 ruler + 语义闸门 + md5；
+3. 若 lm_head 的 fp8 apply 路径在 MUSA 上不可用，就退而改 **shared_expert → fp8**
+   （`fp8_shared_expert.py` 已有 SM120 版本，需加 MUSA 分支）。
