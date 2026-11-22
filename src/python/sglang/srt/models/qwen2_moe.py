@@ -258,7 +258,9 @@ def _qfnmx_moe_fast(hidden_states, experts, topk_output):
     st = _QFNMX_MOEK
     if st["bad"] or os.environ.get("QFNMX_MOE_KERNEL", "1") != "1":
         return None
-    if hidden_states.shape[0] != 1 or hidden_states.dtype is not torch.bfloat16:
+    M = int(hidden_states.shape[0])
+    # 只有 M==1 通过验收（M>1 的 MTP verify 路径产出退化，见 JOURNAL J67）
+    if M != 1 or hidden_states.dtype is not torch.bfloat16:
         return None
     w13 = getattr(experts, "w13_weight", None)
     s13 = getattr(experts, "w13_weight_scale", None)
@@ -270,44 +272,46 @@ def _qfnmx_moe_fast(hidden_states, experts, topk_output):
         return None
     ids = getattr(topk_output, "topk_ids", None)
     wts = getattr(topk_output, "topk_weights", None)
-    if ids is None or wts is None or ids.shape[0] != 1:
+    if ids is None or wts is None or ids.shape[0] != M:
         return None
     try:
         if st["lib"] is None:
             lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_moe.so")
             U, I32 = ctypes.c_uint64, ctypes.c_int32
             lib.qfnmx_moe_gu_run.restype = ctypes.c_int
-            lib.qfnmx_moe_gu_run.argtypes = [U, U, U, U, U, U, I32, I32, I32]
+            lib.qfnmx_moe_gu_run.argtypes = [U, U, U, U, U, U, U, I32, I32, I32]
             lib.qfnmx_moe_dn_run.restype = ctypes.c_int
-            lib.qfnmx_moe_dn_run.argtypes = [U, U, U, U, U, U, U, I32, I32, I32]
+            lib.qfnmx_moe_dn_run.argtypes = [U, U, U, U, U, U, U, I32, I32, I32, I32]
             st["lib"] = lib
         N13 = int(w13.shape[1])          # 2 * I_local
         K = int(w13.shape[2]) * 2        # hidden
         H = int(w2.shape[1])             # hidden
         I_loc = int(w13.shape[1]) // 2
-        nslots = int(ids.shape[1])
+        topk = int(ids.shape[1])
+        nslots = M * topk
         dev = hidden_states.device
-        key = (dev, N13, K, H, nslots)
+        key = (dev, N13, K, H, nslots, topk, M)
         b = st["buf"].get(key)
         if b is None:
             b = {
                 "ids": torch.zeros(nslots, dtype=torch.int32, device=dev),
+                "tok": torch.arange(M, dtype=torch.int32, device=dev).repeat_interleave(topk),
                 "wts": torch.zeros(nslots, dtype=torch.float32, device=dev),
                 "act": torch.zeros(nslots * I_loc, dtype=torch.float32, device=dev),
-                "out": torch.zeros(H, dtype=torch.float32, device=dev),
-                "outb": torch.zeros((1, H), dtype=torch.bfloat16, device=dev),
+                "out": torch.zeros((M, H), dtype=torch.float32, device=dev),
+                "outb": torch.zeros((M, H), dtype=torch.bfloat16, device=dev),
             }
             st["buf"][key] = b
-        b["ids"].copy_(ids[0].to(torch.int32))
-        b["wts"].copy_(wts[0].to(torch.float32))
-        b["out"].zero_()
+        b["ids"].copy_(ids.reshape(-1).to(torch.int32))
+        b["wts"].copy_(wts.reshape(-1).to(torch.float32))
+
         stream = torch.musa.current_stream().musa_stream
         rc = st["lib"].qfnmx_moe_gu_run(
             stream, hidden_states.data_ptr(), w13.data_ptr(), s13.data_ptr(),
-            b["ids"].data_ptr(), b["act"].data_ptr(), K, N13, nslots)
+            b["ids"].data_ptr(), b["tok"].data_ptr(), b["act"].data_ptr(), K, N13, nslots)
         rc |= st["lib"].qfnmx_moe_dn_run(
             stream, b["act"].data_ptr(), w2.data_ptr(), s2.data_ptr(), b["ids"].data_ptr(),
-            b["wts"].data_ptr(), b["out"].data_ptr(), I_loc, H, nslots)
+            b["wts"].data_ptr(), b["out"].data_ptr(), I_loc, H, topk, M)
         if rc != 0:
             st["bad"] = True
             return None

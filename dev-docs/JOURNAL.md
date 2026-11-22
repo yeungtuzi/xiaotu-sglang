@@ -2757,3 +2757,50 @@ packed u8（MXFP4），走 `_qfnmx_moe_fast()`（3 段 kernel + 持久缓冲，�
 ### 状态
 
 服务 `mkmtp`：MTP 3 步 + 自研 MoE，decode **22.34 / 22.18**。
+
+---
+
+## 2026-11-22 19:40  J67 · MoE kernel 推广到 M≤8：**微基准正确、线上 MTP 输出退化** ⇒ 收回到 M==1
+
+### 做的改动
+
+把 kernel 从"单 token"推广到"(token, expert) 槽位"（对齐蓝本 `kMaxA`）：
+`gu` 按 `tok[slot]` 取对应 token 的 x；`dn` 在 warp 内先循环 token 再循环该 token 的 topk。
+Python 侧一次把 `M × topk` 个 slot 铺平（`ids`/`wts` 展平、`tok = arange(M).repeat_interleave(topk)`）。
+
+微基准（M=4, topk=3, 12 slot）：**80.8 µs / 14.75 MB = 182 GB/s**，
+精度 `act` 相对 **4.5e-7**、`out` **8.8e-7** —— 数值是对的。
+
+### 线上结果（MTP 3 步）
+
+| 配置 | decode 4096 | decode 8192 | 结论 |
+|---|---:|---:|---|
+| MTP + 厂商 MoE（v53） | 22.39 | 19.93–22.18 | 基准 |
+| MTP + 自研 M≤8 | **23.64** | 20.71 | 快，但**语义闸门退化** |
+
+语义闸门（真实源码总结，160 token）出现**重复退化**：
+`...speculative decoding implementations/speculative decoding implementations/...` 连续重复。
+⇒ **MTP verify（M=4）路径下自研 kernel 的结果不可信**（`ruler` 三闸门却是 PASS 的，
+因为它们只做同配置内比较）。
+
+### 处置：**收缩到 M == 1**
+
+```python
+if M != 1 or hidden_states.dtype is not torch.bfloat16:
+    return None          # M>1 回退厂商路径
+```
+
+恢复后 MTP 档 decode 20.63–22.18（与 v53 持平），语义闸门正常。
+
+### 教训（写进纪律）
+
+**"微基准数值正确" 不能推出 "线上正确"**——M≤8 版本在合成数据上误差 1e-6，
+但在真实的 MTP verify 场景（每个 token 的 topk 可能含 `-1`/重复专家、`tok` 映射与
+`scheduler` 的真实 batch 布局不一致）就退化了。
+⇒ 对改变数值路径的改动，**必须在真实服务上跑语义闸门**，并且要看**长输出**（160+ token），
+短输出看不出重复退化。
+
+### 状态
+
+`mkmtp`/`mkm4`：MTP 3 步 + 自研 MoE（仅 M==1 生效），decode 20.6–22.2；
+非投机档 `mkm`：decode 13.83–13.90，prefill 3565–3583。两档均通过三闸门。
