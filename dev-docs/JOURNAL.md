@@ -5554,3 +5554,40 @@ GDN 状态：36 层 × 24 头 × 128 × 128 fp32 ≈ **1.5 MB/层/请求** ⇒ 3
 若确认是它们：
 * 检查 `--mamba-radix-cache-strategy` 的取值（我们现在用 `extra_buffer`）能否避免每步整池拷贝；
 * 或者只在"该请求的 mamba 状态真的变化"时才拷（增量），而不是每步全量。
+
+---
+
+## 2026-11-24 16:55  J137 · mamba 拷贝嫌疑**排除**（`MambaPool.copy_from` 与 COW 在 decode 中根本没被调用）；发现并修复一个把服务打挂的真凶
+
+### 一、事故根因（两次"服务起不来"其实是同一个）
+
+给 deployed 的 `memory_pool.py` / `forward_batch_info.py` 打点时代码里前置了 `import sys`，
+而这些文件第 24 行有 `from __future__ import annotations` ⇒
+
+```
+SyntaxError: from __future__ imports must occur at the beginning of the file
+```
+
+⇒ 上次 J134 归因为"classmethod 被覆盖"**是错的**，真凶是 `import sys` 放到了 `from __future__` 前面。
+修复：删掉前置的 `import sys`（两个文件都检查过），重启后 `SVC_UP`、并发 192 = 501.5 tok/s。
+
+**纪律**：给 Python 文件打补丁**绝不能往前置 import**；要加就加在文件末尾或用 `__import__`。
+
+### 二、mamba 嫌疑排除
+
+服务起来后跑 bs=192，日志里**没有** `MambaPool.copy_from` / `mamba_cow_clear` 的打点行：
+
+```
+[QFNMX_STEP_TIMING] ModelRunner.forward: 417.37 ms/call (n=100)
+（没有 MambaPool / mamba_cow 的行）
+```
+
+⇒ 这两个函数在 decode 路径里**一次都没被调用**（GDN 状态复用 `extra_buffer` 策略时不需要每步拷池）。
+J136 的"头号嫌疑"**排除**。
+
+### 三、下一步：数一下每步 replay 了几次
+
+`ModelRunner.forward` 417 ms，而图 replay 只有 188 ms。如果不是 mamba，
+最大胆的假设是**每步 replay 了两次**（417 ≈ 2×188 + 40）。已给
+`backend.replay` 加了调用计数（`QFNMX_REPLAY_COUNT`，随 `QFNMX_STEP_LOG` 生效），
+下一轮启动即可看到"每步几次、每次多少 ms"，这是最后一个未知量。

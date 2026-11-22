@@ -157,6 +157,25 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         static_forward_batch: ForwardBatch,
         **kwargs,
     ) -> Any:
+        # QFNMX_REPLAY_COUNT：统计每步被 replay 几次、各次耗时（定位"图外 228ms"）
+        import os as _os_rc
+
+        if _os_rc.environ.get("QFNMX_STEP_LOG", "0") == "1":
+            import time as _t_rc
+
+            _t0 = _t_rc.perf_counter()
+            _qfnmx_replay_profiled(self._graphs[shape_key])
+            _dt = (_t_rc.perf_counter() - _t0) * 1e3
+            _st = _qfnmx_rep_st
+            _st["n"] += 1
+            _st["t"] += _dt
+            if _st["n"] % 100 == 0:
+                print(
+                    f"[QFNMX_REPLAY_COUNT] backend.replay: {_st['t'] / _st['n']:.2f} ms/call "
+                    f"(calls={_st['n']})",
+                    flush=True,
+                )
+            return self._outputs[shape_key]
         _qfnmx_replay_profiled(self._graphs[shape_key])  # QFNMX_GRAPH_PROF
         return self._outputs[shape_key]
 
@@ -168,6 +187,7 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
 
 # ================= QFNMX_GRAPH_PROF =================
 _QFNMX_GP = {"n": 0, "done": False}
+_qfnmx_rep_st = {"n": 0, "t": 0.0}
 
 
 def _qfnmx_replay_profiled(graph, tag=""):
