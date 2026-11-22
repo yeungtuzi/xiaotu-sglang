@@ -2570,3 +2570,41 @@ per-(token,expert) 槽位、LUT 解 nibble、split-K 原子累加），目标把
 ### 服务状态
 
 `base42`：prefill **3579.9 @4096**，decode **13.26**。
+
+---
+
+## 2026-11-22 16:20  J62 · 自研 MXFP4 小 M MoE kernel 跑通：数值相对误差 ~1e-7，**47 µs / 7.4 MB（156 GB/s）**
+
+### 布局确认（本树，与 xiaotu-llm 蓝本相反）
+
+`src/python/sglang/srt/layers/quantization/mxfp4.py:571`：
+`w13_weight = [E, 2*I_per_partition, hidden/2]` int8，`w13_weight_scale = [E, 2*I, hidden/32]` u8(e8m0)。
+即 **`[E, N, K/2]`（N 大、K 小、K 维连续）**，而蓝本是 `[S, K/2, N]`。
+所以本树更适合"每 warp 一个输出列、32 lane 沿 K 连续读 uint32"的合并访存写法。
+
+### 两版对比（同测试，6 个 slot，合成数据）
+
+| 版本 | 三段合计 | 有效带宽 | 说明 |
+|---|---:|---:|---|
+| v1：每线程一个输出列（同列内顺序读） | 626.9 µs | 12 GB/s | **跨线程 stride = 1280 B，完全非合并** |
+| **v2：每 warp 一个输出列（32 lane 沿 K 合并）** | **47.4 µs** | **156 GB/s** | 比 v1 快 **13.2×** |
+
+数值（v2，对照 torch 反量化参考）：
+`gu max|diff| = 0.00195`（量级 1.2e4，相对 **1.6e-7**）；
+`act` 相对 1.6e-7；`out` 相对 3.8e-7 —— 都是 fp32 累加顺序差异量级。
+
+### 换算到线上的预期收益
+
+线上每层 10 个 slot ⇒ 47.4 × 10/6 ≈ **79 µs/层** ⇒ 48 层 ≈ **3.8 ms/步**，
+而当前 MoE 实测 **19 ms/步**（J61 置零探针）⇒ **预计省 ~15 ms/步 = decode +26%**（13.3 → ~16.8）。
+
+### 文件
+
+* kernel：`dev-docs/repro/ar_cpp/qfnmx_moe.mu`（`qfnmx_moe_gu_run` / `qfnmx_moe_swiglu_run` / `qfnmx_moe_dn_run`）
+* 测试：`dev-docs/repro/ar_cpp/test_moe.py`（torch 反量化参考 + 事件计时）
+
+### 下一步（接线）
+
+在 `Qwen2MoeSparseMoeBlock.forward` 的 decode(bs=1) 分支里，用这三个 kernel 替换"路由专家"部分，
+保留 shared expert 与 TP all-reduce 不动；然后按"同路径改动"标准要求**逐字一致**，
+再做 5 次去极值的速度对比。
