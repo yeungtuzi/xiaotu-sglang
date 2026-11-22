@@ -196,6 +196,56 @@ def _qfnmx_hc_inject(normed_residual, block_inject_weight, hc):
         return None
 
 
+def _qfnmx_hc_inject_gate(normed_residual, block_inject_weight, hc):
+    """一次拿到 2*sigmoid(logit/hc)，省掉 Python 侧 sigmoid + mul 两个 kernel。"""
+    import ctypes
+
+    import torch
+
+    st = _QFNMX_HC_INJ
+    if st["bad"]:
+        return None
+    try:
+        if st["lib"] is None:
+            return None
+        x = normed_residual
+        w = block_inject_weight
+        if (
+            x.shape[0] != 1
+            or w.shape[0] != 4
+            or w.shape[1] != x.shape[1]
+            or x.shape[1] % 256 != 0
+            or x.dtype is not torch.bfloat16
+            or w.dtype is not torch.bfloat16
+            or not x.is_contiguous()
+            or not w.is_contiguous()
+        ):
+            return None
+        key = (x.device, x.shape[1])
+        bufs = st.setdefault("gate_buf", {})
+        pair = bufs.get(key)
+        if pair is None:
+            pair = (
+                torch.empty(4, dtype=torch.float32, device=x.device),
+                torch.empty(4, dtype=torch.float32, device=x.device),
+            )
+            bufs[key] = pair
+            st["lib"].qfnmx_hc_inject_gate_run.restype = ctypes.c_int
+            st["lib"].qfnmx_hc_inject_gate_run.argtypes = [ctypes.c_uint64] * 5 + [
+                ctypes.c_int
+            ] * 2
+        rc = st["lib"].qfnmx_hc_inject_gate_run(
+            torch.musa.current_stream().musa_stream,
+            x.data_ptr(), w.data_ptr(), pair[0].data_ptr(), pair[1].data_ptr(),
+            int(x.shape[1]), int(hc),
+        )
+        if rc != 0:
+            return None
+        return pair[1].view(1, 4)
+    except Exception:
+        return None
+
+
 # ===== QFNMX_HC_DOWN：HC mix 的 down 投影 [1,K]@[K,L]（厂商 GEMV 线上 55 µs，自研 21 µs）=====
 _QFNMX_HC_DN = {"lib": None, "buf": {}, "bad": False}
 
@@ -523,15 +573,23 @@ class GatedResidual(HyperConnectionBase):
             hs: int,
         ) -> torch.Tensor:
             # QFNMX_HC_INJECT：rows=1（decode）时用自研 kernel 取代厂商 GEMV（8.3 vs 242 µs/次）
-            _inj = None
+            _gate = None
             if _os_hct.environ.get("QFNMX_HC_INJECT", "1") == "1":
-                _inj = _qfnmx_hc_inject(normed_residual, block_inject_weight, hc)
-            if _inj is not None:
-                block_inject_weight_out = 2 * torch.sigmoid(_inj)
-            else:
-                block_inject_weight_out = 2 * torch.sigmoid(
-                    F.linear(normed_residual, block_inject_weight) / hc
+                _gate = _qfnmx_hc_inject_gate(
+                    normed_residual, block_inject_weight, hc
                 )
+            if _gate is not None:
+                block_inject_weight_out = _gate
+            else:
+                _inj = None
+                if _os_hct.environ.get("QFNMX_HC_INJECT", "1") == "1":
+                    _inj = _qfnmx_hc_inject(normed_residual, block_inject_weight, hc)
+                if _inj is not None:
+                    block_inject_weight_out = 2 * torch.sigmoid(_inj)
+                else:
+                    block_inject_weight_out = 2 * torch.sigmoid(
+                        F.linear(normed_residual, block_inject_weight) / hc
+                    )
             if _os_hct.environ.get("QFNMX_HC_TRITON", "1") == "1":
                 return _qfnmx_hc_combine_impl(
                     residual, block_output, block_inject_weight_out, hc, hs

@@ -105,6 +105,7 @@ extern "C" int qfnmx_hc_mix_run(uintptr_t stream_, uintptr_t x, uintptr_t w_down
 extern "C" __global__ void hc_inject_kernel(const __mt_bfloat16* __restrict__ x,
                                             const __mt_bfloat16* __restrict__ w,  // [4, K]
                                             float* __restrict__ out,            // [4]
+                                            float* __restrict__ gate,           // [4] 2*sigmoid(out)
                                             int K, int inv_hc)
 {
     const int t = threadIdx.x;
@@ -148,7 +149,9 @@ extern "C" __global__ void hc_inject_kernel(const __mt_bfloat16* __restrict__ x,
     if (t < 4) {
         float s = 0.f;
         for (int j = 0; j < INJ_TB / 32; ++j) s += sm[t * (INJ_TB / 32) + j];
-        out[t] = s / (float)inv_hc;
+        const float v = s / (float)inv_hc;
+        out[t] = v;
+        if (gate) gate[t] = 2.f / (1.f + expf(-v));
     }
 }
 
@@ -157,7 +160,17 @@ extern "C" int qfnmx_hc_inject_run(uintptr_t stream_, uintptr_t x, uintptr_t w, 
 {
     musaStream_t s = (musaStream_t)stream_;
     hc_inject_kernel<<<1, INJ_TB, 0, s>>>((const __mt_bfloat16*)x, (const __mt_bfloat16*)w,
-                                          (float*)out, K, hc);
+                                          (float*)out, nullptr, K, hc);
+    return (int)musaGetLastError();
+}
+
+// 带 gate 输出（2*sigmoid(logit/hc)）的版本：省掉 Python 侧 sigmoid + mul 两个 kernel
+extern "C" int qfnmx_hc_inject_gate_run(uintptr_t stream_, uintptr_t x, uintptr_t w,
+                                        uintptr_t out, uintptr_t gate, int K, int hc)
+{
+    musaStream_t s = (musaStream_t)stream_;
+    hc_inject_kernel<<<1, INJ_TB, 0, s>>>((const __mt_bfloat16*)x, (const __mt_bfloat16*)w,
+                                          (float*)out, (float*)gate, K, hc);
     return (int)musaGetLastError();
 }
 

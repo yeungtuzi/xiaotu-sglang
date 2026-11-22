@@ -4053,3 +4053,42 @@ profiler 拿不到 Python 侧的输入形状。这条路走不通。
 在 `hyperconnection.py` 里把每层的 HC 三段（inject / mix_tail / combine）连同其前后的
 `silu`/`sigmoid`/`mul`/`add` 合成 **1–2 个 Triton kernel**，全部用预分配缓冲（capture-safe）。
 目标：HC 段 kernel 数 289+200 → ~150，省 **2–3 ms**；验收仍按 §8 分级（ruler + 语义 + 速度）。
+
+---
+
+## 2026-11-23 17:55  J101 · HC gate 融合（inject 内核直出 2·sigmoid）落地：decode 17.20 → **17.31**
+## 但**收益远小于"8 µs/边界"的预测** ⇒ 边界成本并不均匀，减 kernel 数不是高杠杆
+
+### 改动
+
+`qfnmx_hc.mu::hc_inject_kernel` 增加 `gate` 输出（`2/(1+exp(-v))`，v 已除以 hc），
+新增 `qfnmx_hc_inject_gate_run`；Python 侧 `_combine_compute` 直接用它，
+省掉原来的 `2 * torch.sigmoid(_inj)`（**每层 2 处，共 192 个 kernel/步**）。
+
+### 结果
+
+| 指标 | 改前 | 改后 |
+|---|---:|---:|
+| prefill 4096 | 3630.2 | **3644.4** |
+| decode 4096 | 17.20 | **17.31** |
+| md5 | `4bd9b360…` | `8a855aef…`（sigmoid 改在 kernel 内用 expf 计算，fp32 级差异） |
+
+验收：**ruler PASS**；4294 载荷输出为连贯的 `public_methods` 列表（切题）。
+
+### 重要的负结果：**"少一个 kernel 省 8 µs"不成立**
+
+按 J99 的推算，去掉 192 个 kernel 应该省 **0.7–1.5 ms**（17.20 → 17.6~17.9）。
+实测只省 **0.11 ms** ⇒ 真实边界成本约 **0.6 µs/kernel**，比推断小一个数量级。
+
+⇒ 说明那 25 ms 空隙**不是均匀分摊在 3175 个 kernel 上**，而是集中在少数几个
+"等对端/等同步"的点上（AR 的 11.6 ms 是已确认的一处，另有约 13 ms 未定位）。
+**"靠融合减少 kernel 数"这条路的收益远低于预期，不应作为主线。**
+
+### 主线修正（再次）
+
+| 方向 | 证据 | 判断 |
+|---|---|---|
+| AR 等待 11.6 ms | J97（NO_AR 省 18.5 ms，AR 内核只 6.9 ms） | **最大单项**，但需自研 AR 或厂家 |
+| 稠密 GEMM 7.8 ms（48% 带宽） | J96 | 2× 空间，厂商内核难改 |
+| MoE 自研 3.9 ms（23% 带宽） | J96 | 可提到 400+ GB/s，−1.5 ms |
+| kernel 数量 | 本轮实测 | **低杠杆，放弃** |
