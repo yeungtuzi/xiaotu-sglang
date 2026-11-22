@@ -5517,3 +5517,40 @@ decode 的 `ModelRunner.forward` 在图模式下只做两件事：
 * 或者 static buffer 每次 `copy_` 前有 `.contiguous()` / dtype 转换。
 
 下一轮就在 forward 内部逐项打点（这些是普通方法体内的语句，插入安全）。
+
+---
+
+## 2026-11-24 16:20  J136 · 228 ms 缩小到 `_forward_raw` 内部：**头号嫌疑是 mamba（GDN）状态池的每步 copy**
+
+### 代码路径（deployed `model_runner.py`）
+
+```
+forward()            # 417 ms（已打点）
+ └─ _forward_raw()
+      ├─ mamba_pool.copy_from(...)                              ← 每步、按请求
+      ├─ if can_run_graph: self.decode_cuda_graph_runner.replay()   # 只有 graph.replay()，188 ms
+      ├─ self._maybe_execute_deferred_mamba_cow_and_clear(...)   ← 每步、按请求
+      └─ ...
+```
+
+关键点：**我们这个 fork 的 `replay()` 只做 `graph.replay()`**（`full_cuda_graph_backend.py:154-161`，
+没有 static buffer 拷贝），所以 228 ms **不可能是"图输入拷贝"**，只能在 replay 前后的 Python 里。
+
+而 replay 前后正好有两处**按请求**的 mamba 池操作：
+`mamba_pool.copy_from(...)` 与 `_maybe_execute_deferred_mamba_cow_and_clear(...)`。
+
+### 量级估算（支持这个怀疑）
+
+GDN 状态：36 层 × 24 头 × 128 × 128 fp32 ≈ **1.5 MB/层/请求** ⇒ 36 层 ≈ **54 MB/请求**。
+192 条并发 ⇒ 每步 **10.4 GB** 的状态搬运；即使按 1500 GB/s 也要 **7 ms**，
+若实现里还有 COW/索引开销（Per-request Python 循环 + 非连续拷贝），到 200 ms 量级并不奇怪。
+
+### 下一轮
+
+在 deployed `model_runner.py` 里给这两处打点（普通语句插入，安全）：
+* `pool.mamba_pool.copy_from(...)` 的耗时；
+* `_maybe_execute_deferred_mamba_cow_and_clear(...)` 的耗时。
+
+若确认是它们：
+* 检查 `--mamba-radix-cache-strategy` 的取值（我们现在用 `extra_buffer`）能否避免每步整池拷贝；
+* 或者只在"该请求的 mamba 状态真的变化"时才拷（增量），而不是每步全量。
