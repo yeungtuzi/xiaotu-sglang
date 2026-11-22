@@ -1,0 +1,97 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='1240' height='700' viewBox='0 0 1240 700'>
+<rect width='1240' height='700' fill='#fbfbfb'/>
+<text x='28' y='34' font-size='17' font-weight='bold' fill='#111' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>Qwen3.8-Flash-Next-MXFP4 on 2x MTT S5000 (TP=2): prefill vs prompt, decode vs concurrency</text>
+<rect x='90' y='70' width='500' height='380' fill='#fff' stroke='#bbb'/>
+<line x1='90' y1='450.0' x2='590' y2='450.0' stroke='#eee'/>
+<text x='82' y='454.0' font-size='11' text-anchor='end' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>0</text>
+<line x1='90' y1='365.6' x2='590' y2='365.6' stroke='#eee'/>
+<text x='82' y='369.6' font-size='11' text-anchor='end' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>1000</text>
+<line x1='90' y1='281.1' x2='590' y2='281.1' stroke='#eee'/>
+<text x='82' y='285.1' font-size='11' text-anchor='end' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>2000</text>
+<line x1='90' y1='196.7' x2='590' y2='196.7' stroke='#eee'/>
+<text x='82' y='200.7' font-size='11' text-anchor='end' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>3000</text>
+<line x1='90' y1='112.2' x2='590' y2='112.2' stroke='#eee'/>
+<text x='82' y='116.2' font-size='11' text-anchor='end' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>4000</text>
+<line x1='90.0' y1='70' x2='90.0' y2='450' stroke='#f2f2f2'/>
+<text x='90.0' y='466' font-size='11' text-anchor='middle' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>512</text>
+<line x1='203.3' y1='70' x2='203.3' y2='450' stroke='#f2f2f2'/>
+<text x='203.3' y='466' font-size='11' text-anchor='middle' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>1K</text>
+<line x1='316.5' y1='70' x2='316.5' y2='450' stroke='#f2f2f2'/>
+<text x='316.5' y='466' font-size='11' text-anchor='middle' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>2K</text>
+<line x1='429.8' y1='70' x2='429.8' y2='450' stroke='#f2f2f2'/>
+<text x='429.8' y='466' font-size='11' text-anchor='middle' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>4K</text>
+<line x1='543.0' y1='70' x2='543.0' y2='450' stroke='#f2f2f2'/>
+<text x='543.0' y='466' font-size='11' text-anchor='middle' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>8K</text>
+<line x1='590.0' y1='70' x2='590.0' y2='450' stroke='#f2f2f2'/>
+<text x='590.0' y='466' font-size='11' text-anchor='middle' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>10K</text>
+<text x='340.0' y='488' font-size='12.5' text-anchor='middle' fill='#222' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>prompt length (tokens, log scale)</text>
+<text x='44' y='260.0' font-size='12.5' text-anchor='middle' fill='#222' transform='rotate(-90 44 260.0)' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>prefill tok/s</text>
+<text x='90' y='60' font-size='13.5' font-weight='bold' fill='#111' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>Prefill throughput</text>
+<polyline points='90.0,342.2 203.3,275.7 316.5,201.0 429.8,142.6 543.0,111.8 590.0,101.0' fill='none' stroke='#1f6fb2' stroke-width='2.2'/>
+<circle cx='90.0' cy='342.2' r='3.4' fill='#1f6fb2'/>
+<circle cx='203.3' cy='275.7' r='3.4' fill='#1f6fb2'/>
+<circle cx='316.5' cy='201.0' r='3.4' fill='#1f6fb2'/>
+<circle cx='429.8' cy='142.6' r='3.4' fill='#1f6fb2'/>
+<circle cx='543.0' cy='111.8' r='3.4' fill='#1f6fb2'/>
+<circle cx='590.0' cy='101.0' r='3.4' fill='#1f6fb2'/>
+<rect x='660' y='70' width='500' height='380' fill='#fff' stroke='#bbb'/>
+<line x1='660' y1='450.0' x2='1160' y2='450.0' stroke='#eee'/>
+<text x='652' y='454.0' font-size='11' text-anchor='end' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>0</text>
+<line x1='660' y1='359.5' x2='1160' y2='359.5' stroke='#eee'/>
+<text x='652' y='363.5' font-size='11' text-anchor='end' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>100</text>
+<line x1='660' y1='269.0' x2='1160' y2='269.0' stroke='#eee'/>
+<text x='652' y='273.0' font-size='11' text-anchor='end' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>200</text>
+<line x1='660' y1='178.6' x2='1160' y2='178.6' stroke='#eee'/>
+<text x='652' y='182.6' font-size='11' text-anchor='end' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>300</text>
+<line x1='660' y1='88.1' x2='1160' y2='88.1' stroke='#eee'/>
+<text x='652' y='92.1' font-size='11' text-anchor='end' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>400</text>
+<line x1='660.0' y1='70' x2='660.0' y2='450' stroke='#f2f2f2'/>
+<text x='660.0' y='466' font-size='11' text-anchor='middle' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>1</text>
+<line x1='722.5' y1='70' x2='722.5' y2='450' stroke='#f2f2f2'/>
+<text x='722.5' y='466' font-size='11' text-anchor='middle' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>2</text>
+<line x1='785.0' y1='70' x2='785.0' y2='450' stroke='#f2f2f2'/>
+<text x='785.0' y='466' font-size='11' text-anchor='middle' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>4</text>
+<line x1='847.5' y1='70' x2='847.5' y2='450' stroke='#f2f2f2'/>
+<text x='847.5' y='466' font-size='11' text-anchor='middle' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>8</text>
+<line x1='910.0' y1='70' x2='910.0' y2='450' stroke='#f2f2f2'/>
+<text x='910.0' y='466' font-size='11' text-anchor='middle' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>16</text>
+<line x1='972.5' y1='70' x2='972.5' y2='450' stroke='#f2f2f2'/>
+<text x='972.5' y='466' font-size='11' text-anchor='middle' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>32</text>
+<line x1='1035.0' y1='70' x2='1035.0' y2='450' stroke='#f2f2f2'/>
+<text x='1035.0' y='466' font-size='11' text-anchor='middle' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>64</text>
+<line x1='1097.5' y1='70' x2='1097.5' y2='450' stroke='#f2f2f2'/>
+<text x='1097.5' y='466' font-size='11' text-anchor='middle' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>128</text>
+<line x1='1160.0' y1='70' x2='1160.0' y2='450' stroke='#f2f2f2'/>
+<text x='1160.0' y='466' font-size='11' text-anchor='middle' fill='#555' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>256</text>
+<text x='910.0' y='488' font-size='12.5' text-anchor='middle' fill='#222' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>concurrent requests (log scale)</text>
+<text x='614' y='260.0' font-size='12.5' text-anchor='middle' fill='#222' transform='rotate(-90 614 260.0)' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>aggregate decode tok/s</text>
+<text x='660' y='60' font-size='13.5' font-weight='bold' fill='#111' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>Decode throughput vs concurrency</text>
+<polyline points='660.0,435.1 785.0,412.3 847.5,387.6 910.0,339.3 972.5,285.0 1035.0,218.4 1097.5,146.6 1134.1,111.3 1160.0,141.5' fill='none' stroke='#c0392b' stroke-width='2.2'/>
+<circle cx='660.0' cy='435.1' r='3.4' fill='#c0392b'/>
+<circle cx='785.0' cy='412.3' r='3.4' fill='#c0392b'/>
+<circle cx='847.5' cy='387.6' r='3.4' fill='#c0392b'/>
+<circle cx='910.0' cy='339.3' r='3.4' fill='#c0392b'/>
+<circle cx='972.5' cy='285.0' r='3.4' fill='#c0392b'/>
+<circle cx='1035.0' cy='218.4' r='3.4' fill='#c0392b'/>
+<circle cx='1097.5' cy='146.6' r='3.4' fill='#c0392b'/>
+<circle cx='1134.1' cy='111.3' r='3.4' fill='#c0392b'/>
+<circle cx='1160.0' cy='141.5' r='3.4' fill='#c0392b'/>
+<polyline points='660.0,435.9 785.0,415.9 847.5,397.1 910.0,342.7 972.5,284.9 1035.0,219.2 1097.5,143.3 1134.1,107.4 1160.0,142.1' fill='none' stroke='#2e8b57' stroke-width='2.2' stroke-dasharray='6,4'/>
+<circle cx='660.0' cy='435.9' r='3.4' fill='#2e8b57'/>
+<circle cx='785.0' cy='415.9' r='3.4' fill='#2e8b57'/>
+<circle cx='847.5' cy='397.1' r='3.4' fill='#2e8b57'/>
+<circle cx='910.0' cy='342.7' r='3.4' fill='#2e8b57'/>
+<circle cx='972.5' cy='284.9' r='3.4' fill='#2e8b57'/>
+<circle cx='1035.0' cy='219.2' r='3.4' fill='#2e8b57'/>
+<circle cx='1097.5' cy='143.3' r='3.4' fill='#2e8b57'/>
+<circle cx='1134.1' cy='107.4' r='3.4' fill='#2e8b57'/>
+<circle cx='1160.0' cy='142.1' r='3.4' fill='#2e8b57'/>
+<line x1='700' y1='88' x2='738' y2='88' stroke='#c0392b' stroke-width='2.2'/>
+<text x='746' y='92' font-size='12' fill='#222' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>self-written MXFP4 MoE kernel</text>
+<line x1='700' y1='110' x2='738' y2='110' stroke='#2e8b57' stroke-width='2.2' stroke-dasharray='6,4'/>
+<text x='746' y='114' font-size='12' fill='#222' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>vendor grouped-MoE kernel</text>
+<text x='28' y='505' font-size='11.5' fill='#333' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>硬件: 2x MTT S5000 (80 GB each), TP=2, GPU1/GPU2 经 MTLink 互联 · 单卡 HBM 顺序读实测 1535 GB/s、随机 16 B 202 GB/s、HBM 延迟 ~290 ns</text>
+<text x='28' y='529' font-size='11.5' fill='#333' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>驱动: MTT driver 5.2.0-server (mthreads-gmi 2.4.2) · 软件栈: MUSA 4.3.5, torch_musa 2.9.0 · 推理引擎: SGLang 0.5.16-musa (版本串 0.0.0.dev12939+gcf872e688)</text>
+<text x='28' y='553' font-size='11.5' fill='#333' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>口径: 单请求 prompt=512 tok、输出 64 tok、temperature=0、ignore_eos；decode 曲线为 N 个并发请求的聚合吞吐；prefill 曲线为单请求、输出 8 tok；数值取自同一服务实例的实测。</text>
+<text x='28' y='577' font-size='11.5' fill='#333' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>注: 两套 MoE kernel 在全部并发点差异 &lt;3%（噪声内），吞吐峰值出现在并发 192（~375 tok/s），并发 256 因上下文竞争回落到 ~340 tok/s。</text>
+</svg>
