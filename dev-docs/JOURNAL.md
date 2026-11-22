@@ -3856,3 +3856,54 @@ decode 从本轮起点 **12.5 → 17.20 tok/s（+37.6%）**；
 
 `SKIP_MOE` / `SKIP_LINATTN` / `SKIP_FULLATTN` / `HC_SKIP_ALL`（均 `NO_AR=1`），
 每个约 8 分钟，四个跑完约 35 分钟。结果用于把 39.6 ms（无 AR）的剩余成本全部钉死。
+
+---
+
+## 2026-11-23 14:05  J96 · **图内 profiler 给出决定性分解：kernel 时间只有 33.65 ms，另有 ~25 ms 是空隙（依赖/等待）**
+## 且 `_gemv`/MoE 的真实数字远小于早先反推值
+
+`QFNMX_GRAPH_PROF=1`（在第 5 次 replay 上做一次 torch.profiler，按 kernel 名聚合设备时间）：
+
+```
+[QFNMX_GRAPH_PROF_AGG] total_device=33.65ms kernels=3175
+   6.36ms n=146 avg= 43.6us  mcclKernel_AllReduce_RING_SIMPLE_Sum___mt_bfloat16
+   3.02ms n=157 avg= 19.2us  musa_asm_bf16...ssgemm_nt_tce_384_64x16B128_epilog
+   2.08ms n=48  avg= 43.3us  moe_dn_kernel
+   1.80ms n=48  avg= 37.5us  moe_gu_kernel
+   1.77ms n=36  avg= 49.1us  fused_recurrent_gated_delta_rule_packed_decode_kernel
+   1.64ms n=99  avg= 16.6us  musa_asm_bf16...ssgemm_nt_tce_128_32x128B128
+   1.17ms n=48  avg= 24.3us  topk_softmax_warp_kernel
+   0.98ms n=36  avg= 27.2us  musa_asm_e4m3...ssgemm_nt_tce_128_32x128B128
+   0.83ms n=96  avg=  8.7us  hc_inject_kernel
+   0.75ms n=48  avg= 15.7us  musa_asm_bf16...ssgemm_nt_tce_256_64x32B128
+   0.70ms n=36  avg= 19.5us  musa_asm_bf16...ssgemm_nt_tce_128_64x64B128
+   0.68ms n=48  avg= 14.1us  musa_asm_e4m3...ssgemm_nt_tce_256_64x64B128
+   0.67ms n=100 avg=  6.7us  _qfnmx_ggn_kernel
+   0.57ms n=12  avg= 47.4us  _topk1_kernel
+```
+
+### 三个结论（推翻前面几个反推值）
+
+1. **kernel 设备时间合计 33.65 ms，而一步是 58.9 ms ⇒ 有 ~25 ms 是"空隙"**
+   （依赖串行 + 等待），占 **42%**。这是目前最大的单项，且性质是**延迟**不是带宽。
+2. **MoE 路由专家只有 3.88 ms**（`moe_gu` 1.80 + `moe_dn` 2.08），
+   远小于早先反推的 12.4 ms —— 那次 `SKIP_MOE` 的差值里混进了大量连带空隙。
+   同理 **shared expert 1.5 ms**（已单独测过）也与这里一致。
+3. **稠密 GEMM 用的是厂商汇编 kernel**（`musa_asm_*_ssgemm_*`），合计 **7.77 ms**；
+   权重每步 4.90 GB ÷ 1.3 TB/s = 3.77 ms 下限 ⇒ **达成率 48%**，不算差，但仍有 2× 空间。
+4. MCCL all-reduce **设备时间只有 6.36 ms**（146 次 × 43.6 µs），
+   但关掉 AR 端到端省 **18.5 ms** ⇒ **~12 ms 是等待/空隙**，不是 MCCL 内核本身慢。
+   ⇒ 这与用户"8 卡能用 TP=8"的判断一致：**问题是串行等待，不是带宽。**
+
+### 方向修正（重要）
+
+* 之前"融合算子省 X ms"的估算几乎都建立在"kernel 慢"上，**现在知道瓶颈是依赖链与等待**；
+* 下一步的主攻方向应是 **并发/重叠**（用户早前指出的方向）：
+  1. 把 AR 与下一层的计算重叠（第二 stream，图内多 stream 捕获）；
+  2. 缩短关键路径上的依赖（例如 MoE 的两条 AR 合并、indexer 与 attention 的依赖）；
+  3. 3175 个 kernel 里 2500 个小 kernel 合计 10.6 ms（avg 3.3 µs）——它们主要贡献**依赖深度**。
+
+### 环境提示
+
+`QFNMX_GRAPH_PROF=1` 这条路可用且**在图内**（不是早先那种 off-graph 高估 3.5× 的 profiler），
+后续所有归因都应该用它，而不是靠 SKIP_* 反推。
