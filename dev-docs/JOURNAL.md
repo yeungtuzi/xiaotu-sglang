@@ -3476,3 +3476,44 @@ capture 期数值与生产逐位一致；但 **replay 期下游读到的内容�
 ### 状态
 
 `QFNMX_QSA_FAST` 默认关；服务回 `base53`。
+
+---
+
+## 2026-11-23 07:05  J86 · Triton 版跑通：**decode 13.87 → 15.94（+15%）**；但 md5 与 ctypes 版**完全相同**（同样"错"）⇒ 差异来自共享假设
+
+### Triton 实现与实测
+
+`qsa/qfnmx_triton.py`：`_split_kernel`（grid=(QH,SPLITS)，online softmax 分块累积）+ `_combine_kernel`。
+
+| 版本 | 微基准 | 说明 |
+|---|---:|---|
+| torch 参考 | 482.3 µs | 现状 |
+| **Triton（splits=16）** | **127.3 µs** | 3.8×，`max|diff|=1.2e-4`（bf16 级） |
+| Triton（splits=8 / 32） | 6508 / 3131 µs | 分块数不合适，弃用 |
+
+修过一个 **NaN** bug：整块 slot 全为 -1 时 `m` 与 `m_new` 都是 -inf，
+`exp(-inf − -inf) = nan` 污染输出 ⇒ 用 `-1e30` 兜底（combine 同理）。
+
+### 服务内结果（图开）
+
+| 配置 | decode 4096 | md5 |
+|---|---:|---|
+| 基线 | 13.87 | `ed84233…` |
+| **Triton 版** | **15.94（+15%）** | `99949e6…` |
+
+### 关键线索：**两种完全不同的实现给出同一个 md5**
+
+ctypes 的 MUSA kernel 与 Triton kernel 在实现、语言、调度上完全不同，
+但在图内**产出一模一样的（错误）文本**（`99949e6…`）。
+⇒ 说明"错"不是实现细节，而是**共享的语义假设**：我们绕过了 `_forward_varlen_sparse`，
+而它对 `valid_counts` / compact gather 的处理与"mask 掉 -1"并不等价
+（很可能 topk 里无效项的位置/计数语义不同，或者 `metadata.fa2_*` 在图内另有依赖）。
+
+而**关图时两者又都正确** ⇒ `_forward_varlen_sparse` 在图内与 eager 下的行为也不同，
+这才是真正要查的点。
+
+### 下一轮
+
+把 `_forward_varlen_sparse` 的 `valid_counts`/`cu_seqlens_k` 与"slots 中 -1 的分布"打出来对比：
+* 若无效项不在尾部、或 `valid_counts` ≠ 有效数，则我必须在 kernel 里**按 compact 语义**处理；
+* 若 `metadata.fa2_*` 在捕获期是 None（我的补丁因此跳过），就改用生产路径同样的分配方式。

@@ -256,6 +256,24 @@ def _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, scale, layer_id=-1):
                   f"k={tuple(k_buffer.shape)}:{k_buffer.dtype} slots={tuple(slots.shape)} "
                   f"scale={scale}", flush=True)
     st = _QFNMX_QSAK
+    if os.environ.get("QFNMX_QSA_TRITON", "1") == "1":
+        try:
+            if q.shape[0] == 1 and q.dim() == 3 and q.dtype is torch.bfloat16:
+                QH, D = int(q.shape[1]), int(q.shape[2])
+                if D == 256 and k_buffer.dim() == 3 and k_buffer.dtype is torch.bfloat16:
+                    from sglang.srt.layers.attention.qsa.qfnmx_triton import (
+                        qsa_sparse_decode_triton,
+                    )
+
+                    return qsa_sparse_decode_triton(
+                        q, k_buffer, v_buffer, slots, float(scale),
+                        splits=16, block_k=16, scratch=st.setdefault("tri", {}),
+                    )
+        except Exception as _et:
+            _c = globals().get("_tri_err", 0)
+            if _c < 3:
+                globals()["_tri_err"] = _c + 1
+                print(f"[QFNMX_QSA_TRITON] fallback: {_et}", flush=True)
     if st["bad"]:
         return None
     try:
