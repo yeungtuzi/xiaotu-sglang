@@ -5372,3 +5372,37 @@ NEW=64（prefill 占比仍不小），**属于"端到端聚合吞吐"而不是"�
 
 **测吞吐必须把 prefill 与 decode 分开**：`总 tokens / 总时长` 在小 NEW 时被 prefill 严重污染
 （本例误差 2.7 倍）。以后一律用"两个 NEW 求边际"或直接用 `bench.py` 内部分离的口径。
+
+---
+
+## 2026-11-24 14:00  J132 · 纯 decode 曲线（边际法）+ `logits_processor` 只占 0.69 ms ⇒ 图外 ~106 ms/步在**调度器/采样**，不在 logits
+
+### 纯 decode 速率（同服务，NEW=64 与 NEW=256 求边际，剔除 prefill）
+
+| 并发 | 端到端（NEW=64） | **纯 decode（边际）** | 每请求 |
+|---:|---:|---:|---:|
+| 1 | 16.45 | **17.88** | 17.88 |
+| 8 | 70.40 | **81.27** | 10.16 |
+| 32 | 177.57 | **203.17** | 6.35 |
+| 64 | 257.52 | **318.92** | 4.98 |
+| 128 | 337.56 | **511.85** | 4.00 |
+| 192 | 370.13 | **651.60** | 3.39 |
+
+⇒ 纯 decode 在 192 并发仍有 **652 tok/s**，且曲线还在上升（128→192 是 1.27×）。
+
+### 图外开销定位：`logits_processor.forward = 0.69 ms/步`
+
+`QFNMX_STEP_LOG=1` 打点（n=100 次平均）：**0.69 ms**——比图内的 188 ms 小两个数量级，
+**所以图外那 ~106 ms 不是 logits 处理**（lm_head + gather + penalty 都在这 0.69 ms 里）。
+
+剩下的候选（按可能性）：
+1. **调度器每步对 192 条请求的 Python 循环**（`get_next_batch_to_run` / `process_batch_result`
+   / `stream_output`）——192 × ~0.5 ms ≈ 96 ms，量级正好；
+2. 采样本身（0.69 ms 的 logits 之后还有 sampler）；
+3. detokenize / 输出回传（独立进程，通常不阻塞，但 `stream_output` 在调度器里）。
+
+### 下一步
+
+用 `QFNMX_STEP_LOG` 同样的手法给 `Scheduler.process_batch_result` 与 `stream_output` 打点
+（这两个在 deployed 树里，用 remote-patch 方式加计时），确认是不是"192 条请求的 Python 循环"。
+若是，优化方向是 `--stream-interval` 调大（减少每步输出）或关掉逐 token streaming 的 Python 开销。

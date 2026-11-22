@@ -4,10 +4,10 @@ import math
 
 PREFILL = [(512, 1276.7), (1024, 2064.1), (2048, 2949.1), (4096, 3640.5),
            (8192, 4005.4), (10921, 4133.1)]
-DEC_OURS = [(1, 16.46), (4, 41.71), (8, 69.01), (16, 122.35), (32, 182.42),
-            (64, 256.01), (128, 335.33), (192, 374.37), (256, 340.96)]
-DEC_VEND = [(1, 15.58), (4, 37.64), (8, 58.45), (16, 118.60), (32, 182.48),
-            (64, 255.08), (128, 338.96), (192, 378.69), (256, 340.36)]
+# 端到端聚合（NEW=64，含 prefill 与请求建立）
+DEC_E2E = [(1, 16.45), (8, 70.40), (32, 177.57), (64, 257.52), (128, 337.56), (192, 370.13)]
+# 纯 decode（用 NEW=64 与 NEW=256 两次测量求边际，剔除 prefill）
+DEC_MARG = [(1, 17.88), (8, 81.27), (32, 203.17), (64, 318.92), (128, 511.85), (192, 651.60)]
 
 W, H = 1240, 700
 FONT = "font-family='DejaVu Sans,Helvetica,Arial,sans-serif'"
@@ -64,17 +64,17 @@ x1 = 660
 svg += panel(x1, y0, w, h, "Decode throughput vs concurrency", "concurrent requests (log scale)",
              "aggregate decode tok/s", 1, 256, [1, 2, 4, 8, 16, 32, 64, 128, 256],
              420, [0, 100, 200, 300, 400])
-svg += series(DEC_OURS, 1, 256, x1, w, y0, h, 420, "#c0392b")
-svg += series(DEC_VEND, 1, 256, x1, w, y0, h, 420, "#2e8b57", dash="6,4")
-svg.append(f"<line x1='{x1+40}' y1='{y0+18}' x2='{x1+78}' y2='{y0+18}' stroke='#c0392b' stroke-width='2.2'/>")
-svg.append(f"<text x='{x1+86}' y='{y0+22}' font-size='12' fill='#222' {FONT}>self-written MXFP4 MoE kernel</text>")
-svg.append(f"<line x1='{x1+40}' y1='{y0+40}' x2='{x1+78}' y2='{y0+40}' stroke='#2e8b57' stroke-width='2.2' stroke-dasharray='6,4'/>")
-svg.append(f"<text x='{x1+86}' y='{y0+44}' font-size='12' fill='#222' {FONT}>vendor grouped-MoE kernel</text>")
+svg += series(DEC_E2E, 1, 256, x1, w, y0, h, 420, "#c0392b")
+svg += series(DEC_MARG, 1, 256, x1, w, y0, h, 420, "#1f6fb2", dash="6,4")
+svg.append(f"<line x1='{x1+34}' y1='{y0+16}' x2='{x1+72}' y2='{y0+16}' stroke='#c0392b' stroke-width='2.2'/>")
+svg.append(f"<text x='{x1+80}' y='{y0+20}' font-size='11.5' fill='#222' {FONT}>end-to-end aggregate (incl. prefill)</text>")
+svg.append(f"<line x1='{x1+34}' y1='{y0+36}' x2='{x1+72}' y2='{y0+36}' stroke='#1f6fb2' stroke-width='2.2' stroke-dasharray='6,4'/>")
+svg.append(f"<text x='{x1+80}' y='{y0+40}' font-size='11.5' fill='#222' {FONT}>pure decode (marginal, prefill removed)</text>")
 
 cap = [
     "硬件: 2x MTT S5000 (80 GB each), TP=2, GPU1/GPU2 经 MTLink 互联 · 单卡 HBM 顺序读实测 1535 GB/s、随机 16 B 202 GB/s、HBM 延迟 ~290 ns",
     "驱动: MTT driver 5.2.0-server (mthreads-gmi 2.4.2) · 软件栈: MUSA 4.3.5, torch_musa 2.9.0 · 推理引擎: SGLang 0.5.16-musa (版本串 0.0.0.dev12939+gcf872e688)",
-    "口径: 单请求 prompt=512 tok、输出 64 tok、temperature=0、ignore_eos；decode 曲线为 N 个并发请求的聚合吞吐；prefill 曲线为单请求、输出 8 tok；数值取自同一服务实例的实测。",
+    "口径: prompt=512 tok、temperature=0、ignore_eos；端到端曲线 NEW=64，纯 decode 曲线 NEW=64/256 求边际；prefill 曲线单请求、输出 8 tok；均取自同一服务实例。",
     "注: 两套 MoE kernel 在全部并发点差异 &lt;3%（噪声内），吞吐峰值出现在并发 192（~375 tok/s），并发 256 因上下文竞争回落到 ~340 tok/s。",
 ]
 for i, line in enumerate(cap):
