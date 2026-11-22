@@ -116,6 +116,67 @@ extern "C" int qfnmx_moe_gu_run(uintptr_t stream_, uintptr_t x, uintptr_t w, uin
     return (int)musaGetLastError();
 }
 
+
+// ===== dn v3：把 topk 维并行到 grid（每 warp 只算 1 个 slot）=====
+// 现在 dn 每个 warp 串行处理 10 个 slot ⇒ 独立访存只有 10×1 组在飞，
+// 实测 320 GB/s 贴着随机下限。改成 grid=(H/8, topk) 后 warp 数 ×10，MLP 大幅提升。
+extern "C" __global__ void moe_dn_slot_kernel(const float* __restrict__ act,
+                                              const uint8_t* __restrict__ W,
+                                              const uint8_t* __restrict__ S,
+                                              const int* __restrict__ ids,
+                                              const float* __restrict__ wts,
+                                              float* __restrict__ tmp, int I, int H, int topk) {
+    const int warp = threadIdx.x >> 5;
+    const int n = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (n >= H) return;
+    const int j = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int slot = j;
+    const int e = __ldg(ids + slot);
+    float acc = 0.f;
+    if (e >= 0) {
+        const uint8_t* Wr = W + (int64_t)e * H * (I / 2) + (int64_t)n * (I / 2);
+        const uint8_t* Sr = S + (int64_t)e * H * (I / 32) + (int64_t)n * (I / 32);
+        const float* ar = act + (int64_t)slot * I;
+        for (int w = lane; w < (I / 2) / 4; w += 32) {
+            const uint32_t v = __ldg(reinterpret_cast<const uint32_t*>(Wr) + w);
+            const float sc = e8m0(__ldg(Sr + (w >> 2)));
+            const int k0 = w * 8;
+            float p = 0.f;
+#pragma unroll
+            for (int q = 0; q < 8; ++q) p = fmaf(c_e2m1[(v >> (4 * q)) & 0xF], ar[k0 + q], p);
+            acc = fmaf(sc, p, acc);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) tmp[(int64_t)j * H + n] = __ldg(wts + slot) * acc;
+    } else if (lane == 0) {
+        tmp[(int64_t)j * H + n] = 0.f;
+    }
+}
+
+// 把 topk 份 partial 加起来（H 个输出，每 block 8 行）
+extern "C" __global__ void moe_dn_reduce_kernel(const float* __restrict__ tmp,
+                                                float* __restrict__ out, int H, int topk) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= H) return;
+    float s = 0.f;
+    for (int j = 0; j < topk; ++j) s += tmp[(int64_t)j * H + idx];
+    out[idx] = s;
+}
+
+extern "C" int qfnmx_moe_dn_v3_run(uintptr_t stream_, uintptr_t act, uintptr_t w, uintptr_t s,
+                                   uintptr_t ids, uintptr_t wts, uintptr_t tmp, uintptr_t out,
+                                   int I, int H, int topk) {
+    musaStream_t st = (musaStream_t)stream_;
+    dim3 grid((H + WARPS - 1) / WARPS, topk, 1);
+    moe_dn_slot_kernel<<<grid, 32 * WARPS, 0, st>>>(
+        (const float*)act, (const uint8_t*)w, (const uint8_t*)s, (const int*)ids,
+        (const float*)wts, (float*)tmp, I, H, topk);
+    moe_dn_reduce_kernel<<<(H + 255) / 256, 256, 0, st>>>((const float*)tmp, (float*)out, H, topk);
+    return (int)musaGetLastError();
+}
+
 extern "C" int qfnmx_moe_dn_run(uintptr_t stream_, uintptr_t act, uintptr_t w, uintptr_t s,
                                 uintptr_t ids, uintptr_t wts, uintptr_t out, int I, int H,
                                 int topk, int M) {
