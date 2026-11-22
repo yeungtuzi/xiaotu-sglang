@@ -2642,7 +2642,15 @@ class Qwen4ExpLinearDecoderLayer(
                         print("[GDN_DUMP] x=%s" % (tuple(hidden_states.shape),), flush=True)
                 except Exception as _egd:
                     print("[GDN_DUMP] fail %s" % (_egd,), flush=True)
-                hidden_states = self.linear_attn(hidden_states, forward_batch)
+                import os as _os_la
+                if (
+                    _os_la.environ.get("QFNMX_SKIP_LINATTN", "0") == "1"
+                    and hidden_states.shape[0] <= 16
+                ):
+                    # 诊断：跳过整段线性注意力（GDN），输出错、只测时间
+                    hidden_states = torch.zeros_like(hidden_states)
+                else:
+                    hidden_states = self.linear_attn(hidden_states, forward_batch)
                 if getattr(self, "layer_id", -1) in (0, 1, 2, 3):  # QFNMX_CAUSAL_DUMP 子阶段
                     _causal_layer(1001 + 10 * self.layer_id, hidden_states)
                 try:  # QFNMX_GDN_DUMP_OUT
@@ -2968,11 +2976,18 @@ class Qwen4ExpAttentionDecoderLayer(
                 )
             else:
                 _qk = _qt_begin('fullattn')
-                hidden_states = self.self_attention(
-                    positions=positions,
-                    hidden_states=hidden_states,
-                    forward_batch=forward_batch,
-                )
+                import os as _os_fa
+                if (
+                    _os_fa.environ.get("QFNMX_SKIP_FULLATTN", "0") == "1"
+                    and hidden_states.shape[0] <= 16
+                ):
+                    hidden_states = torch.zeros_like(hidden_states)  # 诊断：只测时间
+                else:
+                    hidden_states = self.self_attention(
+                        positions=positions,
+                        hidden_states=hidden_states,
+                        forward_batch=forward_batch,
+                    )
                 _qt_end(_qk)
 
         _qk = _qt_begin('boundary')

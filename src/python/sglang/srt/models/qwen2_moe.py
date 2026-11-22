@@ -634,6 +634,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     def _forward_router_experts(self, hidden_states: torch.Tensor):
         # router_logits: (num_tokens, n_experts)
         router_logits, _ = self.gate(hidden_states)
+        # QFNMX_SKIP_GATE=1：诊断用（路由会乱，只测 gate GEMM 的时间）
+        import os as _os_g
+        if _os_g.environ.get("QFNMX_SKIP_GATE", "0") == "1":
+            router_logits = torch.zeros_like(router_logits)
         topk_output = self.topk(hidden_states, router_logits)
         # QFNMX_MOE_KERNEL：decode bs=1 走自研 MXFP4 小 M kernel（MoE 19ms/步 -> ~4ms）
         if not self.enable_shared_expert_fusion:
