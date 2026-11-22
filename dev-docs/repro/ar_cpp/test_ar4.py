@@ -76,9 +76,10 @@ def seq_bump():
 def ar_once():
     seq_bump()                                   # 我的序号 +1
     # 拷贝引擎写对端：数据 + flag（用 ctypes 发起，验证图里能否捕获）
-    rc1 = lib.ar4_copy(st, mine.data_ptr(), peer_data_p, flag_src.data_ptr(), peer_flag_p,
+    st_cur = torch.musa.current_stream().musa_stream  # 必须在捕获作用域内解析
+    rc1 = lib.ar4_copy(st_cur, mine.data_ptr(), peer_data_p, flag_src.data_ptr(), peer_flag_p,
                        N * 2, 4, lr)
-    rc2 = lib.ar4_wait_add_run(st, mine.data_ptr(), peer_buf.data_ptr(), out.data_ptr(),
+    rc2 = lib.ar4_wait_add_run(st_cur, mine.data_ptr(), peer_buf.data_ptr(), out.data_ptr(),
                                my_flag.data_ptr(), seen.data_ptr(), N, 40000000)
     if rank == 0:
         print(f"[dbg] rc_copy={rc1} rc_wait={rc2} mine0={float(mine[0])} "

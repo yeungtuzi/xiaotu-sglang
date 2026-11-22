@@ -26,3 +26,9 @@ extern "C" int noop_run_many(uintptr_t s_, uintptr_t out, int nthr, int n) {
     for (int i = 0; i < n; ++i) noop_kernel<<<1, nthr, 0, (musaStream_t)s_>>>((int*)out);
     return (int)musaGetLastError();
 }
+
+extern "C" int memcpy_run(uintptr_t s_, uintptr_t dst, uintptr_t src, int bytes) {
+    musaMemcpyAsync((void*)dst, (const void*)src, bytes, musaMemcpyDeviceToDevice,
+                    (musaStream_t)s_);
+    return (int)musaGetLastError();
+}
