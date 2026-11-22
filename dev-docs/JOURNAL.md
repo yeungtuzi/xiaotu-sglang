@@ -3978,3 +3978,46 @@ decode 从本轮起点 **12.5 → 17.20 tok/s（+37.6%）**；
 把 MoE 的 `tensor_model_parallel_all_reduce` 挪进 `alt_stream` 的工作块，
 让它与 shared expert / HC 的计算并行，再在 join 处等待。
 下一轮就做这件事（预期吃回 11.6 ms 等待中的一部分，乐观 3–5 ms）。
+
+---
+
+## 2026-11-23 16:40  J99 · 按 **kernel 数量** 排序：800+ 个通用 elementwise 内核才是"空隙"的主要来源
+
+`QFNMX_GRAPH_PROF=1 QFNMX_PROF_TOPN=70`（新增 `[QFNMX_GRAPH_PROF_BYN]` 按数量排序）：
+
+| 数量 | 合计 | 均值 | kernel |
+|---:|---:|---:|---|
+| 157 | 2.95 ms | 18.8 µs | `musa_asm bf16 ssgemm 384_64x16B128` |
+| 146 | **6.87 ms** | 47.1 µs | `mcclKernel_AllReduce_RING_SIMPLE` |
+| 100 | 0.66 ms | 6.6 µs | `_qfnmx_ggn_kernel` |
+| 99 | 1.62 ms | 16.4 µs | `musa_asm bf16 ssgemm 128_32x128` |
+| 98/98/97 | 0.38/0.41/0.35 ms | 3.8/4.2/3.6 µs | `musa::dnn::unary::kernel_unary`（bf16） |
+| 97 | 0.50 ms | 5.2 µs | `_qfnmx_hc_mix_tail` |
+| 96 | 0.82 ms | 8.5 µs | `hc_inject_kernel` |
+| 96 | 0.48 ms | 5.0 µs | `_qfnmx_hc_combine` |
+| 96 | 0.29 ms | 3.1 µs | `per_token_group_quant_8bit_bf16_fp8_g128` |
+| 96×3 | ~1.0 ms | 3–5 µs | `kernel_unary(float)` / `kernel_binary_last_contig` |
+| 84 | 0.25 ms | 2.9 µs | `CopyLastContig` |
+| 60×3 | ~0.56 ms | 3 µs | `kernel_unary(int/float)` |
+| 48 | 1.14 ms | 23.8 µs | `topk_softmax_warp_kernel<bf16,512,16>` |
+| 48 | 1.77 ms | 36.8 µs | `moe_gu_kernel` |
+
+### 关键推论：**每个 kernel 边界的真实代价 ≈ 8 µs**
+
+步时间 58.6 ms − 设备 33.65 ms = 25 ms 空隙；3175 个 kernel ⇒ **25 ms ÷ 3175 ≈ 7.9 µs/边界**。
+（与 J93 的"独立 tiny kernel 链边际成本 0"不矛盾：**有依赖的链**才会暴露这个代价。）
+
+⇒ **少一个 kernel ≈ 少 8 µs**。那么：
+
+| 目标 | 可减 kernel 数 | 预期 |
+|---|---:|---:|
+| HC 三段（inject 96 + mix_tail 97 + combine 96 + 周边 elementwise ~200）⇒ 每层 1 个 | **~400 → 48** | **−2.5 ~ −3 ms** |
+| elementwise 尾巴（unary/binary/copy 共 ~600 个）⇒ 融进相邻算子 | ~500 | −4 ms（工作量大） |
+| `topk_softmax` 48 个 ⇒ 自研单行 top-k（31 µs→~10 µs）+ fusion | 48 | −0.7 ms |
+| `per_token_group_quant` 96 个 ⇒ 融进 RMSNorm / GEMM 上游 | 96 | −0.8 ms |
+
+### 下一轮
+
+先做 **HC 三段融合**（我们自己的 kernel，改动封闭、收益 2.5–3 ms）：
+把 `hc_inject` / `hc_mix_tail` / `hc_combine` 与它们前后的 silu/sigmoid/mul/add 合成
+**每层一次调用**，用预分配输出（capture-safe）。

@@ -275,6 +275,14 @@ def _qfnmx_replay_profiled(graph, tag=""):
         agg[e.key][1] += 1
         tot += d
     print(f"[QFNMX_GRAPH_PROF_AGG] total_device={tot/1e3:.2f}ms kernels={sum(v[1] for v in agg.values())}", flush=True)
-    for k, (d, c) in sorted(agg.items(), key=lambda kv: -kv[1][0])[:40]:  # QFNMX_PROF_TOPN
+    import os as _os_topn
+
+    _topn = int(_os_topn.environ.get("QFNMX_PROF_TOPN", "40"))
+    _rows = sorted(agg.items(), key=lambda kv: -kv[1][0])[:_topn]
+    for k, (d, c) in _rows:  # QFNMX_PROF_TOPN
         print(f"   {d/1e3:8.2f}ms n={c:<5d} avg={d/max(c,1):7.1f}us  {k[:62]}", flush=True)
+    _by_n = sorted(agg.items(), key=lambda kv: -kv[1][1])[:25]
+    print("[QFNMX_GRAPH_PROF_BYN] === top by kernel COUNT ===", flush=True)
+    for k, (d, c) in _by_n:
+        print(f"   n={c:<5d} {d/1e3:7.2f}ms avg={d/max(c,1):6.1f}us  {k[:60]}", flush=True)
 # =============== end QFNMX_GRAPH_PROF ===============
