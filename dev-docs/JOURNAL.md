@@ -5664,3 +5664,41 @@ ModelRunner.forward:            418.47 ms/call (n=100)
 deployed 树现在带着我加的若干打点补丁（scheduler.py / logits_processor.py / memory_pool.py /
 model_runner.py / cuda_graph_runner.py / full_cuda_graph_backend.py）。
 它们都由 `QFNMX_STEP_LOG=1` 控制，**默认关闭时零影响**，但下一轮结束前应清掉，避免污染。
+
+---
+
+## 2026-11-24 18:30  J140 · 用 CPU profiler 抓 171 ms：**每步 CPU 时间极度抖动（291 ms ↔ 1027 ms）**；`QFNMX_PROF=1` 在 bs=192 会把服务打崩
+
+### 实测（`QFNMX_PROF=1`，bs=192）
+
+```
+[QFNMX_PROF] step=84 cpu=291.3ms sync_wait=0.0ms total=291.4ms
+[QFNMX_PROF] step=84 cpu=292.2ms sync_wait=0.0ms total=292.3ms
+[QFNMX_PROF] step=85 cpu=1027.3ms sync_wait=2.1ms total=1029.4ms
+[QFNMX_PROF] step=85 cpu=1025.0ms sync_wait=1.2ms total=1026.3ms
+```
+
+* CPU 侧每步在 **291 ms 与 1027 ms 之间跳**（3.5 倍抖动），`sync_wait≈0`
+  ⇒ **host 是瓶颈且不稳定**（典型嫌疑：Python GC、调度器线程竞争、内存分配抖动）；
+* 之前测到的 417/424 ms 只是这个抖动的中间值。
+
+### 事故：`QFNMX_PROF=1` + bs=192 崩溃
+
+服务在压测后**崩溃**（日志里出现 CUDA coredump pipe 提示）。torch.profiler 在 192 并发下
+（CPU+CUDA 双活动 + 6 步 × 2834 kernel）内存/句柄爆掉。
+**结论：`QFNMX_PROF=1` 只适合 bs=1 的小规模诊断；高并发下禁止使用。**
+已重启干净服务（`clean1`），验证 `SVC_UP`、并发 64 = 257.45 tok/s（与历史一致）。
+
+### 这条线索的含义
+
+"171 ms 未归因"很可能根本不是一个固定函数，而是**高并发下的 host 抖动**：
+* 291 ms 那几步 ≈ 图内 247 ms + 44 ms host；
+* 1027 ms 那几步 ≈ 图内 247 ms + 780 ms host。
+
+⇒ 要让大 batch 吞吐稳定，方向不是"删掉某个函数"，而是**降低 host 侧抖动**：
+1. `PYTHONGC`/`gc.freeze()`：在服务启动后冻结 GC（sglang 有 `--disable-custom-all-reduce` 之类，但 GC 需要自己关）；
+2. `MALLOC_ARENA_MAX` / jemalloc 调整；
+3. 排查 Python 线程（scheduler 的 tokenizer/detokenizer 线程）与 GIL 竞争。
+
+下一轮就做最便宜的一条：**启动时 `gc.freeze()` + 定期 `gc.disable()`**，看 bs=192 的
+纯 decode 是否从 649 提升并变得更稳定。
