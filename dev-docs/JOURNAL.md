@@ -3587,3 +3587,42 @@ ctypes 的 MUSA kernel 与 Triton kernel 在实现、语言、调度上完全不
 * `qsa/qfnmx_triton.py::qsa_packed_decode_triton`（`QFNMX_QSA_PACK` 默认 **1**）；
 * 关键工程细节：**valid 数必须从设备张量 `valid_counts` 读**（捕获期是 seq_len=1 的假请求，写死会错）；
 * 全无效块要防 `exp(-inf − -inf) = nan`（`-1e30` 兜底）。
+
+---
+
+## 2026-11-23 09:05  J89 · **Decode 全路径静态审计表**（按用户要求）→ `dev-docs/DECODE_PATH_AUDIT.md`
+
+用户要求：对 decode 全路径做静态分析，标出每一段的实现方式（CPU / torch / Triton / 手写算子），
+按收益排序，并逐步"全路径 FP8 + TileLang 算子化"，目标是 decode 数量级提升。
+
+### 结论摘要（62.0 ms/步 = 16.12 tok/s）
+
+| 实现类别 | 占比 | 主要段落 |
+|---|---:|---|
+| **厂商库（MCCL AR）** | 22.4% | TP all-reduce 96 次/步，13.9 ms |
+| **torch**（含小 GEMM 链） | ~15% | router+shared expert 9.0 ms、embedding、sampler |
+| **Triton** | ~36% | 稠密 FP8 GEMM、QSA indexer+注意力、GDN 三段、norm |
+| **自写 ctypes-MUSA** | 5.5% | MoE routed experts（3.4 ms，**182 GB/s = 14% 带宽**） |
+| **TileLang** | 0%（已有基础设施，qsa/mqa 在用） | — |
+
+### 差距定位（对照 3.77 ms/步硬下限，达成率 6.1%）
+
+1. **MoE routed kernel 只有 14% 带宽** → TileLang 重写目标 ≥800 GB/s（−2.5 ms）；
+2. **router + shared expert 9.0 ms**（14.5%）M=1 小 GEMM 链，几乎全是往返 → 融合单 kernel（−6~7 ms）；
+3. **AR 13.9 ms 是 PCIe 级硬成本** → 只能靠 FP8 通信减字节（−5~7 ms）；
+4. indexer 三合一（−2.5 ms）、GDN 三合一（−2 ms）、HC 单 kernel（−3 ms）、稠密 GEMM 带宽打满（−3~4 ms）。
+
+**合计 −24~28 ms/步 ⇒ 34–38 ms/步（26–29 tok/s）**；叠加 MTP ⇒ 45–50 tok/s。
+
+### 环境事实（本轮查证）
+
+* `tilelang 0.1.8+musa.3` **可用**（`import tilelang.language as T` 正常）；
+* `qsa/mqa.py` 已经在用 tilelang（`qsa_mqa_decode`），可作为模板；
+* 稠密 FP8 走 `w8a8_block_fp8_matmul_triton` / `triton_scaled_mm`（Triton，非厂商）；
+* GDN 在 MUSA 上是 Triton 三段（`causal_conv1d_triton` + `TritonGDNKernel.decode` + `fused_gdn_gating`），
+  `*_cpu` 变体只在 `is_cpu()` 分支，本机不涉及。
+
+### 下一轮
+
+1. 用零探针把 #9（router+shared）的 9.0 ms 钉死（`QFNMX_SKIP_SHARED` / `QFNMX_SKIP_GATE` + `QFNMX_NO_AR=1`）；
+2. 开始 **P0**：router+shared expert 融合 TileLang kernel（先做 shared expert 的 FP8 GEMV 验证带宽）。
