@@ -4947,3 +4947,45 @@ block matmul"两个 kernel，而原来的 bf16 路径是**一个已融合的厂�
 
 **"少读一半字节"不等于更快**：当替代路径的 kernel 数/效率更差时，带宽收益会被吃掉。
 后面再动 FP8 化，必须先用**图内 profiler** 确认替代路径的 kernel 时间，而不是只看字节数。
+
+---
+
+## 2026-11-24 07:40  J122 · GDN packed-decode 的 `num_warps` 从 1 调到 8：**decode 17.31 → 17.89（+3.4%）**，ruler PASS
+
+### 依据（先归因再动手）
+
+图内 profiler：GDN 1.97 ms / 72 kernel ⇒ 每层 2 个（conv + recurrent），
+其中 `fused_recurrent_gated_delta_rule_packed_decode` 36 × 49.1 µs = **1.77 ms**。
+
+读源码（`kernels/ops/attention/fla/fused_recurrent.py`）发现 launch 配置写死：
+
+```python
+BV = min(triton.next_power_of_2(V), 32)   # 32
+num_stages = 3
+num_warps = 1                             # ← 每个 block 只有 1 个 warp
+grid = (NV, B * HV)                       # V=128 → NV=4，HV=24 ⇒ 96 个 warp
+```
+
+⇒ 全 GPU 只有 **96 个 warp**（每 block 1 warp），占用率极低。
+把 `BV` / `num_warps` / `num_stages` 改成环境变量（`QFNMX_GDN_BV/WARPS/STAGES`，默认保持原值）后扫描：
+
+| 配置 | decode 4096 | 相对基线 |
+|---|---:|---:|
+| 原值 `num_warps=1` | 17.31 | — |
+| `BV=16`（增并行） | 17.22 | −0.5% |
+| `num_warps=2` | 17.44 | +0.8% |
+| `num_warps=4` | 17.56 | +1.4% |
+| **`num_warps=8`** | **17.89** | **+3.4%** |
+
+⇒ **瓶颈是每 block 只有 1 个 warp**（不是数据量、也不是并行块数；`BV=16` 反而略降）。
+
+### 验收
+
+* **ruler PASS**；
+* 4294 载荷长输出切题（"an implementation of a speculative decoding mo..."）；
+* prefill 3628（在噪声带内，与基线 3644 一致）。
+
+### 处置
+
+`tools/envs/correct.env` 里加 `QFNMX_GDN_WARPS=8`（成为默认）。
+`num_warps=16` 还没试，下一轮补扫（趋势单调上升，可能还有空间）。
