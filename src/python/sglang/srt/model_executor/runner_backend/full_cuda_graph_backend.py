@@ -182,7 +182,8 @@ def _qfnmx_replay_profiled(graph, tag=""):
     if os.environ.get("QFNMX_GRAPH_PROF", "0") != "1":
         graph.replay()
         return
-    do_prof = n == 5 and not _QFNMX_GP["done"]
+    _at = int(os.environ.get("QFNMX_PROF_AT", "5"))  # 图 profil 在第几次 replay 触发
+    do_prof = n == _at and not _QFNMX_GP["done"]
     if not do_prof:
         t0 = time.perf_counter()
         ev0 = torch.musa.Event(enable_timing=True)

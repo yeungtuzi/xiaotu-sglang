@@ -5291,3 +5291,43 @@ SGLang 0.5.16-musa（0.0.0.dev12939+gcf872e688）/ 口径**。
 
 AR 是"每步两次/层"的结构性成本，**不会因为 batch 增大而消失**，只能摊薄；
 所以它决定了**小 batch 的体验上限**（单流 17.9），而大 batch 的上限由带宽/算力决定（~375 tok/s）。
+
+---
+
+## 2026-11-24 12:50  J130 · **重大发现：大 batch 下 ~75% 的时间不在 decode 图里**（bs=192：图 188 ms，每步实际 ~900 ms）
+
+### 实测（`QFNMX_PROF_AT` 新开关 + `QFNMX_GRAPH_PROF`）
+
+```
+[QFNMX_GRAPH_TIME] replay#30 wall=188.0ms gpu=187.9ms cpu=0.1ms
+bench: 并发 192 -> 210.37 tok/s（NEW=24）
+```
+
+* 每步产出 192 个 token；210 tok/s ⇒ **每步 ≈ 914 ms**；
+* 但**图 replay 只有 188 ms**（gpu 187.9，cpu 0.1）；
+* ⇒ **每步有 ≈726 ms（79%）不在 decode 图里**。
+
+### 这意味着什么
+
+之前所有分析（GEMM/MoE/AR/kernel 数）都只覆盖了那 188 ms；
+大 batch 的真正瓶颈是**图之外的那 ~726 ms**。头号嫌疑：
+
+1. **采样/后处理**：每步 192 条序列 × 词表 248,320 的 logits 处理 + top-k/top-p
+   （若走排序，单条 25 万元素排序 ≈ ms 级，192 条就是几百 ms）；
+2. 调度器与 KV 记账（192 条请求的 Python 侧循环）；
+3. detokenize / 输出回传。
+
+### 下一步（下一轮第一件事）
+
+把每步的时间拆成 "图内 188 ms" 与 "图外 X ms"，并在图外做 A/B：
+* 用 `temperature=0, top_k=1`（纯 argmax）对比 `top_p=1` 的默认采样；
+* 若确认是 top-p 排序，就换成 **fused top-k + argmax 的 kernel**（我们已有
+  `qfnmx_topk_single_row`，2048 元素 31 µs；换成 248K 词表的一次 top-k 可能只要几十 µs）。
+
+**如果能把这 726 ms 压到 <50 ms，bs=192 的吞吐会从 375 tok/s 变成 ~1500 tok/s**
+（提升 4 倍，且完全不依赖 AR）。
+
+### 相关坑
+
+`QFNMX_PROF_AT=400` 这次没触发（bench 只跑了约 30 步）——profile 需要在足够长的
+压测里触发，或用更小的 `QFNMX_PROF_AT`（如 50）。
