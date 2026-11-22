@@ -2642,6 +2642,17 @@ class QwenSparseAttnBackend(AttentionBackend):
     ) -> torch.Tensor:
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
+        # QFNMX_QSA_TRACE=1：确认 QSA decode 在图内还是图外
+        import os as _os_qt
+        if _os_qt.environ.get("QFNMX_QSA_TRACE") == "1":
+            _c = globals().get("_qsa_dc", 0) + 1
+            globals()["_qsa_dc"] = _c
+            if _c % 24 == 1:
+                try:
+                    _cap = torch.musa.is_current_stream_capturing()
+                except Exception:
+                    _cap = "?"
+                print(f"[QFNMX_QSA_TRACE] decode calls={_c} capturing={_cap}", flush=True)
         if save_kv_cache:
             fused_output = self._try_fused_kv_attention(
                 q, k, v, layer, forward_batch, topk_indices

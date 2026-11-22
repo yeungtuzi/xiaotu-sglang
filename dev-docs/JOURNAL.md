@@ -3083,3 +3083,43 @@ AR 43.8 ms（19.8%）、`aten::mm` 41.2 ms（18.6%）、自研 `moe_dn/gu` 23.9 
    capture/skip 名单，或 `graph_capture_supported` 之类判定）；
 3. 若确认在图外：把 QSA decode 做成"零分配 + 无 host 同步"以进图，这是目前
    单笔最大的一块（30%）。
+
+---
+
+## 2026-11-23 01:00  J76 · QSA decode **确实在图内**；把 topk 从 2048 降到 512 **不提速** ⇒ 成本在 indexer/选点，不在注意力
+
+### 1) 图内/图外：已确认**在图内**
+
+在 `forward_decode` 里加计数（`QFNMX_QSA_TRACE=1`）：
+
+```
+[QFNMX_QSA_TRACE] decode calls=1  capturing=False
+[QFNMX_QSA_TRACE] decode calls=25 capturing=True    ← 捕获期间调用 24 次（12 层 × 2 rank 各自）
+（之后计数不再增长 ⇒ 每步 replay 时 Python 根本不被调用）
+```
+
+⇒ QSA decode **被完整收进 CUDA 图**，"host 侧每步往返"的假设**排除**。
+（顺带：`qsa/sparse_decode.py` 那条 Blackwell 专用路径在本机**从未被调用**，计数为 0。）
+
+### 2) 把稀疏预算从 2048 降到 512：**不提速**
+
+`QFNMX_QSA_TOPK=512`（覆盖 `parse_qsa_profile().budget`）：
+
+| 配置 | decode 4096 |
+|---|---:|
+| 基线（budget=2048） | **13.87** |
+| budget=512 | 13.67 |
+
+⇒ QSA 的成本**与 topk 无关**，说明钱花在 **indexer 给全部 4096 个 token 打分 + 选点**上，
+而不是"取 2048 行 KV 做注意力"。
+
+### 3) 因此下一轮的正确靶点
+
+**indexer 的打分与 top-k 选择**（12 层 × 每层对全序列打分）。
+可行方向：
+1. 把"打分 + top-k"融合成一个 kernel（现在大概率是 2–3 个 torch op）；
+2. 检查 indexer 是否用了 `torch.topk`（对 4096 个分数排序，开销大）——若是，换成
+   `radix/threshold` 选择或分块 max 的近似 top-k；
+3. 打分矩阵如果被物化成 [1, 4096] 再算，考虑直接在 KV 遍历里做分块 argmax。
+
+（附：`QFNMX_QSA_TOPK` 的覆盖能力保留，方便以后做质量/速度的交换实验。）

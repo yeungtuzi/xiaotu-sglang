@@ -84,7 +84,21 @@ def parse_qsa_profile(config) -> Optional[QSAProfile]:
     if text_config is None:
         return None
     if getattr(text_config, "indexer_n_heads", None) is not None:
-        return _parse_compressed(text_config)
+        prof = _parse_compressed(text_config)
+        # QFNMX_QSA_TOPK：覆盖 decode 的稀疏预算（改变语义，需重新做质量闸门）
+        import os as _os_qsa_topk
+        _tk = _os_qsa_topk.environ.get("QFNMX_QSA_TOPK")
+        if _tk and prof is not None:
+            _v = int(_tk)
+            print(f"[QFNMX_QSA_TOPK] budget {prof.budget} -> {_v}", flush=True)
+            prof = QSAProfile(
+                n_heads=prof.n_heads,
+                kv_heads=prof.kv_heads,
+                head_dim=prof.head_dim,
+                budget=_v,
+                compress_ratio=prof.compress_ratio,
+            )
+        return prof
     return None
 
 

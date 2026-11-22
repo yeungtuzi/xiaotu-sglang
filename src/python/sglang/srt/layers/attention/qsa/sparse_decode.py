@@ -350,6 +350,17 @@ def sparse_decode_attention(
     scratch: dict[int, tuple[torch.Tensor, torch.Tensor]],
 ) -> torch.Tensor:
     """Returns [rows, q_heads, head_dim] bf16."""
+    # QFNMX_QSA_TRACE=1：确认 QSA decode 到底在图内还是图外（图内则 Python 不会被逐步调用）
+    import os as _os_qsa
+    if _os_qsa.environ.get("QFNMX_QSA_TRACE") == "1":
+        _c = globals().get("_qsa_calls", 0) + 1
+        globals()["_qsa_calls"] = _c
+        if _c % 24 == 1:
+            try:
+                _capturing = torch.musa.is_current_stream_capturing()
+            except Exception:
+                _capturing = "?"
+            print(f"[QFNMX_QSA_TRACE] calls={_c} capturing={_capturing} rows={topk_idx.shape[0]}", flush=True)
     rows, topk = topk_idx.shape
     q_heads, head_dim = q.shape[1], q.shape[2]
     kv_heads = k.shape[1]
