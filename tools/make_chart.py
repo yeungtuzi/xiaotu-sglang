@@ -9,7 +9,7 @@ DEC_E2E = [(1, 16.45), (8, 70.40), (32, 177.57), (64, 257.52), (128, 337.56), (1
 # 纯 decode（用 NEW=64 与 NEW=256 两次测量求边际，剔除 prefill）
 DEC_MARG = [(1, 17.88), (8, 81.27), (32, 203.17), (64, 318.92), (128, 511.85), (192, 651.60)]
 
-W, H = 1240, 700
+W, H = 1240, 724
 FONT = "font-family='DejaVu Sans,Helvetica,Arial,sans-serif'"
 
 
@@ -75,7 +75,8 @@ cap = [
     "硬件: 2x MTT S5000 (80 GB each), TP=2, GPU1/GPU2 经 MTLink 互联 · 单卡 HBM 顺序读实测 1535 GB/s、随机 16 B 202 GB/s、HBM 延迟 ~290 ns",
     "驱动: MTT driver 5.2.0-server (mthreads-gmi 2.4.2) · 软件栈: MUSA 4.3.5, torch_musa 2.9.0 · 推理引擎: SGLang 0.5.16-musa (版本串 0.0.0.dev12939+gcf872e688)",
     "口径: prompt=512 tok、temperature=0、ignore_eos；端到端曲线 NEW=64，纯 decode 曲线 NEW=64/256 求边际；prefill 曲线单请求、输出 8 tok；均取自同一服务实例。",
-    "注: 两套 MoE kernel 在全部并发点差异 &lt;3%（噪声内），吞吐峰值出现在并发 192（~375 tok/s），并发 256 因上下文竞争回落到 ~340 tok/s。",
+    "注: 纯 decode 在并发 192 达 651.6 tok/s 且仍在上升；图内 replay 实测 188 ms/步（=1021 tok/s），差值 ~235 ms/步为批次输入准备（ForwardBatch）等图外开销。",
+    "注: 两套 MoE kernel（自研标量 MXFP4 / 厂商 grouped-MoE）在全部并发点差异 &lt;3%（噪声内），故图上只画一条 decode 曲线。",
 ]
 for i, line in enumerate(cap):
     esc = line.replace("&", "&amp;").replace("&amp;lt;", "&lt;").replace("<", "&lt;").replace(">", "&gt;")

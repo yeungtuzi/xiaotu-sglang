@@ -1,5 +1,5 @@
-<svg xmlns='http://www.w3.org/2000/svg' width='1240' height='700' viewBox='0 0 1240 700'>
-<rect width='1240' height='700' fill='#fbfbfb'/>
+<svg xmlns='http://www.w3.org/2000/svg' width='1240' height='724' viewBox='0 0 1240 724'>
+<rect width='1240' height='724' fill='#fbfbfb'/>
 <text x='28' y='34' font-size='17' font-weight='bold' fill='#111' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>Qwen3.8-Flash-Next-MXFP4 on 2x MTT S5000 (TP=2): prefill vs prompt, decode vs concurrency</text>
 <rect x='90' y='70' width='500' height='380' fill='#fff' stroke='#bbb'/>
 <line x1='90' y1='450.0' x2='590' y2='450.0' stroke='#eee'/>
@@ -93,5 +93,6 @@
 <text x='28' y='505' font-size='11.5' fill='#333' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>硬件: 2x MTT S5000 (80 GB each), TP=2, GPU1/GPU2 经 MTLink 互联 · 单卡 HBM 顺序读实测 1535 GB/s、随机 16 B 202 GB/s、HBM 延迟 ~290 ns</text>
 <text x='28' y='529' font-size='11.5' fill='#333' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>驱动: MTT driver 5.2.0-server (mthreads-gmi 2.4.2) · 软件栈: MUSA 4.3.5, torch_musa 2.9.0 · 推理引擎: SGLang 0.5.16-musa (版本串 0.0.0.dev12939+gcf872e688)</text>
 <text x='28' y='553' font-size='11.5' fill='#333' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>口径: prompt=512 tok、temperature=0、ignore_eos；端到端曲线 NEW=64，纯 decode 曲线 NEW=64/256 求边际；prefill 曲线单请求、输出 8 tok；均取自同一服务实例。</text>
-<text x='28' y='577' font-size='11.5' fill='#333' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>注: 两套 MoE kernel 在全部并发点差异 &lt;3%（噪声内），吞吐峰值出现在并发 192（~375 tok/s），并发 256 因上下文竞争回落到 ~340 tok/s。</text>
+<text x='28' y='577' font-size='11.5' fill='#333' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>注: 纯 decode 在并发 192 达 651.6 tok/s 且仍在上升；图内 replay 实测 188 ms/步（=1021 tok/s），差值 ~235 ms/步为批次输入准备（ForwardBatch）等图外开销。</text>
+<text x='28' y='601' font-size='11.5' fill='#333' font-family='DejaVu Sans,Helvetica,Arial,sans-serif'>注: 两套 MoE kernel（自研标量 MXFP4 / 厂商 grouped-MoE）在全部并发点差异 &lt;3%（噪声内），故图上只画一条 decode 曲线。</text>
 </svg>

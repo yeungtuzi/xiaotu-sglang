@@ -5439,3 +5439,38 @@ NEW=64（prefill 占比仍不小），**属于"端到端聚合吞吐"而不是"�
    Python 成本摊到更多 token 上；
 3. 真正的解是**把批次准备做成零拷贝/预分配**（sglang 上游有类似的 `ForwardBatch` 复用优化），
    需要改 deployed 树的 model_runner —— 工作量较大，收益是在 192 并发下 +60%。
+
+---
+
+## 2026-11-24 15:20  J134 · 图注与数据对齐（用户指出）；`ForwardBatch` 打点把服务打挂（classmethod 被覆盖）→ 已回滚并恢复
+
+### 一、图注修正（用户反馈"数据变了但标注文字没改"）
+
+上一版图只改了曲线、**没改注脚**——注脚还写着"峰值 375 tok/s / 并发 256 回落到 340"，
+而新的纯 decode 曲线已经到 **651.6 tok/s**。已修正为：
+
+* 口径行：端到端曲线 NEW=64，纯 decode 曲线 NEW=64/256 求边际；
+* 注 1：纯 decode 在 192 并发达 **651.6 tok/s** 且仍在上升；图内 replay 188 ms/步（=1021 tok/s），
+  差值 ~235 ms/步为批次输入准备等图外开销；
+* 注 2：两套 MoE kernel 全并发点差异 <3%，故只画一条 decode 曲线（画布高度 700 → 724，多一行）。
+
+### 二、`ForwardBatch.init_new` 打点失败（服务起不来）
+
+为了验证"235 ms 在批次输入准备"，我给 deployed 的 `forward_batch_info.py` /
+`model_runner.py` 末尾追加了 monkey-patch 计时，结果服务**启动即失败**。
+根本原因：`init_new` 是 **classmethod**，`getattr(cls, name)` 拿到的是已绑定的方法，
+`setattr(cls, name, plain_wrapper)` 会把描述符语义破坏掉（后续以 `ForwardBatch.init_new()` 调用时
+第一个参数被当成 cls 传入）⇒ TypeError。
+
+**处置**：用 marker 截断回滚两个文件（72408→71348、76515→75539 字节），重启服务，
+验证 `SVC_UP`，并发 64 = 256.99 tok/s（与历史一致）。
+
+**教训**：给 deployed 树打 monkey-patch 必须处理 `classmethod/staticmethod` 描述符，
+改完必须**立刻重启验证**（这次是因为 launch 失败才发现）。
+
+### 三、下一轮
+
+改用**不改描述符**的做法验证 235 ms：
+* 在 `ForwardBatch.init_new` 的**内部**插入计时（改函数体而不是替换属性）；
+* 或者更轻量：用 `QFNMX_STEP_LOG` 只在 `ModelRunner.forward` 的**函数体首尾**打点
+  （普通方法，替换安全）。
