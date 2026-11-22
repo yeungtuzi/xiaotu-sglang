@@ -3364,3 +3364,41 @@ MoE 的自研 kernel 用同样写法是**正确**的，但 QSA 这条路径在�
 ### 状态
 
 `QFNMX_QSA_FAST` 默认关；服务回 `base50`。
+
+---
+
+## 2026-11-23 05:20  J83 · 推翻"没进图"假设：**capturing=True 确实是 12 次**；补回 fa2 元数据副作用也无效
+
+### 实测（`QFNMX_QSA_TRACE=2` 计数）
+
+```
+[QFNMX_QSA_STR] n=24 capturing=False totals=cap:0  nocap:24
+[QFNMX_QSA_STR] n=36 capturing=True  totals=cap:12 nocap:24
+```
+
+⇒ 前 24 次是 **warmup**（不捕获），后 12 次是**真正的捕获**（每层一次）。
+所以 J82 的"kernel 没进图"假设**不成立**，kernel 确实被捕获了。
+
+### 又排除一个原因
+
+`metadata.fa2_*` 缓冲的副作用：我上一版调用 `qwen_sparse_fa2_cu_seqlens_triton` 少传了
+`batch, topk` 两个参数（被 `except: pass` 吞掉），本版补全后**md5 仍然不变**
+（`99949e6…`）⇒ 也不是这个原因。
+
+### 现在的确定事实（用于下一轮二分）
+
+| 事实 | 证据 |
+|---|---|
+| kernel 数值与生产路径**逐位一致** | capture 期 `max|diff|=0`（layer 3/7/11 及 VERIFY=2 全部） |
+| kernel **被捕获**（12 次 capturing=True） | 上面的计数 |
+| **关图时输出完全正确** | "…Qwen4-Exp MTP…" |
+| **开图时确定性错误** | md5 `99949e6…`，三次一致 |
+| 与 `q` 连续、输出缓冲、fa2 元数据都无关 | 逐个试过，md5 不变 |
+
+### 下一轮二分方案（两条，各一次启动）
+
+1. **副作用测试**：在 fast 路径里照样算我的 kernel，但**返回生产路径的结果**——
+   若此时输出恢复正确，说明我的 kernel 在图里改变了别的状态（不应发生）；
+   若仍错误，说明问题在生产路径被判据绕过（即"调用生产路径"这件事本身有副作用）。
+2. **参数快照**：捕获期把 `slots` 的前 8 个值 + `k_buffer` 里对应行的 checksum 打出来，
+   再和关图模式同一 prompt 的同一层比对，确认捕获期看到的 `slots` 是否就不是真实值。

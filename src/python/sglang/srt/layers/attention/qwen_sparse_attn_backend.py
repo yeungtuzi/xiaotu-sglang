@@ -298,6 +298,17 @@ def _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, scale, layer_id=-1):
         # q 在 graph 模式下可能是非连续视图；统一拷进持久缓冲（capture 安全）
         b["qb"].copy_(q)
         _q = b["qb"]
+        if os.environ.get("QFNMX_QSA_TRACE") == "2":
+            _cap = torch.musa.is_current_stream_capturing()
+            _st2 = globals().setdefault("_qsa_cap", {"t": 0, "f": 0})
+            _st2["t" if _cap else "f"] += 1
+            _n = _st2["t"] + _st2["f"]
+            if _n % 12 == 0 or _n <= 2:
+                print(
+                    f"[QFNMX_QSA_STR] n={_n} capturing={_cap} totals=cap:{_st2['t']} nocap:{_st2['f']} "
+                    f"stream={torch.musa.current_stream().musa_stream:#x}",
+                    flush=True,
+                )
         if os.environ.get("QFNMX_QSA_TRACE") == "1":
             globals()["_qsa_contig"] = globals().get("_qsa_contig", [])
             if len(globals()["_qsa_contig"]) < 4:
@@ -2886,10 +2897,19 @@ class QwenSparseAttnBackend(AttentionBackend):
                     metadata.sequence_lengths
                 )
                 if metadata.fa2_valid_counts is not None:
-                    _fa2cu(_seq, topk_indices, metadata.fa2_valid_counts,
-                           metadata.fa2_cu_seqlens_k)
-            except Exception:
-                pass
+                    _fa2cu(
+                        _seq,
+                        topk_indices,
+                        metadata.fa2_valid_counts,
+                        metadata.fa2_cu_seqlens_k,
+                        int(topk_indices.shape[0]),
+                        int(topk_indices.shape[1]),
+                    )
+            except Exception as _e_fa2:
+                _c = globals().get("_fa2_err", 0)
+                if _c < 2:
+                    globals()["_fa2_err"] = _c + 1
+                    print(f"[QFNMX_QSA_FAST] fa2 metadata skip: {_e_fa2}", flush=True)
             _slots = self._logical_to_physical(topk_indices, metadata)
             _fast = _qfnmx_qsa_fast(q, k_buffer, v_buffer, _slots, layer.scaling, layer.layer_id)
             if _fast is not None:
