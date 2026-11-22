@@ -239,7 +239,7 @@ _QFNMX_QSAK = {"lib": None, "part": {}, "bad": False}
 _QFNMX_QSA_SPLITS = 16
 
 
-def _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, scale):
+def _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, scale, layer_id=-1):
     """rows=1 的 QSA 稀疏注意力，替代 torch 参考实现。失败返回 None 回退。"""
     import ctypes
     import os
@@ -278,7 +278,7 @@ def _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, scale):
             lib.qfnmx_qsa2_run.argtypes = [U, U, U, U, U, U, U, I32, I32, I32, I32, I32, F, I32]
             st["lib"] = lib
         sp = _QFNMX_QSA_SPLITS
-        key = (q.device, QH, D, sp)
+        key = (q.device, QH, D, sp, int(layer_id))  # 每层独立输出缓冲，避免被后续层覆盖
         b = st["part"].get(key)
         if b is None:
             b = {
@@ -2823,7 +2823,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             else:
                 k_buffer = pool.get_key_buffer(layer.layer_id)
                 v_buffer = pool.get_value_buffer(layer.layer_id)
-            _fast = _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, layer.scaling)
+            _fast = _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, layer.scaling, layer.layer_id)
             if _fast is not None:
                 return _fast.reshape(q.shape[0], -1)
             output = qsa_sparse_attention(q, k_buffer, v_buffer, slots, layer.scaling)
@@ -2862,8 +2862,23 @@ class QwenSparseAttnBackend(AttentionBackend):
         # QFNMX_QSA_FAST：rows=1、非量化、bf16 时走自研 split-K 稀疏注意力
         if not quantized:
             _slots = self._logical_to_physical(topk_indices, metadata)
-            _fast = _qfnmx_qsa_fast(q, k_buffer, v_buffer, _slots, layer.scaling)
+            _fast = _qfnmx_qsa_fast(q, k_buffer, v_buffer, _slots, layer.scaling, layer.layer_id)
             if _fast is not None:
+                import os as _os_v2
+                if _os_v2.environ.get("QFNMX_QSA_VERIFY") == "2" and globals().get("_qsa_v2", 0) < 24:
+                    globals()["_qsa_v2"] = globals().get("_qsa_v2", 0) + 1
+                    try:
+                        _prod = self._forward_varlen_sparse(
+                            q, k_buffer, v_buffer, layer, forward_batch, metadata, topk_indices
+                        )
+                        _d = (_fast.reshape(q.shape[0], -1).float() - _prod.float()).abs()
+                        print(
+                            f"[QFNMX_QSA_V2] layer={layer.layer_id} max|diff|={_d.max().item():.5f} "
+                            f"rel={(_d.max()/_prod.float().abs().max().clamp(min=1e-6)).item():.3e}",
+                            flush=True,
+                        )
+                    except Exception as _e2:
+                        print(f"[QFNMX_QSA_V2] failed: {_e2}", flush=True)
                 return _fast.reshape(q.shape[0], -1)
         return self._forward_varlen_sparse(
             q, k_buffer, v_buffer, layer, forward_batch, metadata, topk_indices

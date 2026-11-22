@@ -3288,3 +3288,41 @@ quant=False  topk_shape=(1, 512)  trtllm=False  fused_fp4=False
 
 * 若 md5 完全一致 ⇒ 直接默认开，decode +18.7%；
 * 若不一致 ⇒ 用 `QFNMX_QSA_VERIFY` 全层开启定位到具体层（打印 layer_id）。
+
+---
+
+## 2026-11-23 04:10  J81 · QSA_FAST 的 md5 A/B **不一致**，且长输出偏题 ⇒ 暂不启用；已缩小到"capture 期一致、replay 期不一致"
+
+### md5 A/B（同 prompt、greedy、120 token）
+
+| 配置 | md5 | 长度 |
+|---|---|---|
+| `QFNMX_QSA_FAST=0`（生产路径 `_forward_varlen_sparse`） | `ed84233…` | 584 |
+| `QFNMX_QSA_FAST=1`（自研 split-K） | `99949e6…` | 480 |
+
+同服务重复 3 次 md5 稳定（确定性没问题），所以是**两条路径真的不同**。
+
+### 关键矛盾
+
+* `QFNMX_QSA_VERIFY=2`（同一层里同时跑生产 varlen 与自研 kernel 并比对）：
+  **layer 3/7/11 全部 `max|diff| = 0.00000`、`rel = 0`**（逐位一致）；
+* 但端到端文本完全不同，且长输出**偏题**（把源码总结写成"用户想让我重写一个 Python 文件…"）。
+
+两者只能这样统一：**比对发生在图捕获（capture）阶段，而真正生成用的 replay 阶段行为不同**。
+最可能的原因是 `topk_indices`（或由 `_logical_to_physical` 产生的 `slots`）在 replay 时
+被生产路径用**设备侧 `metadata.fa2_valid_counts`** 修正过，而我的 kernel 只用了捕获期那份。
+
+### 处置
+
+* `QFNMX_QSA_FAST` **默认保持关闭**（0），生产路径不变；
+* 已修的小问题：输出缓冲按 **layer_id** 分开（避免跨层覆盖），但**不影响**上面的结论（md5 未变）。
+
+### 下一轮
+
+在**replay 阶段**取一次真实比对（而不是 capture 期）：
+在 `_qfnmx_qsa_fast` 里加一个"只在非 capture 时触发、且只做一次"的 dump，
+把自研输出与生产输出都存下来比 `max|diff|`；
+若确认是 `slots/valid_counts` 语义差异，就把 `_logical_to_physical` 换成
+与生产一致的"设备侧有效计数"用法，再跑 md5。
+
+（注：本轮 +18.7% 的提升是真实的，但**在正确性没锁死前不上默认**——这是纪律。）
