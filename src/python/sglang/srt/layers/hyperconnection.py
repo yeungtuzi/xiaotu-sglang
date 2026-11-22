@@ -246,6 +246,17 @@ def _qfnmx_hc_down(normed_input, w_down, out_dim):
         return None
 
 
+def _qfnmx_hc_zero(x):
+    """[1, L] 全零（复用缓冲），诊断 down 投影的耗时占比。"""
+    st = _QFNMX_HC_DN
+    key = (x.device, 320)
+    buf = st["buf"].get(key)
+    if buf is None:
+        buf = torch.zeros(320, dtype=torch.float32, device=x.device)
+        st["buf"][key] = buf
+    return buf.view(1, 320)
+
+
 class HyperConnectionBase(nn.Module):
     def __init__(
         self,
@@ -454,7 +465,15 @@ class GatedResidual(HyperConnectionBase):
                 _dn = _qfnmx_hc_down(
                     hyper_input_normed, input_mix_weight_down, input_mix_weight_up.shape[1]
                 )
-            if _dn is not None:
+            if (
+                _os_hct.environ.get("QFNMX_HC_DOWN_ZERO", "0") == "1"
+                and input_mix_weight_down.shape[0] == 320
+                and hyper_input_normed.shape[0] == 1
+            ):
+                # 诊断：down 投影置零（输出错，只测时间）
+                _z = _qfnmx_hc_zero(hyper_input_normed)
+                input_mix_weight = F.linear(F.silu(_z / hc).to(hyper_input_normed.dtype), input_mix_weight_up)
+            elif _dn is not None:
                 input_mix_weight = F.silu(_dn / hc)
                 input_mix_weight = F.linear(input_mix_weight, input_mix_weight_up)
             else:

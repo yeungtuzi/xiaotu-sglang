@@ -17,7 +17,8 @@ def main():
     torch.musa.set_device(lr)
     dist.init_process_group(backend="mccl")
 
-    n, iters = 2560, 96
+    n = int(os.environ.get("AR_N", "2560"))
+    iters = int(os.environ.get("AR_ITERS", "96"))
     x = torch.ones(n, dtype=torch.bfloat16, device="musa")
 
     # 预热
