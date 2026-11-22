@@ -5805,3 +5805,15 @@ VERDICT: FAIL
 
 * 用 `--len 512 1024`（都在 2048 预算内）重跑 ruler，确认全 0；
 * 把这条写进报告，避免以后再把「稀疏注意力的必然差异」误判为回归。
+
+---
+
+## 2026-11-24 21:10  J144 · 仓库已推送到 GitHub
+
+* 地址：**https://github.com/yeungtuzi/xiaotu-sglang**（**private**）
+* 默认分支：`master`（已 fast-forward 到 `b9e5293`，含本轮全部工作与技术报告）；
+  另有 `exp/causal-dump` 分支（同一 tip）
+* 标签：133 个 `vNN-*` 快照全部推送
+* 推送前检查：仓库 25 MB（最大单文件 752 KB），无大模型权重；密钥扫描仅命中
+  `environ.py` 里的 `EXA_API_KEY = EnvStr(None)`（环境变量声明，非真实密钥）
+* 注意：文档内含内网 IP/主机名，故建为私有；如需公开，先清理 `dev-docs/` 与 `notes/` 中的内网信息
