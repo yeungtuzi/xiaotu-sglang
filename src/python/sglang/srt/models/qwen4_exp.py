@@ -1664,6 +1664,38 @@ class Qwen4ExpPLELayer(nn.Module):
         )
         conv_state = short_conv.view.layer_cache(short_conv.view_layer_id)
 
+        import os as _os_gdn
+        if _os_gdn.environ.get("QFNMX_GDN_DBG") == "1" and not globals().get("_qfnmx_gdn_dbg"):
+            globals()["_qfnmx_gdn_dbg"] = True
+            print(
+                "[QFNMX_GDN_DBG] "
+                f"x={tuple(x.shape)}:{x.dtype} "
+                f"conv_state={tuple(conv_state.shape)}:{conv_state.dtype} "
+                f"w={tuple(self.conv1d.weight.shape)}:{self.conv1d.weight.dtype} "
+                f"dil={self.short_conv_dilation} state_len={self.short_conv_state_len} "
+                f"idx={batch.state_indices.dtype} row_width={batch.row_width} "
+                f"fast={batch.use_decode_fast_path} mode={batch.mode}",
+                flush=True,
+            )
+        # QFNMX_GDN_CONV=1：decode（T<=8、bf16、state_len=9、dilation=3）走自研融合 kernel
+        import os as _os_gc
+        if (
+            _os_gc.environ.get("QFNMX_GDN_CONV", "0") == "1"
+            and 0 < x.shape[0] <= 8
+            and x.dtype is torch.bfloat16
+            and conv_state.dtype is torch.bfloat16
+            and self.conv1d.weight.dtype is torch.bfloat16
+            and batch.state_indices.dtype is torch.int64
+            and self.conv_kernel_size == 4
+            and not torch.compiler.is_compiling()
+        ):
+            _g = _qfnmx_gdn_conv(
+                x, self.conv1d.weight, conv_state, batch.state_indices,
+                int(self.short_conv_state_len or conv_state.shape[-1]), 4,
+                int(self.short_conv_dilation),
+            )
+            if _g is not None:
+                return _g
         if _use_qwen4_varlen_prefill(
             batch.mode,
             batch.query_start_loc,
@@ -2158,6 +2190,47 @@ def _prepare_decode_moe_comm(mlp):
 def _sp_moe_keeps_local_rows() -> bool:
     a2a = get_moe_a2a_backend()
     return a2a.is_deepep() or a2a.is_megamoe()
+
+
+# ==================== QFNMX_GDN_CONV：short-conv 融合 ====================
+_QFNMX_GDN = {"lib": None, "buf": {}, "bad": False}
+
+
+def _qfnmx_gdn_conv(x, w, conv_state, idx, L, KD, dil):
+    import ctypes
+    import os
+
+    import torch
+
+    st = _QFNMX_GDN
+    if st["bad"] or os.environ.get("QFNMX_GDN_CONV", "0") != "1":
+        return None
+    try:
+        if st["lib"] is None:
+            lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_gdn_conv.so")
+            U, I32 = ctypes.c_uint64, ctypes.c_int32
+            lib.qfnmx_gdn_conv_run.restype = ctypes.c_int
+            lib.qfnmx_gdn_conv_run.argtypes = [U, U, U, U, U, U, I32, I32, I32, I32, I32]
+            st["lib"] = lib
+        T, C = int(x.shape[0]), int(x.shape[1])
+        key = (x.device, T, C)
+        buf = st["buf"].get(key)
+        if buf is None:
+            buf = torch.empty((T, C), dtype=torch.bfloat16, device=x.device)
+            st["buf"][key] = buf
+        rc = st["lib"].qfnmx_gdn_conv_run(
+            torch.musa.current_stream().musa_stream,
+            x.data_ptr(), w.data_ptr(), conv_state.data_ptr(), idx.data_ptr(),
+            buf.data_ptr(), T, C, L, KD, dil,
+        )
+        if rc != 0:
+            st["bad"] = True
+            return None
+        return buf
+    except Exception as e:
+        st["bad"] = True
+        print(f"[QFNMX_GDN_CONV] fallback: {e}", flush=True)
+        return None
 
 
 class Qwen4ExpLayerExtensionMixin:

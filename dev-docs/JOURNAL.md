@@ -2968,3 +2968,52 @@ J67 那次实验时，容器里的 `libqfnmx_moe.so` 还是**旧签名**（`dn` 
 **跨平台的 kernel 优化不能只看算法**：xtier/lsglang 的重叠技巧建立在"设备原子便宜、网格屏障便宜"的前提上，
 这正是 MUSA 当前的短板。以后凡是"持久化 + 原子 + 屏障"的方案，先做一次**原语成本标定**
 （本机：空 kernel 图内 0.03 µs，但一次图 replay ~28 µs；小 kernel 图内 ~28 µs 量级）。
+
+---
+
+## 2026-11-22 23:15  J73 · GDN short-conv 融合 kernel **接线成功且正确**，但线上收益为 0（默认关）
+
+### 线上真实形状（`QFNMX_GDN_DBG=1` dump）
+
+```
+x=(1, 10240) bf16   conv_state=(229, 10240, 9) bf16   w=(10240, 1, 4) bf16
+dil=3  state_len=9  idx=int64  row_width=1  use_decode_fast_path=None
+```
+
+⇒ `use_decode_fast_path` 是 **None**，所以 GDN 走的是通用路径：
+`index_select(状态) → cat → conv1d(padding=9, dilation=3) → squeeze → 状态切片 → silu`。
+
+卷积语义（第 0 号输出）：`out[c] = silu(w0*s0 + w1*s3 + w2*s6 + w3*x[c])`，
+状态更新是**左移一位并追加 x**（`state_len=9`）。
+
+### 自研 kernel
+
+`qfnmx_gdn_conv.mu::gdn_conv_kernel`：每线程一个通道，一次 kernel 完成
+**求和 + silu + 9 列状态原地左移 + 追加**。
+
+| 版本 | 线上 decode 4096 |
+|---|---:|
+| 基线（index_select+cat+conv1d+silu） | **13.87** |
+| 融合 kernel（`QFNMX_GDN_CONV=1`） | 13.68 |
+
+⇒ **零收益**（−1.4%，在噪声内）。原因：这条链在 decode 时只有 1 个 token，
+每次的搬运量只有 ~200 KB（9 列状态），4 个小 kernel 的总成本本来就很小；
+而我这个 kernel 每个线程要读写 9 列状态，**访存模式（每通道 stride=9）反而更差**。
+
+正确性：`ruler` C1/C2/C3 全 0 PASS；语义闸门（150 token）输出正确、连贯。
+
+处置：保留 kernel，`QFNMX_GDN_CONV` **默认关**（0）。
+
+### 到目前为止"融合类"改动的实验结果汇总（重要）
+
+| 融合点 | micro 收益 | 线上收益 |
+|---|---:|---:|
+| HC block_inject（自研 GEMV） | 29.4× | **+7.5%** ✅ |
+| MXFP4 路由专家（自研 MoE） | 3.7× | **+4%** ✅ |
+| HC down（rows=1 特化） | 9.9× | −1.5% ❌ |
+| HC mix（上游持久化 kernel） | (xtier 说 1.2×) | −23% ❌ |
+| GDN short-conv（本次） | 20.5× | 0 ❌ |
+
+⇒ 规律：**只有"替换掉一个本身就占大头的 vendor kernel"才有收益**；
+替换"本来就很小的链"（哪怕 micro 20×）在图上都被固定开销吃掉。
+这条规律应该用来指导后续选点：先测**该段占总时长多少**，再决定要不要写 kernel。

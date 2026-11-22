@@ -1,8 +1,14 @@
-// qfnmx_gdn_conv.mu — GDN short-conv 解码融合：index_select + cat + conv1d + silu + 状态更新
-// 全部合成一次 kernel（卷积核 4、状态 3 列 ⇒ 每个 (slot,c) 只出一个输出）
+// qfnmx_gdn_conv.mu — GDN short-conv 解码融合（去掉 index_select + cat + conv1d + silu 四次往返）
 //
-//   out[t,c] = silu( Σ_{j<3} conv_state[slot,c,j] * w[c,j] + x[t,c] * w[c,3] )
-//   conv_state[slot,c,:] <- [s1, s2, x[t,c]]        （原地移位）
+// 线上实测形状（qwen4_exp._short_conv）：
+//   x           [T, C]        bf16      (T=1 于 decode)
+//   conv_state  [S, C, L]     bf16      L=9（state_len）
+//   w           [C, 1, K]     bf16      K=4，dilation=3
+//   idx         [T]           int64     （每个 token 的 state 槽位）
+//
+// 语义（与 F.conv1d(padding=9, dilation=3) 的第 0 号输出一致）：
+//   out[t,c] = silu( w0*s[0] + w1*s[3] + w2*s[6] + w3*x[t,c] )
+//   s[0..L-2] <- s[1..L-1];  s[L-1] <- x[t,c]
 #include <musa_runtime.h>
 #include <musa_bf16.h>
 #include <cstdint>
@@ -10,37 +16,35 @@
 #define BF2F(x) __bfloat162float(x)
 #define F2BF(x) __float2bfloat16(x)
 
-// conv_state [S, C, 3] bf16；x [T, C] bf16；w [C, 4] bf16（conv1d groups=C 展开）
-// idx [T] int32（每个 token 对应的 state 槽位）
 extern "C" __global__ void gdn_conv_kernel(const __mt_bfloat16* __restrict__ x,
                                            const __mt_bfloat16* __restrict__ w,
-                                           __mt_bfloat16* __restrict__ st,   // [S, C, 3]
-                                           const int* __restrict__ idx,
+                                           __mt_bfloat16* __restrict__ st,   // [S, C, L]
+                                           const int64_t* __restrict__ idx,
                                            __mt_bfloat16* __restrict__ out,  // [T, C]
-                                           int T, int C) {
+                                           int T, int C, int L, int KD, int dil) {
     const int t = blockIdx.y;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
-    const int slot = __ldg(idx + t);
-    __mt_bfloat16* s = st + (int64_t)slot * C * 3 + (int64_t)c * 3;
-    const float s0 = BF2F(s[0]), s1 = BF2F(s[1]), s2 = BF2F(s[2]);
+    const int64_t slot = idx[t];
+    __mt_bfloat16* s = st + slot * (int64_t)C * L + (int64_t)c * L;
+    const __mt_bfloat16* wr = w + (int64_t)c * KD;
+    float acc = 0.f;
+#pragma unroll 4
+    for (int k = 0; k < KD - 1; ++k) acc += BF2F(s[k * dil]) * BF2F(wr[k]);
     const float xv = BF2F(x[(int64_t)t * C + c]);
-    const float* wrow = (const float*)0;  // 占位，避免未用告警
-    (void)wrow;
-    const __mt_bfloat16* wr = w + (int64_t)c * 4;
-    const float acc = s0 * BF2F(wr[0]) + s1 * BF2F(wr[1]) + s2 * BF2F(wr[2]) + xv * BF2F(wr[3]);
+    acc += xv * BF2F(wr[KD - 1]);
     out[(int64_t)t * C + c] = F2BF(acc / (1.f + expf(-acc)));
-    // 状态原地移位
-    s[0] = F2BF(s1);
-    s[1] = F2BF(s2);
-    s[2] = F2BF(xv);
+    // 原地左移一位并追加 x
+    for (int j = 0; j < L - 1; ++j) s[j] = s[j + 1];
+    s[L - 1] = F2BF(xv);
 }
 
 extern "C" int qfnmx_gdn_conv_run(uintptr_t stream_, uintptr_t x, uintptr_t w, uintptr_t st,
-                                  uintptr_t idx, uintptr_t out, int T, int C) {
+                                  uintptr_t idx, uintptr_t out, int T, int C, int L, int KD,
+                                  int dil) {
     dim3 grid((C + 255) / 256, T);
     gdn_conv_kernel<<<grid, 256, 0, (musaStream_t)stream_>>>(
-        (const __mt_bfloat16*)x, (const __mt_bfloat16*)w, (__mt_bfloat16*)st, (const int*)idx,
-        (__mt_bfloat16*)out, T, C);
+        (const __mt_bfloat16*)x, (const __mt_bfloat16*)w, (__mt_bfloat16*)st,
+        (const int64_t*)idx, (__mt_bfloat16*)out, T, C, L, KD, dil);
     return (int)musaGetLastError();
 }
