@@ -4604,3 +4604,39 @@ tvm.error.InternalError: Check failed: (analyzer_->CanProveEqual(abs(source->sca
 
 TileLang 在这个 fork 上的位运算/layout 支持有限，issue 1 可能在一天内搞定也可能搞不定；
 **方案 3（离线展开成 fp8 + 纯 fp8 T.gemm）风险最低**，而且顺带满足用户"tensor fp8 化"的要求。
+
+---
+
+## 2026-11-24 02:10  J114 · MCCL 开关扫完：`PROTOS=1` 快 18% 但**数值错**；`PROTOS=2` 就是"正确且最快"，46 µs 是链路硬下限
+
+### 协议/开关扫描结果（5 KB all-reduce，GPU1/2）
+
+| 配置 | 延迟 | 数值 |
+|---|---:|---|
+| `MCCL_PROTOS=2`（现行） | 46.1 µs | ✅ 正确 |
+| **`MCCL_PROTOS=1`** | **37.6 µs** | ❌ **FAIL**（worst_err=5.5，所有尺寸都错） |
+| `MCCL_PROTOS=0` | 50.6 µs | — |
+| `MCCL_PROTO=LL` / `LL128` | 46.2 / 53.5 µs | — |
+| `MCCL_P2P_LEVEL=SYS` | 47.0 µs | — |
+| `MCCL_PEER_ACCESS_IPC_FLAG=1` | 46.6 µs | — |
+| `MCCL_NTHREADS=512` | 46.7 µs | — |
+| `MCCL_MIN/MAX_NCHANNELS=4/8` | 46.1 µs | — |
+| `MCCL_PROTOS=3` / `=4` | 直接无输出（非法） | — |
+
+⇒ **没有可用的更快配置**。
+
+### 推论：46 µs 是硬件往返延迟，不是库开销
+
+我们早前自研的 IPC all-reduce（内核直接写对端显存 + 自旋）实测 **46–56 µs**，与 MCCL 相同。
+两条完全独立的实现落在同一数值上 ⇒ 这个 46 µs 是 **MTLink/PCIe 往返 + kernel 启动**的硬下限，
+不是协议层能优化掉的。
+
+### 因此 AR 的账要这样记（本会话最终结论）
+
+| 项 | 数值 | 性质 |
+|---|---:|---|
+| 每步 AR 次数 | 146（48 层 × 2 + 2） | **结构下限**（attention out_proj + MoE down 各一次 row-parallel） |
+| 单次延迟 | 46 µs（硬下限） | 不可优化 |
+| 纯内核时间 | 6.7 ms | 不可优化 |
+| **端到端 AR 代价** | **24 ms** | 其中 **~17 ms 是"等对端"** = 两 rank 逐层锁步的抖动 |
+| 摊薄手段 | MTP 5 token/步 → 23.4~28.0 tok/s；并发 8 → 66.3 tok/s | **已用尽** |
