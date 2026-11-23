@@ -5979,3 +5979,36 @@ MUSA_HOME=/opt/musa52/musa
 
 > 教训：之前 bs≥3 崩溃的根因就是"5.x 运行时 + 4.3.5 编的 sgl_kernel/mate/flash_attn_3/tilelang 混用"，
 > 与 MCCL 2.4.0 无关。现在这条路把它从根上去掉了。
+
+## J150（2026-11-24）干净 5.2 栈 stage2：**sgl-kernel 已从源码编译成功**，fork 能在干净栈里 import
+
+### 今天搭好的东西（容器 `build52`，与 sgl51/sgltest 完全隔离）
+| 组件 | 来源 | 结果 |
+|---|---|---|
+| torch **2.11.0.post2+musa5.2.0** | 本机 wheel `/home/mccuseradmin/s5000/torch-2.11.0.post2+musa5.2.0-*.whl` | ✅ `torch.version.musa=50200` |
+| torch_musa 2.11.0.post2+musa5.2.0 | 同上 | ✅ GPU 可用，matmul/bf16 OK |
+| muDNN **3.4.0** | SDK `mudnn.3.4.0.PH1.tar.gz` → `<prefix>/mudnn` | ✅ 解决 `libmudnn.so.3` |
+| Intel MKL | 从 sgltest 的 oneAPI 拷 74 个文件到 `/opt/mkl/lib` | ✅ 解决 `libmkl_intel_lp64.so.2` |
+| Triton-MUSA **3.6.0** | SDK `triton_musa_3.6.0.py310.tar.gz` | ✅ |
+| **sgl-kernel 0.4.2.post2** | **从 `sgl-merged/sgl-kernel`（MUSA 移植版，`musa_runtime.h`）源码编译** | ✅ `sglang_kernel-0.4.2.post2-cp39-abi3...whl`，0 error |
+| TileLang-MUSA 0.1.8+musa.3 / TVM-FFI 0.1.9 | 与 SDK 5.2 同版本，从 sgltest 拷 | ✅（版本一致，仅构建环境不同） |
+| 我们的 fork `sgl-musa-0516/python` | PYTHONPATH | ✅ `import sglang.launch_server` 通过 |
+
+### 编译 sgl-kernel 的两个关键点（踩坑记录）
+1. **必须用 `sgl-merged/sgl-kernel`**（`#include <musa_runtime.h>` 的 MUSA 移植版）；
+   `sgl-musa-0516/sgl-kernel` 是 CUDA 版（`#include <cuda_runtime.h>`），在纯 MUSA 环境**编不过**。
+2. 第三方依赖不能 `git clone`（GitHub 不可达/私有）：
+   把本机现成的源码放好 + `SGLANG_MUSA_SKIP_THIRD_PARTY=1`：
+   - `third_party/mutlass` ← `/home/mccuseradmin/musa_op/mutlass-source`（已拷到 `s5000/mutlass-source`）
+   - `third_party/flashinfer` ← `s5000/vllm-musa-032/third_party/flashinfer`
+   - 并且要 `ln -s` 到 `build/_deps/{flashinfer,mutlass}`（setup 只认这个路径）
+3. 编译命令：`MTGPU_TARGET=mp_31 MAX_JOBS=16 python3.10 setup_musa.py bdist_wheel`
+
+### 当前进度
+干净栈里 fork 的 import 链已通；**服务启动正在逐个补 python 依赖**（当前卡在 `compressed_tensors`，
+后续还会有若干，如 fast_hadamard_transform / deep_gemm 之类）。
+补完后即可：启动 → ruler C1 + 语义闸门 → MTP → prefill 1K/4K/16K + decode bs=1..256 扫描。
+
+### 重要预期
+这一轮把"5.x 运行时 + 4.3.5 编的 sgl_kernel"这个混用**彻底去掉**了；
+若 bs≥3 崩溃随之消失，就证明 J147 的判断（ABI 混用导致内存破坏）成立。
