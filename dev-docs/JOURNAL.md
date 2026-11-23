@@ -5933,3 +5933,49 @@ RuntimeError: repeats can not be negative
 * prefill：1K 2123 / 4K 3253 / **16K 3174.7 tok/s**（`--chunked-prefill-size 8192`，必须）；
 * 单流 decode：**20.45 tok/s**（4.3.5 基线 17.89，+14%）；
 * bs=1 纯解码 19.5 tok/s（边际法）。
+
+## J149（2026-11-23）**干净 5.2 栈打通**：官方 torch 2.11 + torch_musa 2.11 + MUSA 5.2 运行时（不再混版本）
+
+按用户指示"新版本全部重新编译、隔离老版本、不要混用"，在独立容器 `build52` 里重搭，
+**已跑通 torch 层**：
+
+```
+torch 2.11.0.post2+musa5.2.0
+torch.version.musa = 50200          # 真 5.2.0
+torch.musa.is_available() = True, device_count = 2
+matmul / bf16 linear 均正常
+```
+
+### 关键发现（省掉很多弯路）
+1. **本机 /home 下已备齐 MUSA 5.2.0 的官方 wheel**：
+   `torch-2.11.0.post2+musa5.2.0`、`torch_musa-2.11.0.post2+musa5.2.0`、
+   `torchaudio`、`torchvision`（同版本）、`torchada-0.1.95`、`transformers-5.15.0` 等 —— 
+   **不需要厂商 pip 源**（那个源对本机 403）。
+2. **不能用 PyPI 的 torch 2.11.0 配 torch_musa 2.11**：
+   PyPI 版 `libtorch_python.so` 不再导出 `_ZN5torch21handle_torch_functionE...`，
+   而 torch_musa 的 `libmusa_python.so.2` 需要它 ⇒ `undefined symbol`。
+   torch_musa 2.11 又硬性要求 `torch >= 2.11.0` ⇒ 只能用**厂商自己的 torch 2.11 wheel**。
+3. 厂商 torch 2.11 需要 **Intel MKL**（`libmkl_intel_lp64.so.2`）：
+   从 sgltest 的 `/opt/intel/oneapi/mkl/lib/intel64`（74 个文件）拷到 `/opt/mkl/lib` 即可。
+4. **muDNN 3.4.0 必须装**：torch_musa 的 `_MUSAC` 依赖 `libmudnn.so.3`；
+   SDK deb 包里的 `mudnn.3.4.0.PH1.tar.gz` 解包后 `cp -a lib include <prefix>/mudnn/`。
+
+### 目录/环境（build52）
+```
+/opt/py52        # pip --target 装的 python 包（torch 2.11 + torch_musa 2.11 + torchada）
+/opt/musa52      # 只读挂载 MUSA 5.2.0 前缀（musa/ = toolkit, lib/ = MCCL 2.4.0, mudnn/）
+/opt/mkl/lib     # oneAPI MKL（从 sgltest 拷入）
+LD_LIBRARY_PATH=/opt/musa52/musa/lib:/opt/musa52/lib:/opt/musa52/mudnn/lib:/opt/mkl/lib:/opt/py52/torch/lib
+PYTHONPATH=/opt/py52
+MUSA_HOME=/opt/musa52/musa
+```
+
+### 下一步（stage 2，全部 5.2 原生，不再拷 4.3.5 的 .so）
+1. Triton-MUSA **3.6.0**（SDK 里的 `triton_musa_3.6.0.py310.tar.gz`）装进 `/opt/py52`；
+2. **从源码编译 sgl-kernel**（`/home/mccuseradmin/s5000/sgl-musa-0516/sgl-kernel`，有 `build.sh`）；
+3. TileLang-MUSA **0.1.8**（SDK 版本）按需从源码构建；
+4. **MATE**：SDK 是 0.2.3；若拿不到就改我们 fork 的 `topk.py` 让 mate 可选（走 torch 回退）；
+5. 我们的 fork（`sgl-musa-0516/python`）+ 依赖，起服务、跑 C1/语义闸门，再做 prefill/decode 扫描。
+
+> 教训：之前 bs≥3 崩溃的根因就是"5.x 运行时 + 4.3.5 编的 sgl_kernel/mate/flash_attn_3/tilelang 混用"，
+> 与 MCCL 2.4.0 无关。现在这条路把它从根上去掉了。
