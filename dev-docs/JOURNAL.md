@@ -5817,3 +5817,49 @@ VERDICT: FAIL
 * 推送前检查：仓库 25 MB（最大单文件 752 KB），无大模型权重；密钥扫描仅命中
   `environ.py` 里的 `EXA_API_KEY = EnvStr(None)`（环境变量声明，非真实密钥）
 * 注意：文档内含内网 IP/主机名，故建为私有；如需公开，先清理 `dev-docs/` 与 `notes/` 中的内网信息
+
+## J145（2026-11-23）MUSA 5.1 + MCCL 2.3.0 上跑起我们的 fork：decode **19.17 tok/s（+7.2%）**，但**语义闸门未通过**，需与基线对照
+
+### 怎么跑起来的
+本地镜像 `local/musa-pytorch:s5000-sdk5.1-py310`（MUSA 5.1.0 / MCCL 2.3.0 / torch+torch_musa 2.9.1），
+新容器 `sgl51`（`--runtime mthreads --ipc host --shm-size 32g --network host`，
+必须加 `--security-opt seccomp=unconfined --security-opt label=disable`，否则 torch 里
+OpenBLAS `pthread_create` 报 `Operation not permitted`）。
+
+补齐依赖（缺什么装什么，脚本 `tools/install_deps_51.sh`、`tools/boot_loop_51.sh`、`tools/launch51.sh`）：
+纯 Python 包从公网 PyPI 装；**厂家专有件从 sgltest 容器直接拷**（同一 Python 3.10）：
+`mate`、`sgl_kernel`、`flash_attn_interface(.py)+flash_attn_3(+dist-info)`、`tvm_ffi`（含 `_find_musa_home`）、
+`tilelang`（**必须是厂家 0.1.8+musa.3**，PyPI 的 0.1.15 与厂家 tvm_ffi 符号不兼容：
+`undefined symbol _ZN3tvm3ffi9ReprPrintERKNS0_3AnyE`）。
+`torchcodec` 是 CUDA 扩展、在 MUSA 上加载必失败 → **不要装**（`boot_loop` 里加了跳过）。
+`transformers` 用 **5.6.0**（和 sgltest 一致）；`is_musa()` 依赖 `import torchada` → 需 `pip install torchada`。
+另需 `ulimit`/`ts` 无关的小补丁：`sglang/srt/configs/qwen3_asr.py` 里 `AutoConfig.register("qwen3_asr", ...)`
+在 transformers 5.6 会因重名抛 `ValueError` → 包 `try/except`（`QFNMX_SAFE_REGISTER`）。
+
+启动（`tools/launch51.sh`，带 `tools/envs/correct.env` 全量环境 + `QFNMX_MOE_KERNEL=1`）：
+**约 6 分钟**就绪（`curl 127.0.0.1:31004/health` OK），日志里能看到 `musa graph: True`
+——**我们的 full-decode CUDA graph 后端在 5.1 上也能用**。
+
+### 速度（同口径：512 prompt / 64 new，runs=3 + warmup）
+| 栈 | decode tok/s | 相对 |
+|---|---:|---:|
+| 4.3.5 + MCCL 2.1.5（基线） | 17.89 | — |
+| **5.1.0 + MCCL 2.3.0** | **19.17** | **+7.2%** |
+
+与 §16 的预测吻合：**保守情形（+5%）成立，乐观情形（+20%）不成立** ——
+说明 AR 里"kernel 时间"那一份按比例降了，但两 rank 之间的 lockstep 等待没有同比减少。
+
+### 正确性：C1 通过，但**语义闸门可疑**
+ruler（`--len 512 1024`）：`C1=0.0` ✅、`C2=6.063`（基线 5.840）、`C3_511=0.0023`、`C3_1023=0.287` → FAIL。
+按 J143 的结论 C2/C3 本就不适用（稀疏注意力固有），**但数值从 5.840 变到 6.063**，说明数值路径变了。
+
+语义闸门（`测试 prompt：请用一句话解释什么是 TCP 三次握手`）返回的是
+**与问题无关的以太网帧题目列表**，不是答案 ⇒ **疑似退化**。
+首要嫌疑：我们从 sgltest（4.3.5 环境）**拷了编译好的厂家 .so**（`sgl_kernel`、`mate`、`flash_attn_3`、
+`tilelang`）到 5.1 运行时，ABI 不匹配可能"能跑但算错"——这正是本项目历史上踩过的坑（MXFP4 tile 静默算错）。
+
+### 下一步（严格顺序）
+1. **同 prompt 在 4.3.5 基线跑一遍**，确认基线能正常回答 ⇒ 若基线正常，则 5.1 的退化成立；
+2. 在 5.1 上用 `QFNMX_MOE_KERNEL=0`（纯 Triton 路径，绕开拷来的 `sgl_kernel`）重测速度与语义；
+3. 若仍退化，逐个排除 `mate`/`flash_attn_3`/`tilelang`（改成 5.1 原生构建，或用官方 5.1 包）；
+4. 只有语义闸门通过后，19.17 这个数字才可以写进报告。
