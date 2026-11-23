@@ -242,3 +242,56 @@ Triton-MUSA 3.6.0、**TileLang-MUSA 0.1.8**、MATE 0.2.3。
 
 ⇒ 目前**没有任何"链路错误"证据**；能确认的只有"MTLink 拓扑未被 MCCL 正确利用（数据面走 PCIe）"。
 若需要链路级误码/重传计数，得靠厂家工具（MTDCGM / mtml）。
+
+---
+
+## 10. 实测：MUSA SDK 5.2.0 + MCCL 2.4.0 把 5 KB AR 从 42.0 µs 降到 **24.9 µs（−41%）**
+
+### 10.1 并行安装（不动原环境）
+
+SDK 包 `MUSA_SDK_5.2.0_CC3.1_DEB.zip`（4.60 GB）→ 装到
+`/home/mccuseradmin/s5000/musa-5.2.0`（`/` 已满，只能用 `/home` 的 436 GB）：
+
+* MCCL 2.4.0：`mccl/install.sh -i --prefix <prefix>`（lib+include）
+* MUSA Toolkit 5.2.0：`musa_toolkits_5.2.0/install.sh -i -d <prefix>` → 实际落在 `<prefix>/musa`
+  （**注意**：该脚本对含空格的路径会 `cp` 失败却仍打印 Successfully，需先把 `MUSA Toolkits_5.2.0` 改名）
+
+环境：`LD_LIBRARY_PATH=<prefix>/lib:<prefix>/musa/lib`、`PATH=<prefix>/musa/bin:$PATH`
+（**不能**只把 MCCL 2.4.0 塞进 torch 的 LD_LIBRARY_PATH：torch_musa 2.9.0 是为 4.3.5 编的，会加载失败）。
+
+### 10.2 基准（`dev-docs/repro/mccl_bench_thr.c`，单进程双卡 + 每卡一线程，避开 `musaSetDevice` 抖动）
+
+| 消息 | MCCL **2.1.5**（MUSA 4.3.5） | MCCL **2.4.0**（MUSA 5.2.0） | 变化 |
+|---|---:|---:|---:|
+| **5 KB** | 42.0 µs | **24.9 µs** | **−41%** |
+| 64 KB | 46.9 µs | 31.4 µs | −33% |
+| 1 MB | 82.9 µs | 71.1 µs | −14% |
+| 16 MB | 583.9 µs（28.7 GB/s） | 565.3 µs（29.7 GB/s） | −3% |
+
+* 2.1.5 的 42 µs 与厂家 `all_reduce_perf` 的 43.6 µs 吻合，说明测量口径可信；
+* 2.4.0 的收益集中在**小消息延迟**（正是 decode 场景），带宽基本不变 ⇒ 印证"AR 是延迟问题"；
+* 之前记的"单进程 13.2 µs"是 torch + 未切换设备的测量假象，**不可比**，以本表为准。
+
+**工程换算**：decode 每步 147 次 AR ⇒ 24 ms → **约 14.3 ms**；单流 17.89 → **约 21 tok/s（+18%）**。
+
+### 10.3 5.2.0 带来了我们一直缺的 API
+
+`mccl.h`（2.4.0）里已有：
+
+| API | 用途 |
+|---|---|
+| `mcclCommRegister` / `mcclCommDeregister` | 本地 MTLS 零拷贝注册 |
+| `mcclCommWindowRegister` / mcclWindow/`mcclWinGetUserPtr` | 对称窗口 |
+| **`mcclGetLsaDevicePointer`** | **取对称窗口在某个 LSA rank 上的设备地址 ⇒ 自研 kernel 可直接 load/store peer** |
+| `mcclMemAlloc` | VMM 分配（MTLS 要求） |
+
+⇒ 下一步可实现"**kernel 内发起 AR**"（LSA 直写 + ACE reduce），有望把 24.9 µs 再压一个量级。
+
+### 10.4 复现
+
+```bash
+P=/home/mccuseradmin/s5000/musa-5.2.0
+g++ -O2 -pthread -I$P/musa/include -I$P/include dev-docs/repro/mccl_bench_thr.c \
+    -L$P/lib -L$P/musa/lib -lmccl -lmusart -o mccl_bench_thr
+LD_LIBRARY_PATH=$P/lib:$P/musa/lib MUSA_VISIBLE_DEVICES=1,2 ./mccl_bench_thr
+```
