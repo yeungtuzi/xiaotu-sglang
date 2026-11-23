@@ -6297,3 +6297,24 @@ Engram lookup auto -> all_reduce
 - **全 40 层模型首次完整加载成功**（内存峰值 336 GiB+ 上升，无 OOM；退出后回落 53 GiB）；
 - 加载后启动失败在 chat 模板：缺 `deepseek-recipe`（已装），随后出现 xgrammar/nanobind
   析构期崩溃（`leaked function compile_structural_tag ... reference counting`），待下一轮处理。
+
+## J160（2026-11-24）CPU MoE 落地；DSv4 decode 注意力绑死 flash_mla 成为新硬点
+
+### 落地
+1. `srt/layers/moe/qfnmx_cpu_moe.py`（新）：专家权重常驻宿主内存、**融合 dequant**（只解压命中的专家）、
+   LRU bf16 缓存（`QFNMX_CPU_MOE_CACHE_GB`）、逐专家 GEMM；不物化全量 bf16（277 GiB 不膨胀）。
+2. `FusedMoE.forward` 增加 `QFNMX_CPU_EXPERTS=1` 派发（带 `.bak`）。
+3. `/opt/py52/flash_mla` 占位模块（仅让 import 通过）。
+
+### 卡点（下一次要解决）
+```
+deepseek_v4_backend.py: init_flashmla_related → flash_mla.get_mla_metadata()
+→ NotImplementedError: flash_mla is not available on MUSA
+```
+qsa 的 DSv4 注意力后端**零 MUSA 适配**（只有 QSA/GDN 被厂商移植过），decode 完全依赖 CUDA 的 FlashMLA；
+仓库里的 `*_hip.py` 是 AMD HIP，不能直接用。
+
+### 计划
+① `QFNMX_TORCH_MLA=1` 用 torch 算子实现 DSv4 注意力（压缩 KV + index top-k + 因果掩码）→ 先求 **C1=0**；
+② 再把稀疏 top-k 与 MLA matmul 换 Triton-MUSA 内核；
+③ 记录 GPU prefill 的 tok/s 对照 640 基线；④ bs=1,2,4,8,16 扫描 + DSpark 开关。

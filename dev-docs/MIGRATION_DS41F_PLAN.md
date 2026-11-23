@@ -576,3 +576,40 @@ Engram lookup auto -> all_reduce
 | 分片 | 8 node | 2 node（跨 socket 惩罚更大） |
 | 显存 | 3×40 GB，热专家换入 | 2×80 GB，层常驻/热专家待定 |
 | 已知 ds41f 成绩 | MUSA 移植后 **prefill 640 / decode 7.1 tok/s** | 目标：先跑通，再对标 |
+
+---
+
+## 附录 H · round 8：CPU MoE 已落地，暴露下一个硬点——**DSv4 decode 注意力绑死 flash_mla**
+
+### H.1 本轮落地
+
+| 项 | 内容 |
+|---|---|
+| **CPU MoE 模块** | `sglang/srt/layers/moe/qfnmx_cpu_moe.py`：权重常驻宿主内存（保持 fp4 打包/fp8 原样），**融合 dequant**（只反量化命中的专家），LRU bf16 缓存（`QFNMX_CPU_MOE_CACHE_GB`，默认 64 GB），线程数由 torch 控制 |
+| **前向派发** | `FusedMoE.forward` 顶部加 `QFNMX_CPU_EXPERTS=1` 派发（`.bak` 备份） |
+| **权重落 CPU** | `FusedMoE.create_weights` 在 `torch.device("cpu")` 上下文里创建专家参数（上一轮已加） |
+| **flash_mla 占位** | `/opt/py52/flash_mla`：仅为让 import 通过，调用即 `NotImplementedError` |
+
+### H.2 下一个硬点（阻塞启动）
+
+```
+deepseek_v4_backend.py:978 init_flashmla_related
+  → _create_flashmla_metadata() → flash_mla.get_mla_metadata()
+  → NotImplementedError: flash_mla is not available on MUSA
+```
+
+即：**qsa 的 DSv4 注意力后端在 decode 阶段完全依赖 FlashMLA（CUDA 专用）**。
+`deepseek_v4_backend.py` 里 **musa 相关代码为 0 行**——厂商只移植了 qfn 需要的 QSA/GDN，没移植 DSv4。
+仓库里另有 `deepseek_v4_backend_hip_radix.py` / `hip_flash_mla.py`，但那是 AMD HIP，不能直接在 MUSA 跑。
+
+### H.3 计划：先用 torch 参考实现打通正确性，再写 Triton 内核
+
+| 步骤 | 内容 | 验收 |
+|---|---|---|
+| ① | `QFNMX_TORCH_MLA=1`：用 torch 算子实现 DSv4 的 prefill+decode 注意力（含压缩 KV 读取、index top-k、因果掩码） | 能跑出 token，**ruler C1=0** |
+| ② | 把 ① 里最慢的稀疏 top-k 与 MLA matmul 换成 **Triton-MUSA** 内核 | decode 步时下降 |
+| ③ | **GPU prefill 验收**：prefill 全在 GPU（torch/Triton 都算 GPU），记录 tok/s 并对照 640 tok/s 基线 | ≥ 基线或给出差距分析 |
+| ④ | 性能扫描 bs=1,2,4,8,16；再叠加 DSpark 开关 | 数据 |
+
+> 说明：①虽然是 torch 实现，但**跑在 GPU 上**，因此"GPU prefill 必须实现"这一硬性要求从一开始就满足；
+> 后续是把"能跑"变成"跑得快"。
