@@ -5863,3 +5863,38 @@ ruler（`--len 512 1024`）：`C1=0.0` ✅、`C2=6.063`（基线 5.840）、`C3_
 2. 在 5.1 上用 `QFNMX_MOE_KERNEL=0`（纯 Triton 路径，绕开拷来的 `sgl_kernel`）重测速度与语义；
 3. 若仍退化，逐个排除 `mate`/`flash_attn_3`/`tilelang`（改成 5.1 原生构建，或用官方 5.1 包）；
 4. 只有语义闸门通过后，19.17 这个数字才可以写进报告。
+
+## J146（2026-11-23）MUSA 5.2.0 + MCCL 2.4.0 跑通 TP=2：C1=0、语义通、16K prefill 需把 chunk 降到 8K
+
+### 结论先行
+| 项 | 结果 |
+|---|---|
+| 5.2.0 + MCCL 2.4.0（真实加载，`mcclGetVersion=23004`） | ✅ 服务能起、`musa graph: True` |
+| torch_musa **2.9.1**（5.1 镜像自带）跑在 **5.2.0 运行时**上 | ✅ matmul/bf16 正常（ABI 兼容，无需重编 torch） |
+| ruler **C1** | **0.0** ✅ |
+| ruler C2 / C3 | 6.0631 / 0.0023 / 0.2867 —— 与 5.1 运行**逐位相同**，属 J143 认定"稀疏注意力固有、不适用" |
+| 语义闸门（真实源码 512 token → 96 token） | ✅ 输出是 `Qwen4Exp` 类的合法 Python 续写（`self.fc`/`fc_norm`/`midlayer`） |
+| prefill 1K / 4K | 2123 / 3253 tok/s |
+| **prefill 16K（chunk=32768）** | ❌ **挂死**（watchdog 300 s 后 kill，py-spy 拿不到栈） |
+| **prefill 16K（`--chunked-prefill-size 8192`）** | ✅ **3174.7 tok/s**（5.51/5.55 s，两次稳定） |
+| 单流 decode（5.2） | **20.45 tok/s**（vs 5.1 的 19.17、4.3.5 的 17.89） |
+
+### 关键经验
+1. **MUSA 5.2.0 的运行时可以和 5.1 编的 torch_musa 2.9.1 混用**：
+   容器里只需要把 `LD_LIBRARY_PATH` 指到 5.2 前缀（`musa-5.2.0/musa/lib:musa-5.2.0/lib`），
+   就能实测到 MCCL 2.4.0（`mcclGetVersion=23004`）。这条绕开了"5.2 没有配套 torch_musa"的死结。
+2. **chunked-prefill-size=32768 在 5.2/MCCL 2.4.0 下会挂死**：16K prompt 变成单个大 chunk，
+   每层 all-reduce 消息 ~84 MB，卡在集体通信里直到 watchdog 超时。
+   **降到 8192（每 chunk ≤ 21 MB）就稳定**。这是 5.2 栈的**必须配置**，不是调优项。
+3. 5.1 与 5.2 的 ruler 数值**逐位一致** ⇒ 说明 5.1→5.2 运行时升级**不改变数值通路**；
+   与 4.3.5 基线（C2=5.840）的差异来自 torch 2.9.0→2.9.1 / 厂家算子库版本，而非 MUSA 运行时。
+4. 服务启动约 3 分钟（TL/JIT 缓存已热）；首请求若触发新 batch-size 的图捕获，可能超时——
+   **基准前必须先 warmup**。
+
+### 复现
+```bash
+# 容器 sgl51（镜像 local/musa-pytorch:s5000-sdk5.1-py310）
+MUSA52=1 ENVFILE=tools/envs/correct.env ENVS="QFNMX_MOE_KERNEL=1" \
+  EXTRA="--chunked-prefill-size 8192 --cuda-graph-max-bs-decode 256" \
+  bash tools/launch51.sh sgl52c
+```
