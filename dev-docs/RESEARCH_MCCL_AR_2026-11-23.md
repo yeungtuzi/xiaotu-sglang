@@ -375,3 +375,32 @@ LD_LIBRARY_PATH=$P/lib:$P/musa/lib MUSA_VISIBLE_DEVICES=1,2 ./mccl_bench_thr
   4. 我们自己的 `pull_*.log`；
   5. `--aggressive` 时可删厂家 `training-suite` 镜像（43.9 GB，评估已完成）。
 * 已在 `tools/launch.sh` 里加 `ulimit -c 0`，从源头避免再产生几十 GB 的 core dump。
+
+---
+
+## 15. **更优解：MUSA 5.1.0 + MCCL 2.3.0（本机已有镜像，且自带 torch_musa 2.9.1）**
+
+宿主机上已有的本地镜像 `local/musa-pytorch:s5000-sdk5.1-py310` 里：
+
+| 组件 | 版本 |
+|---|---|
+| MUSA Toolkit | **5.1.0** |
+| MCCL | **2.3.0**（无 LSA API） |
+| torch / **torch_musa** | **2.9.1 / 2.9.1**（配套！） |
+
+同一份 AR 基准：
+
+| 栈 | 5 KB | 64 KB | 1 MB | 16 MB |
+|---|---:|---:|---:|---:|
+| 4.3.5 + MCCL 2.1.5 | 42.0 µs | 46.9 | 82.9 | 583.9 |
+| 4.3.10 + MCCL 2.1.10 | 40.2 µs | 47.7 | 82.0 | 583.0 |
+| **5.1.0 + MCCL 2.3.0** | **24.4 µs** | **30.2** | **70.0** | 562.9（29.8 GB/s） |
+| 5.2.0 + MCCL 2.4.0 | 24.9 µs | 31.4 | 71.1 | 565.3 |
+
+**结论：5.1 与 5.2 的 AR 性能相同（24.4 vs 24.9 µs），但 5.1 镜像自带配套的 torch_musa 2.9.1**
+⇒ **落地首选 5.1.0，而不是 5.2.0**（后者缺 torch_musa，厂商 PyPI 对本机 403）。
+LSA Pointer（kernel 内 AR）仍只有 5.2.0 才有，属于"下一阶段"能力。
+
+**下一步**：在 `local/musa-pytorch:s5000-sdk5.1-py310` 里把我们 sglang fork 跑起来
+（挂载 `/data/models` + 代码 + 我们的 env），验：
+① 能否启动；② ruler 正确性；③ 单流 decode 是否从 17.89 提到 ~21。
