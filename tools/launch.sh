@@ -10,6 +10,7 @@
 #   - 只按**列出的 PID**停止旧进程（禁止 pkill -f）
 #   - 启动是异步的（docker exec -d），就绪用 tools/wait_ready.sh 轮询
 set -uo pipefail
+ulimit -c 0   # 禁止 core dump：崩溃时不要生成几十 GB 的 apport 转储（2026-11-23 事故）
 cd "$(dirname "$0")/.."
 
 LOGNAME=${1:-run}

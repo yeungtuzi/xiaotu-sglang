@@ -315,3 +315,31 @@ LD_LIBRARY_PATH=$P/lib:$P/musa/lib MUSA_VISIBLE_DEVICES=1,2 ./mccl_bench_thr
 1. 想让 `/` 真正降下来，只能宿主侧操作（`docker system df` → 清理镜像/日志/停止的容器），我们在容器内无能为力；
 2. 若希望我们的构建产物放 `/data`，需要宿主把 `/data/...`（例如 `/data/work`）以 **rw** 挂进容器，或重挂 `/data/models` 为 rw；
 3. 当前 `/home` 的 436 GB + 0.5–0.8 GB/s 对我们（SDK/权重/编译产物）已经够用。
+
+---
+
+## 12. 评估：厂家镜像 `training-suite:v2.2.0`（2026-11-20）里有我们要的吗？
+
+已拉取（43.9 GB 解包，宿主机 `/` 现在 77 GB 可用）并逐项检查：
+
+| 组件 | 镜像内 | 我们的需要 | 结论 |
+|---|---|---|---|
+| OS | Ubuntu 22.04.5 ✓ | 同宿主 | ✓ |
+| MUSA Toolkit | **4.3.10**（`/usr/local/musa-4.3.10`，mcc 5.1.0） | 比我们 4.3.5 新 | 可参考 |
+| **MCCL** | **2.1.10** | 需要 ≥2.4.0（LSA/Window/DevComm） | ❌ **太旧** |
+| `mcclGetLsaDevicePointer` | **0 处** | kernel 内 AR 的必需 API | ❌ 没有 |
+| sglang | **0.5.12.post2.dev14+musa.v2.2.0.rc5**（`/home/sglang/python`） | 我们是 0.5.16 自维护 fork | 可 diff |
+| torch / torch_musa | 2.9.0.post1 | 我们 2.9.0 | 版本接近 |
+| triton | 3.2.0+musa4.3.10 | 我们 3.2/3.6 | — |
+| vllm | 0.10.1.2.dev0 | 不用 | — |
+| mate | 0.2.8.post2 | 可选 | — |
+
+**结论：它不是我们 AR 目标所需的那块拼图**——MCCL **2.1.10** 比我们已装的 **2.4.0** 还旧，
+且**没有 LSA Pointer / Window / DevComm**，因此无法做"kernel 内发起 AR"。
+
+它的价值在另外两处：
+1. **MUSA 4.3.10 + torch_musa 2.9.0.post1**：比我们现役 4.3.5 新一代，可用来验证
+   "换 4.3.10 是否比 4.3.5 快"（含 MCCL 2.1.10 vs 2.1.5 的延迟差）；
+2. **厂家维护的 sglang 0.5.12-musa**：`distributed/parallel_state.py` 与
+   `device_communicators/pynccl_wrapper.py` 里有 MCCL 适配痕迹，**值得和我们 fork 做 diff**，
+   看厂家是否已有"减少 AR 次数/合并 AR"的现成做法。
