@@ -527,3 +527,52 @@ Engram lookup auto -> all_reduce
 
 ### 线程纪律
 - 解码线程数取 **64**（不是 255）；255 线程时 NUMA/调度抖动导致 **116 倍**退化。
+
+---
+
+## 附录 G · round 7：纠正"预反量化"想法；NUMA 拓扑与 xiaotu-llm 的差异
+
+### G.1 反量化：xiaotu-llm **不**预展开成 bf16（我上一轮说错了）
+
+证据（xiaotu-llm 仓库原文）：
+
+- `dev-docs/MUSA_QFN_E2E_PROGRESS_2026-10-23.md`：
+  **"融合 dequant + GEMM"（在 GEMM 里就地反量化，完全不物化 bf16 权重）**；
+- `dev-docs/MUSA_BRIEF_2026-10-24.md`：主线（NVIDIA）能做"fp8 GEMM + 融合 dequant"，
+  MUSA 上"只能做先解码成 bf16 再 GEMM，**天生多一段流水**"（这是他们在 MUSA 上的**退让**，不是首选）；
+- `docs/EXPERIMENTS.md`：⭐"权重就地反量化（融合 dequant + `tl.dot`）"。
+
+⇒ **正确做法**：权重常驻保持 fp4/int4 打包（277 GiB），在 **AVX-512 GEMM 内核里就地反量化**，
+绝不 materialize bf16（那会变成 554 GiB，多一倍内存且多一遍搬运）。
+
+**修正我上一轮的 25 ms/专家**：那是 torch 逐元素实现（会创建 float32 临时张量）的开销，
+不代表真实成本。融合内核里反量化是**寄存器级 LUT + 缩放**，与 GEMM 的乘加同一趟流水，
+预期 1–3 ms/专家量级 ⇒ 上一轮外推的 13.7 tok/s 是**保守下界**，融合内核应显著更好。
+
+### G.2 NUMA：生产机是 NPS4/8 节点，本机是 NPS1/2 节点
+
+| 项 | xiaotu-llm 生产 | 本机（worker32093，实测） |
+|---|---|---|
+| CPU | 2× EPYC 9654（96 核/路） | 2× **EPYC 9T34（64 核/路，SMT2 ⇒ 255 逻辑核）** |
+| NUMA | **NPS4 ⇒ 8 node** | **NPS1 ⇒ 2 node** |
+| 分片单位 | **自适应 node（8 片）**；socket 分片在 NPS4 上慢 **+29%** | socket == node ⇒ 只能按 node（2 片） |
+| 内存 | 1538 GiB | **2267 GiB** |
+| 指令集 | AVX-512 VNNI 等 | ✅ AVX-512F/DQ/BW/VL/**VNNI**/**BF16**/VBMI/VBMI2 |
+
+他们的经验（`docs/RUNBOOK.md` §505/§518/§519、`dev-docs/AB_LK_VS_XIAOTU.md` §498）：
+同一份代码在 8-node(NPS4) 与 2-node(NPS1) 机器上差别明显，**NPS1 上跨 socket 访存惩罚更显著**。
+
+⇒ 本机的正确姿势：
+1. **按 NUMA node 分 2 片**专家（每片 ~139 GiB），每片的计算只碰本地内存；
+2. **线程按节点绑核**（`numactl --cpunodebind=N --membind=N`），每片 ~32 线程；
+3. **绝不要 255 线程**（实测退化 116×，见附录 F）；
+4. 若后续允许改 BIOS，NPS4 能让分片更细（8 片），但要停机 —— 不在本轮范围。
+
+### G.3 与 xiaotu-llm 的可比性
+
+| 维度 | xiaotu-llm（A100 + NPS4） | 我们（S5000 + NPS1） |
+|---|---|---|
+| 反量化 | 融合进 GEMM（不做 bf16 物化） | **同样要融合**（待实现，AVX-512） |
+| 分片 | 8 node | 2 node（跨 socket 惩罚更大） |
+| 显存 | 3×40 GB，热专家换入 | 2×80 GB，层常驻/热专家待定 |
+| 已知 ds41f 成绩 | MUSA 移植后 **prefill 640 / decode 7.1 tok/s** | 目标：先跑通，再对标 |

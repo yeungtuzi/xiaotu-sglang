@@ -6273,3 +6273,27 @@ Engram lookup auto -> all_reduce
 
 **结论**：纯 CPU 解码（仅 MoE）上限 **13.7 tok/s**，高于已知混合方案（xiaotu-llm 在 S5000 实测 7.1 tok/s）
 ⇒ 按用户给的顺序先做"层常驻 + 纯 CPU 解码"是对的；热专家常驻放到最后对比。
+
+## J159（2026-11-24）纠正预反量化 + NUMA 事实核对；全模型首次完整加载成功
+
+### 关键纠正（用户指出）
+**xiaotu-llm 不预反量化**：他们的做法是"融合 dequant + GEMM（在 GEMM 里就地反量化，完全不物化 bf16 权重）"
+（`dev-docs/MUSA_QFN_E2E_PROGRESS_2026-10-23.md` 原文），MUSA 上"先解码成 bf16 再 GEMM"是他们的**退让**。
+⇒ 我们也要走融合 dequant（权重常驻保持 fp4 打包 277 GiB，不膨胀到 554 GiB）。
+上一轮测得的 25 ms/专家是 torch 逐元素开销，不代表融合内核成本；13.7 tok/s 应视为**保守下界**。
+
+### NUMA 事实
+| 项 | xiaotu-llm 生产 | 本机 |
+|---|---|---|
+| NUMA | **NPS4 → 8 node**（2×EPYC 9654，96 核/路） | **NPS1 → 2 node**（2×EPYC 9T34，64 核/路 SMT2） |
+| 分片 | 自适应 node（8 片），socket 分片慢 +29% | socket==node ⇒ 2 片 |
+| 内存 | 1538 GiB | 2267 GiB |
+| 指令集 | AVX-512 VNNI | ✅ AVX-512F/DQ/BW/VL/VNNI/**BF16**/VBMI |
+
+⇒ 本机：按 node 分 2 片 + 每片 ~32 线程绑核；**不要 255 线程**（实测退化 116×）。
+
+### 工程进展
+- `FusedMoE.create_weights` 增加 `QFNMX_CPU_EXPERTS=1` 开关（`torch.device("cpu")` 上下文）⇒ 专家权重落宿主内存；
+- **全 40 层模型首次完整加载成功**（内存峰值 336 GiB+ 上升，无 OOM；退出后回落 53 GiB）；
+- 加载后启动失败在 chat 模板：缺 `deepseek-recipe`（已装），随后出现 xgrammar/nanobind
+  析构期崩溃（`leaked function compile_structural_tag ... reference counting`），待下一轮处理。
