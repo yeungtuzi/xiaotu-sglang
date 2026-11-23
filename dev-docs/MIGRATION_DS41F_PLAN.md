@@ -355,3 +355,58 @@ AssertionError: V4 compress_ratio: expected one of (0, 4, 128), got 2
 预计 round 3 就能用 meta 探针验证移植后的架构覆盖率（参数名 vs checkpoint 键）。
 
 风险：上游文件可能调用 fork 里不存在的 API/开关（版本差 3,000+ 行），需要按 ImportError/AttributeError 逐个补齐。
+
+---
+
+## 附录 C · round 3 结果：整文件移植失败，改为"定点回填"
+
+### C.1 做了什么
+
+把上游 DSv4.1 相关文件整套打到 fork（闭包 107 个文件；实际覆盖 28 个 + 新增 71 个），
+按 `No module named` / `cannot import name` 迭代补依赖（脚本 `tmp/port_loop.sh`，备份 `/h/ds41_backup/`）。
+
+### C.2 结果：不是 1 个坎，而是整条共享基础设施在漂移
+
+补到第 10 轮时，依赖链已经离开了"DSv4 模型层"，进入 **ServerArgs / runtime_context / arg_groups**：
+
+```
+iter 1  dsv4/attn.py 缺失
+iter 2  dsv4/c128_cleanup.py 缺失
+iter 3  dsa.utils 少常量 INDEXER_K_CACHE_PRESHUFFLE_TILE
+iter 6  arg_groups.arg_utils 少 Derived
+iter 7  arg_groups.fields 整包缺失
+iter 8  arg_groups.field_order 缺失
+iter 9  arg_groups.fields.parallel 缺失
+iter 10 runtime_context._validated_role_ns_mode: NoneType.strip()  ← 新版参数体系与旧版 runtime 不兼容
+```
+
+结论：上游 3,000+ 行的 DSv4.1 增量**不是自包含的**，它依赖一整套新版参数/上下文基础设施。
+整文件移植要么把 ServerArgs/runtime_context/envs 一并换掉（等于把 fork 升级到新版上游，
+丢掉厂商 MUSA 适配的立足点），要么就在这里停下。
+
+### C.3 处置：全部回滚，fork 已复位并验证
+
+- 恢复：`/h/ds41_backup/` 最早备份逐文件回填 + 删除全部新增 `.py`；
+- 验证：`import sglang.launch_server` + `import sglang.srt.models.deepseek_v4` → **FORK_OK**；
+- 现状：`deepseek_v4.py` 回到 3,128 行，文件树与原版一致（无多余文件）。
+
+### C.4 路线改为"定点回填"（Strategy F）
+
+不再整文件替换，只把 **V4.1 真正新增的语义**手工合进 fork 现有结构：
+
+| # | 要回填的东西 | 上游落点 | 预估改动 |
+|---|---|---|---|
+| F1 | `compress_ratio ∈ {1,2}` 的解码/预填语义 | `MQALayer` 里 ratio 分支（上游 1042–2600 行） | 中 |
+| F2 | `kv_source_layer_ids` 跨层压缩 KV 共享 | `deepseek_v4_backend.py` + `dsv4/compressor_v2.py` | 中大 |
+| F3 | V4.1 稀疏注意力 | `dsv4/dsv41_sparse.py` + `dsv41_indexer/`（新文件，可整搬） | 小（自包含） |
+| F4 | **Engram**（189 GiB 大表） | `layers/engram.py` + `kernels/ops/embeddings/engram_{hash,gather,gate}.py` | 中（自包含，但依赖 MUSA 内核可跑） |
+| F5 | `deepseek_v41` config 翻译 | `configs/deepseek_v41.py`（自包含） | 小 |
+
+原则：**只碰模型层与自包含新模块，绝不改 `arg_groups/`、`runtime_context.py`、`envs.py`。**
+每完成一项就用 `tools/ds41f_meta_probe.py` 验一次（它是零显存、秒级的回归探针）。
+
+### C.5 附带产出
+
+- `tmp/port_loop.sh`：自动补依赖的迭代器（可复用）；
+- `/h/ds41_backup/`：本次全部被覆盖文件的原始备份（可追溯）；
+- 明确了一条纪律：**整文件替换上游之前，先看它是否依赖新版参数体系**。

@@ -6173,3 +6173,25 @@ dspark 892→1266、indexer 887→1226、metadata 195→417、compressor_v2 527�
 
 ### 下一步（round 3）
 把上游 DSv4.1 整套移植进 fork，用 meta 探针验证参数名覆盖率，再谈分层与 GPU prefill。
+
+## J155（2026-11-24）ds41f 阶段②：整文件移植上游 V4.1 失败，回滚并改走"定点回填"
+
+### 尝试
+把上游 DSv4.1 整套（闭包 107 文件：覆盖 28 + 新增 71）打进 fork，用
+`tmp/port_loop.sh` 按 ImportError 迭代补依赖。
+
+### 结果
+补到第 10 轮，依赖链离开模型层进入 **ServerArgs/runtime_context/arg_groups**：
+`arg_groups.fields` 整包缺失、`arg_utils.Derived` 缺失、`runtime_context._validated_role_ns_mode` 收到 None。
+⇒ 上游 DSv4.1 增量**不自包含**，依赖新版参数/上下文基础设施；整文件替换等于把 fork 升级到新版上游，
+会丢掉厂商 MUSA 适配的立足点。
+
+### 处置
+- 全部回滚：`/h/ds41_backup/` 最早备份回填 + 删除 149 个新增文件；
+- 验证：`import sglang.launch_server` + `import sglang.srt.models.deepseek_v4` → **FORK_OK**，
+  `deepseek_v4.py` 回到 3128 行，文件树与原版一致。
+
+### 决定
+改为**定点回填（Strategy F）**：只回填 V4.1 真正新增的语义（compress_ratio 1/2、kv_source 跨层共享、
+dsv41 稀疏、Engram、v41 config），**绝不改 arg_groups/runtime_context/envs**；
+每项用 `tools/ds41f_meta_probe.py` 做零显存回归。
