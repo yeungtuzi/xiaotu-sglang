@@ -188,3 +188,57 @@
 3. 或者：用**自研 AR**（单进程双卡 + 我们自己的 kernel/握手）可能更低；
 4. 待验证：VMM 缓冲 + `mcclCommWindowRegister` 能否低于 14 µs；
    以及 `mcclMemAlloc` 是否给两卡**相同的虚拟地址**（若是，自研 kernel 可直接 load/store peer）。
+
+---
+
+## 9. 版本现状与升级路径（2026-11-23 晚）
+
+### 9.1 本机当前版本
+
+| 组件 | 本机 | 说明 |
+|---|---|---|
+| OS / 内核 | Ubuntu 22.04.5 / 5.15.0-105-generic | 与官方推荐环境一致 |
+| MT Linux Driver | **5.2.0-server** | 已是最新主版本线 |
+| MTBios（GPU 固件） | **4.3.40** | 见 9.4 的已知问题（>4.3.43 需配套） |
+| MUSA Toolkit | **4.3.5**（`/usr/local/musa-4.3.5`） | 落后 |
+| MCCL | **2.1.5**（`release_musa_4.3.0_s5000`） | 落后，**缺 MTLS/LSA API** |
+| mthreads-gmi | 2.4.2 | — |
+
+### 9.2 官方已有更新（S5000 可下载清单）
+
+来源：[developer.mthreads.com MUSA SDK（MTT S5000）](https://developer.mthreads.com/resources/musa-sdk?gpu=MTT+S5000&cpuArch=x86_64&os=Ubuntu&osVersion=22.04)
+
+`4.3.6_CC3`、`4.3.7_CC3`、`4.3.8_CC3`、`5.1.0_CC3`、**`5.2.0_CC3`**（我们当前 ≈ 4.3.5）。
+另有第三方汇总称 **MUSA 5.3.0 + MCCL 2.5.0** 已发布（置信度中，需以官方页面为准）。
+
+### 9.3 **MUSA SDK 5.2.0 正是我们要的东西**（官方发布说明原文）
+
+> **MCCL**：支持 MCCL Base Comm / CommProperties；**支持 MCCL DevComm / Window / LSA Pointer / Team-LSA，
+> GPU 可直接读写其他 GPU 数据，通信可在 kernel 内部发起，降低 MoE 专家并行、投机解码等场景的通信延迟。**
+
+配套组件版本：MT Linux Driver **5.2.0**、MUSA Toolkit **5.2.0**、muDNN 3.4.0、**MCCL 2.4.0**、
+Triton-MUSA 3.6.0、**TileLang-MUSA 0.1.8**、MATE 0.2.3。
+
+⇒ 我们分析得出的唯一出路（**kernel 内发起、直接读写 peer 显存、可进图**）在 5.2.0 里是**官方能力**；
+我们的 4.3.5/MCCL 2.1.5 上自然做不到（也解释了 §8.3 的 `mcclCommWindowRegister` 失败与 J119 的"peer store 不落地"）。
+顺带：**TileLang-MUSA 0.1.8** 也在 5.2.0 里，可一并解决我们之前 TileLang 受限的问题。
+
+### 9.4 升级注意
+
+* 驱动已是 5.2.0，与 SDK 5.2.0 的驱动要求一致；**无需换驱动**即可装 Toolkit 5.2.0；
+* 已知问题（官方）：**MTBios > 4.3.43 时 EDC counter 变更需要 Driver 5.2.0 + dcgm 1.1.6 + mtml 2.4.2**；
+  本机 MTBios 是 4.3.40，因此**暂不需要动固件**；
+* 建议路径：先在一台同型号机器/容器里装 SDK 5.2.0 与 torch_musa 对应版本，验证
+  ① 现有 sglang fork 能否直接跑；② MCCL 2.4.0 的 Window/LSA 是否把 AR 延迟降下来。
+
+### 9.5 关于"MTLink 错误报告"——需要澄清
+
+我此前**没有**说过 MTLink 链路上有大量错误报告；我报的是：
+
+* `mthreads-gmi topo`：GPU 两两 **MT2**（链路正常、全连接）；
+* MCCL 日志：**`TOPO Detect Failed`（graph/topo.cc:819）** 与缺 `libmccl-topo-enhance.so`（**拓扑探测**失败，不是链路错误）；
+* 内核日志（`dmesg`）里 **没有** `mtgpu`/`mtlink` 的 err/timeout/reset 记录；
+* `mthreads-gmi -q` 的 ECC/Retired Pages 均为 **N/A**（该 SKU 不上报这些计数器），也没有 Xid/Replay/CRC 类计数。
+
+⇒ 目前**没有任何"链路错误"证据**；能确认的只有"MTLink 拓扑未被 MCCL 正确利用（数据面走 PCIe）"。
+若需要链路级误码/重传计数，得靠厂家工具（MTDCGM / mtml）。
