@@ -430,3 +430,43 @@ LSA Pointer（kernel 内 AR）仍只有 5.2.0 才有，属于"下一阶段"能�
 * 保守（只有 AR kernel 时间按比例降）：147 次 × (43.7→24.4) ⇒ 每步省 **2.8 ms** ⇒ 17.89 → **18.8 tok/s（+5%）**；
 * 乐观（两 rank 的 lockstep 等待也同比减少）：AR 总代价 24 ms → ~14 ms ⇒ 17.89 → **21+ tok/s（+20%）**。
 ⇒ 真实值必须靠端到端实测（下一步：在 5.1 镜像里跑我们的 sglang）。
+
+---
+
+## 17. TileLang-MUSA 的版本更新（官方文档 + 仓库，2026-11-23 查）
+
+来源：
+* 官方文档（SDK 5.2.0）<https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/openlibs/kernel_dsl_compiler_stack/tilelang/>
+* 旧仓库（已弃用，代码迁到新仓库）<https://github.com/MooreThreads/tilelang_musa>
+* Day-0 新闻（0.1.8 成为 TileLang 官方主线 + 支持 DeepSeek-V4 TileKernels）<https://developer.mthreads.com/news/36>
+
+### 版本线索
+| 版本 | 状态 | 要点 |
+|---|---|---|
+| 0.1.6.post2+musa3 | 旧 release | 新增**高性能 DSA kernel**；TileLang 特性覆盖 >95% 测试用例 |
+| 0.1.8+musa1 | 过渡 | “大体完备，待收尾后正式发布” |
+| **0.1.8+musa.3** | **当前 release**（SDK 5.2.0 随包；我们 sgltest 里也是这个） | 见下"release 已有能力" |
+| 0.1.9+musa.1 | develop / 开源分支 | 基于 TileLang 0.1.9，见下"新增" |
+
+### 0.1.8+musa.3 → 0.1.9+musa.1 的**主要更新**（官方对比表整理）
+1. **基础版本**：TileLang 0.1.8 → **0.1.9**，同步更多上游语法与运行时能力；
+2. **Copy / TME**：新增 **`T.tma_copy` / `T.tma_store`**；**`T.copy` 不再接受 `barrier=`**
+   （手动 barrier 必须走 `T.tma_copy(..., barrier=...)`）；完善 TMA/TME 路径与 cache policy 适用范围；
+3. **GEMM/SQMMA**：完善 lowering、**SQMMA 指令选择**、`wg_wait=-1` + **`T.wait_sqmma()`**；
+   补 MP22 FP16 GEMM 形状（M16N16K16、M8N32K16）测试；
+4. **Pipeline / warp-specialize**：完善 producer-consumer 调度与 pipeline planning，
+   增强 async copy / mbarrier / fallback barrier 稳定性；
+5. **语言与算子 API**：新增 `T.transpose`、warp vote、buffer pointer、min blocks per SM、函数属性等；
+6. **MUSA 模板/算子**：新增 **packed vector、FP4**、MP22 MMA 扩展、fused/accelerated pattern
+   （如 `T.mul_half_float_to_bfloat16_x4`）；
+7. **JIT/cache/runtime**：cache 原子写、后端 CMake、日志、C host codegen、Cython wrapper、TVM FFI 路径改进；
+8. **测试/benchmark**：扩到 MP22/MP31 的 kernel/language/transform/cache/autotune/profiler，
+   并更新 FA、DSA、**GDN**、Sparse MLA benchmark。
+
+### 对我们的直接影响
+* **升级 MUSA 到 5.2.0 不会换 TileLang 版本**：SDK 5.2.0 随包仍是 **0.1.8+musa.3**，与我们 4.3.5 环境相同；
+* **0.1.9+musa.1 不能直接换**：它改了 `T.copy(barrier=)` 语义，我们 fork 里的 TileLang kernel
+  （GDN 的 `causal_conv1d` 等）若用到该写法会**编译期报错**，需逐处改 `T.tma_copy`；
+* **版本必须成对**：`tilelang 0.1.8+musa.3` 依赖厂家的 `tvm_ffi 0.1.9.post4+musa`；
+  混用 PyPI 的 `tilelang 0.1.15` + 厂家 `tvm_ffi` ⇒
+  `undefined symbol _ZN3tvm3ffi9ReprPrintERKNS0_3AnyE`（J145 的坑即此）。
