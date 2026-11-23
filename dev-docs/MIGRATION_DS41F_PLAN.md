@@ -276,3 +276,15 @@ layers.6.ffn.experts.0.w2.scale    F8_E8M0 [5120, 72]
 | 3 | 扫层结构：哪些层有 `ffn.experts`、哪些层有 `engram`、哪些层是 dense | 产出逐层结构表 |
 | 4 | 真实加载**单层**（layer 0）到 GPU，比对权重名与 fork 的 `load_weights` 映射 | 无 unexpected/missing key |
 | 5 | Engram 最小实现（仅 layer 1，CPU 表 + 逐 token gather） | 输出与"无 Engram"版本可对比 |
+
+### A.6 逐层结构（实测，96085 个张量全扫）
+
+| 结论 | 数据 |
+|---|---|
+| 层数 | **40 层，全部是 MoE**（无 dense 层，`first_k_dense_replace` 实际为 0） |
+| 每层专家张量数 | **2304** = 384 专家 × 3（w1/w2/w3）× 2（weight+scale） ✓ |
+| Engram 层 | **仅 layer 1 与 layer 14**（每层 6 个张量），与 `engram_layer_ids=[1,14]` 一致 |
+| 其余层 | 纯 MoE（attention + HC + 384 专家 + shared expert） |
+
+⇒ 分层加载可以做得非常规整：**40 层结构完全同构**（除 layer 1/14 多一个 Engram），
+专家的按层切分 / 热专家槽分配可以统一处理，不需要 dense 层特例。
