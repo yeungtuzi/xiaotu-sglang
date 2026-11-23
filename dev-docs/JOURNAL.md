@@ -6220,3 +6220,20 @@ Engram lookup auto -> all_reduce
 ### 决定
 放弃往 0516 回填 V4.1（附录 C 的 F1–F5 作废），**改以 sglang-qsa 为基座**。
 下一步重心转向本目标真正独有的部分：分层加载、**GPU prefill**、decode 混合、DSpark。
+
+## J157（2026-11-24）ds41f 跑通中 + 用户校准路线
+
+### 当前进展（qsa 基座 + 5.2 栈）
+- 修好 3 个 MUSA 适配点后，ds41f 的 2 层裁剪模型已能进入真实权重加载：
+  1. `--engram-config '{"placement":"cpu"}'` —— 避免 91.55 GiB 的 Engram 表上卡（qsa 默认放 GPU）；
+  2. `engram.py` 的 `_sorted_host_reads`（依赖 `cuda.bindings`）与 `_registered_device_ptr`（HIP 专用）
+     加 MUSA 分支：无 ATS → False；设备指针用 `musaHostGetDevicePointer`；
+  3. `kernels/ops/layernorm/mhc.py` 的 splitk kernel 只支持 {16384,28672,14336}，
+     补 **20480**（= 5120 × (hc_mult+1)）→ `hidden_block=256`。
+- 加载已到 60%+（loader 会扫全部 48 个 shard）。
+
+### 用户校准（写入计划附录 E）
+1. **ds41f 是因果 encoder-decoder：prefill 只算前 20 层**（后 20 层吃压缩 KV）⇒ 预填的账按 20 层算；
+2. 混合解码**先做"层常驻 + 纯 CPU 解码"**，再对比"层常驻 + 混合"，最后才试"热专家常驻"；
+3. 混合解码性能扫描**只做 bs=1,2,4,8,16**；
+4. **DSpark 开关**（ds41f 的 MTP）单列测量。

@@ -459,3 +459,42 @@ Engram lookup auto -> all_reduce
 4. DSpark 投机。
 
 这三件在 qsa 里**没有现成实现**（qsa 是"全驻留"思路的 MUSA fork），正是本项目的价值所在。
+
+---
+
+## 附录 E · round 5：用户校准的路线（优先级以此为准）
+
+### E.1 模型结构的关键事实（用户指出，直接影响优化方向）
+
+**ds41f 是"因果 encoder-decoder"式结构**：prefill 阶段**只计算前 20 层**（layer 0–19），
+后 20 层（20–39）的 KV 复用前段输出的**压缩 KV**（`kv_source_layer_ids=[2,8,14,20]`、`compress_ratios` 1/2）。
+⇒ prefill 的算力/带宽账要按 20 层算；GPU prefill 的流式专家量也应按这 20 层规划，
+后 20 层的成本主要在"读压缩 KV + 稀疏 index"，与全量层不可同日而语。
+
+### E.2 混合解码的两条路线与顺序（**先层常驻，后热专家**）
+
+已知本机 GPU 解码慢（qfn 经验：单流 18.5 tok/s），因此：
+
+| 顺序 | 方案 | 做法 | 预期 |
+|---:|---|---|---|
+| ① | **层常驻 + 纯 CPU 解码** | GPU 只保留 attention/KV/dense/engram-gather；**MoE 全部在 CPU 算**（AVX-512，参照 xiaotu-moe / xtier csrc） | CPU 算力足够，GPU 只做 attention；避免每个 token 的 H2D |
+| ② | **层常驻 + 混合解码** | 若干整层常驻 GPU（层粒度），其余层 CPU；层内不拆专家 | 对比 ①，看"多常驻一层"的边际收益 |
+| ③ | **热专家常驻 + 混合解码** | xtier 式全局热专家缓存（专家粒度换入换出） | 与 ①② 对比，判断专家粒度是否值得 |
+
+要求：三条路线都要给 **decode 步时 / tok/s** 对比数据；性能扫描**只做 bs = 1, 2, 4, 8, 16**。
+
+### E.3 必须单独测量的开关
+
+- **DSpark（ds41f 的 MTP，`num_nextn_predict_layers=3`、`block_size=5`、`markov_rank=256`）开/关**对
+  bs=1/2/4/8/16 的影响；与 qfn 的 NEXTN 一样，预期单流收益明显、大并发退化。
+
+### E.4 可借用的 xtier 优化（按与上面路线的相关性排序）
+
+| 相关性 | 优化 | 说明 |
+|---|---|---|
+| 高 | CPU↔GPU 信箱（图内可捕获） | 混合解码的调度底座 |
+| 高 | NUMA 分片 + 绑核 | 本机 2 NUMA node，跨 socket 访存是隐性损失 |
+| 高 | 计划器（GPU/CPU 耗时探测 → 层/槽分配） | 决定"常驻几层"用数据不靠猜 |
+| 中 | 预填期的分组 GEMM + 上传流水 | 就是本目标的 **GPU prefill** |
+| 中 | Engram 行缓存（NVMe/内存两层） | 已在 qsa 里有 `--engram-config placement=cpu` |
+| 低 | 冷专家 NVMe 池 | 本机 2.2 TB 内存，暂不需要 |
