@@ -6195,3 +6195,28 @@ dspark 892→1266、indexer 887→1226、metadata 195→417、compressor_v2 527�
 改为**定点回填（Strategy F）**：只回填 V4.1 真正新增的语义（compress_ratio 1/2、kv_source 跨层共享、
 dsv41 稀疏、Engram、v41 config），**绝不改 arg_groups/runtime_context/envs**；
 每项用 `tools/ds41f_meta_probe.py` 做零显存回归。
+
+## J156（2026-11-24）ds41f 阶段②：发现本机 sglang-qsa 已支持 V4.1+Engram，改换基座
+
+### 关键发现
+宿主上有三棵 sglang 树：`sgl-musa-0516`（我们做 qfn 用的，V4 老版）、`sgl-merged`、**`sglang-qsa`**。
+qsa 的 `deepseek_v4.py` 有 **6,006 行**（0516 只有 3,128），`compress_ratio in (1,2)` ✅、
+`layers/engram.py` ✅、`kernels/ops/embeddings/engram_{hash,gather,gate}.py` ✅、
+`configs/deepseek_v41.py` ✅、`dsv4/dsv41_sparse.py` / `unified_kv_gate.py` / `low_ratio_backend_hip.py` ✅。
+
+### 实测（`tools/ds41f_qsa_probe.py`，meta device 零显存）
+```
+[config] DeepSeek-V4.1-Flash-1017 -> DeepseekV41Config model_type=deepseek_v41 layers=40 hidden=5120
+Engram lookup auto -> all_reduce
+参数张量: 1194   ckpt: 96085
+```
+⇒ **原始模型目录直接可加载 config（不用摊平）、Engram 参与建模、整模型 1194 个参数张量**。
+
+### 为跑 qsa 做的适配
+- `tools/patch_optional_generic.py`（mate / flash_attn_interface / deep_gemm 全部"缺失即跳过"，幂等 + `.bak`）；
+- 补装 `blake3` 等 qsa 额外依赖到 `/opt/py52`；
+- qsa 的并行上下文是新版（70+ 字段），探针用"全 1-rank 默认 + 具体覆盖"。
+
+### 决定
+放弃往 0516 回填 V4.1（附录 C 的 F1–F5 作废），**改以 sglang-qsa 为基座**。
+下一步重心转向本目标真正独有的部分：分层加载、**GPU prefill**、decode 混合、DSpark。

@@ -410,3 +410,52 @@ iter 10 runtime_context._validated_role_ns_mode: NoneType.strip()  ← 新版参
 - `tmp/port_loop.sh`：自动补依赖的迭代器（可复用）；
 - `/h/ds41_backup/`：本次全部被覆盖文件的原始备份（可追溯）；
 - 明确了一条纪律：**整文件替换上游之前，先看它是否依赖新版参数体系**。
+
+---
+
+## 附录 D · round 4：**换基座**——本机就有支持 V4.1 的 MUSA sglang（`sglang-qsa`）
+
+### D.1 发现
+
+宿主上其实有三棵 sglang 树，我们一直在用最旧的那棵：
+
+| 树 | `deepseek_v4.py` | `deepseek_v4_backend.py` | V4.1 | Engram |
+|---|---:|---:|---|---|
+| `sgl-musa-0516`（qfn 用） | 3,128 | 2,154 | ❌ ratio 只支持 {0,4,128} | ❌ |
+| **`sglang-qsa`** | **6,006** | **5,343** | ✅ `compress_ratio in (1,2)` | ✅ `layers/engram.py` + `kernels/ops/embeddings/engram_{hash,gather,gate}.py` |
+| `sgl-merged` | — | — | — | —（主要用它的 sgl-kernel） |
+
+而且 qsa 还有 `configs/deepseek_v41.py`（自带 config 翻译）、`dsv4/dsv41_sparse.py`、
+`dsv4/unified_kv_gate.py`、`dsv4/low_ratio_backend_hip.py`、`models/deepseek_v41_vit.py`。
+
+### D.2 验证：ds41f 在 qsa 上能完整建模（meta device，零显存）
+
+`tools/ds41f_qsa_probe.py` 实测输出：
+
+```
+[config] /data/models/.../DeepSeek-V4.1-Flash-1017 -> DeepseekV41Config model_type=deepseek_v41 layers=40 hidden=5120
+Engram lookup auto -> all_reduce
+参数张量: 1194   ckpt: 96085
+```
+
+即：**config 直接吃原始目录**（不需要我们摊平）、**Engram 参与建模**、整模型 1,194 个参数张量。
+（"匹配 389" 是探针的朴素命名对比所致——checkpoint 用 `ffn.experts.N.w1` 分专家命名，
+模型用 `mlp.experts.w13_weight` 融合命名，真正的映射在 `load_weights` 里，需按加载器口径验。）
+
+### D.3 为跑 qsa 做的适配（都已落地）
+
+- `tools/patch_optional_generic.py`：把 `mate` / `flash_attn_interface` / `deep_gemm` 改成"缺失即跳过"（幂等，带 `.bak`）；
+- 依赖补齐：`blake3` 等（qsa 比 0516 多用的包）已装进 `/opt/py52`；
+- qsa 的并行上下文是**新版**（`_parallel_fields()` 有 70+ 字段），探针用"全 1-rank 默认值 + 具体覆盖"解决。
+
+### D.4 路线再修正
+
+**不再往 0516 回填 V4.1**（附录 C 的 F1–F5 全部作废）。改为：
+**以 `sglang-qsa` 为基座跑 ds41f**，把工作重心放到本目标真正独有的部分——
+
+1. 分层加载（专家 277 GiB 进 CPU、Engram 189 GiB 走 mmap/NVMe、GPU 只留 ~10 GiB）；
+2. **GPU prefill**（流式专家 + 分组 GEMM + 传输/计算重叠）；
+3. decode 混合与热专家缓存；
+4. DSpark 投机。
+
+这三件在 qsa 里**没有现成实现**（qsa 是"全驻留"思路的 MUSA fork），正是本项目的价值所在。
