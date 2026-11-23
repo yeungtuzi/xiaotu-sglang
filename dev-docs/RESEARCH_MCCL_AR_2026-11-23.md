@@ -1,10 +1,12 @@
 # 研究笔记：MCCL all-reduce 高延迟的根因（2026-11-23）
 
-**结论先说**：MTLink 硬件在位且被识别（`mthreads-gmi topo`：全部 GPU 两两 **MT2**），
-但**数据通路仍在走 PCIe**——原始 P2P D2D 拷贝只有 **31.0 GB/s**（= PCIe 4.0 x16 理论峰值），
-MCCL all-reduce 大消息只有 **21.8 GB/s**，而 gmi 报告的链路带宽是 **1600 GBps**。
-同时 MCCL 日志出现 `TOPO Detect Failed`。
-⇒ **AR 的 46 µs 不是应用软件问题，是驱动/MCCL 拓扑识别与 P2P 通路问题**，需厂家介入。
+**结论先说**：链路协商为 **PCIe 5.0 x16（Current=5, 16x）⇒ 单向 64 GB/s**；
+实测 P2P D2D 拷贝 **35.4 GB/s（55%）**、MCCL all-reduce 大消息 **21.8 GB/s**——都是 PCIe 级，**没有用上 MTLink**。
+拓扑矩阵显示 GPU 两两 **MT2**（MTLink 2.0 在位），MCCL 日志也承认 `Detected all mtlink`，但同时报
+`TOPO Detect Failed`。⇒ **AR 的 46 µs 不是应用软件问题，是驱动/MCCL 的拓扑识别与数据通路问题。**
+
+> 更正：`mthreads-gmi -q` 里的 **1600 GBps 是 HBM 带宽规格（FB Memory Spec Bandwidth）**，不是链路带宽；
+> 早期笔记把它当成链路带宽是错的。链路带宽请看 PCIe 段（Generation 5 / Width 16x）与 `mthreads-gmi topo` 的 MT2 标记。
 
 ---
 
@@ -26,11 +28,13 @@ MCCL all-reduce 大消息只有 **21.8 GB/s**，而 gmi 报告的链路带宽是
 | 项 | 实测 | 说明 |
 |---|---:|---|
 | `mthreads-gmi topo -m` GPU1↔GPU2 | **MT2** | MTLink 2.0 直连，全 8 卡两两 MT2 |
-| `mthreads-gmi -q -i 1` Link Bandwidth | **1600 GBps** | 驱动报告的链路带宽 |
+| PCIe 链路协商 | **Generation 5 / Width 16x** | ⇒ 单向理论 **64 GB/s** |
+| `mthreads-gmi -q` FB Memory Spec | 1600 GBps | **HBM 带宽**（非链路） |
 | `can_device_access_peer(0,1)` | **True** | peer 映射可用 |
-| **P2P D2D 拷贝 16 MB** | **31.0 GB/s** | = PCIe 4.0 x16 理论峰值 ⇒ **未走 MTLink** |
+| **P2P D2D 拷贝** 16 / 64 / 256 MB | **31.1 / 34.5 / 35.4 GB/s** | = PCIe 5.0 x16 的 **55%**（拷贝每字节过链两次，接近 PCIe 上限）⇒ 未用 MTLink |
+| 本地 D2D 拷贝 256 MB（对照） | 670.8 GB/s | 排除 `copy_` 自身开销 |
 | MCCL all-reduce 5 KB | **46.4–48.5 µs** | 延迟主导 |
-| MCCL all-reduce 16 MB | **21.8 GB/s** | 大消息带宽 |
+| MCCL all-reduce 16 MB | **21.8 GB/s** | 2 rank ring：每字节过链两次 ⇒ PCIe 5.0 上限约 32 GB/s，达成 **68%** |
 | MCCL 关 P2P（走 SHM）16 MB | 19.6 GB/s | 与 P2P 相近 ⇒ P2P 未带来收益 |
 | MCCL 日志 | `Detected all mtlink, use larger buffsize(20M)` | 识别到 MTLink |
 | MCCL 日志 | `graph/topo.cc:819 MCCL WARN TOPO Detect Failed.` + `TOPO Detect Server Type :0` | **拓扑识别失败**，回落到保守配置 |
@@ -64,7 +68,7 @@ MCCL all-reduce 大消息只有 **21.8 GB/s**，而 gmi 报告的链路带宽是
 |---|---:|---:|---:|
 | All-reduce 延迟（ring） | 53 µs（8 卡） | 46 µs（2 卡） | 同量级 ⇒ 我们跑的就是 ring |
 | All-reduce 延迟（FC8/MTLink 全连接） | **7.8 µs** | 46 µs | **5.9×** |
-| 链路带宽（gmi 报告） | 1600 GBps | 21.8 GB/s（MCCL） | **73×** |
+| 若走 MTLink（官方称单链路 240 GB/s 双向） | ≥ 100 GB/s 量级 | 21.8 GB/s（MCCL） | **≥5×** |
 
 ---
 
