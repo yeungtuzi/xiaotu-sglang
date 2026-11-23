@@ -295,3 +295,23 @@ g++ -O2 -pthread -I$P/musa/include -I$P/include dev-docs/repro/mccl_bench_thr.c 
     -L$P/lib -L$P/musa/lib -lmccl -lmusart -o mccl_bench_thr
 LD_LIBRARY_PATH=$P/lib:$P/musa/lib MUSA_VISIBLE_DEVICES=1,2 ./mccl_bench_thr
 ```
+
+---
+
+## 11. 存储现状：`/data` 快但只读，容器无法“挪过去”
+
+| 挂载点 | 容量/可用 | 实测速度 | 容器内可写 |
+|---|---|---|---|
+| `/`（overlay，宿主 `/var/lib/docker`） | 246 GB / **0 可用（100%）** | — | 是（但空间已满） |
+| `/home/mccuseradmin/s5000` | 631 GB / **436 GB 可用** | 写 **488 MB/s**、读 **825 MB/s**（direct I/O） | 是 |
+| `/data/models` | 13 TB / 11 TB 可用 | 读 **2.8 GB/s**（NVMe，direct I/O） | **否（只读挂载）** |
+
+* `/data` 在容器里是 **read-only**（`dd` 直接报 `Read-only file system`），所以**我们的东西挪不过去**；
+* 容器本身也挪不了：镜像层/可写层在**宿主的 `/var/lib/docker`**（容器内即使 root 也看不到），
+  要挪得在宿主上把 dockerd 的 `data-root` 指到 `/data/...` 并重启 docker（会影响这台机器上所有容器/其他 agent）；
+* 我们已在 `/home` 落地的重物：SDK zip 4.6 GB + 解包 SDK ≈8 GB + MUSA 5.2.0 前缀 ≈12 GB（速度 0.5–0.8 GB/s，够用）。
+
+**结论**：
+1. 想让 `/` 真正降下来，只能宿主侧操作（`docker system df` → 清理镜像/日志/停止的容器），我们在容器内无能为力；
+2. 若希望我们的构建产物放 `/data`，需要宿主把 `/data/...`（例如 `/data/work`）以 **rw** 挂进容器，或重挂 `/data/models` 为 rw；
+3. 当前 `/home` 的 436 GB + 0.5–0.8 GB/s 对我们（SDK/权重/编译产物）已经够用。
