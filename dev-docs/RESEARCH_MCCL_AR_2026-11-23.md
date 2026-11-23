@@ -343,3 +343,35 @@ LD_LIBRARY_PATH=$P/lib:$P/musa/lib MUSA_VISIBLE_DEVICES=1,2 ./mccl_bench_thr
 2. **厂家维护的 sglang 0.5.12-musa**：`distributed/parallel_state.py` 与
    `device_communicators/pynccl_wrapper.py` 里有 MCCL 适配痕迹，**值得和我们 fork 做 diff**，
    看厂家是否已有"减少 AR 次数/合并 AR"的现成做法。
+
+---
+
+## 13. 三代 MUSA 栈的 AR 实测对比（决定切哪一代）
+
+同一份基准（`dev-docs/repro/mccl_bench_thr.c`，单进程双卡、每卡一线程、GPU1/2）：
+
+| 栈 | 5 KB | 64 KB | 1 MB | 16 MB |
+|---|---:|---:|---:|---:|
+| MUSA **4.3.5** + MCCL 2.1.5（现役） | 42.0 µs | 46.9 | 82.9 | 583.9（28.7 GB/s） |
+| MUSA **4.3.10** + MCCL 2.1.10（厂家 `training-suite:v2.2.0`） | 40.2 µs | 47.7 | 82.0 | 583.0（28.8 GB/s） |
+| MUSA **5.2.0** + MCCL **2.4.0** | **24.9 µs** | **31.4** | **71.1** | 565.3（29.7 GB/s） |
+
+**结论：**
+1. 厂家 4.3.10 镜像对 AR **几乎无改善（−4%）**，不值得为 AR 切过去；
+2. **只有 5.2.0 + MCCL 2.4.0 有实质收益（−41%）** ⇒ 决定切这一代；
+3. 也顺带说明：厂家维护的 sglang 0.5.12-musa 里**没有**任何"减少/合并 AR"的技巧
+   （`parallel_state.py` 里 MCCL 只出现在两处注释与一处 `"musa": "mccl"` 映射；
+   `quick_all_reduce.py` 无 MUSA 支持）——这条借鉴路线**到此为止**。
+
+## 14. 磁盘守卫（用户要求：`/` 可用 < 30% 就清我们的垃圾）
+
+新增 `tools/disk_guard.sh`（宿主侧执行）：
+
+* 触发条件：`df /` 可用 **< 30%**；
+* 清理项（只动我们自己的）：
+  1. `/var/lib/apport/coredump/*`（历史事故：我们的 python 崩溃产生过 121 GB）；
+  2. 容器内 `/tmp/*.json.tmp`（triton autotune）与 `/tmp/tvm_kernels-*`（TVM/TileLang 缓存）；
+  3. 悬空镜像与构建缓存（`docker image prune -f` / `builder prune -f`）；
+  4. 我们自己的 `pull_*.log`；
+  5. `--aggressive` 时可删厂家 `training-suite` 镜像（43.9 GB，评估已完成）。
+* 已在 `tools/launch.sh` 里加 `ulimit -c 0`，从源头避免再产生几十 GB 的 core dump。
