@@ -1,0 +1,278 @@
+# ds41f 混合推理移植方案（阶段①：测绘与清单）
+
+> 目标：在 **xiaotu-sglang**（SGLang MUSA 路线）上为 **ds41f = DeepSeek-V4.1-Flash-1017** 实现混合推理，
+> **GPU prefill 为硬性必做项**，其余特性参照 `xiaotu-llm` / `xiaotu-moe` / `lsglang` / `xtier` 尽量移植。
+> 本轮（round 1）只做测绘与清单，不改代码。
+
+---
+
+## 1. ds41f 到底是什么样的负载
+
+### 1.1 模型规格（读自 `/data/models/deepseek-ai/DeepSeek-V4.1-Flash-1017/config.json`）
+
+| 项 | 值 | 备注 |
+|---|---|---|
+| `model_type` / `architectures` | `deepseek_v41` / `DeepseekV41ForCausalLM` | transformers 需认识该类型 |
+| 层数 | **40** | `compress_ratios` 有 43 项（40 层 + 3 个 MTP 层） |
+| hidden | **5120** | |
+| attention | **64 个 q head / 1 个 kv head / head_dim 512**（`qk_rope_head_dim=64`） | MLA 风格 + 压缩 KV（见 1.3） |
+| vocab | **129,280** | 另有 vision 塔（259 个张量，0.9 GiB） |
+| MoE | **384 routed + 1 shared**，`topk=6`，`moe_intermediate=2304` | `scoring=sqrtsoftplus`、`topk_method=noaux_tc`、`routed_scaling=1.5` |
+| 专家权重格式 | **FP4**（`quantization_config.expert_dtype="fp4"`） | 其余为 FP8 block 32×32 + `ue8m0` scale |
+| hyper-connection | `hc_mult=4`、`hc_sinkhorn_iters=20` | 与 qfn 同类结构（我们已实现 HC gate 融合） |
+| 稀疏索引 | `index_topk=512`、`index_n_heads=32`、`index_head_dim=128`、`candidate_topk_blocks=2048`、`candidate_block_size=8` | DSA/index 稀疏注意力 |
+| 压缩层 | `compress_ratios=[0,0, 2×18, 1×20, 0,0,0]`、`kv_source_layer_ids=[2,8,14,20]`、`index_source_layer_ids=[2,8,14,20,24,28,32,36]` | 跨层复用 KV（CED） |
+| **Engram** | `engram_layer_ids=[1,14]`、`engram_num_embeddings=[384006168, 384016682]`、`engram_max_ngram_size=4`、`engram_n_heads=8`、`engram_head_dim=256` | **超大嵌入表**（见 1.2） |
+| 投机 | `num_nextn_predict_layers=3`，**DSpark**：`dspark_block_size=5`、`dspark_target_layer_ids=[37,38,39]`、`dspark_markov_rank=256`、`dspark_n_routed_experts=128`、`dspark_num_experts_per_tok=3` | 与 qfn 的 NEXTN 不同 |
+| rope | theta 10000、`yarn factor 16`、`original_max_position=65536`、`compress_rope_theta=160000` | 支持到 1M |
+
+### 1.2 权重构成（读 safetensors header 实测，不是估算）
+
+| 部分 | 大小 | 能否进显存（2×80 GB = 160 GB） |
+|---|---:|---|
+| **专家**（`layers.*.mlp.experts.*`，FP4） | **277.1 GiB** | ❌ 必须放内存 |
+| **Engram**（`layers.{1,14}.engram.embed.weight` + `scale`） | **189.1 GiB** | ❌ 必须放内存/NVMe |
+| 其余（attention / dense / norm / embed / head） | 7.4 GiB | ✅ 常驻 |
+| vision 塔 | 0.9 GiB | 可选（纯文本可跳过） |
+| MTP / DSpark | 0.6 GiB | ✅ 常驻 |
+| **合计** | **475.1 GiB** | 显存只能放 **~3.4%** |
+
+Engram 细节（这就是 189 GiB 的来源）：
+
+| 张量 | dtype | shape | 大小 |
+|---|---|---|---:|
+| `layers.1.engram.embed.weight` | F8_E4M3 | `[384006168, 256]` | **91.55 GiB** |
+| `layers.14.engram.embed.weight` | F8_E4M3 | `[384016682, 256]` | **91.56 GiB** |
+| 两个 `engram.embed.scale` | F8_E8M0 | `[384006168, 8]` / `[384016682, 8]` | 各 2.86 GiB |
+| `engram.wkv` / `q_weight` / `k_weight` | FP8 / BF16 | 小 | < 0.2 GiB |
+
+> 结论：这不是"显存不够就 offload 一点"的问题，而是**只有 10 GiB 能常驻、465 GiB 必须在 CPU 侧**的极端分层负载。
+
+### 1.3 与本项目已跑通的 qfn（Qwen3.8-Flash-Next-MXFP4）的差异
+
+| 维度 | qfn（已跑通） | ds41f（本目标） |
+|---|---|---|
+| 权重 | 117 GB，**可全驻留** 2×80 GB | **475 GiB，只能常驻 10 GiB** |
+| MoE | 512 专家 topk 10，MXFP4 | 384 专家 topk 6，**FP4** + shared |
+| attention | GDN 36 层 + QSA 12 层 | 压缩 KV 40 层 + index 稀疏（topk 512）+ 跨层 KV 复用 |
+| 特殊结构 | — | **Engram 189 GiB 大表**、hyper-connection、vision 塔 |
+| 投机 | NEXTN 1 层 draft=4 | **DSpark 3 层**、block=5、markov rank 256 |
+| 结论 | 现有 SGLang 路径基本够用 | **必须有混合推理层**，否则装不下 |
+
+### 1.4 宿主资源（实测，决定可行性）
+
+| 项 | 值 | 判断 |
+|---|---|---|
+| 内存 | **2267 GiB**（当前用 53 GiB） | ✅ 放得下 475 GiB 权重 + KV/page cache |
+| CPU | 255 线程、2× AMD EPYC 9T34、**2 个 NUMA node** | ✅ 有 AVX-512；需按 NUMA 分片 |
+| 磁盘 | `/data` 11 TB 可用 | ✅ 可放 cold 专家池 / Engram NVMe 层 |
+| GPU | 2× MTT S5000 80 GB（GPU1/2 可用） | 160 GB 总显存 |
+| 互连 | PCIe 5.0 x16、H2D **57.4 GB/s**、P2P 31–35 GB/s | 流式预填的理论上限（见 §3.3） |
+
+---
+
+## 2. 四套参考实现各自是什么（避免"找一个不存在的 repo"）
+
+| 名字 | 实际是什么 | 位置 | 对本目标的用处 |
+|---|---|---|---|
+| **xiaotu-llm** | vLLM 插件形态的**分层推理架构**（GPU 常驻 attention/KV/dense/drafter；热专家动态换入；CPU 放全量专家 + Engram/PLE；NVMe 可选）。**prefill/decode 两阶段 GPU+CPU 共同计算**，长 prompt 走 **DMA 双缓冲把权重流式送显存**（A100 上实测吃满 25 GB/s）。MUSA 已移植：476 GB 模型 TP=2 → **prefill 640 tok/s / decode 7.1 tok/s** | `/root/lvllm/repos/xiaotu-llm` | **架构蓝本**（分层契约、GPU prefill 流水、热专家策略、NUMA 切片） |
+| **xiaotu-moe** | xiaotu-llm 的**计算引擎**（CPU 侧 MoE 内核：AVX2 / AVX-512 VNNI、多 ISA 变体、NUMA 线程池；v0.2.6 起有 INT8 激活 × FP4 专家路径） | `/root/lvllm/repos/vllm-xiaotu-moe`（与 xiaotu-llm 同一 remote `Xiaotu-LLM`） | **CPU 专家内核**参考；可移植到我们的 csrc |
+| **lsglang** | **不是仓库**，是生产管线命名（`lsglang_ds4.1` / `lsglang_q3.8fn` / `lsglang_glm5.3`），出现在 xtier 的对比报告里 | xtier 文档引用 | 验收基线（"生产管线"的实测数字来源） |
+| **xtier** | **官方 SGLang 的混合推理插件**（跟 main）：专家分 GPU/内存，按热度放置、就地计算；NVMe 只放大嵌入表的行（**DeepSeek Engram**、Qwen PLE）；**不改 SGLang 源码**，只用 `sglang.srt.plugins` 钩子；**已支持 DeepSeek V4.1 Flash 1017 在 SGLang main 上跑** | `/root/lvllm/repos/xtier`（100 个 py + 5 个 csrc 文件，6.2 MB） | **最直接的落点**：我们的 fork 同样有插件钩子，可优先复刻其 backend/cache/planner |
+
+xtier 的模块划分（直接对应我们要做的事）：
+
+```
+xtier/
+├─ backend/   混合 MoE 后端：包装官方量化方法；权重分流、decode 调度、**prefill GPU 路径**、CUDA 图兼容
+├─ cache/     全局专家缓存：所有层共用显存预算，按热度/收益放置、在线换入换出
+├─ planner/   自动规划器：探测 GPU/CPU/PCIe/NUMA + 路由统计 → 每层热专家槽数、分块、线程
+├─ engine/ + csrc/  CPU 引擎：AVX-512/AVX2 专家内核、NUMA 线程池、CPU↔GPU 信箱
+└─ packs/     加速包：deepseek_v4、qwen4_exp、glm5_next、speculative
+```
+
+---
+
+## 3. 我们的 fork 现在有什么、缺什么
+
+### 3.1 已具备（好消息：模型架构基本不用从零写）
+
+| 能力 | 位置 | 状态 |
+|---|---|---|
+| DeepSeek-V4 模型 | `srt/models/deepseek_v4.py`（3128 行） | ✅ 已存在 |
+| DSpark 投机模型 | `srt/models/deepseek_v4_dspark.py`（892 行） | ✅ 已存在 |
+| MTP/nextn | `srt/models/deepseek_v4_nextn.py`（287 行） | ✅ 已存在 |
+| 插件钩子 | `srt/plugins/hook_registry.py` | ✅ 可挂插件 |
+| KTransformers 混合入口 | `server_args.kt_weight_path` | ✅ 官方混合推理入口在 |
+| MUSA 后端 | 我们已打通（5.2 干净栈） | ✅ |
+
+### 3.2 缺失（本目标的真正工作量）
+
+| # | 缺口 | 证据 | 影响 |
+|---|---|---|---|
+| G1 | **Engram 未实现** | `grep -rl engram srt/models/` 为空；但权重里有 `layers.1/14.engram.*` | 加载必然报 missing keys / 语义错误；**189 GiB 无处安放** |
+| G2 | **无 MoE 专家 offload** | 只有 `srt/utils/offloader.py`（整层 CPU offload），无专家级换入/CPU 计算 | 465 GiB 装不进显存 |
+| G3 | **无 GPU prefill 流式路径** | 无 DMA 双缓冲/分组 GEMM 流式管线 | **硬性要求不满足** |
+| G4 | 无 CPU 专家内核 | fork 里没有 AVX-512 MoE kernel | 冷专家无法在 CPU 算 |
+| G5 | FP4 专家量化路径未验证 | qfn 走的是 MXFP4→FP8 LUT；ds41f 是 `expert_dtype=fp4` + FP8 block scale | 加载/计算格式需确认 |
+| G6 | 无 planner / 路由画像 | — | 热专家槽数只能手调 |
+
+### 3.3 GPU prefill 的物理账（先算清楚再动手）
+
+- 需要流式送进显存的量：**要么按"层"送（每层专家 ≈ 277.1/40 ≈ 6.9 GiB），要么按"块"送（xtier 的 tile 方案）**；
+- PCIe H2D 实测 **57.4 GB/s**（本机，非标称）；
+- 单层专家 6.9 GiB ⇒ **理论下限 ≈ 120 ms/层**；40 层 ⇒ **≈ 4.8 s/pass**；
+  即 prefill 走"全层流式"时，吞吐 ≈ `prompt_tokens / 4.8 s`；
+- 参照物：xiaotu-llm 在 S5000 上 ds41f TP=2 实测 **prefill 640 tok/s / decode 7.1 tok/s**（476 GB 模型）；
+- ⇒ 我们的**验收基线就是 ≥ 640 tok/s prefill**（同硬件、同模型），并尽量超过；
+  分层后的乐观上限由"每步必须搬多少专家"决定，planner 的核心就是把"这一步要用的专家"压到最小。
+
+---
+
+## 4. 移植清单与优先级
+
+### P0 · 打地基（必须先做）
+
+| 项 | 内容 | 产出 |
+|---|---|---|
+| P0.1 | **Engram 实现**：按 token id 稀疏 gather 两张 384M 表；`engram_max_ngram_size=4` 的 n-gram 索引；表常驻 CPU（NUMA 分片），行按需拷到 GPU | `srt/layers/engram.py` + `deepseek_v4.py` 接线 |
+| P0.2 | **专家分层加载**：权重按 `num_experts` 切分，CPU 侧 mmap/NUMA 分片，GPU 侧只放热专家槽 | 加载器改造 |
+| P0.3 | **FP4 专家格式**：确认 `expert_dtype=fp4` 的解包与计算路径（复用我们 qfn 的 MXFP4 经验） | 量化路径验证 |
+
+### P1 · 跑通（正确性优先）
+
+| 项 | 内容 | 验收 |
+|---|---|---|
+| P1.1 | 纯 CPU 专家 + GPU attention/dense 的**混合 decode** | 服务起得来，ruler **C1=0** |
+| P1.2 | 语义闸门 | 真实源码续写为合法 Python |
+| P1.3 | 与参照实现对齐 | 同 prompt 输出与 xiaotu-llm/xtier 结果同分布 |
+
+### P2 · **GPU prefill（硬性要求）**
+
+| 项 | 内容 | 验收 |
+|---|---|---|
+| P2.1 | DMA 双缓冲：预取下一层/下一块专家，与当前块 GEMM 重叠 | 实测 H2D 达 PCIe 上限的 ≥ 80%（≥46 GB/s） |
+| P2.2 | 分组 GEMM（grouped MoE）跑在 GPU | prefill 全程 GPU 利用率 > 0（不能退化成 CPU 预填） |
+| P2.3 | 性能对比 | **prefill ≥ 640 tok/s**（对齐 S5000 上 xiaotu-llm 的 ds41f 数字） |
+
+### P3 · decode 混合与热专家
+
+| 项 | 内容 | 验收 |
+|---|---|---|
+| P3.1 | 全局热专家缓存（所有层共用显存预算） | decode 命中率与 xiaotu-llm 的 PIN 策略可比 |
+| P3.2 | CPU↔GPU 信箱（图内可捕获） | decode 步时 ≤ 参照实现 |
+| P3.3 | 目标 | decode ≥ 7.1 tok/s（对齐基线），力争更高 |
+
+### P4 · 其余特性（按收益排序，尽量移植）
+
+| 优先级 | 特性 | 来源 | 说明 |
+|---|---|---|---|
+| 4.1 | **DSpark 投机解码**（3 层、block 5） | fork 已有模型文件 | 开着能显著抬单流；需 GPU 常驻 draft |
+| 4.2 | **NUMA 感知切片** | xiaotu-llm | 2 个 NUMA node，跨 socket 访存是主要隐性损失 |
+| 4.3 | **自动 planner**（路由画像 → 槽数/线程） | xtier | 替代手调 |
+| 4.4 | **cold 专家池（NVMe）** | xtier `XTIER_COLD` | 内存足够时不必开（我们有 2.2 TB） |
+| 4.5 | **INT8 激活 × FP4 专家** | xiaotu-moe v0.2.6 | CPU 内核 1.54–1.62× |
+| 4.6 | 前缀缓存 / Engram NVMe 行缓存 | xtier、xiaotu-llm | 长会话收益大 |
+| 4.7 | vision 塔 | — | 纯文本场景可后置 |
+
+---
+
+## 5. 技术路线选择（为什么走 xtier 式插件而不是改 fork 内核）
+
+| 方案 | 优点 | 缺点 | 结论 |
+|---|---|---|---|
+| A. 直接复刻 xtier（插件，包住 `FusedMoE` 量化方法） | 不改 fork 主干；与模型无关；xtier 已验证 DSv4.1-1017 在 SGLang 上可跑；升级 fork 时冲突小 | 需要 fork 的钩子与 xtier 的假设对齐；MUSA 有 CUDA 专有件（Marlin）需替换 | **主路线** |
+| B. 在 fork 里硬改 MoE 层 | 控制力最强 | 与上游漂移严重冲突；我们的 MUSA fork 非 git 仓库，维护成本高 | 仅在 A 的钩子不够时局部采用 |
+| C. 把 xiaotu-moe 引擎整体搬进 SGLang | CPU 内核成熟 | vLLM 插件与 SGLang 调度模型不同，集成面大 | 只搬 **CPU 内核 + 信箱**，不搬框架 |
+
+**决策**：走 **A**，把 xtier 的 `backend / cache / planner` 复刻到我们的 fork 插件位，`engine/csrc` 的 CPU 内核直接借用（AVX-512 在 EPYC 9T34 上可用）；
+MUSA 专有替换点：CUDA Graph → MUSA Graph（已打通）、Marlin → 我们的 MXFP4/FP4 内核、cudaMemcpyAsync → musa 对应接口。
+
+---
+
+## 6. 风险与未知（先列出来，逐个证伪）
+
+| # | 风险 | 影响 | 缓解 |
+|---|---|---|---|
+| R1 | fork 的 `deepseek_v4.py` 是否覆盖 DSpark / index 稀疏 / CED 的完整前向 | 可能只是"能加载"级别 | 阶段①第二轮：逐段读 `deepseek_v4.py`，对照 config 逐项核对 |
+| R2 | `expert_dtype=fp4` 的实际位布局（E2M1 + ue8m0？） | 解包错 = 全错 | 用权重 header + 单专家反量化对齐官方实现 |
+| R3 | MUSA 上无 Marlin/高效 grouped GEMM | GPU prefill 受限 | 用我们已经验证的 fp8 GEMM（703 TFLOPS）路线；FP4 走 LUT→FP8 |
+| R4 | 插件钩子在 MUSA fork 上是否完整（`sglang.srt.plugins` 只有 hook_registry） | 钩子不够就得改 fork | 先写最小钩子验证；不够走方案 B 局部 |
+| R5 | Engram 每 token 查 384M 表，随机访存 | CPU 侧带宽/延迟 | 按 n-gram 预取 + 页命中缓存（xtier 的 NVMe 行缓存思路） |
+| R6 | 2 个 NUMA node 的内存带宽 | 跨 node 掉带宽 | 分片 + 绑核（xiaotu-moe 已有成熟做法） |
+
+---
+
+## 7. 里程碑与验收（对齐目标里的五阶段）
+
+| 阶段 | 内容 | 验收口径 | 预计轮次 |
+|---|---|---|---|
+| ① 测绘 | 本文档 + 逐段核对 `deepseek_v4.py`/DSpark 前向 + FP4 位布局确认 | 清单通过评审，无"待确认"项 | 1–3 |
+| ② 跑通 | 混合 decode（CPU 专家）+ Engram | **ruler C1=0** + 语义闸门 | 4–40 |
+| ③ GPU prefill | 流式专家 + 分组 GEMM + 与计算重叠 | **prefill ≥ 640 tok/s**，H2D ≥ 46 GB/s | 41–90 |
+| ④ 其余特性 | DSpark、NUMA、planner、INT8×FP4 | decode ≥ 7.1 tok/s；单流投机有正收益 | 91–160 |
+| ⑤ 发布 | CHANGELOG + tag（v0.2.0） | 可复现命令 + 报告 | 161–200 |
+
+---
+
+## 8. 下一步（round 2 的具体动作）
+
+1. 逐段读 `srt/models/deepseek_v4.py`，核对：index 稀疏注意力、CED 跨层 KV 复用、hyper-connection、DSpark 接入点 → 产出"已实现/半实现/缺失"三色清单；
+2. 确认 `expert_dtype=fp4` 的位布局（读 safetensors 里 `layers.0.mlp.experts.*` 的 dtype/shape，对照 xiaotu-moe 的 FP4 内核）；
+3. 试加载：用 fork 的 `deepseek_v4` 在 2 卡上跑一次 `--load-format dummy`（跳过真实权重）验证架构前向不崩，再评估真实加载的缺口。
+
+---
+
+*本文档由 round 1 测绘产出；所有数字均标注来源（config.json / safetensors header / 本机实测 / 引用仓库文档）。*
+
+---
+
+## 附录 A · round 1 现场核对结果（把"推断"变成"实测"）
+
+### A.1 权重命名与 fork 的匹配度（grep `srt/models/deepseek_v4.py`）
+
+| 权重前缀 | 出现次数 | 结论 |
+|---|---:|---|
+| `wq_a` / `attn_sink` / `hc_attn_base` / `compress_ratio` | 9 / 13 / 5 / 24 | ✅ **命名对得上**（MLA + attn sink + hyper-connection + 压缩 KV 都有实现） |
+| `shared_experts` | 24 | ✅ shared expert 有 |
+| `indexer` | 32（另有 `srt/layers/attention/dsv4/indexer.py` 807 行读取 `config.index_topk`） | ✅ index 稀疏注意力在 **attention backend** 里，不在 model 文件 |
+| `engram` | **0** | ❌ 完全缺失（见 G1） |
+
+⇒ 模型前向主体（MLA/压缩 KV/HC/shared expert/indexer）**都在**，缺的是 **Engram** 与**权重分层**。
+
+### A.2 架构名对不上（必须先修，1 行）
+
+- `config.json` 的 `architectures[0]` = **`DeepseekV41ForCausalLM`**；
+- fork 里是 `class DeepseekV4ForCausalLM`，`EntryClass = [DeepseekV4ForCausalLM]`；
+- registry 用 `import_model_classes()` 扫 `EntryClass` 建立映射，`DeepseekV41ForCausalLM` **找不到**。
+- 修法：`EntryClass = [DeepseekV4ForCausalLM, DeepseekV41ForCausalLM]`（别名）或加别名表。
+
+### A.3 专家权重的真实格式（读 safetensors header）
+
+```
+layers.6.ffn.experts.0.w1.weight   I8      [2304, 2560]
+layers.6.ffn.experts.0.w1.scale    F8_E8M0 [2304, 160]
+layers.6.ffn.experts.0.w2.scale    F8_E8M0 [5120, 72]
+```
+
+解读：
+- `w1` 逻辑形状 `[2304, 5120]`（intermediate × hidden），**FP4 两值/字节** ⇒ 2560 字节/行 ✓；
+- scale `[2304, 160]`：`160 = 5120 / 32` ⇒ **group size 32**，dtype `F8_E8M0`（ue8m0）✓；
+- ⇒ 专家 = **FP4(E2M1) + ue8m0 每 32 元素一组 scale**，打包成 int8 存储。
+  这正好是我们 qfn 上做过的 **MXFP4** 同族格式（我们已有 LUT→FP8 展开经验），**不是全新格式**（降低 R2 风险）。
+
+### A.4 其余 ffn 结构
+
+- `layers.6.ffn.experts.{0..383}.w1/w2/w3`（384 个，与 `n_routed_experts=384` 一致）；
+- `layers.6.ffn.shared_experts.w1/w2/w3`；
+- 前 6 层可能为 dense（`first_k_dense_replace` 未在 text_config 里显式给出，需在 round 2 用 `layers.N.ffn.experts` 是否存在来判定）。
+
+### A.5 round 2 的具体 backlog（按阻塞程度排序）
+
+| 顺序 | 动作 | 判定标准 |
+|---:|---|---|
+| 1 | 加 `DeepseekV41ForCausalLM` 别名 | 能进入模型构建流程（不再 "model class not found"） |
+| 2 | `--load-format dummy` 起服务（跳过 558 GB 权重） | 前向不崩，说明架构/attention backend 自洽 |
+| 3 | 扫层结构：哪些层有 `ffn.experts`、哪些层有 `engram`、哪些层是 dense | 产出逐层结构表 |
+| 4 | 真实加载**单层**（layer 0）到 GPU，比对权重名与 fork 的 `load_weights` 映射 | 无 unexpected/missing key |
+| 5 | Engram 最小实现（仅 layer 1，CPU 表 + 逐 token gather） | 输出与"无 Engram"版本可对比 |

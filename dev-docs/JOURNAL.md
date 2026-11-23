@@ -6125,3 +6125,24 @@ Triton-MUSA 3.6.0 / sglang-kernel 0.4.2.post2（源码编译）/ TileLang 0.1.8+
 4. 复现路径：镜像 `xiaotu/sglang-musa52:v1` + `tools/run52.sh`（含必需 env 与
    `--chunked-prefill-size 32768 --cuda-graph-max-bs-decode 256`），
    脚本 `/h/run52.sh`、`/h/run52_mtp.sh`、`/h/run52_mtp2.sh` 分别对应 非MTP / MTP-draft4 / MTP-draft2。
+
+## J153（2026-11-24）新目标启动：ds41f 混合推理移植 —— 阶段①测绘完成
+
+新目标（200 轮）：在 xiaotu-sglang 上为 **ds41f（DeepSeek-V4.1-Flash-1017）** 实现混合推理，
+**GPU prefill 为硬性必做项**，其余特性参照 xiaotu-llm / xiaotu-moe / lsglang / xtier 尽量移植。
+
+本轮产出 `dev-docs/MIGRATION_DS41F_PLAN.md`，关键实测：
+
+1. **权重构成（读 safetensors header，非估算）**：总 **475.1 GiB**
+   = 专家 **277.1** + **Engram 189.1** + 其余 7.4 + vision 0.9 + MTP 0.6。
+   ⇒ 2×80 GB 显存只能放 **3.4%**，必须混合推理。
+2. **Engram 是 189 GiB 的两张 384M×256 FP8 表**（layer 1 / 14），fork 里**完全没有实现**（grep 0 命中）。
+3. **架构名不匹配**：config 是 `DeepseekV41ForCausalLM`，fork 是 `DeepseekV4ForCausalLM` ⇒ 需加别名。
+4. **专家格式是 FP4 + ue8m0 group-32**（`I8 [2304,2560]` + `F8_E8M0 [2304,160]`），
+   与我们在 qfn 上做过的 MXFP4 同族 ⇒ 不是全新格式。
+5. MLA / attn_sink / hyper-connection / 压缩 KV / shared expert / indexer **fork 均已实现**（命名对得上）。
+6. 宿主实测：**2267 GiB 内存**、255 核、2 NUMA、`/data` 11 TB 可用 ⇒ 475 GiB 放得下；
+   PCIe H2D **57.4 GB/s** ⇒ 单层专家 6.9 GiB 理论 **≈120 ms/层**，40 层全流式 ≈4.8 s/pass。
+7. 基线：xiaotu-llm 在 S5000 上 ds41f TP=2 实测 **prefill 640 tok/s / decode 7.1 tok/s** ⇒ 我们的验收线。
+8. 路线决策：**复刻 xtier 的 SGLang 插件形态**（backend/cache/planner + CPU 内核），
+   我们的 fork 已有 `srt/plugins/hook_registry.py` 与 `kt_weight_path` 混合入口。
