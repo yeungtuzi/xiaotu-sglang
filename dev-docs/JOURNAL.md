@@ -6146,3 +6146,30 @@ Triton-MUSA 3.6.0 / sglang-kernel 0.4.2.post2（源码编译）/ TileLang 0.1.8+
 7. 基线：xiaotu-llm 在 S5000 上 ds41f TP=2 实测 **prefill 640 tok/s / decode 7.1 tok/s** ⇒ 我们的验收线。
 8. 路线决策：**复刻 xtier 的 SGLang 插件形态**（backend/cache/planner + CPU 内核），
    我们的 fork 已有 `srt/plugins/hook_registry.py` 与 `kt_weight_path` 混合入口。
+
+## J154（2026-11-24）ds41f 阶段②开局：config 打通；发现 fork 是 V4 而模型是 V4.1；上游已有完整 V4.1+Engram
+
+### 进展
+1. `tools/make_ds41f_flat_config.py`：把 multimodal 包装 config 摊平（66 字段全保留，权重用软链接），
+   并用真实张量形状校正 `q_lora_rank=1280`、`o_lora_rank=8192`、`index_n_heads=32` 等；
+   产物 `/h/ds41f-flat`。
+2. 验证通过：`get_config()` → `_DeepseekV4ConfigAlias`；`ServerArgs` 走完 ModelConfig，
+   自动识别 **is_fp4_experts=True**、dsv4 attention backend、page_size=256、KV fp8。
+3. `tools/ds41f_meta_probe.py`：meta device 上构建模型到 DecoderLayer（不占显存）。
+
+### 卡点（重要）
+`AssertionError: V4 compress_ratio: expected one of (0, 4, 128), got 2`
+⇒ **fork 实现的是 DeepSeek-V4（C4/C128），ds41f 是 V4.1（ratio 1/2 + kv_source 跨层共享）**。
+
+### 转机
+本机 `/root/lvllm/repos/sglang-src`（上游 main，`98fce73d5`）**已完整支持 V4.1**：
+`compress_ratio in (0,1,2,4,128)`、`configs/deepseek_v41.py`、`layers/engram.py`（deepseek_v4.py 里 32 处 engram）、
+`dsv4/dsv41_sparse.py`、`dsv4/v41_indexer/`、`ngram_embedding_manager.py`、`models/deepseek_v41_vit.py`。
+
+### 移植清单（实测行数）
+deepseek_v4.py 3128→5915（差 3689 行）、deepseek_v4_backend.py 2154→4126（2806）、
+dspark 892→1266、indexer 887→1226、metadata 195→417、compressor_v2 527→495、nextn 287→261、config 110→138，
+外加 7 个上游独有文件。**关键：fork 这批文件里 MUSA 相关代码为 0，可直接整文件替换。**
+
+### 下一步（round 3）
+把上游 DSv4.1 整套移植进 fork，用 meta 探针验证参数名覆盖率，再谈分层与 GPU prefill。

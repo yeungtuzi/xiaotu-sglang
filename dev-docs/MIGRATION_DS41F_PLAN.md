@@ -288,3 +288,70 @@ layers.6.ffn.experts.0.w2.scale    F8_E8M0 [5120, 72]
 
 ⇒ 分层加载可以做得非常规整：**40 层结构完全同构**（除 layer 1/14 多一个 Engram），
 专家的按层切分 / 热专家槽分配可以统一处理，不需要 dense 层特例。
+
+---
+
+## 附录 B · round 2 结果：config 打通，并发现"fork 是 V4、不是 V4.1"
+
+### B.1 做了什么
+
+1. **摊平 config**：ds41f 的 `config.json` 是 multimodal 包装（真正参数在 `text_config`），
+   而 fork 的 `_DeepseekV4ConfigAlias` 只吃平铺字段。产出 `tools/make_ds41f_flat_config.py`：
+   - 把 `text_config` 摊到顶层，保留全部 66 个字段（transformers 的 config 类接受任意字段）；
+   - 权重/分词器用**符号链接**（不复制 475 GiB）→ `/h/ds41f-flat`；
+   - 用真实张量形状校正默认值：`q_lora_rank 1024→1280`、`o_lora_rank 1024→8192`、
+     `index_n_heads 64→32`、`kv_lora_rank 512`、`v_head_dim 512`、`qk_nope_head_dim 448`。
+2. **验证 config 链路**：`get_config()` 返回 `_DeepseekV4ConfigAlias`，全部维度正确；
+   `ServerArgs(model_path=/h/ds41f-flat)` 能走完 `__post_init__` + `ModelConfig`，并自动打出：
+   - `Auto-detected DSV4 routed-expert layout: is_fp4_experts=True` ✅（我们自己不用判 FP4）
+   - `Use dsv4 attention backend ... page_size=256` ✅
+   - `KV cache dtype fp8_e4m3` ✅
+3. **meta device 架构探针**（`tools/ds41f_meta_probe.py`，不占显存）：初始化 1-rank 并行组 +
+   `get_parallel().override(...)` + `Fp8Config`，成功构建到 DecoderLayer。
+
+### B.2 卡住的真实原因（关键发现）
+
+```
+AssertionError: V4 compress_ratio: expected one of (0, 4, 128), got 2
+```
+
+- ds41f 的 `compress_ratios = [0,0, 2×18, 1×20, 0,0,0]`；
+- fork 的 `deepseek_v4.py` 只支持 **{0, 4, 128}**（DeepSeek-**V4** 的 C4/C128 压缩方案）；
+- ⇒ **我们的 fork 实现的是 V4，ds41f 是 V4.1**，压缩方案不同（1/2 比例 + `kv_source_layer_ids` 跨层共享）。
+
+### B.3 转机：上游 SGLang 已经完整支持 V4.1 + Engram
+
+本机 `/root/lvllm/repos/sglang-src`（HEAD `98fce73d5`）实测：
+
+| 能力 | 上游证据 |
+|---|---|
+| compress_ratio | `assert self.compress_ratio in (0, 1, 2, 4, 128)` ✅ |
+| Engram | `srt/layers/engram.py` 存在；`deepseek_v4.py` 里 **32 处** engram 引用；另有 `ngram_embedding_manager.py` |
+| V4.1 专用 config | `srt/configs/deepseek_v41.py` ✅ |
+| V4.1 专用 attention | `dsv4/dsv41_sparse.py`、`dsv4/v41_indexer/` ✅ |
+| V4.1 vision | `models/deepseek_v41_vit.py` ✅ |
+
+### B.4 移植清单（fork ← 上游），已量化
+
+| 文件 | fork 行数 | 上游行数 | 差异行 |
+|---|---:|---:|---:|
+| `srt/models/deepseek_v4.py` | 3,128 | **5,915** | 3,689 |
+| `srt/layers/attention/deepseek_v4_backend.py` | 2,154 | **4,126** | 2,806 |
+| `srt/models/deepseek_v4_dspark.py` | 892 | 1,266 | 530 |
+| `srt/layers/attention/dsv4/indexer.py` | 887 | 1,226 | 549 |
+| `srt/layers/attention/dsv4/metadata.py` | 195 | 417 | 310 |
+| `srt/layers/attention/dsv4/compressor_v2.py` | 527 | 495 | 270 |
+| `srt/models/deepseek_v4_nextn.py` | 287 | 261 | 142 |
+| `srt/configs/deepseek_v4.py` | 110 | 138 | 28 |
+| **上游独有、需新增** | — | — | `configs/deepseek_v41.py`、`layers/engram.py`、`models/deepseek_v41_vit.py`、`dsv4/dsv41_sparse.py`、`dsv4/v41_indexer/`、`ngram_embedding_manager.py`、`encoder_swa_replay.py` |
+
+**决定性证据**：fork 的这批 DSv4 文件里 **MUSA 相关行数 = 0**，上游同名文件也是 0
+⇒ 这些文件是**纯上游代码**，MUSA 适配在平台层/内核层，**可以直接整文件替换**，不需要重打 MUSA 补丁。
+
+### B.5 路线修正（阶段②的目标改写）
+
+原计划"自己写 Engram + 压缩注意力"作废。改为：
+**把上游的 DSv4.1 整套（模型/注意力/config/engram）移植进 fork**，再在其上做混合推理与 GPU prefill。
+预计 round 3 就能用 meta 探针验证移植后的架构覆盖率（参数名 vs checkpoint 键）。
+
+风险：上游文件可能调用 fork 里不存在的 API/开关（版本差 3,000+ 行），需要按 ImportError/AttributeError 逐个补齐。
