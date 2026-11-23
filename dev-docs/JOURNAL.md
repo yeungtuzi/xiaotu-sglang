@@ -6237,3 +6237,20 @@ Engram lookup auto -> all_reduce
 2. 混合解码**先做"层常驻 + 纯 CPU 解码"**，再对比"层常驻 + 混合"，最后才试"热专家常驻"；
 3. 混合解码性能扫描**只做 bs=1,2,4,8,16**；
 4. **DSpark 开关**（ds41f 的 MTP）单列测量。
+
+### J157 续：ds41f 在 qsa+MUSA 上推进到"权重加载 + 池配置"
+
+新增 4 个 MUSA/平台适配点（都带 `.bak`）：
+1. `--engram-config '{"placement":"cpu"}'`：Engram 的 2×91.55 GiB 表放宿主内存（qsa 默认放 GPU，会 OOM）；
+2. `engram.py`：`_sorted_host_reads` 无 `cuda.bindings` 时返回 False（MUSA 无 ATS）；
+   `_registered_device_ptr` 增加 `musaHostGetDevicePointer` 分支；
+3. `kernels/ops/layernorm/mhc.py`：splitk kernel 支持 `hc_hidden_size=20480`（ds41f 5120×(hc_mult+1)=4），
+   并把 `n_splits_pre` 归一化到能被 `hidden_block=256` 整除（20480/8=2560）；
+4. **TileLang MHC 内核在本机编译失败**（`tvm.error.InternalError: bad optional access`）⇒
+   用 `SGLANG_OPT_USE_TILELANG_MHC_PRE=0 SGLANG_OPT_USE_TILELANG_MHC_POST=0` 走回退实现，问题绕过。
+
+进度：2 层裁剪模型已走完 **config → 建模 → 真实权重加载（48 shard）→ KV 池配置**，
+最后卡在 `pool_configurator: bytes_per_full_token == 0`（这是裁剪模型把 KV 层裁没了的副作用，非真实缺陷）。
+
+⇒ 下一步必须做**分层加载**（全模型的 277 GiB 专家进 CPU + Engram 已可 CPU），
+否则 475 GiB 装不进 160 GB 显存；这也是用户校准里"层常驻 + 纯 CPU 解码"的第一步。
