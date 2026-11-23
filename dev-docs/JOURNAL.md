@@ -5898,3 +5898,38 @@ MUSA52=1 ENVFILE=tools/envs/correct.env ENVS="QFNMX_MOE_KERNEL=1" \
   EXTRA="--chunked-prefill-size 8192 --cuda-graph-max-bs-decode 256" \
   bash tools/launch51.sh sgl52c
 ```
+
+## J147（2026-11-23）5.x 环境在 **bs>1 就崩**：`repeat_interleave` 收到负的 `extend_seq_lens`（5.1/5.2 都复现）
+
+### 现象（可复现）
+在 sgl51 容器（MUSA 5.1 或 5.2，torch 2.9.1）里，**单流 bs=1 正常**（decode 19–20.5 tok/s），
+一旦并发到 **bs=4**（4 条相同的 512-token 请求）服务立刻挂：
+
+```
+File ".../sglang/srt/layers/attention/qwen_sparse_attn_backend.py", line 1128, in _metadata_from_forward_batch
+    token_to_batch_idx = torch.repeat_interleave(arange(batch_size), extend_seq_lens.to(torch.long))
+RuntimeError: repeats can not be negative
+```
+
+* **5.1 + MCCL 2.3.0 同样崩** ⇒ **与 MCCL 2.4.0 无关**，是 fork 与 torch 2.9.1/MUSA 5.x 的兼容问题；
+* 与 `QFNMX_QSA_TILE` 无关（置 0 仍崩）；
+* 与 `prefix_lens % ratio` 的设备断言无关（把该断言改成告警后，告警一次都没打印，说明没走到）；
+* 4.3.5 环境（sgltest）同样的代码、同样的参数、bs=192 都正常 ⇒ 问题是**新环境引入**的。
+
+### 判读
+`extend_seq_lens` 出现**负值**（或长度与 `batch_size` 不一致），才会让 `repeat_interleave` 报这个错。
+最可能是新版 torch/MUSA 下 `forward_batch.extend_seq_lens` 的 dtype/来源变了
+（例如从 host 侧 list 变成设备侧 tensor 且带 padding 哨兵），旧版上恰好被掩盖。
+
+### 下一步（明确）
+1. 在 `line 1128` 前加一次性打印（`QFNMX_QSA_DEBUG=1`），把 `extend_seq_lens`、`sequence_lengths`、
+   `forward_batch.forward_mode`、`input_ids.numel()` 打出来，确认负值来源；
+2. 对照 4.3.5 环境里同一字段的类型/取值；
+3. 修复后再跑 bs 扫描（目标 bs=1..256）。
+
+### 当前 5.2 栈已确认可用的部分（不受此 bug 影响）
+* 启动 + `musa graph: True`；
+* 单流正确性：ruler **C1=0.0**、语义闸门通（合法 Python 续写）；
+* prefill：1K 2123 / 4K 3253 / **16K 3174.7 tok/s**（`--chunked-prefill-size 8192`，必须）；
+* 单流 decode：**20.45 tok/s**（4.3.5 基线 17.89，+14%）；
+* bs=1 纯解码 19.5 tok/s（边际法）。
