@@ -164,3 +164,101 @@ bench_concurrent.py 31004 <bs> 512 64 ; bench_concurrent.py 31004 <bs> 512 256
 **文件索引**：`dev-docs/FINAL_REPORT_2026-11-24.md`（成绩与 ROI）· `dev-docs/JOURNAL.md` J1–J143（逐轮实验）·
 `dev-docs/DECODE_PATH_AUDIT.md`（路径审计）· `dev-docs/repro/ar_cpp/*.mu`（AR/MoE/HC/带宽探针）·
 `tools/make_chart.py` + `dev-docs/bench_gpu_s5000.svg`（性能图）。
+
+---
+
+## 9. MUSA 5.2.0 + MCCL 2.4.0 升级（2026-11-24，本轮新增）
+
+### 9.1 动机：AR 是延迟问题，不是带宽问题
+
+用 `t = a + bytes/B` 对同一基准（`dev-docs/repro/mccl_bench_thr.c`，单进程双卡、每卡一线程、GPU1/2）
+的 5 KB 与 16 MB 两点做拟合：
+
+| 栈 | 固定延迟 **a** | 渐近带宽 **B** |
+|---|---:|---:|
+| MUSA 4.3.5 + MCCL 2.1.5 | 41.8 µs | 31.0 GB/s |
+| MUSA 4.3.10 + MCCL 2.1.10（厂商 training-suite:v2.2.0） | 40.0 µs | 30.9 GB/s |
+| **MUSA 5.1.0 + MCCL 2.3.0** | **24.2 µs** | 31.1 GB/s |
+| **MUSA 5.2.0 + MCCL 2.4.0** | **24.7 µs** | 31.0 GB/s |
+
+结论：
+1. 新 MCCL 把**固定延迟砍掉 42%**（41.8 → 24.7 µs），**带宽四个栈完全一样（31 GB/s）**；
+2. 5 KB 消息里纯数据搬运只占 **0.17 µs（0.39%）** ⇒ decode 只吃"延迟改造"的收益；
+3. 16 MB 仍要 563 µs；若真走 MTLink（单链路 240 GB/s）应约 **70 µs**，
+   **8 倍差距全部来自"MTLink 未被使用"**（需厂商解决，见 §10 遗留问题）。
+
+### 9.2 干净栈的构建（不混用任何旧版本）
+
+镜像 `xiaotu/sglang-musa52:v1`，容器 `sgl52run`，组件：torch **2.11.0.post2+musa5.2.0**、
+torch_musa 2.11.0.post2、MUSA Toolkit 5.2.0、MCCL **2.4.0**、muDNN 3.4.0、Triton-MUSA 3.6.0、
+sglang-kernel **0.4.2.post2（源码编译）**、TileLang-MUSA 0.1.8+musa.3。
+
+关键构建约束（每条都对应一次实际失败）：
+* **PyPI 的 torch 2.11 不能用**：其 `libtorch_python.so` 不再导出
+  `_ZN5torch21handle_torch_functionE...`，而 torch_musa 的 `libmusa_python.so.2` 需要它；
+  且 torch_musa 硬性要求 `torch>=2.11.0` ⇒ 必须用厂商 torch wheel；
+* 厂商 torch 需要 **Intel MKL**（`libmkl_intel_lp64.so.2`）；
+* torch_musa 需要 **muDNN 3.4**（`libmudnn.so.3`）；
+* **sgl-kernel 要用 MUSA 移植树**（`sgl-merged/sgl-kernel`，`musa_runtime.h`），
+  CUDA 树（`cuda_runtime.h`）在纯 MUSA 环境编不过；
+* 第三方源码（mutlass / flashinfer）用本机现成副本 + `SGLANG_MUSA_SKIP_THIRD_PARTY=1`。
+
+### 9.3 正确性
+
+| 配置 | ruler C1 | 语义闸门 |
+|---|---:|---|
+| 非 MTP | **0.0** | 通过（真实源码续写为合法 Python） |
+| MTP（NEXTN steps=3/draft=4） | **0.0** | 通过 |
+
+C2/C3 = 6.0631 / 0.0023 / 0.2867 与历次 5.x 运行逐位相同；按 §6 的既有结论，这两项对稀疏注意力不适用。
+
+### 9.4 性能（TP=2，GPU1/2）
+
+**prefill（tok/s）**
+
+| 载荷 | 非 MTP | MTP |
+|---:|---:|---:|
+| 1K | **2145.0** | 1842.2 |
+| 4K | **3328.0** | 3041.0 |
+| 16K | **3731.8** | 3448.0 |
+
+**解码（纯解码 tok/s，512 prompt / 128 new / 64 base 边际法）**
+
+| bs | 非 MTP | MTP(draft4) | MTP(draft2) |
+|---:|---:|---:|---:|
+| 1 | 18.5 | **31.0** | — |
+| 4 | 47.6 | 29.9 | — |
+| 8 | 66.2 | 102.8 | — |
+| 16 | 178.0 | 109.4 | — |
+| 32 | 209.8 | 180.3 | — |
+| 64 | 337.2 | 225.7 | — |
+| 128 | 567.8 | — | 238.3 |
+| **192** | **695.6** | — | 289.9 |
+| 256 | 578.7 | — | 257.8 |
+
+对比 4.3.5 基线（511.9 / 651.6 / 535.4 @ bs=128/192/256）：**+11% / +6.8% / +8%**；
+单流 MTP 从 23.40 → **31.0 tok/s（+33%）**，非 MTP 从 17.89 → 18.5。
+
+### 9.5 本轮推翻的两个旧结论
+
+1. **"bs≥3 必崩"不是引擎 bug**：旧栈是 5.x 运行时 + 从 4.3.5 环境拷来的厂家 `.so`
+   （`sgl_kernel`/`mate`/`flash_attn_3`/`tilelang`/`tvm_ffi`），ABI 不匹配造成内存破坏，
+   表现为 `repeats can not be negative` / `_assert_async` 边界失败 / 直接挂死且**每次崩法不同**。
+   换成全 5.2 原生编译后同一负载直接通过。
+2. **"16K prefill 必须 `--chunked-prefill-size 8192`"不成立**：那是同一 ABI 事故的表现；
+   `32768` 下 16K 载荷稳定 3731.8 tok/s，且 1K/4K 也比 8192 档更快。
+
+---
+
+## 10. 遗留问题（截至 2026-11-24）
+
+| # | 问题 | 现状 / 影响 | 建议 |
+|---|---|---|---|
+| 1 | 厂商 pip 源 403（`dl.mthreads.com/repo/api/pypi/pypi/simple`） | 拿不到 5.2 官方 `sglang-kernel` / `MATE` / `TileLang` wheel | 用厂商网络/账号；否则沿用"源码编译 + 可选依赖"方案 |
+| 2 | `mate` / `compressed_tensors` / `flash_attn_interface`(FA3) / `deep_gemm` 缺失 | 已改为"缺失即跳过"（`tools/patch_optional_*.py`，均带 `.bak`） | 走多模态/DeepGEMM/biased-grouped-topk 前需补齐 5.2 wheel |
+| 3 | MTLink 未承载数据 | 16 MB AR 563 µs（31 GB/s），MTLink 理论 ~70 µs | 需厂商确认 MT2 链路为何不走数据 |
+| 4 | kernel 内 AR 未验证 | 5.2 头文件已有 `mcclCommRegister`/`mcclCommWindowRegister`/`mcclWinGetUserPtr`/`mcclGetLsaDevicePointer` | 下一步做 LSA 直写 + ACE reduce，目标把 24.9 µs 再降一个量级 |
+| 5 | MTP 大并发退化 | bs≥16 比非 MTP 慢 14%–33% | 按并发自适应（bs≤8 开、否则关） |
+| 6 | 并发回落 | bs=256（578.7）< bs=192（695.6） | 查 KV 分页 / 图 bucket / 调度拥塞 |
+| 7 | 依赖版本敏感 | `transformers==5.6.0`、`numpy==1.26.4` 为硬约束 | 固化进镜像 |
+| 8 | 运行态 | 容器 `sgl52run` 当前为 MTP-draft2（端口 31004，GPU1/2） | 恢复生产切 `/h/run52.sh` |

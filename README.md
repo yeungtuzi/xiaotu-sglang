@@ -9,39 +9,145 @@
 
 | 指标 | 目标 | 当前最好（实测） | 备注 |
 |---|---:|---:|---|
-| prefill | > 4,000 tok/s | **1,983 tok/s** | QSA 配置补丁 + fp8 MoE |
-| decode（长输出） | > 500 tok/s | **7.9 tok/s**（168 ms/步，outlen=8 档） | N=1024 口径见报告 §12.16 |
+| prefill | > 4,000 tok/s | **3,731.8 tok/s**（16K 载荷） | 干净 MUSA 5.2 栈，见下文 |
+| decode 单流 | > 500 tok/s | **31.0 tok/s**（MTP 开） | 非 MTP 18.5 |
+| decode 并发 | > 500 tok/s | **695.6 tok/s**（bs=192） | 非 MTP，纯解码（边际法） |
 
-口径：15K 载荷 + `max_tokens=min_tokens=N` + `ignore_eos` + salt + warmup（`docs/BENCH_PROTOCOL.md` §2）。
+口径：`docs/BENCH_PROTOCOL.md` §2（15K 载荷 + `max_tokens=min_tokens=N` + `ignore_eos` + salt + warmup）。
+并发解码表用的是 512 prompt / 128 new / 64 base 的边际法（扣掉 prefill），详见 `dev-docs/JOURNAL.md` J152。
+
+## MUSA 5.2.0 + MCCL 2.4.0 升级（2026-11-24）
+
+**为什么要做**：MCCL 的 5 KB all-reduce 固定延迟是单流 decode 的主要瓶颈之一（147 次/步）。
+实测三代栈的 5 KB AR 延迟：
+
+| 栈 | 5 KB AR | 渐近带宽 |
+|---|---:|---:|
+| MUSA 4.3.5 + MCCL 2.1.5（旧） | 42.0 µs | 31.0 GB/s |
+| MUSA 4.3.10 + MCCL 2.1.10（厂商 `training-suite:v2.2.0`） | 40.2 µs | 30.9 GB/s |
+| **MUSA 5.1.0 + MCCL 2.3.0** | **24.4 µs** | 31.1 GB/s |
+| **MUSA 5.2.0 + MCCL 2.4.0** | **24.9 µs** | 31.0 GB/s |
+
+即**固定延迟 −41%**、带宽几乎不变（`t = a + bytes/B` 拟合：a 41.8→24.2 µs，B 恒定 31 GB/s）。
+⇒ 小消息（decode）受益明显，大消息传输没变（MTLink 仍未被使用，见"遗留问题"）。
+
+### 干净镜像（不混用任何旧版本）
+
+**镜像**：`xiaotu/sglang-musa52:v1`；**容器**：`sgl52run`（挂 `/data/models`、`/h`、`/opt/musa52`）。
+
+| 组件 | 版本 | 来源 |
+|---|---|---|
+| torch | **2.11.0.post2+musa5.2.0** | 厂商 wheel（本机 `/home/mccuseradmin/s5000/`） |
+| torch_musa | 2.11.0.post2+musa5.2.0 | 同上 |
+| MUSA Toolkit | 5.2.0 | `MUSA_SDK_5.2.0_CC3.1_DEB.zip` |
+| MCCL | **2.4.0** | 同上（`mccl/install.sh -i --prefix`） |
+| muDNN | 3.4.0 | 同上（`mudnn.3.4.0.PH1.tar.gz` → `<prefix>/mudnn`） |
+| Triton-MUSA | 3.6.0 | 同上（`triton_musa_3.6.0.py310`） |
+| sglang-kernel | **0.4.2.post2** | **源码编译**（`sgl-merged/sgl-kernel`，见下） |
+| TileLang-MUSA | 0.1.8+musa.3 | 与 SDK 5.2 同版本 |
+| 引擎 | 本仓库 fork（`sgl-musa-0516/python`） | — |
+
+构建要点（踩过的坑都在这）：
+
+1. **必须用厂商自己的 torch 2.11**：PyPI 的 torch 2.11 `libtorch_python.so` 不再导出
+   `_ZN5torch21handle_torch_functionE...`，而 torch_musa 的 `libmusa_python.so.2` 需要它；
+   反过来 torch_musa 又硬性要求 `torch >= 2.11.0` ⇒ 只能用厂商 wheel。
+2. 厂商 torch 需要 **Intel MKL**（`libmkl_intel_lp64.so.2`）；本机从 sgltest 的 oneAPI 拷 74 个文件到 `/opt/mkl/lib`。
+3. torch_musa 的 `_MUSAC` 依赖 **muDNN 3.4**（`libmudnn.so.3`），SDK 里的 mudnn 包必须单独装。
+4. **sgl-kernel 必须用 `sgl-merged/sgl-kernel`**（`#include <musa_runtime.h>` 的 MUSA 移植版）；
+   `sgl-musa-0516/sgl-kernel` 是 CUDA 版（`cuda_runtime.h`），纯 MUSA 环境编不过。
+5. 第三方依赖不能 `git clone`（GitHub 不可达）：用本机 `mutlass-source` + `vllm-musa-032/third_party/flashinfer`，
+   并 `SGLANG_MUSA_SKIP_THIRD_PARTY=1` + 手动 `ln -s` 到 `build/_deps/{mutlass,flashinfer}`。
+
+启动脚本（容器内）：`/h/run52.sh`（非 MTP）、`/h/run52_mtp.sh`（NEXTN steps=3/draft=4）、
+`/h/run52_mtp2.sh`（steps=1/draft=2）。关键参数：`--tp-size 2 --page-size 64 --disable-radix-cache
+--mamba-radix-cache-strategy extra_buffer --chunked-prefill-size 32768 --cuda-graph-backend-decode full`。
+
+### 结果（TP=2，GPU1/2）
+
+**正确性**
+
+| 配置 | ruler C1 | 语义闸门 |
+|---|---:|---|
+| 非 MTP | **0.0** ✅ | ✅ 真实源码续写为合法 Python |
+| MTP | **0.0** ✅ | ✅ 同上 |
+
+（C2/C3 = 6.0631 / 0.0023 / 0.2867 恒定；按 J143 这两个指标对稀疏注意力模型不适用，
+关掉全部 QSA 优化后数值逐位不变。）
+
+**prefill（tok/s）**
+
+| 载荷 | 非 MTP | MTP |
+|---:|---:|---:|
+| 1K | **2145.0** | 1842.2 |
+| 4K | **3328.0** | 3041.0 |
+| 16K | **3731.8** | 3448.0 |
+
+**解码（纯解码 tok/s，边际法）**
+
+| bs | 非 MTP | MTP(draft4) | MTP(draft2) |
+|---:|---:|---:|---:|
+| 1 | 18.5 | **31.0** | — |
+| 4 | 47.6 | 29.9 | — |
+| 8 | 66.2 | 102.8 | — |
+| 16 | 178.0 | 109.4 | — |
+| 32 | 209.8 | 180.3 | — |
+| 64 | 337.2 | 225.7 | — |
+| 128 | 567.8 | — | 238.3 |
+| **192** | **695.6** | — | 289.9 |
+| 256 | 578.7 | — | 257.8 |
+
+结论：
+* **MTP 只在 bs=1（和 8）有正收益**：单流 18.5 → **31.0 tok/s（+68%）**，为历史最好；
+  bs≥16 后 draft 开销压过收益 ⇒ **大并发必须关 MTP**。
+* 非 MTP 峰值仍在 **bs=192 = 695.6 tok/s**（4.3.5 上 651.6，**+6.8%**）；
+  bs=128 / 256 分别 567.8 / 578.7（对比 511.9 / 535.4，**+11% / +8%**）。
+
+### 这次升级顺带修掉的"假天花板"
+
+* 旧栈（5.x 运行时 + 4.3.5 编的厂家 `.so`）上**并发 bs≥3 必崩**（`repeats can not be negative` /
+  `_assert_async` 边界失败 / 直接挂死）。换成全 5.2 原生编译后同一负载直接通过
+  ⇒ **根因是 ABI 混用造成的内存破坏，与 MCCL 2.4.0 无关**。
+* 因此也**推翻**了此前"16K prefill 必须 `--chunked-prefill-size 8192`"的结论：
+  `32768` 下 16K 载荷稳定 3731.8 tok/s（1K/4K 也更快）。
+
+## 遗留问题
+
+| # | 问题 | 现状 / 影响 | 建议 |
+|---|---|---|---|
+| 1 | **厂商 pip 源不可达**（`dl.mthreads.com/repo/api/pypi/pypi/simple` 对本机 403） | 拿不到 `sglang-kernel` / `MATE` / `TileLang` 的 5.2 官方 wheel | 用厂商网络/账号；否则继续本仓库的"源码编译 + 可选依赖"方案 |
+| 2 | **`mate`/`compressed_tensors`/`flash_attn_interface`(FA3)/`deep_gemm` 未安装** | 已改为"缺失即跳过"（`tools/patch_optional_*.py`，均带 `.bak`） | 若要走多模态 / DeepGEMM / biased-grouped-topk，需补齐对应 5.2 wheel |
+| 3 | **MTLink 未被使用** | 16 MB AR 实测 563 µs（31 GB/s），若走 MTLink（240 GB/s）应 ~70 µs；PCIe 5.0 x16 是当前实际通路 | 需厂商确认 MT2 链路为何不承载数据 |
+| 4 | **kernel 内 AR（LSA/Window/DevComm）未验证** | 5.2 SDK 的头文件已有 `mcclCommRegister` / `mcclCommWindowRegister` / `mcclWinGetUserPtr` / `mcclGetLsaDevicePointer` | 下一步可做"LSA 直写 + ACE reduce"，目标把 24.9 µs 再降一个量级 |
+| 5 | **MTP 大并发退化** | bs≥16 时 MTP 比非 MTP 慢 14%–33% | 按并发自适应开关（bs≤8 开、否则关） |
+| 6 | **并发解码仍有回落** | bs=256（578.7）低于 bs=192（695.6） | 查 KV 分页/图 bucket 与调度拥塞 |
+| 7 | 依赖版本敏感 | `transformers` 必须 **5.6.0**（5.15 把本地路径当 repo id）、`numpy` 必须 **1.26.4**（2.x 下 torch numpy 桥不可用） | 固化到镜像，勿随手升级 |
+| 8 | 当前运行态 | 容器 `sgl52run` 正跑 **MTP-draft2** 配置（GPU1/2，端口 31004） | 恢复生产用 `/h/run52.sh`（非 MTP） |
 
 ## 目录
 
 | 路径 | 内容 |
 |---|---|
-| `dev-docs/REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md` | 主报告（append-only，§1–§17），含每项实测依据 |
-| `patches/` | 对 sglang fork 的 unified diff（QSA 配置/空批次/容量断言、计时埋点、PLE 图保护、fast MoE 分派）与新增内核全文 |
-| `probe/` | 独立探针：fp8 展开与带宽标定、图捕获、MoE 原型、反汇编 |
-| `scripts/` | 启动（`launch_nocache.sh` / `launch_fm2.sh`）、基准（`pref_only.sh` / `measure_both.sh` / `final_bench.sh`）、质量检查 |
+| `dev-docs/JOURNAL.md` | 逐轮实验日志（最新 J149–J152 即本次 5.2 升级全过程） |
+| `dev-docs/TECH_REPORT_2026-11-24.md` | 主技术报告（含 §4 "MUSA 5.2 升级" 与遗留问题） |
+| `dev-docs/RESEARCH_MCCL_AR_2026-11-23.md` | MCCL/all-reduce 专题：三代栈对比、延迟-带宽分解、`mccl.h` API 清点 |
+| `dev-docs/repro/` | 可复现实验脚本（`mccl_bench_thr.c`、`p2p_copy.py`、`h2d_bw.py` 等） |
+| `tools/` | 构建/启动/基准脚本（`launch52.sh`、`run52.sh`、`bench_bs.py`、`ruler.py`、`semgate.py`、`patch_optional_*.py`） |
 | `AGENTS.md` | 项目章程、环境硬事实、方法纪律、运维纪律 |
 
 ## 已确认的硬事实（摘要）
 
 - **硬件不弱**：FP8 峰值 1000 TFLOPS（厂商标称），厂商 fp8 GEMM 实测 **703 TFLOPS**；bf16 GEMM 374–397 TFLOPS；GEMV 满带宽（1,278–1,297 GB/s）。
 - **Triton 弱**：`tl.dot` bf16 90–95 TFLOPS、fp8 74 TFLOPS（都发 SQMMA），且 fp8 + `num_stages≥3` 会非法访存。
-- **MXFP4→FP8 可无损展开**：LUT 位操作（每字节 1 次查表出 2 个 fp8 字节），6,553,600 元素 **0 误差**。
-- **图捕获的根因是"捕获期不能分配"**（连 `torch.empty(4)` 都失败）；**零分配捕获可用**（48 层小算子链 4.36 → 1.50 ms，2.90×）。
+- **MXFP4→FP8 可无损展开**：LUT 位操作，6,553,600 元素 **0 误差**。
+- **图捕获的根因是"捕获期不能分配"**；零分配捕获可用（48 层小算子链 4.36 → 1.50 ms，2.90×）。
+- **AR 是延迟问题不是带宽问题**：5 KB 消息里纯搬运只占 0.39%，其余全是固定开销。
 
-## 关键数字（decode 分解，170 ms/步）
+## 历史成绩（4.3.5 + MCCL 2.1.5，供对照）
 
-| 段 | 耗时 | 访存下限 | 差距 |
-|---|---:|---:|---:|
-| MoE | 79 ms | ~19 µs/层 | ~86× |
-| QSA | 50 ms | ~3.2 µs/层 | ~1300× |
-| GDN | 19 ms | — | — |
-| prep | 26 ms | — | — |
-
-## 下一步
-
-全 FP8 计算链路已落地 MoE（§18）：存储保持 4-bit，计算前 LUT 动态展开成 fp8，
-`bmm(out=bf16)` 走厂商 fp8 张量核（365 TFLOPS vs bf16 173）⇒ MoE 55 → 27.7 ms/层，prefill 1,732 → 1,983。
-下一步：稠密层与 lm_head 也走 fp8，然后 fp8 KV，最后攻内核效率与零分配图捕获。
+| 指标 | 值 |
+|---|---:|
+| 单流 decode | 17.89 tok/s（关 AR 上限 26.98） |
+| MTP 单流（4K / 8K） | 23.40 / 28.00 tok/s |
+| 纯 decode 并发 128 / 192 / 256 | 511.9 / 651.6 / 535.4 tok/s |
+| prefill 4K / 8K / 10.9K | 3,640 / 4,005 / 4,133 tok/s |
