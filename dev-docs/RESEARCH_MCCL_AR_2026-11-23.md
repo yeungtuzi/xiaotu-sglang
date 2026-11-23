@@ -31,8 +31,11 @@
 | PCIe 链路协商 | **Generation 5 / Width 16x** | ⇒ 单向理论 **64 GB/s** |
 | `mthreads-gmi -q` FB Memory Spec | 1600 GBps | **HBM 带宽**（非链路） |
 | `can_device_access_peer(0,1)` | **True** | peer 映射可用 |
-| **P2P D2D 拷贝** 16 / 64 / 256 MB | **31.1 / 34.5 / 35.4 GB/s** | = PCIe 5.0 x16 的 **55%**（拷贝每字节过链两次，接近 PCIe 上限）⇒ 未用 MTLink |
+| **P2P D2D 拷贝** 16 / 64 / 256 MB | **31.1 / 34.5 / 35.4 GB/s** | PCIe 5.0 x16 的 55%，但只有 **H2D 的 62%** ⇒ P2P 通路不是直连/不高效 |
+| **H2D（host→dev）256 MB** | **57.4 GB/s** | **= 理论 64 GB/s 的 90%**，证明 PCIe 链路本身健康 |
+| D2H 256 MB | 56.3 GB/s | 同上 |
 | 本地 D2D 拷贝 256 MB（对照） | 670.8 GB/s | 排除 `copy_` 自身开销 |
+| `/sys/.../current_link_speed` | **32.0 GT/s ×16** | 即 PCIe 5.0 x16 |
 | MCCL all-reduce 5 KB | **46.4–48.5 µs** | 延迟主导 |
 | MCCL all-reduce 16 MB | **21.8 GB/s** | 2 rank ring：每字节过链两次 ⇒ PCIe 5.0 上限约 32 GB/s，达成 **68%** |
 | MCCL 关 P2P（走 SHM）16 MB | 19.6 GB/s | 与 P2P 相近 ⇒ P2P 未带来收益 |
@@ -53,6 +56,21 @@
 | `MCCL_MTLS_ENABLE=1 + PROTO=LL` | 52.8 µs |
 | `MCCL_P2P_USE_MUSA_MEMCPY=1` | 46.1 µs |
 | `MCCL_MAX_CTAS=8` / `NTHREADS=128` | 46.1–46.4 µs |
+
+### 2.1b 关键对比：H2D 57.4 GB/s vs P2P 35.4 GB/s
+
+同一条 PCIe 5.0 x16 上：
+
+| 通路 | 带宽 | 占理论 64 GB/s |
+|---|---:|---:|
+| H2D（host→GPU） | **57.4 GB/s** | **90%** |
+| D2H | 56.3 GB/s | 88% |
+| **P2P（GPU1→GPU2）** | **35.4 GB/s** | **55%**（= H2D 的 **62%**）|
+| MCCL ring all-reduce | 21.8 GB/s | 34%（= ring 上限 32 GB/s 的 68%）|
+
+**H2D 能跑到 57 GB/s 说明链路没问题**；P2P 只有它的 62%，说明 GPU↔GPU 的搬运
+既没走 MTLink（否则应远超 64 GB/s），在 PCIe 上也不是最优路径
+（典型原因是 ACS/IOMMU 把 P2P 抬到 RC 甚至主机内存中转，文献也提到 MTLink Bridge 需要 ACS 支持才能开 P2P）。
 
 ### 2.2 带宽扫描（16 MB，均无改善）
 
