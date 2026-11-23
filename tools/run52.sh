@@ -15,6 +15,7 @@ export SGLANG_MUSA_USE_JIT_ALL_REDUCE=0
 export QFNMX_EXPERTS_MXFP4=1
 export MUSA_GRAPH_ARENA=1
 export MUSA_GRAPH_ALLOC=1
+[ -f /h/env52_extra.sh ] && . /h/env52_extra.sh
 LOG=${LOG:-/h/probe/sgl52.log}
 cd /h
 exec python3.10 -u -m sglang.launch_server \

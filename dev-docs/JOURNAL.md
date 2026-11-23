@@ -6012,3 +6012,51 @@ MUSA_HOME=/opt/musa52/musa
 ### 重要预期
 这一轮把"5.x 运行时 + 4.3.5 编的 sgl_kernel"这个混用**彻底去掉**了；
 若 bs≥3 崩溃随之消失，就证明 J147 的判断（ABI 混用导致内存破坏）成立。
+
+## J151（2026-11-24）**干净 MUSA 5.2 栈跑通并验证正确性 —— bs≥3 崩溃确系"混用 ABI"**
+
+### 成果：独立的 5.2 镜像 `xiaotu/sglang-musa52:v1`
+全部 5.2 官方件，无任何 4.3.5 遗留：
+
+| 组件 | 版本 |
+|---|---|
+| torch | **2.11.0.post2+musa5.2.0**（厂商 wheel） |
+| torch_musa | 2.11.0.post2+musa5.2.0 |
+| MUSA Toolkit | 5.2.0 |
+| MCCL | **2.4.0**（服务进程 maps 里有 6 处 libmccl） |
+| muDNN | 3.4.0 |
+| Triton-MUSA | 3.6.0（SDK） |
+| sglang-kernel | **0.4.2.post2（我们源码编译，sgl-merged 树）** |
+| TileLang-MUSA | 0.1.8+musa.3（与 SDK 5.2 同版本） |
+| 我们的 fork | sgl-musa-0516/python |
+
+容器：`sgl52run`（镜像 `xiaotu/sglang-musa52:v1`），挂载 `/data/models`、`/h`、`/opt/musa52`。
+
+### 正确性
+* ruler：**C1 = 0.0** ✅；C2/C3 = 6.0631 / 0.0023 / 0.2867 —— 与之前所有 5.x 运行**逐位相同**（J143：稀疏注意力固有，不适用）；
+* 语义闸门（真实源码 512→96 token）：✅ 输出是合法 Python 续写（`MTPModule`、`nn.Linear`、`text_config` 等）。
+
+### **关键验证：bs≥3 不再崩**
+| bs | 聚合纯解码 tok/s |
+|---:|---:|
+| 1 | 18.5 |
+| **4** | **37.0**（服务保持 UP ✅） |
+
+此前在 sgl51（5.x 运行时 + 4.3.5 编的厂家 .so）上 bs=4 必崩（`repeats can not be negative` / `_assert_async` / 挂死）。
+**换成全 5.2 原生编译后，同一负载直接通过** ⇒ 坐实 J147 的判断：**是 ABI 混用造成内存破坏，与 MCCL 2.4.0 无关**。
+
+### prefill（`--chunked-prefill-size 32768`，注意：这里 16K 完全正常）
+| 载荷 | tok/s |
+|---:|---:|
+| 1K | 2145.0 |
+| 4K | 3328.0 |
+| **16K** | **3731.8** |
+
+⇒ 同时推翻 J146 里"16K 必须 chunk=8192"的结论：那次挂死同样是 ABI 混用，而不是 chunk 大小。
+（用户当时的质疑是对的：纯 GPU 权重常驻的 SGLang 不该对 chunk 这么敏感。）
+
+### 备注
+* 干净栈需要把几个可选依赖做成"缺失即跳过"：`compressed_tensors`、`mate`、`flash_attn_interface`
+  （补丁脚本 `tools/patch_optional_ct.py`、`patch_optional_mate.py`、`patch_optional_fa.py`，均带 `.bak`）；
+* `transformers` 必须 **5.6.0**（5.15 会把本地路径当 repo id 报错）；`numpy` 必须 **1.26.4**（2.x 下 torch numpy 桥不可用）。
+* 正在跑 bs=1..192 的扫描；bs=256 需 `--cuda-graph-max-bs-decode 256`，之后再补；MTP 独立一轮。
