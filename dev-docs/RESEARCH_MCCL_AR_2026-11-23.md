@@ -137,3 +137,54 @@
 | `dev-docs/repro/p2p_copy.py` | 裸 P2P D2D 拷贝带宽 |
 | 拓扑/topo dump | `MCCL_DEBUG=INFO MCCL_DEBUG_SUBSYS=INIT,ENV MCCL_TOPO_DUMP_FILE=...` |
 
+---
+
+## 8. 新增：单进程 vs 多进程 —— **AR 延迟差 3 倍**（2026-11-23 晚）
+
+### 8.1 厂家自带基准 `all_reduce_perf`（无 Python 开销）
+
+`/usr/local/musa-4.3.5/mccl_test/all_reduce_perf`，`mpirun -np 2`，GPU1/2：
+
+| 消息大小 | 8 B | 5 KB | 64 KB | 1 MB | 16 MB |
+|---|---:|---:|---:|---:|---:|
+| 延迟 (µs) | 43.6 | 43.5 | 46.7 | 83.0 | 584.2 |
+| 带宽 (GB/s) | — | 0.12 | 1.40 | 12.6 | 28.7 |
+
+* 8 B 也要 **43.6 µs** ⇒ 纯协议/启动延迟，与消息大小无关；
+* `MCCL_PROTO=LL` 42.8 µs、`-z 0`（非阻塞）42.8 µs、`-G 10`（图内发起）**129 µs（更差）** ⇒ **都不是解**；
+* 我们自己 Python 测的 46 µs ≈ 43 µs（MCCL）+ 3 µs（torch 调度），说明 torch 侧没有多少可省。
+
+### 8.2 单进程双卡：13–14 µs（**3.1×** 提升）
+
+用 `mcclCommInitAll(comms, 2, {0,1})` 在**一个进程里驱动两张卡**
+（脚本 `dev-docs/repro/mccl_win_lat.py`，ctypes 直接调 libmccl）：
+
+```
+数值验证 all-reduce(sum): dev0=1.0000 dev1=1.0000 （期望 1.0/1.0）   ← 结果正确
+普通 torch 张量, 未注册                                 14.1 us/call
+```
+
+| 模式 | 5 KB all-reduce |
+|---|---:|
+| 2 进程（MPI / torchrun） | **41–46 µs** |
+| **单进程双卡（mcclCommInitAll）** | **13.2–14.1 µs** |
+
+⇒ **46 µs 里大部分是"跨进程"开销（IPC/握手），不是链路、不是消息大小、也不是 torch**。
+同一块硬件、同一份 MCCL，单进程就能做到 14 µs（接近厂家 FC8 的 7.8 µs 量级）。
+
+### 8.3 对称窗口（MTLS）注册：可用但需要 VMM 缓冲
+
+* MCCL **2.11.4** 头文件里 **没有** `mcclCommRegister` / `mcclWinGetUserPtr` / `mcclGetLsaDevicePointer`，
+  但有 **`mcclCommWindowRegister` / `mcclCommWindowDeregister`**（对称窗口）与 `mcclMemAlloc/mcclMemFree`；
+* 对普通 `torch.empty` 指针调用 `mcclCommWindowRegister` 返回 `rc=1`（失败）——符合文档：
+  MTLS 要求缓冲区来自 `mcclMemAlloc`/VMM（`MU_MEM_HANDLE_TYPE_FABRIC`）分配；
+* `mcclMemAlloc` 调用成功 ⇒ 下一步可在 VMM 缓冲上完成注册并测量是否进一步低于 14 µs。
+
+### 8.4 结论与下一步
+
+1. **AR 的 46 µs 有 3 倍空间在"进程模型"上**，而不是在 MCCL 参数上；
+2. 工程含义：若引擎以"单进程双卡"方式跑 TP=2，AR 从 24 ms/步 降到 ~7 ms/步
+   ⇒ 单流 decode 17.89 → **~22 tok/s**；
+3. 或者：用**自研 AR**（单进程双卡 + 我们自己的 kernel/握手）可能更低；
+4. 待验证：VMM 缓冲 + `mcclCommWindowRegister` 能否低于 14 µs；
+   以及 `mcclMemAlloc` 是否给两卡**相同的虚拟地址**（若是，自研 kernel 可直接 load/store peer）。
