@@ -6406,3 +6406,29 @@ qsa 的 DSv4 注意力后端**零 MUSA 适配**（只有 QSA/GDN 被厂商移植
 - 新卡点：**Triton-MUSA 编译器在 f32→fp8 cast 时崩溃**（`ElementwiseOpToLLVM.cpp:454 TruncFOpConversion`），
   触发者是 V4 布局的 fp8 量化 store；xiaotu-llm 的 `0003-fix-DSv4.1-SM80-remove-Triton-fp8e4nv-dependenc` 是同类修复。
 - 下一步：绕开 Triton fp8 cast（torch 侧量化 + Triton 只搬字节），或先退化为 bf16 KV 保正确性。
+
+## J169（2026-11-24）环境事故：宿主 `/` 被 docker 占满（非 core dump），已回收 28 GB
+
+### 现象
+`docker exec` 报 `no space left on device: write /tmp/runc-process...`，`df -h /` 显示
+`246G 246G 0 100%`。
+
+### 排查（按"先证据后结论"）
+| 假设 | 检查 | 结论 |
+|---|---|---|
+| core dump 占满 | `du -sh /var/lib/systemd/coredump` = **4.0K**；`find / -xdev -size +3G` 无命中 | ❌ 不是 dump（我们的 abort 只写日志，不落 core） |
+| 我们的临时产物 | 容器可写层 `sgl52run` upperdir = **274M** | ❌ 不是我们写的 |
+| docker 镜像/容器 | `docker system df`：**Images 118.8 GB（46 个）+ Containers 37.6 GB**，可回收 28.95 GB + 26.99 GB | ✅ **主因** |
+
+`/` 只有 246 GB，而 docker 的 `/var/lib/docker`（镜像+容器层）就在它上面；
+大镜像示例：`xiaotu/sglang-musa52:v1` **53.1 GB**、`local/musa-pytorch:s5000-sdk5.1-py310` **28.8 GB**、
+`.../sglang:v0.5.12.post1-ph1-4.3.5-torch2.9.0-20260805` **39.8 GB**。
+
+### 处置
+- `docker container prune -f`（只删**已停止**的容器）⇒ **回收 27.99 GB**；
+- 结果：`/` 从 246G/0 可用 → **146G 已用 / 87G 可用（63%）**，`docker exec` 恢复正常。
+
+### 待决（需用户拍板）
+1. **不重启**：`docker image prune -a` 再回收 ~29 GB（会删掉"没有任何容器在用"的镜像）；
+2. **要重启 docker**：把 `data-root` 迁到 `/data/docker`（`/data` 有 11 TB 空闲），
+   但重启 docker daemon 会**杀掉全部 91 个运行中的容器**（含其他 agent 在 GPU0 上的工作）⇒ 必须约窗口。
