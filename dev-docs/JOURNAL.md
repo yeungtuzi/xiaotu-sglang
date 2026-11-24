@@ -6639,3 +6639,11 @@ kcache=(834, 256, 1, 584)  dtype=uint8   slot_min=-1  slot_max=257  sink=True
 - GPU prefill 三版：3.14 s/层 → 1.53 s → **0.77 s（T=1024）**；
   大 T 摊薄后 **T=8192：0.72 s/层 ⇒ 8K prefill ≈ 29 s ≈ 285 tok/s**。
 - 剩余大头：H2D 0.32 s/层（占 44%）⇒ 下一步双缓冲把拷贝藏进计算，预期 450–500 tok/s。
+
+## J182（2026-11-24）**阶段③达成：真服务里 prefill 跑在 GPU 上，ruler 仍 PASS**
+
+- 启动参数加 `QFNMX_MOE_MODE=prefill_gpu QFNMX_PREFILL_GPU_MIN_TOKENS=64`；
+- 实测 prefill：600 token → 23.4 s（**25.7 tok/s**）；2048 token → 40.3 s（**50.9 tok/s**）；
+- 日志证明 CPU 专家计数器未推进 ⇒ prefill 确实走 GPU 批量路径；
+- **正确性**：`ruler --len 70 100`（强制 GPU prefill）C1=0、C2=0（68 位）、C3=4.8e-7 ⇒ **PASS**。
+- 下一步：双缓冲把 0.32 s/层的 H2D 藏进计算（预期 8K 450–500 tok/s），然后进入阶段④特性移植。

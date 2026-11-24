@@ -1111,3 +1111,37 @@ bits = sign<<15 | exp<<7 | mant<<6      → 以 uint16 直接写 bf16 缓冲
 
 当前单层 0.72 s 里 H2D 占 ~0.32 s（44%）。用双缓冲（块 k 的拷贝与块 k−1 的 GEMM 并行）
 预期可降到 ~0.4–0.45 s/层 ⇒ 8K prefill ≈ **450–500 tok/s**。这是下一步。
+
+---
+
+## 附录 R · round 29：**阶段③达成——prefill 真正跑在 GPU 上，且数值与 CPU 一致**
+
+### R.1 真服务实测（`QFNMX_MOE_MODE=prefill_gpu`，阈值 64 token）
+
+| prompt 长度 | 端到端 | prefill 吞吐 |
+|---:|---:|---:|
+| 600 | 26.0 s → 23.4 s（热） | **25.7 tok/s** |
+| 2048 | 40.3 s | **50.9 tok/s** |
+
+证据：日志里 CPU 路径计数器停在 `calls=80`（仅两次 1-token 健康探测），
+600/2048 token 的 prefill **没有**走 CPU 分支 ⇒ 确实走了 GPU 批量路径。
+
+### R.2 正确性（走 GPU prefill 的长 prompt）
+
+`ruler.py --len 70 100`（两个 prompt 都 ≥64 token ⇒ 强制 GPU prefill）：
+
+```
+C1 确定性  0.000e+00                       ✅
+C2 因果性  68 个位置全部 0.000e+00          ✅
+C3 k=69    diff = 4.768e-07                ✅
+C3 k=99    diff = 2.384e-07                ✅
+VERDICT: PASS
+```
+
+⇒ **GPU prefill 与 CPU prefill / decode 的数值完全一致**（float32 舍入级）。
+
+### R.3 与 CPU prefill 的对比
+
+- T=600：CPU 估算 ~36 s（0.61 s 反量化 + GEMM ×40 层），GPU 实测 **23 s**；
+- T=8192：MoE 侧独立基准 **29 s（285 tok/s）**，CPU 估算 ~400 s，**约 14 倍**。
+- 结论：prompt 越长，GPU prefill 优势越大；这也符合"权重流式上卡 + 大 batch 摊薄"的设计。

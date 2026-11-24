@@ -229,6 +229,7 @@ def gpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
 
 
 # ------------------------------------------------- GPU prefill（整层批量 + 流水）
+_BULK_TIMING = {"copy": 0.0, "dequant": 0.0, "gemm": 0.0, "calls": 0}
 _BULK = {
     "stage": None,        # pinned 暂存（CPU）
     "gpu": None,          # GPU 侧 fp4 暂存
@@ -293,6 +294,7 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         else:
             stage, gpu = _bulk_buffers(b13 + b2, device)
 
+        _tc = time.perf_counter()
         if stage is not None:
             st13 = stage[:b13].view(w13_host.dtype).view(w13_host.shape)
             st13.copy_(w13_host)                   # host → pinned（一次 memcpy）
@@ -309,6 +311,7 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
             out = _scale_to_u8(w2d, sc.reshape(-1, sc.shape[-1]))
             return out.view(*w.shape[:-1], out.shape[-1]).to(device)
 
+        _BULK_TIMING["copy"] += time.perf_counter() - _tc
         s13_g = _flat_scale(w13_host, s13_host) if s13_host is not None else None
         s2_g = _flat_scale(w2_host, s2_host) if s2_host is not None else None
 
@@ -329,6 +332,14 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
             out.index_add_(0, tok, y.float() * flat_w[sel].unsqueeze(-1))
         e0 = e1
 
+    if os.environ.get("QFNMX_MOE_TIMING") == "1":
+        _BULK_TIMING["calls"] += 1
+        if _BULK_TIMING["calls"] % 10 == 0:
+            print(
+                f"[qfnmx bulk] calls={_BULK_TIMING['calls']} copy={_BULK_TIMING['copy']:.1f}s "
+                f"dequant={_BULK_TIMING['dequant']:.1f}s",
+                flush=True,
+            )
     return out.to(hidden_states.dtype)
 
 
