@@ -6600,3 +6600,17 @@ kcache=(834, 256, 1, 584)  dtype=uint8   slot_min=-1  slot_max=257  sink=True
 2. 写一个**我们自己的 Triton 解码内核**（照抄 vLLM 那份，只改 `token_scale_ptr` 与每 token 步长 584），
    因为 vendored 内核全部是 block 分块布局，没有交错变体；
 3. 重跑 ruler，期望 C3 → 0。
+
+## J178（2026-11-24）**正确性尺子全绿：C1=0、C2=0、C3=4.8e-7（PASS）**
+
+- 交错布局解码内核（`qfnmx_interleaved_mla.py`）落地后，独立对拍误差 **0.0**；
+- 同时发现**尺子 C3 自身有 bug**（比较了两个不同的 token），已改成同 token 双路径打分；
+- 修正后 `--len 9 14` 结果：
+  ```
+  C1 = 0.000e+00     ✅
+  C2 = 0.000e+00（7 个位置）✅
+  C3 k=8  4.768e-07  ✅
+  C3 k=13 4.768e-07  ✅
+  VERDICT: PASS
+  ```
+- 遗留：2-token 前缀（k=1）有 0.295 偏差，属极短前缀边界，记 TODO。

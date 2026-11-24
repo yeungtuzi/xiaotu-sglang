@@ -55,7 +55,8 @@ def decode_logprob(port, ids, host="127.0.0.1"):
     lp = meta.get("output_token_logprobs")
     if not lp:
         raise RuntimeError("no output_token_logprobs: %s" % str(meta)[:500])
-    return lp[0][0], meta
+    tok = out["output_ids"][0]
+    return tok, lp[0][0]
 
 
 def fmt(v):
@@ -102,14 +103,20 @@ def main():
 
     print("== C3 prefill↔decode 一致（同一个 token 两条路径打分）==")
     for k in (L1 - 1, L2 - 1):
-        pre = lp_a[k] if k < len(lp_a) else None
-        dec, _ = decode_logprob(a.port, ids[:k], a.host)
-        if pre is None:
+        if k >= len(lp_a):
             print("  k=%d prefill=无" % k)
             continue
+        # decode 路径：prefill ids[:k] 后贪心解码一步，得到 token t 及其 logprob
+        t_dec, dec = decode_logprob(a.port, ids[:k], a.host)
+        # prefill 路径：把同一个 token t 放进 prompt，看 prefill 给它的 logprob
+        lp2, _ = prompt_logprobs(a.port, list(ids[:k]) + [t_dec], a.host)
+        pre = lp2[-1]
+        if pre is None:
+            print("  k=%d prefill=无（token=%d）" % (k, t_dec))
+            continue
         d = abs(pre - dec)
-        print("  k=%d prefill=%s decode=%s diff=%.3e %s"
-              % (k, fmt(pre), fmt(dec), d, "✅" if d < 1e-3 else "❌"))
+        print("  k=%d token=%d prefill=%s decode=%s diff=%.3e %s"
+              % (k, t_dec, fmt(pre), fmt(dec), d, "✅" if d < 1e-3 else "❌"))
         res["C3_%d" % k] = d
 
     print("== 汇总 ==")

@@ -970,3 +970,35 @@ Engram gather、以及每层的 Python/同步开销上。这是下一步优化�
 | Engram gather | f32 输出 + torch 侧转 bf16（绕开 TruncFOp 缺陷） |
 | `plan_topk_v2` / `deep_gemm` metadata | MUSA 下跳过 |
 | MoE 专家 | 宿主内存常驻（fp4 打包）+ 融合 dequant + LRU bf16 缓存 |
+
+---
+
+## 附录 P · round 25：**正确性尺子全绿（C1=C2=0，C3=4.8e-7）**
+
+### P.1 两个真问题
+
+1. **KV 布局假设错**（J177）：cache 是 **每 token 交错 584B**（448 fp8 + 128 bf16 rope + 8 scale），
+   vendored 内核与我们的 `store_v4` 都按 **block 分块**布局寻址 ⇒ scale 读错位置。
+   - 修法：`store_v4` 改交错偏移；新写 `kernels/ops/attention/dsv4/qfnmx_interleaved_mla.py`
+     （照抄 vLLM 内核，只改 scale 偏移与每 token 步长）；
+   - **独立对拍误差 0.00000**（`tools/smoke_interleaved_mla.py`）。
+2. **尺子本身的 C3 是错的**：原实现拿"prompt 第 k 个 token 的 logprob"去比"贪心解码出的那个 token 的 logprob"，
+   两个**不同的 token** ⇒ 差异无意义。已改为**同一个 token** 两条路径打分
+   （decode 先贪心出 token t，再 prefill `ids[:k]+[t]` 取最后一位的 logprob）。
+
+### P.2 修好后的结果（`--len 9 14`）
+
+```
+C1 确定性      max|diff| = 0.000e+00            ✅
+C2 因果性      7 个位置全部 0.000e+00            ✅
+C3 k=8         prefill=-4.682753 decode=-4.682753  diff=4.8e-07 ✅
+C3 k=13        prefill=-5.377274 decode=-5.377273  diff=4.8e-07 ✅
+VERDICT: PASS
+```
+
+`4.8e-07` 是 float32 的舍入量级 ⇒ **prefill 与 decode 的数值链路完全一致**。
+
+### P.3 已知遗留
+
+- `--len 2 5` 的 **k=1（2-token 前缀）** 仍有 0.295 的偏差；更长前缀全为 0。
+  属于"极短前缀"边界（单 token 窗口 / 槽位填充），记为待查项，不影响正常长度输入。
