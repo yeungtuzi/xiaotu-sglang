@@ -6432,3 +6432,23 @@ qsa 的 DSv4 注意力后端**零 MUSA 适配**（只有 QSA/GDN 被厂商移植
 1. **不重启**：`docker image prune -a` 再回收 ~29 GB（会删掉"没有任何容器在用"的镜像）；
 2. **要重启 docker**：把 `data-root` 迁到 `/data/docker`（`/data` 有 11 TB 空闲），
    但重启 docker daemon 会**杀掉全部 91 个运行中的容器**（含其他 agent 在 GPU0 上的工作）⇒ 必须约窗口。
+
+### J169 续：迁移方案受阻于权限 + 一个副作用
+
+- **无 root**：宿主上是 uid 1002（`mccuseradmin`），`/data` 属 `root:root 755`，
+  `sudo -n true` 报 "a password is required" ⇒ **docker data-root 迁移必须由有 root 的人执行**。
+- 我们能做的只有 docker 级操作（已在 docker 组）：`docker container prune -f` 已回收 27.99 GB，
+  现 `/` = 146G 用 / **87G 可用（63%）**；`docker image prune -f`（悬空镜像）回收 0 B。
+- **副作用（如实记录）**：`container prune` 把**已停止**的 `sgltest` 容器删掉了（镜像还在）。
+  该容器可用一条命令重建：`docker run -d --name sgltest --network host --gpus all <原镜像> sleep infinity`
+  （镜像未删，qfn 那套代码/依赖在挂载盘上，未受影响）。
+- 待人工执行的迁移命令（root）：
+  ```bash
+  mkdir -p /data/docker
+  systemctl stop docker docker.socket
+  rsync -aHAX --delete /var/lib/docker/ /data/docker/
+  # /etc/docker/daemon.json 里加一行： "data-root": "/data/docker",
+  systemctl start docker
+  docker info | grep "Docker Root Dir"   # 应显示 /data/docker
+  ```
+  预计停机 = rsync 时间（156 GB，本机跨 LV 约 5–15 分钟）。
