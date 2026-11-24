@@ -2,7 +2,7 @@
 import sys, time, types
 sys.path.insert(0, "/h/sglang-qsa/python")
 import torch
-from sglang.srt.layers.moe.qfnmx_cpu_moe import cpu_moe_forward, gpu_moe_forward, gpu_moe_forward_bulk, _GPU_CACHE
+from sglang.srt.layers.moe.qfnmx_cpu_moe import cpu_moe_forward, gpu_moe_forward, gpu_moe_forward_bulk, gpu_moe_forward_pipelined, _GPU_CACHE
 
 dev = "musa:0"
 torch.manual_seed(0)
@@ -25,7 +25,8 @@ wts = torch.rand(T, K, device=dev)
 topk = types.SimpleNamespace(topk_ids=ids, topk_weights=wts)
 
 o_cpu = cpu_moe_forward(layer, x, topk)
-o_gpu = gpu_moe_forward_bulk(layer, x, topk)
+import os as _os
+o_gpu = (gpu_moe_forward_pipelined if _os.environ.get("SMOKE_PIPE") == "1" else gpu_moe_forward_bulk)(layer, x, topk)
 err = (o_cpu - o_gpu).abs().max().item()
 rel = err / o_cpu.abs().max().item()
 print(f"对拍: max_abs_err={err:.6f} rel={rel:.2e} {'PASS' if rel < 2e-2 else 'FAIL'}")
@@ -51,7 +52,7 @@ for T2 in tuple(int(x) for x in os.environ.get("SMOKE_TS", "1024").split(",")):
     _GPU_CACHE.clear()
     torch.musa.synchronize()
     t0 = time.perf_counter()
-    gpu_moe_forward_bulk(big, xb, tb)
+    (gpu_moe_forward_pipelined if os.environ.get("SMOKE_PIPE") == "1" else gpu_moe_forward_bulk)(big, xb, tb)
     torch.musa.synchronize()
     dt = time.perf_counter() - t0
     uniq = len(torch.unique(ib).tolist())

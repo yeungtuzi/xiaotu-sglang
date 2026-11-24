@@ -1145,3 +1145,28 @@ VERDICT: PASS
 - T=600：CPU 估算 ~36 s（0.61 s 反量化 + GEMM ×40 层），GPU 实测 **23 s**；
 - T=8192：MoE 侧独立基准 **29 s（285 tok/s）**，CPU 估算 ~400 s，**约 14 倍**。
 - 结论：prompt 越长，GPU prefill 优势越大；这也符合"权重流式上卡 + 大 batch 摊薄"的设计。
+
+### R.4 双缓冲流水：**尝试失败，如实记录**
+
+实现了 `gpu_moe_forward_pipelined()`（后台线程做 host→pinned memcpy，copy/compute 双 stream + event 交替）：
+
+| 配置（T=8192，单层） | 耗时 |
+|---|---:|
+| 串行整层批量（默认） | 0.631 s |
+| 双缓冲流水 | 0.865 s（**更慢 37%**） |
+
+原因分析（未完全定论，但已排除"能靠流水拿回 0.32 s"的假设）：
+- pinned 暂存把 host 内存流量翻倍（一次 CPU memcpy + 一次 DMA 读），两条通路抢同一内存带宽；
+- `torch.musa.Stream` 切换 + `wait_event` 的固定开销在 12 个块/层上被放大；
+- 该路径保留在 `QFNMX_GPU_PREFILL_PIPE=1`（默认关闭），不再作为主线。
+
+### R.5 真服务 GPU prefill 的规模扩展（实录）
+
+| prompt | 端到端 | prefill 吞吐 | 其中 MoE（独立基准） |
+|---:|---:|---:|---:|
+| 600 | 23.4 s | 25.7 tok/s | ~14 s |
+| 2048 | 40.3 s | 50.9 tok/s | ~16 s |
+| **8192** | **42.9 s** | **190.9 tok/s** | ~25 s |
+
+⇒ 8K 时 **非 MoE 部分（注意力/Engram/其它）约 18 s，占 42%**，已成为下一个瓶颈。
+对比 CPU prefill（估算 ~400 s / 8K ⇒ 20 tok/s），GPU prefill 当前 **约 9.5 倍**。

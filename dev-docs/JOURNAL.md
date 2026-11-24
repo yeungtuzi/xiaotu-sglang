@@ -6647,3 +6647,10 @@ kcache=(834, 256, 1, 584)  dtype=uint8   slot_min=-1  slot_max=257  sink=True
 - 日志证明 CPU 专家计数器未推进 ⇒ prefill 确实走 GPU 批量路径；
 - **正确性**：`ruler --len 70 100`（强制 GPU prefill）C1=0、C2=0（68 位）、C3=4.8e-7 ⇒ **PASS**。
 - 下一步：双缓冲把 0.32 s/层的 H2D 藏进计算（预期 8K 450–500 tok/s），然后进入阶段④特性移植。
+
+## J183（2026-11-24）双缓冲流水失败（如记录）；真服务 8K prefill 达 190.9 tok/s
+
+- 实现 `gpu_moe_forward_pipelined`（pinned + 双 stream + event 重叠）：**0.865 s/层，比串行 0.631 s 更慢 37%**。
+  原因：pinned 暂存让 host 内存流量翻倍 + stream 切换开销；该路径默认关闭，保留作对照。
+- 真服务 GPU prefill 实录：600 → 25.7 tok/s；2048 → 50.9；**8192 → 190.9 tok/s（42.9 s）**。
+- 关键结论：8K 时 MoE 约 25 s、非 MoE 约 18 s（42%）⇒ 下一个瓶颈已从 MoE 转到注意力/Engram。

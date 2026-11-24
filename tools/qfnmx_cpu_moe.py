@@ -343,6 +343,149 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
     return out.to(hidden_states.dtype)
 
 
+# ------------------------------------------- GPU prefill：双缓冲流水（拷贝藏进计算）
+_PIPE = {"streams": {}, "bufs": {}, "stages": {}}
+
+
+def _pipe_state(device, need_bytes: int):
+    key = (str(device), need_bytes)
+    st = _PIPE["streams"].get(key)
+    if st is None:
+        copy_stream = torch.musa.Stream(device=device)
+        compute_stream = torch.musa.Stream(device=device)
+        stage = []
+        for _ in range(2):
+            try:
+                stage.append(torch.empty(need_bytes, dtype=torch.uint8, pin_memory=True))
+            except Exception:
+                stage.append(torch.empty(need_bytes, dtype=torch.uint8))
+        bufs = [torch.empty(need_bytes, dtype=torch.uint8, device=device) for _ in range(2)]
+        ev_copy = [torch.musa.Event() for _ in range(2)]
+        _PIPE["streams"][key] = (copy_stream, compute_stream, ev_copy)
+        _PIPE["stages"][key] = stage
+        _PIPE["bufs"][key] = bufs
+        st = _PIPE["streams"][key]
+    return st
+
+
+def gpu_moe_forward_pipelined(layer, hidden_states: torch.Tensor, topk_output):
+    """与 `gpu_moe_forward_bulk` 相同，但把 host→pinned→GPU 的搬运与 GEMM **双缓冲重叠**。
+
+    生产端在后台线程做 host→pinned 的 memcpy（GIL 在 memcpy 时释放），
+    主线程只负责 pinned→GPU 的异步 DMA 与计算，两块缓冲交替使用。
+    """
+    import threading
+
+    device = hidden_states.device
+    x = hidden_states.reshape(-1, hidden_states.shape[-1])
+    T, H = x.shape
+    ids = topk_output.topk_ids.to(torch.long)
+    wts = topk_output.topk_weights.to(torch.float32)
+    K = ids.shape[1]
+    flat_ids = ids.reshape(-1)
+    flat_w = wts.reshape(-1)
+
+    out = torch.zeros(T, H, dtype=torch.float32, device=device)
+    layer_id = _layer_key(layer)
+    xb = x.to(torch.bfloat16)
+
+    experts = torch.unique(flat_ids)
+    experts = experts[experts >= 0].tolist()
+    chunk = int(os.environ.get("QFNMX_GPU_PREFILL_CHUNK", "32"))
+
+    chunks = []
+    e0 = 0
+    while e0 < len(experts):
+        e1 = min(e0 + chunk, len(experts))
+        group = experts[e0:e1]
+        chunks.append((min(group), max(group) + 1, group))
+        e0 = e1
+    if not chunks:
+        return out.to(hidden_states.dtype)
+
+    s13_all = getattr(layer, "w13_weight_scale_inv", None)
+    s2_all = getattr(layer, "w2_weight_scale_inv", None)
+
+    need = 0
+    for lo, hi, _ in chunks:
+        need = max(need, layer.w13_weight[lo:hi].numel() + layer.w2_weight[lo:hi].numel())
+    copy_stream, compute_stream, ev_copy = _pipe_state(device, need)
+    stages = _PIPE["stages"][(str(device), need)]
+    bufs = _PIPE["bufs"][(str(device), need)]
+
+    n = len(chunks)
+    host_ready = [threading.Semaphore(0) for _ in range(n)]   # 生产完成
+    slot_free = [threading.Semaphore(1) for _ in range(2)]    # 缓冲可复用
+
+    def producer():
+        for i, (lo, hi, _) in enumerate(chunks):
+            slot = i % 2
+            slot_free[slot].acquire()
+            stage = stages[slot]
+            w13h = layer.w13_weight[lo:hi]
+            w2h = layer.w2_weight[lo:hi]
+            b13 = w13h.numel()
+            stage[:b13].view(w13h.dtype).view(w13h.shape).copy_(w13h)
+            stage[b13:b13 + w2h.numel()].view(w2h.dtype).view(w2h.shape).copy_(w2h)
+            host_ready[i].release()
+
+    th = threading.Thread(target=producer, daemon=True)
+    th.start()
+
+    def _compute(i):
+        lo, hi, group = chunks[i]
+        slot = i % 2
+        buf = bufs[slot]
+        w13h = layer.w13_weight[lo:hi]
+        b13 = w13h.numel()
+        g13 = buf[:b13].view(w13h.dtype).view(w13h.shape)
+        w2h = layer.w2_weight[lo:hi]
+        g2 = buf[b13:b13 + w2h.numel()].view(w2h.dtype).view(w2h.shape)
+
+        s13h = s13_all[lo:hi] if s13_all is not None else None
+        s2h = s2_all[lo:hi] if s2_all is not None else None
+
+        def _flat_scale(w, sc):
+            w2d = w.reshape(-1, w.shape[-1])
+            o = _scale_to_u8(w2d, sc.reshape(-1, sc.shape[-1]))
+            return o.view(*w.shape[:-1], o.shape[-1]).to(device)
+
+        s13g = _flat_scale(w13h, s13h) if s13h is not None else None
+        s2g = _flat_scale(w2h, s2h) if s2h is not None else None
+
+        for e in group:
+            sel = (flat_ids == e).nonzero().flatten()
+            if sel.numel() == 0:
+                continue
+            tok = sel // K
+            idx = e - lo
+            w13 = _materialize(g13[idx].detach(), s13g[idx].detach() if s13g is not None else None)
+            w2 = _materialize(g2[idx].detach(), s2g[idx].detach() if s2g is not None else None)
+            xi = xb.index_select(0, tok)
+            half = w13.shape[0] // 2
+            g = torch.nn.functional.linear(xi, w13[:half])
+            u = torch.nn.functional.linear(xi, w13[half:])
+            act = torch.nn.functional.silu(g) * u
+            y = torch.nn.functional.linear(act, w2)
+            out.index_add_(0, tok, y.float() * flat_w[sel].unsqueeze(-1))
+
+    cur = torch.musa.current_stream()
+    for i in range(n):
+        host_ready[i].acquire()
+        if i > 0:
+            slot_free[(i - 1) % 2].release()
+        slot = i % 2
+        with torch.musa.stream(copy_stream):
+            bufs[slot].copy_(stages[slot], non_blocking=True)
+            ev_copy[slot].record(copy_stream)
+        cur.wait_event(ev_copy[slot])
+        _compute(i)
+
+    slot_free[(n - 1) % 2].release()
+    th.join(timeout=1.0)
+    return out.to(hidden_states.dtype)
+
+
 def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
     """混合解码的 CPU 专家计算：路由在 GPU 上算好，本函数把命中的专家在 CPU 上算完。"""
     device = hidden_states.device
@@ -350,6 +493,8 @@ def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
     if mode.startswith("prefill_gpu") and hidden_states.numel() // hidden_states.shape[-1] >= int(
         os.environ.get("QFNMX_PREFILL_GPU_MIN_TOKENS", "64")
     ):
+        if os.environ.get("QFNMX_GPU_PREFILL_PIPE", "0") == "1":
+            return gpu_moe_forward_pipelined(layer, hidden_states, topk_output)
         if os.environ.get("QFNMX_GPU_PREFILL_BULK", "1") == "1":
             return gpu_moe_forward_bulk(layer, hidden_states, topk_output)
         return gpu_moe_forward(layer, hidden_states, topk_output)
