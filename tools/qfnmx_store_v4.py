@@ -55,6 +55,8 @@ def store_v4(
         base = block_idx[t].item() * block_stride + pos[t].item() * TOKEN_BYTES
         flat[base : base + NOPE_DIM] = q_bytes[t]
         flat[base + NOPE_DIM : base + TOKEN_BYTES] = rope[t].view(torch.uint8)
-        s_base = block_idx[t].item() * block_stride + page_size * TOKEN_BYTES + pos[t].item() * SCALE_DIM
+        # 实测 cache 是"每 token 交错"布局：[num_blocks, page_size, 1, 584]，
+        # 即每个 token 的 584 字节里，[576:584) 就是它自己的 8 个 scale 字节。
+        s_base = base + TOKEN_BYTES
         flat[s_base : s_base + 7] = scale_bytes[t]
         flat[s_base + 7] = 127                              # 第 8 字节填充为 1.0 的指数

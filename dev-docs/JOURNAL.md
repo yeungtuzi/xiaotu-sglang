@@ -6576,3 +6576,27 @@ k8s 系统容器（dcgm-exporter/gpu-exporter 等）已自动恢复。
 2. 检查 `swa_page_indices` 的语义（HIP 路径里是 `translate_loc_from_full_to_swa(raw_indices)` 后的**token 槽位**），
    确认 SWA 子池的页大小/槽位空间与我们 kernel 里 `slot//page_size` 的假设一致；
 3. 若解码窗口来自 `swa_topk_lengths`，核对其与实际缓存 token 数的一致性。
+
+## J177（2026-11-24）C3 根因定位：**KV cache 是"每 token 交错"布局，不是 block 分块布局**
+
+打印实测（`QFNMX_MLA_DEBUG=1`）：
+
+```
+q=(1, 64, 512)  slots=(1, 128)  lens=[2]
+kcache=(834, 256, 1, 584)  dtype=uint8   slot_min=-1  slot_max=257  sink=True
+```
+
+关键：cache 形状是 **4 维 `[num_blocks, page_size, 1, 584]`**，
+即**每个 token 584 字节连排**（448B fp8 + 128B bf16 rope + **8B scale**）。
+
+而 vLLM 的可移植内核（以及我们照抄的 `store_v4`）假设的是 **block 分块布局**：
+先 `page_size × 576` 的数据区，再 `page_size × 8` 的 scale 区（`token_scale_ptr = block + page_size*576 + pos*8`）。
+
+⇒ 解码时 **scale 全读错位置** ⇒ KV 反量化错误 ⇒ decode logprob 系统性偏高（C3 差 4.5–14.7 nats），
+而 C1/C2 仍为 0（自洽但错）。这就是 C3 的唯一根因。
+
+修法（下一轮）：
+1. `store_v4` 写入改成 `scale` 紧跟在该 token 数据之后（`base + 576`）——**本轮已改**；
+2. 写一个**我们自己的 Triton 解码内核**（照抄 vLLM 那份，只改 `token_scale_ptr` 与每 token 步长 584），
+   因为 vendored 内核全部是 block 分块布局，没有交错变体；
+3. 重跑 ruler，期望 C3 → 0。
