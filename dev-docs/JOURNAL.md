@@ -6673,3 +6673,13 @@ kcache=(834, 256, 1, 584)  dtype=uint8   slot_min=-1  slot_max=257  sink=True
 - 按 585 修正两侧后：服务能起但 **1-token prefill ~4 分钟**，ruler 超时 ⇒ **已回滚到 C3=0 版本**。
   疑点：不同调用点传入的 cache 不同（page_size/stride 组合不同），不能全局替换。
 - 事故：诊断中容器内 `/h` 挂载消失（宿主文件完好），`docker restart sgl52run` 后恢复。
+
+## J186（2026-11-24）找到布局权威定义（block-split, SLOT_BYTES=576）；upstream store 能在 MUSA 跑但接入后服务变慢，已回滚
+
+- `triton_store_cache.py`：`SLOT_BYTES=576`、`S_OFFSET=page_size*576`、`BYTES_PER_PAGE=149760`
+  ⇒ 真实布局是 **block 分块**（数据区 + 块尾 scale 区），不是交错 584/585。
+  这解释了此前按 584/585 修改为何把 KV 写坏（MoE 路由退化 → 服务慢到不可用）。
+- 独立测试：`triton_fused_store_flashmla` **在 MUSA 可运行**（不触发 fp8 cast 崩溃），写入位置与 block-split 参考一致。
+- 但接进真服务后 ruler 100-token 请求 180 s 超时（暖机也超时）⇒ 真实 cache 上仍写错位置 ⇒ **已回滚**
+  （`QFNMX_STORE_UPSTREAM` 默认 0，恢复 C3=0 配置）。
+- 下一步：用"地面真值"（torch 独立算 K，再按候选布局在 cache 里定位）一次定死布局，不再试参数。

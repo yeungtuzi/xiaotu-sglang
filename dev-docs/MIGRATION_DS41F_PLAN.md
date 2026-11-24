@@ -1231,3 +1231,41 @@ VERDICT: PASS
 诊断过程中容器内 `/h`（宿主 `/home/mccuseradmin/s5000` 的 bind mount）突然消失，
 宿主机文件完好、`docker inspect` 里挂载配置仍在。
 `docker restart sgl52run` 后恢复（数据零丢失）。经验：**挂载消失时先查宿主机与 docker inspect，再重启容器**。
+
+### R.11 找到了 KV 布局的"权威定义"：qsa 自带 `triton_store_cache.py`
+
+`kernels/ops/kvcache/triton_store_cache.py` 里 `triton_fused_store_flashmla` 的常量：
+
+```python
+_MLA_SLOT_BYTES = 576   # 每个 slot 的数据字节（448 fp8 + 128 bf16 rope）
+S_OFFSET = page_size * _MLA_SLOT_BYTES     # scale 区在**块尾部**（block-split 布局！）
+BYTES_PER_PAGE = cache.shape[1]            # 实测 149760
+```
+
+⇒ 真实布局是 **block 分块**（数据区 `page_size*576` + 块尾 scale 区），
+**不是**我们 `store_v4` 假设的"每 token 交错"，也不是 585。
+
+⇒ 这解释了为什么之前所有"按 584/585 改"的尝试都会把 KV 写坏（进而让 MoE 路由退化、服务慢到不可用）。
+
+### R.12 MUSA 上跑 upstream Triton store：**能跑**
+
+独立测试（`[834, 149760]` uint8 cache + 300 token）：
+`triton_fused_store_flashmla` **在 MUSA 上不触发 fp8 cast 崩溃**，写出的非零位置与 block-split 参考一致。
+
+### R.13 但接进真服务后：**又一次慢到不可用**（已回滚）
+
+把 K 侧写入换成 upstream 内核后，服务能起（health=200），但 ruler 的 100-token 请求 180 s 超时、
+连暖机请求都超时。判断：该内核在真实 cache（不同 page_size/布局组合）上**写到了错误位置**，
+导致后续 MoE 路由退化（每 token 命中大量专家）→ CPU MoE 爆炸。
+
+⇒ 已把 `QFNMX_STORE_UPSTREAM` 默认改回 0，**恢复 C3=0 的已验证配置**。
+
+### R.14 结论与下一步（不再靠猜布局）
+
+布局问题必须用"**地面真值**"一次定死，而不是继续试参数：
+
+1. 在 prefill k 个 token 后，用 torch 独立算出这些 token 的 K（norm+rope+量化）；
+2. 在 cache 里按候选布局（block-split / 交错 584 / 585）各定位一遍，**看哪种能对上**；
+3. 对齐后再把写入换成对应的实现（upstream 内核或我们的向量化版），并复跑 ruler。
+
+在此之前，默认配置保持已验证的"循环版 store_v4 + CPU decode + GPU prefill"。
