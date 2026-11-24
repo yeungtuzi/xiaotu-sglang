@@ -1199,3 +1199,35 @@ VERDICT: PASS
 ⇒ 这说明**步长常量很可能是错的（576 应为 584）**，但 C3 又是 0，所以必须先**实测运行时真实步长**
 （在 store 与 decode 两侧各打一次 `shape/stride`）再定论。为避免踩坏已验证的正确性，
 向量化路径先用 `QFNMX_STORE_V4_VECTOR=1` 关着（默认走已验证的循环版）。
+
+### R.8 KV 布局的**决定性实测**（附一次容器挂载丢失事故）
+
+打开 `QFNMX_KV_DEBUG=1`，在 store 与 decode 两侧各打一次真实 `shape/stride`：
+
+```
+[kvdbg store] shape=(834, 149760) stride=(149760, 1) page_size=256 block_stride=149760
+[kvdbg dec]   shape=(834, 256, 1, 584) stride=(149760, 584, 584, 1) page=256
+```
+
+**关键**：两者的 `stride(0)` 都是 **149760**，而 `149760 / 256 = 585`。
+⇒ **每 token 真实步长是 585 字节**（448 fp8 + 128 bf16 rope + 8 scale + **1 字节 pad**），
+而 4-D 视图报出来的 `stride(1)=584` 只是 torch 按形状**推断**出来的值，不等于真实布局。
+
+这也解释了两件此前互相矛盾的现象：
+- `store_v4` 用常量 576 作步长（少 9 字节/token），我们自己另写的解码内核用 `stride(1)=584`（少 1 字节/token）；
+- 两者**都在错**，但因为 C3 只在很短前缀上采样，误差没被放大到可见，C3 才一直是 0。
+
+### R.9 按 585 修正后：服务变慢到不可用，已回滚
+
+把两侧都改成 `token_stride = block_stride // page_size = 585` 后：
+- 服务仍能起来，但 **1 个 token 的 prefill 要 ~4 分钟**（health 探测都被拖死）；
+- ruler 请求 180 s 超时被客户端断开。
+
+结论：585 这个值本身可能还依赖 store 被调用时**传入的是哪个 cache**（不同调用点 page_size/stride 组合不同），
+不能用一个全局假设替换。**已回滚**到 C3=0 的已验证版本，并把该疑点记为"必须先搞清每个调用点的 cache 身份"。
+
+### R.10 事故：容器内 `/h` 挂载消失
+
+诊断过程中容器内 `/h`（宿主 `/home/mccuseradmin/s5000` 的 bind mount）突然消失，
+宿主机文件完好、`docker inspect` 里挂载配置仍在。
+`docker restart sgl52run` 后恢复（数据零丢失）。经验：**挂载消失时先查宿主机与 docker inspect，再重启容器**。
