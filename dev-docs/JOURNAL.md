@@ -6622,3 +6622,12 @@ kcache=(834, 256, 1, 584)  dtype=uint8   slot_min=-1  slot_max=257  sink=True
 - 实测 pageable H2D：**8.7 GB/s 冷 / 21.4 GB/s 热** ⇒ 277 GiB 全量扫描的理论地板 ≈ **13 s**。
 - 第一版只跑到 2.2 GB/s（热峰值的 1/10），根因是**逐专家小拷贝且无重叠**。
 - 结论：改成"**整层批量 + pinned 暂存 + 双缓冲分块流水**"，目标每层 318 ms ⇒ 8K prefill ≈ 645 tok/s。
+
+## J180（2026-11-24）GPU prefill 第二版：整层批量 2× 提升；定位瓶颈为逐专家反量化+小GEMM
+
+- 新增 `gpu_moe_forward_bulk()`（整层连续切片批量 H2D + GPU 反量化 + GEMM），对拍 PASS。
+- T=1024：3.14 s/层 → **1.53 s/层（16.7 tok/s 等效）**，比 CPU prefill 估算快约 6.5 倍。
+- 但 **pinned 暂存无效**（无暂存 1.68 s vs 有暂存 1.92 s）——多一次 CPU memcpy 抵消了 DMA 收益。
+- 单专家反量化热态 **1.6 ms**（384 个 = 0.61 s/层），GEMM 实得仅 ~1 TFLOPS（峰值 375）。
+- 结论：下一步实现**融合 dequant+GEMM**（一层一次 grouped GEMM，权重只读一遍），
+  目标单层 50–100 ms ⇒ 8K prefill 2000–4000 tok/s。

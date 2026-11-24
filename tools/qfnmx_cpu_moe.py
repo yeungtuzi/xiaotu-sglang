@@ -222,6 +222,110 @@ def gpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
     return out.to(hidden_states.dtype)
 
 
+# ------------------------------------------------- GPU prefill（整层批量 + 流水）
+_BULK = {
+    "stage": None,        # pinned 暂存（CPU）
+    "gpu": None,          # GPU 侧 fp4 暂存
+}
+
+
+def _bulk_buffers(nbytes: int, device):
+    stage = _BULK["stage"]
+    if stage is None or stage.numel() < nbytes:
+        try:
+            stage = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+        except Exception:
+            stage = torch.empty(nbytes, dtype=torch.uint8)
+        _BULK["stage"] = stage
+        _BULK["gpu"] = torch.empty(nbytes, dtype=torch.uint8, device=device)
+    return _BULK["stage"], _BULK["gpu"]
+
+
+def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
+    """GPU prefill：把**一层命中的专家按块批量**搬上卡（pinned 暂存），再在 GPU 上反量化+GEMM。
+
+    与 `gpu_moe_forward` 的区别：H2D 用大块连续拷贝（而不是逐专家 18 MB），
+    把有效带宽从 ~2 GB/s 提到接近设备峰值，这是 prefill 能不能用的关键。
+    """
+    device = hidden_states.device
+    x = hidden_states.reshape(-1, hidden_states.shape[-1])
+    T, H = x.shape
+    ids = topk_output.topk_ids.to(torch.long)
+    wts = topk_output.topk_weights.to(torch.float32)
+    K = ids.shape[1]
+    flat_ids = ids.reshape(-1)
+    flat_w = wts.reshape(-1)
+
+    out = torch.zeros(T, H, dtype=torch.float32, device=device)
+    layer_id = _layer_key(layer)
+    xb = x.to(torch.bfloat16)
+
+    experts = torch.unique(flat_ids)
+    experts = experts[experts >= 0].tolist()
+    chunk = int(os.environ.get("QFNMX_GPU_PREFILL_CHUNK", "32"))
+
+    e0 = 0
+    while e0 < len(experts):
+        e1 = min(e0 + chunk, len(experts))
+        group = experts[e0:e1]
+        lo, hi = min(group), max(group) + 1
+
+        w13_host = layer.w13_weight[lo:hi]
+        w2_host = layer.w2_weight[lo:hi]
+        s13_host = getattr(layer, "w13_weight_scale_inv", None)
+        s2_host = getattr(layer, "w2_weight_scale_inv", None)
+        s13_host = s13_host[lo:hi] if s13_host is not None else None
+        s2_host = s2_host[lo:hi] if s2_host is not None else None
+
+        b13 = w13_host.numel()
+        b2 = w2_host.numel()
+        if os.environ.get("QFNMX_GPU_PREFILL_STAGE", "1") != "1":
+            # 不做 CPU 侧暂存：直接 pageable→GPU 整块拷贝（由驱动内部 staging）
+            g13 = w13_host.to(device, non_blocking=True)
+            g2 = w2_host.to(device, non_blocking=True)
+            stage = None
+        else:
+            stage, gpu = _bulk_buffers(b13 + b2, device)
+
+        if stage is not None:
+            st13 = stage[:b13].view(w13_host.dtype).view(w13_host.shape)
+            st13.copy_(w13_host)                   # host → pinned（一次 memcpy）
+            st2 = stage[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
+            st2.copy_(w2_host)
+
+            g13 = gpu[:b13].view(w13_host.dtype).view(w13_host.shape)
+            g13.copy_(st13, non_blocking=True)     # pinned → GPU（DMA）
+            g2 = gpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
+            g2.copy_(st2, non_blocking=True)
+
+        def _flat_scale(w, sc):
+            w2d = w.reshape(-1, w.shape[-1])
+            out = _scale_to_u8(w2d, sc.reshape(-1, sc.shape[-1]))
+            return out.view(*w.shape[:-1], out.shape[-1]).to(device)
+
+        s13_g = _flat_scale(w13_host, s13_host) if s13_host is not None else None
+        s2_g = _flat_scale(w2_host, s2_host) if s2_host is not None else None
+
+        for e in group:
+            sel = (flat_ids == e).nonzero().flatten()
+            if sel.numel() == 0:
+                continue
+            tok = sel // K
+            i = e - lo
+            w13 = _materialize(g13[i].detach(), s13_g[i].detach() if s13_g is not None else None)
+            w2 = _materialize(g2[i].detach(), s2_g[i].detach() if s2_g is not None else None)
+            xi = xb.index_select(0, tok)
+            half = w13.shape[0] // 2
+            g = torch.nn.functional.linear(xi, w13[:half])
+            u = torch.nn.functional.linear(xi, w13[half:])
+            act = torch.nn.functional.silu(g) * u
+            y = torch.nn.functional.linear(act, w2)
+            out.index_add_(0, tok, y.float() * flat_w[sel].unsqueeze(-1))
+        e0 = e1
+
+    return out.to(hidden_states.dtype)
+
+
 def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
     """混合解码的 CPU 专家计算：路由在 GPU 上算好，本函数把命中的专家在 CPU 上算完。"""
     device = hidden_states.device
@@ -229,6 +333,8 @@ def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
     if mode.startswith("prefill_gpu") and hidden_states.numel() // hidden_states.shape[-1] >= int(
         os.environ.get("QFNMX_PREFILL_GPU_MIN_TOKENS", "64")
     ):
+        if os.environ.get("QFNMX_GPU_PREFILL_BULK", "1") == "1":
+            return gpu_moe_forward_bulk(layer, hidden_states, topk_output)
         return gpu_moe_forward(layer, hidden_states, topk_output)
     topk_ids = topk_output.topk_ids          # [T, K] int32
     topk_w = topk_output.topk_weights        # [T, K] float

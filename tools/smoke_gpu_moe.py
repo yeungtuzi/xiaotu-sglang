@@ -2,7 +2,7 @@
 import sys, time, types
 sys.path.insert(0, "/h/sglang-qsa/python")
 import torch
-from sglang.srt.layers.moe.qfnmx_cpu_moe import cpu_moe_forward, gpu_moe_forward, _GPU_CACHE
+from sglang.srt.layers.moe.qfnmx_cpu_moe import cpu_moe_forward, gpu_moe_forward, gpu_moe_forward_bulk, _GPU_CACHE
 
 dev = "musa:0"
 torch.manual_seed(0)
@@ -25,7 +25,7 @@ wts = torch.rand(T, K, device=dev)
 topk = types.SimpleNamespace(topk_ids=ids, topk_weights=wts)
 
 o_cpu = cpu_moe_forward(layer, x, topk)
-o_gpu = gpu_moe_forward(layer, x, topk)
+o_gpu = gpu_moe_forward_bulk(layer, x, topk)
 err = (o_cpu - o_gpu).abs().max().item()
 rel = err / o_cpu.abs().max().item()
 print(f"对拍: max_abs_err={err:.6f} rel={rel:.2e} {'PASS' if rel < 2e-2 else 'FAIL'}")
@@ -42,7 +42,8 @@ def mk_big(device="cpu"):
     return L
 
 big = mk_big()
-for T2 in (64, 256, 1024):
+import os
+for T2 in tuple(int(x) for x in os.environ.get("SMOKE_TS", "1024").split(",")):
     xb = torch.randn(T2, H2, dtype=torch.bfloat16, device=dev)
     ib = torch.randint(0, E2, (T2, 6), dtype=torch.int32, device=dev)
     wb = torch.rand(T2, 6, device=dev)
@@ -50,9 +51,10 @@ for T2 in (64, 256, 1024):
     _GPU_CACHE.clear()
     torch.musa.synchronize()
     t0 = time.perf_counter()
-    gpu_moe_forward(big, xb, tb)
+    gpu_moe_forward_bulk(big, xb, tb)
     torch.musa.synchronize()
     dt = time.perf_counter() - t0
     uniq = len(torch.unique(ib).tolist())
-    print(f"T={T2:5d} uniq_experts={uniq:4d}  time={dt*1000:8.1f} ms  "
+    tag = f"stage={os.environ.get('QFNMX_GPU_PREFILL_STAGE','1')} chunk={os.environ.get('QFNMX_GPU_PREFILL_CHUNK','32')}"
+    print(f"T={T2:5d} {tag} uniq={uniq:4d}  time={dt*1000:8.1f} ms  "
           f"=> {T2/dt:8.1f} tok/s/层  (40 层: {T2/(dt*40):6.1f} tok/s)")
