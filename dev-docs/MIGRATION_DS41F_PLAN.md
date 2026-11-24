@@ -885,3 +885,37 @@ Fatal Python error: Aborted
    Triton 只负责搬运字节（uint8 store），彻底不碰 `tl.cast(..., float8e4nv)`；
 2. 若 torch 侧 fp8 也有问题，则退化为 **KV 存 bf16**（V4 布局里 rope 部分本来就是 bf16，
    nope 存 fp8 只是省带宽），先把正确性打通，性能后议。
+
+---
+
+## 附录 N · round 18：**架构结论**——prefill 的专家必须上 GPU，CPU MoE 只适合 decode
+
+### N.1 观察
+
+修完 engram 的 f32/bf16 cast 之后，服务能起到 HTTP 层，但 `/health` 一直 **503**、
+`sglang.launch_server` 进程 **CPU 只有 5.8%**、日志里既没有 warmup 完成也没有 ready 标记。
+第一版生成请求 170 s 无响应。
+
+### N.2 原因推断（与设计相符）
+
+SGLang 启动时会做 **warmup prefill**（本地默认 `chunked_prefill_size=8192`）。
+我们的 CPU MoE 是"逐 token 逐专家"的实现：8192 个 token × 40 层 × 6 专家 = **约 200 万次专家调用**，
+即使每次 0.3 ms 也是 **10 分钟量级**，而且是我们自己写的 python 循环 + 小矩阵乘 —— 实际会更慢。
+于是 worker 卡在 warmup 的第一次前向里，迟迟不给 ready。
+
+### N.3 结论（写入设计）
+
+| 阶段 | 专家放在哪 | 理由 |
+|---|---|---|
+| **prefill** | **GPU（流式）** | 本目标硬性要求；且 CPU 侧算力根本喂不动 8K token 的 prefill |
+| **decode** | **CPU（层常驻）** | 实测 13.7 tok/s 上限（MoE 部分），且避免每 token 的 H2D |
+
+⇒ 这正好回到最初的分工：**GPU prefill 是必做项，不是可选项**。
+CPU MoE 那条路只用于 decode，prefill 必须走"专家流式上卡 + GPU 分组 GEMM"。
+
+### N.4 下一步（明确）
+
+1. 先用 `--skip-server-warmup` + 极小 prompt 验证 **decode 路径**能否出 token（避开 warmup 的大 prefill）；
+2. 再实现 **prefill 的 GPU 专家路径**：把 277 GiB 专家按层流式搬到 GPU（H2D 57 GB/s ⇒ 每层 6.9 GiB ≈ 120 ms），
+   用 GPU 分组 GEMM 算完后释放；这是阶段③的核心工作；
+3. 两条路径用同一个开关切换（`QFNMX_MOE_MODE=prefill_gpu|decode_cpu`）。

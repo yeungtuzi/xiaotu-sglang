@@ -6484,3 +6484,12 @@ k8s 系统容器（dcgm-exporter/gpu-exporter 等）已自动恢复。
   ⇒ 触发者就是 engram gather 里的 **f32→bf16 截断**（Triton-MUSA 的 TruncFOp 只接受 f32 源）。
 - 落地修法（`QFNMX_MUSA_MLA=1` 下）：`engram.py::_owned_rows` 让 gather 写 **f32**，再在 torch 侧 `.to(bfloat16)`。
 - 顺带修 `engram_gather.py` 的 `ids.is_cuda` 断言（MUSA 张量恒 False → 改 `device.type != "cpu"`）。
+
+## J171（2026-11-24）关键架构结论：prefill 的专家必须上 GPU
+
+- engram cast 修掉后，服务能起到 HTTP 层，但 `/health` 恒 503、进程 CPU 5.8%、无 warmup/ready 标记，
+  首个请求 170 s 无响应。
+- 原因：SGLang 启动会做 **8192 token 的 warmup prefill**，而我们的 CPU MoE 是"逐 token 逐专家"，
+  8192×40×6 ≈ **200 万次专家调用** ⇒ 卡在第一次前向里。
+- **结论**：prefill 的专家必须走 **GPU 流式 + 分组 GEMM**（也正是目标里的硬性要求），
+  CPU MoE 只用于 decode。下一步先 `--skip-server-warmup` 验证 decode 出 token，再实现 prefill 的 GPU 专家路径。
