@@ -6631,3 +6631,11 @@ kcache=(834, 256, 1, 584)  dtype=uint8   slot_min=-1  slot_max=257  sink=True
 - 单专家反量化热态 **1.6 ms**（384 个 = 0.61 s/层），GEMM 实得仅 ~1 TFLOPS（峰值 375）。
 - 结论：下一步实现**融合 dequant+GEMM**（一层一次 grouped GEMM，权重只读一遍），
   目标单层 50–100 ms ⇒ 8K prefill 2000–4000 tok/s。
+
+## J181（2026-11-24）fp4→bf16 纯整数位运算内核（bit-exact, 26×）；GPU prefill 8K 达 285 tok/s
+
+- 新内核 `srt/layers/moe/qfnmx_fp4_dequant.py`：不做任何浮点转换，直接拼 bf16 位域，
+  **逐位相等 1.0、误差 0.0**，**0.12 ms/专家 vs torch 3.12 ms（26×）**。
+- GPU prefill 三版：3.14 s/层 → 1.53 s → **0.77 s（T=1024）**；
+  大 T 摊薄后 **T=8192：0.72 s/层 ⇒ 8K prefill ≈ 29 s ≈ 285 tok/s**。
+- 剩余大头：H2D 0.32 s/层（占 44%）⇒ 下一步双缓冲把拷贝藏进计算，预期 450–500 tok/s。

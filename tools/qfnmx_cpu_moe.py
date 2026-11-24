@@ -123,7 +123,13 @@ def _materialize(weight: torch.Tensor, scale: Optional[torch.Tensor]) -> torch.T
                 f"fp4 权重形状 {tuple(weight.shape)} 与 scale {tuple(scale.shape)} 不匹配"
                 f"（期望 weight[-1]*2 == scale[-1]*32）"
             )
-        return dequant_fp4(w8, _scale_to_u8(weight, scale))
+        s8 = _scale_to_u8(weight, scale)
+        if weight.device.type != "cpu":
+            # GPU 上走纯整数位运算内核（0.12 ms/专家，且绕开 Triton-MUSA 的 f32→bf16 cast 缺陷）
+            from sglang.srt.layers.moe.qfnmx_fp4_dequant import dequant_fp4_bf16
+
+            return dequant_fp4_bf16(w8, s8)
+        return dequant_fp4(w8, s8)
     return weight.to(torch.bfloat16)
 
 
