@@ -6318,3 +6318,14 @@ qsa 的 DSv4 注意力后端**零 MUSA 适配**（只有 QSA/GDN 被厂商移植
 ① `QFNMX_TORCH_MLA=1` 用 torch 算子实现 DSv4 注意力（压缩 KV + index top-k + 因果掩码）→ 先求 **C1=0**；
 ② 再把稀疏 top-k 与 MLA matmul 换 Triton-MUSA 内核；
 ③ 记录 GPU prefill 的 tok/s 对照 640 基线；④ bs=1,2,4,8,16 扫描 + DSpark 开关。
+
+## J161（2026-11-24）DSv4 的双层 CUDA 依赖确认；定 Triton 重写路线
+
+- 绕开 FlashMLA 元数据后，服务能起到接受 `/model_info`，但第一次 prefill 失败在
+  **运行时 nvcc JIT**：`sgl_kernel_jit_dpsk_v4_fused_rope_false`，
+  命令为 `/usr/local/cuda/bin/nvcc -gencode=arch=compute_31 ...`（本机无 CUDA 工具链）。
+- ⇒ DSv4 在 MUSA 上要换掉两层：FlashMLA（decode 注意力）+ nvcc-JIT 融合内核。
+- **路线**：Triton 重写（Triton-MUSA 3.6.0 自带，不需要 nvcc，qfn 上已验证多个内核）；
+  TileLang 只做热点补充（有 lowering 缺陷风险）；torch 实现只作**数值对拍基准**。
+- 内核清单：T1 rope/norm、T2 index top-k（复用 `qfnmx_topk_single_row`）、T3 compress(1/2)、
+  T4 MLA 注意力（prefill+decode，最难）、T5 Engram gather/gate。

@@ -613,3 +613,49 @@ deepseek_v4_backend.py:978 init_flashmla_related
 
 > 说明：①虽然是 torch 实现，但**跑在 GPU 上**，因此"GPU prefill 必须实现"这一硬性要求从一开始就满足；
 > 后续是把"能跑"变成"跑得快"。
+
+---
+
+## 附录 I · round 9：DSv4 的 CUDA 依赖是**两层**（FlashMLA + nvcc-JIT），必须用 Triton 重写
+
+### I.1 现状：绕开 FlashMLA 之后，立刻撞上 nvcc
+
+用 `QFNMX_NO_FLASHMLA=1` 把 `_create_flashmla_metadata()` 变成空壳后，服务能起来、能接受 `/model_info`，
+但第一次 prefill 就失败在**运行时 JIT 编译**：
+
+```
+Failed to build JIT module sgl_kernel_jit_dpsk_v4_fused_rope_false
+  /usr/local/cuda/bin/nvcc -gencode=arch=compute_31,code=sm_31 ...
+  FAILED: [code=127]
+```
+
+即 qsa 的 DSv4 内核是用**运行时 nvcc JIT**（`sglang/kernels/jit/...`）编译的，
+本机没有 CUDA 工具链，MUSA 的编译器是 `mcc`。
+
+⇒ **两条 CUDA 依赖都得换掉**：
+1. FlashMLA（decode 注意力）—— 已用空壳绕过元数据，但真正算注意力时仍然缺；
+2. nvcc-JIT 的融合内核（rope/norm/topk/compress 等）—— **必须重写**。
+
+### I.2 回答：用 Triton，TileLang 只做热点补充
+
+| 方案 | 判断 | 依据 |
+|---|---|---|
+| **Triton-MUSA** | **首选** | 本机 SDK 自带 Triton 3.6.0；我们在 qfn 上已写出并验证多个 Triton 内核（QSA split-K 解码、`qfnmx_topk_single_row` 31 µs、MXFP4 展开、MoE 分组 GEMM）；Triton 走自己的编译器，**不需要 nvcc** |
+| TileLang-MUSA | 热点补充 | 0.1.8+musa.3 可用，但我们在 qfn 上撞过 `LowerParallelLoop` 的 lowering 缺陷（非单位步长写/整除读），复杂 kernel 风险高 |
+| torch 算子 | 只做**数值参考** | 用来给 Triton 内核做对拍（同输入比输出），不用于生产路径 |
+
+### I.3 Triton 重写的内核清单（按阻塞顺序）
+
+| # | 内核 | 作用 | 难度 | 复用 |
+|---:|---|---|---|---|
+| T1 | `fused_rope` / `q_norm` | q/k 的 RoPE + RMSNorm（当前阻塞点） | 低 | qfn 有类似算子 |
+| T2 | `index_topk`（块打分 + top-k） | 2048 候选块里选 512 个（`index_topk=512`） | 中 | **直接复用 qfn 的 `qfnmx_topk_single_row` 思路** |
+| T3 | `compress`（ratio 1/2） | 把 KV 按 1/2 比例压缩 + 跨层共享（`kv_source_layer_ids`） | 中 | 新增 |
+| T4 | **MLA 注意力**（prefill + decode） | paged KV + 稀疏索引 + 因果掩码 + 在线 softmax | 高 | qfn 的 QSA split-K 解码结构可借鉴 |
+| T5 | Engram gather/gate | 大表按 hash 取行 + 门控 | 中 | 已有 Triton 版，需 MUSA 校验 |
+
+### I.4 验收路线（不变）
+
+T4 落地前，先用 **torch 参考实现**（`QFNMX_TORCH_MLA=1`）把 **C1=0 / 语义闸门** 跑通——
+它只用于"证明数值链路正确"，然后再逐个把 T1–T4 换成 Triton 内核并用它做对拍基准。
+这样"正确性"和"性能"两条线不会互相阻塞。
