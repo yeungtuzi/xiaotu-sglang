@@ -6654,3 +6654,13 @@ kcache=(834, 256, 1, 584)  dtype=uint8   slot_min=-1  slot_max=257  sink=True
   原因：pinned 暂存让 host 内存流量翻倍 + stream 切换开销；该路径默认关闭，保留作对照。
 - 真服务 GPU prefill 实录：600 → 25.7 tok/s；2048 → 50.9；**8192 → 190.9 tok/s（42.9 s）**。
 - 关键结论：8K 时 MoE 约 25 s、非 MoE 约 18 s（42%）⇒ 下一个瓶颈已从 MoE 转到注意力/Engram。
+
+## J184（2026-11-24）prefill 分段计时：**store_v4 占 42%**（不是注意力）；向量化 180× 但对拍不一致
+
+- 2048-token prefill 46.2 s 的分段：`store_v4` **19.2 s（42%）**、GPU MoE copy 9.1 s（20%）、
+  `flash_mla_sparse_fwd_musa` **0.10 s（0.2%）**、其余 ~17 s。
+  ⇒ **prefill 注意力 Triton 内核不是瓶颈**，我们自己的 KV 写入才是。
+- `store_v4` 向量化（`index_copy_`）：700 token 从 ~105 ms 降到 **0.59 ms（~180×）**。
+- 但逐字节对拍不一致，且原因指向**根因级疑点**：cache 实测 `[834,256,1,584]` 的步长是 **584**，
+  而 `store_v4` 用常量 `TOKEN_BYTES=576` 作步长 ⇒ 每 token 覆盖下一个 token 的 8 个 scale 字节。
+  但 C3 又是 0 ⇒ 必须先实测运行时真实步长再改。向量化路径暂时用 env 关着。

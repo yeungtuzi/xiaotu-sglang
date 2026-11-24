@@ -51,12 +51,28 @@ def store_v4(
     block_stride = cache.stride(0)
     flat = cache.reshape(-1)          # 按字节展平（cache 是 [num_blocks, block_stride]）
 
-    for t in range(T):
-        base = block_idx[t].item() * block_stride + pos[t].item() * TOKEN_BYTES
-        flat[base : base + NOPE_DIM] = q_bytes[t]
-        flat[base + NOPE_DIM : base + TOKEN_BYTES] = rope[t].view(torch.uint8)
-        # 实测 cache 是"每 token 交错"布局：[num_blocks, page_size, 1, 584]，
-        # 即每个 token 的 584 字节里，[576:584) 就是它自己的 8 个 scale 字节。
-        s_base = base + TOKEN_BYTES
-        flat[s_base : s_base + 7] = scale_bytes[t]
-        flat[s_base + 7] = 127                              # 第 8 字节填充为 1.0 的指数
+    import os as _os
+
+    if _os.environ.get("QFNMX_STORE_V4_VECTOR", "0") != "1":
+        # 逐 token 路径（与验证过 C3=0 的版本完全一致，默认保留）
+        for t in range(T):
+            b = block_idx[t].item() * block_stride + pos[t].item() * TOKEN_BYTES
+            flat[b : b + NOPE_DIM] = q_bytes[t]
+            flat[b + NOPE_DIM : b + TOKEN_BYTES] = rope[t].view(torch.uint8)
+            sb_ = b + TOKEN_BYTES
+            flat[sb_ : sb_ + 7] = scale_bytes[t]
+            flat[sb_ + 7] = 127
+        return
+
+    # 向量化写入（原来是逐 token 的 python 循环：T=2048 时 ~19 s，占整个 prefill 的 40%）
+    base = block_idx * block_stride + pos * TOKEN_BYTES          # [T]
+    rope_bytes = rope.view(torch.uint8).view(T, ROPE_DIM * 2)
+    src = torch.cat([q_bytes, rope_bytes], dim=1)                # [T, 576]
+    cols = torch.arange(TOKEN_BYTES, device=flat.device)
+    flat.index_copy_(0, (base[:, None] + cols[None, :]).reshape(-1), src.reshape(-1))
+
+    pad = torch.full((T, 1), 127, dtype=torch.uint8, device=flat.device)
+    src_s = torch.cat([scale_bytes, pad], dim=1)                 # [T, 8]
+    s_cols = torch.arange(SCALE_DIM, device=flat.device)
+    s_idx = (base[:, None] + TOKEN_BYTES + s_cols[None, :]).reshape(-1)
+    flat.index_copy_(0, s_idx, src_s.reshape(-1))

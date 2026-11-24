@@ -1170,3 +1170,32 @@ VERDICT: PASS
 
 ⇒ 8K 时 **非 MoE 部分（注意力/Engram/其它）约 18 s，占 42%**，已成为下一个瓶颈。
 对比 CPU prefill（估算 ~400 s / 8K ⇒ 20 tok/s），GPU prefill 当前 **约 9.5 倍**。
+
+### R.6 8K/2K prefill 的**分段计时**：真凶是 `store_v4`（占 40%！）
+
+用 `QFNMX_OPS_TIMING=1 QFNMX_OPS_TIMING_EVERY=20` 在真服务上跑 2048-token prefill（总 46.2 s）：
+
+| 组件 | 调用次数 | 累计耗时 | 占比 |
+|---|---:|---:|---:|
+| `store_v4`（KV 写入，**逐 token python 循环**） | 120 | **19.2 s** | **42%** |
+| `fused_k_norm_rope_store_musa`（含上面的 store） | 120 | 19.5 s | 42% |
+| `flash_mla_sparse_fwd_musa`（prefill 注意力） | 120 | **0.10 s** | 0.2% |
+| GPU MoE 批量（copy 部分） | 40 层 | 9.1 s | 20% |
+| 其余（qsa 自身算子、Engram、框架） | — | ~17 s | 38% |
+
+⇒ **prefill 注意力的 Triton 内核根本不是瓶颈**（0.1 s！），
+瓶颈是我们自己写的 `store_v4` —— 它按 token 逐个 python 循环写 584 字节，T=2048 时要跑 2048×3 次切片赋值。
+
+### R.7 向量化 store_v4：0.59 ms / 700 token（约 180 倍）
+
+改成 `index_copy_` 一次性写入（同一套地址算术），单次 700 token 只要 **0.59 ms**（原来 ~105 ms）。
+
+但**逐字节对拍未通过**，原因已定位为"地址算术本身有歧义"：
+
+- cache 实测形状 `[834, 256, 1, 584]` ⇒ 每 token 步长应为 **584**；
+- 而 `store_v4` 用的是常量 `TOKEN_BYTES = 576` 作为步长 ⇒ 每写一个 token 就**覆盖下一个 token 的 8 个 scale 字节**；
+- 循环版"data+scale 交错写"与向量版"先全写 data 再全写 scale"，在重叠区域结果不同 ⇒ 对拍不一致。
+
+⇒ 这说明**步长常量很可能是错的（576 应为 584）**，但 C3 又是 0，所以必须先**实测运行时真实步长**
+（在 store 与 decode 两侧各打一次 `shape/stride`）再定论。为避免踩坏已验证的正确性，
+向量化路径先用 `QFNMX_STORE_V4_VECTOR=1` 关着（默认走已验证的循环版）。
