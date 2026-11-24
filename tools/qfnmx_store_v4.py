@@ -1,21 +1,41 @@
 """V4 布局的 KV cache 写入（纯 torch，绕开 Triton-MUSA 的 fp8 cast 崩溃）。
 
-V4 布局（每 token 584 字节）：
+每 token 的**数据区**都是 584 字节语义：
   [0, 448)     : nope 部分，fp8 e4m3，每 64 个值共用一个 ue8m0 block scale（共 7 个）
   [448, 576)   : rope 部分，64 个 bf16（原样存）
-  scale 区      : 每个 block 末尾 `page_size * 8` 字节，token t 的 8 个字节（7 个 scale + 1 填充）
-每个 block 的总字节按 576 对齐（`ceil(page_size*584/576)*576`），所以 stride 从张量本身取。
+然后 7 个 scale 字节 + 1 个填充字节放在哪里，取决于布局：
+
+  legacy（历史版本，C3=0 已验证可用，但 scale 位置是"猜"的）
+      每 token 占 584 字节连续排布：token 数据 576 + scale 紧跟在 token 之后 8 字节
+      → 块 stride 只用到 num_blocks*block_stride 里的一部分
+
+  block（**qsa 源码里的权威定义**，见 kernels/ops/attention/dsv4/dequant_k_cache.py）
+      bytes_per_page = cache.shape[-1]              # 149760 = 147456 + 2048 + 256
+      s_offset_bytes = page_size * NOPE_ROPE_BYTES  # page_size * 576
+      块内 = [page_size*576 数据][page_size*8 scale][page_size 字节 padding]
+
+通过环境变量选择：
+  QFNMX_STORE_LAYOUT=legacy|block   （默认 legacy，保持已验证行为）
+  QFNMX_STORE_V4_VECTOR=1           打开向量化写入（默认 0）
 """
 from __future__ import annotations
+
+import os
 
 import torch
 
 NOPE_DIM = 448
 ROPE_DIM = 64
-TOKEN_BYTES = 576
-SCALE_DIM = 8
+TOKEN_BYTES = 576      # 每 token 数据区字节数（448 fp8 + 128 bf16 rope）
+SCALE_DIM = 8          # 7 个 ue8m0 scale + 1 个填充字节
 GROUP = 64
 FP8_MAX = 448.0
+
+_DEBUG_PTR = [False]
+
+
+def _layout() -> str:
+    return os.environ.get("QFNMX_STORE_LAYOUT", "legacy")
 
 
 def store_v4(
@@ -50,29 +70,46 @@ def store_v4(
     pos = (idx % page_size)
     block_stride = cache.stride(0)
     flat = cache.reshape(-1)          # 按字节展平（cache 是 [num_blocks, block_stride]）
+    layout = _layout()
 
-    import os as _os
+    if os.environ.get("QFNMX_WHO_READS") == "1" and not _DEBUG_PTR[0]:
+        _DEBUG_PTR[0] = True
+        print(
+            f"[who] store cache ptr={cache.data_ptr()} shape={tuple(cache.shape)} "
+            f"stride={cache.stride()} page_size={page_size} layout={layout} T={T}",
+            flush=True,
+        )
 
-    if _os.environ.get("QFNMX_STORE_V4_VECTOR", "0") != "1":
-        # 逐 token 路径（与验证过 C3=0 的版本完全一致，默认保留）
+    block_base = block_idx * block_stride
+
+    if layout == "block":
+        # 权威布局：数据在块首按 pos*576 排，scale 在块尾按 pos*8 排
+        data_base = block_base + pos * TOKEN_BYTES
+        s_base = block_base + page_size * TOKEN_BYTES + pos * SCALE_DIM
+    else:
+        # legacy：数据按 pos*576 排，scale 紧跟在该 token 的数据之后（+576）
+        # 注意：这里必须与历史版本逐字节一致（C3=0 的基线），不要改成 pos*584
+        data_base = block_base + pos * TOKEN_BYTES
+        s_base = data_base + TOKEN_BYTES
+
+    if os.environ.get("QFNMX_STORE_V4_VECTOR", "0") != "1":
+        # 逐 token 路径（历史版本，C3=0 已验证；T=2048 时约 19 s）
         for t in range(T):
-            b = block_idx[t].item() * block_stride + pos[t].item() * TOKEN_BYTES
+            b = int(data_base[t].item())
             flat[b : b + NOPE_DIM] = q_bytes[t]
             flat[b + NOPE_DIM : b + TOKEN_BYTES] = rope[t].view(torch.uint8)
-            sb_ = b + TOKEN_BYTES
+            sb_ = int(s_base[t].item())
             flat[sb_ : sb_ + 7] = scale_bytes[t]
             flat[sb_ + 7] = 127
         return
 
-    # 向量化写入（原来是逐 token 的 python 循环：T=2048 时 ~19 s，占整个 prefill 的 40%）
-    base = block_idx * block_stride + pos * TOKEN_BYTES          # [T]
+    # 向量化写入：一次 index_copy_ 写完整层（700 token 约 0.58 ms，比循环快约 175×）
     rope_bytes = rope.view(torch.uint8).view(T, ROPE_DIM * 2)
     src = torch.cat([q_bytes, rope_bytes], dim=1)                # [T, 576]
     cols = torch.arange(TOKEN_BYTES, device=flat.device)
-    flat.index_copy_(0, (base[:, None] + cols[None, :]).reshape(-1), src.reshape(-1))
+    flat.index_copy_(0, (data_base[:, None] + cols[None, :]).reshape(-1), src.reshape(-1))
 
     pad = torch.full((T, 1), 127, dtype=torch.uint8, device=flat.device)
     src_s = torch.cat([scale_bytes, pad], dim=1)                 # [T, 8]
     s_cols = torch.arange(SCALE_DIM, device=flat.device)
-    s_idx = (base[:, None] + TOKEN_BYTES + s_cols[None, :]).reshape(-1)
-    flat.index_copy_(0, s_idx, src_s.reshape(-1))
+    flat.index_copy_(0, (s_base[:, None] + s_cols[None, :]).reshape(-1), src_s.reshape(-1))

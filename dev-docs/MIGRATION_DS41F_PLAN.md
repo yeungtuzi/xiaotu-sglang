@@ -1296,3 +1296,43 @@ BYTES_PER_PAGE = cache.shape[1]            # 实测 149760
 在 prefill 后用 torch 独立算出若干 token 的 K，再**全块扫描** cache 找到它到底落在哪个偏移，
 以及运行时真实读它的代码路径（在 qsa 的 `dequantize_k_cache_paged_dsv4` 上加一次计数打印即可确认）。
 在那之前，默认配置保持"循环版 store_v4（576）+ CPU decode + GPU prefill"这一已验证组合。
+
+### R.17 ⭐ 推翻前几轮结论的两件事（2026-11-24 晚）
+
+#### (1) GPU 显存被孤儿进程泄漏 —— "变慢"很可能是假象
+
+```
+$ mthreads-gmi
+1  MTT S5000 |00000000:24:00.0 | 0% | 59629MiB(81920MiB)     ← 59.6 GB 常驻，利用率 0%
+```
+
+同时 `ps` 里有一个 **etime 39 分钟仍在运行的 `sglang.launch_server`**，但 `/health` = 000。
+即 **HTTP 前端已死、engine 进程还活着并继续占着 ~59.6 GB**。
+新服务只能拿到 ~20 GB ⇒ `torch.OutOfMemoryError: Tried to allocate 540.00 MiB, 268.28 MiB free`。
+`kill -9` 后显存**立即归零**。
+
+SGLang 按 `--mem-fraction-static 0.70` × 当前可用显存划 KV 池，被邻居占 59.6 GB 时
+KV 池被压到极小 ⇒ 请求频繁 preempt/recompute ⇒ **表现为"极慢"而不是报错**。
+
+⇒ 前几轮"1 token 4 分钟""请求 288 s""挂死"的记录，**不能作为"KV 布局写错"的证据**，必须重测。
+
+#### (2) legacy 布局本身是自损的（写入区重叠）
+
+把独立参考实现（逐字节手写、不复用 store_v4 的地址算术）拿来对拍四种组合：
+
+| 布局 | 写入方式 | 独立对拍 | 耗时 / 700 token |
+|---|---|---|---|
+| legacy | 循环 | ✅ PASS | 197 ms |
+| legacy | 向量化 | ❌ **FAIL** | 0.70 ms |
+| block（权威） | 循环 | ✅ PASS | 199 ms |
+| **block（权威）** | **向量化** | ✅ **PASS** | **0.74 ms（约 270×）** |
+
+原因：legacy 把 scale 放在 `pos*576+576`，而 token p+1 的数据区正好从 `(p+1)*576` 开始
+⇒ **token p 的 scale 区与 token p+1 的数据区重叠**，最终字节取决于写入顺序。
+循环版与向量化版写入顺序不同，所以一个"碰巧能用"、另一个不行。
+
+⇒ legacy 布局**在构造上就是错的**，它能让 C3=0 属于巧合；**block 布局才是正确解**，
+且向量化后 0.74 ms（比循环快 270 倍），正是 prefill 里占 42% 的那一块。
+
+`store_v4` 现已支持 `QFNMX_STORE_LAYOUT=legacy|block`（默认 legacy 保兼容）+
+`QFNMX_STORE_V4_VECTOR=0|1`，两种布局都可用向量化写入。

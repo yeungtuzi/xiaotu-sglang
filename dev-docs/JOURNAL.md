@@ -6693,3 +6693,20 @@ kcache=(834, 256, 1, 584)  dtype=uint8   slot_min=-1  slot_max=257  sink=True
   prefill 反量化路径。
 - 决策：停止盲改 KV 写入，先用地面真值 + 在 `dequantize_k_cache_paged_dsv4` 加计数，查明真实读者与偏移。
   默认配置保持已验证组合。
+
+## J188（2026-11-24）⭐ GPU 显存被孤儿进程泄漏 59.6 GB；legacy 布局自损、block 布局才是正确解
+
+- `mthreads-gmi` 发现 GPU1 常驻 **59629 MiB**、利用率 0%；`ps` 里有一个 **etime 39 分钟**仍活着的
+  `sglang.launch_server`，但 `/health`=000 ⇒ **前端死了、engine 活着继续占显存**。
+  新服务 OOM（`Tried to allocate 540 MiB, 268 MiB free`）。`kill -9` 后显存立即归零。
+  ⇒ SGLang 按可用显存划 KV 池，被占 59.6 GB 时池子极小 ⇒ 频繁 preempt/recompute ⇒ **表现为"极慢"**。
+  **前几轮"变慢=KV 写错"的结论证据不足，需在干净 GPU 上重测。**
+- 新增运维纪律：**每次重启前必须 `mthreads-gmi` 确认目标卡 0MiB**；杀进程要按 PID 杀干净并复查显存。
+- 用"独立手写参考"对拍四种组合，得到决定性结论：
+  - legacy + 循环 = PASS，legacy + 向量化 = **FAIL**；
+  - block（权威）+ 循环 = PASS，**block + 向量化 = PASS，0.74 ms/700 token（270×）**。
+  原因：legacy 的 scale 区（`pos*576+576`）与下一 token 的数据区重叠，结果取决于写入顺序
+  ⇒ **legacy 在构造上就是错的**，C3=0 属巧合。
+- `store_v4` 现支持 `QFNMX_STORE_LAYOUT=legacy|block` + `QFNMX_STORE_V4_VECTOR=0|1`。
+- 已用 **block + 向量化 + 探针** 在干净 GPU（0MiB）上重跑真服务，待验证 C3 与 prefill 耗时。
+- 新增交接文档 `dev-docs/HANDOFF_DS41F_2026-11-24.md`（含新会话启动 prompt）。
