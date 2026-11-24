@@ -202,6 +202,8 @@ def scale_to_u8(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     `view(uint8)` 会得到 4 倍列数 ⇒ 按小端取每 4 字节的第 0 个。
     """
     expected = (packed.shape[-1] * 2) // GKS_I
+    # 实测真模型：w1/w3.scale 是 **float8_e8m0**（每元素 1 字节，shape 已是 [rows, cols/32]）
+    # ⇒ 直接 view 成 uint8 即可；int32 容器形态保留兼容（每 4 字节取第 0 个）。
     su = scale.view(torch.uint8)
     if su.shape[-1] == expected:
         return su.contiguous()
@@ -224,6 +226,31 @@ class LayerBuffers:
             t = torch.empty(shape, dtype=dtype, device=device)
             cls._bufs[k] = t
         return t
+
+
+def moe_tile_launch(x, tok, wts, seg_local, w13, s13, w2, s2, inter, acc,
+                    H, I, BM=64, BN=64, BK=64, BH=64, NS=2,
+                    num_warps=8, num_warps_down=8, trans=1):
+    """对**一个专家 tile** 发射 gate_up + down（权重已是该 tile 的视图）。
+
+    调用方负责：把 `tok/wts/inter` 先按专家切成 `[seg[lo], seg[hi])` 的**视图**，
+    并把 `seg` 平移到 0 起点。内核里 `pid_e` 只通过 `seg_ptr` 和专家 stride 寻址，
+    而 `inter`/`tok` 全按局部行号索引 ⇒ 视图基址一加就回到全局行 ✓
+    `acc` 是**全局** fp32 累加缓冲（内核用全局 token id 做原子加）⇒ 多 tile 自然累加 ✓
+    """
+    E_t = int(w13.shape[0])
+    _gate_up_kernel[(E_t, triton.cdiv(2 * I, BN))](
+        x, x.stride(0), tok, seg_local,
+        w13, w13.stride(1), s13, s13.stride(1),
+        inter, inter.stride(0), w13.stride(0), s13.stride(0),
+        H=H, BM=BM, BN=BN, BK=BK, NS=NS, TRANS=trans, num_warps=num_warps,
+    )
+    _down_kernel[(E_t, triton.cdiv(H, BH))](
+        inter, inter.stride(0), tok, wts, seg_local,
+        w2, w2.stride(1), s2, s2.stride(1),
+        acc, acc.stride(0), w2.stride(0), s2.stride(0),
+        H=H, I=I, BM=BM, BH=BH, BK=BK, NS=NS, TRANS=trans, num_warps=num_warps_down,
+    )
 
 
 def fused_moe_layer(x, topk_ids, topk_weights, w13, s13, w2, s2, out=None,
@@ -249,18 +276,9 @@ def fused_moe_layer(x, topk_ids, topk_weights, w13, s13, w2, s2, out=None,
     # ⇒ 像 xiaotu-llm 的 `_down_acc_is_fp32` 一样，先累加到 fp32，最后一次 cast。
     acc = LayerBuffers.get(("acc", H), (T, H), torch.float32, dev)
     acc.zero_()
-    _gate_up_kernel[(E, triton.cdiv(2 * I, BN))](
-        x, x.stride(0), tok, seg,
-        w13, w13.stride(1), s13, s13.stride(1),
-        inter, inter.stride(0), w13.stride(0), s13.stride(0),
-        H=H, BM=BM, BN=BN, BK=BK, NS=NS, TRANS=trans, num_warps=num_warps,
-    )
-    _down_kernel[(E, triton.cdiv(H, BH))](
-        inter, inter.stride(0), tok, wts, seg,
-        w2, w2.stride(1), s2, s2.stride(1),
-        acc, acc.stride(0), w2.stride(0), s2.stride(0),
-        H=H, I=I, BM=BM, BH=BH, BK=BK, NS=NS, TRANS=trans, num_warps=num_warps_down,
-    )
+    moe_tile_launch(x, tok, wts, seg, w13, s13, w2, s2, inter, acc, H, I,
+                    BM=BM, BN=BN, BK=BK, BH=BH, NS=NS,
+                    num_warps=num_warps, num_warps_down=num_warps_down, trans=trans)
     out.copy_(acc)
     return out
 
