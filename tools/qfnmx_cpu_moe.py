@@ -425,6 +425,9 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
     nslots = int(os.environ.get("QFNMX_FUSED_SLOTS", "2"))
 
     t_copy = t_gpu = 0.0
+    dev_start = torch.musa.Event(enable_timing=True)
+    dev_end = torch.musa.Event(enable_timing=True)
+    dev_start.record()
     k = -1
     for lo in range(0, E, chunk):
         hi = min(lo + chunk, E)
@@ -473,13 +476,19 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
         )
         t_gpu += time.perf_counter() - tg
 
+    dev_end.record()
     if os.environ.get("QFNMX_MOE_TIMING") == "1":
         _BULK_TIMING["calls"] += 1
         _BULK_TIMING["copy"] += t_copy
         if _BULK_TIMING["calls"] % 10 == 0:
             print(f"[qfnmx fused] calls={_BULK_TIMING['calls']} copy={_BULK_TIMING['copy']:.1f}s "
                   f"issue={_BULK_TIMING['dequant']:.1f}s", flush=True)
-        _BULK_TIMING["dequant"] += t_gpu       # 借用该字段记"发射内核"的主机侧时间
+        # 记录主机发射时间 + GPU 事件时间，二者区分“调度开销”与“实际设备执行”。
+        _BULK_TIMING["dequant"] += t_gpu
+        if _BULK_TIMING["calls"] % 10 == 0:
+            torch.musa.synchronize()
+            print(f"[qfnmx fused gpu] last_device={dev_start.elapsed_time(dev_end):.1f} ms "
+                  f"host_issue={t_gpu*1000:.1f} ms", flush=True)
     return out32.to(hidden_states.dtype)
 
 _PIPE = {"streams": {}, "bufs": {}, "stages": {}}
@@ -624,8 +633,40 @@ def gpu_moe_forward_pipelined(layer, hidden_states: torch.Tensor, topk_output):
     return out.to(hidden_states.dtype)
 
 
+_WALL = {"moe": 0.0, "n": 0, "t0": 0.0, "big": 0}
+
+
+def _wall_report(tag=""):
+    if _WALL["n"]:
+        tot = time.perf_counter() - _WALL["t0"] if _WALL["t0"] else 0.0
+        print(f"[wall{tag}] moe={_WALL['moe']:.2f}s over {_WALL['n']} calls "
+              f"({_WALL['moe']/max(1,_WALL['n'])*1000:.1f} ms/call) big={_WALL['big']}",
+              flush=True)
+
+
 def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
     """混合解码的 CPU 专家计算：路由在 GPU 上算好，本函数把命中的专家在 CPU 上算完。"""
+    _t_moe = time.perf_counter()
+    if os.environ.get("QFNMX_MOE_SKIP") == "1":
+        # 【仅归因用】直接跳过 MoE（返回全零），用于量出 MoE 在 prefill 里的真实占比。
+        # ⚠️ 数值必然错，绝不可用于正确性结论。
+        return torch.zeros_like(hidden_states)
+    try:
+        return _cpu_moe_forward_inner(layer, hidden_states, topk_output)
+    finally:
+        _dt = time.perf_counter() - _t_moe
+        _WALL["moe"] += _dt
+        _WALL["n"] += 1
+        if _WALL["n"] == 1:
+            _WALL["t0"] = _t_moe
+        _T = hidden_states.numel() // hidden_states.shape[-1]
+        if _T >= 512:
+            # 大 T：逐层打印，才能和 bench 的 e2e 对上（一次 2048 prefill = 40 层 = 40 行）
+            print(f"[wall] T={_T} moe={_dt*1000:.1f} ms  cum={_WALL['moe']:.2f}s "
+                  f"n={_WALL['n']}", flush=True)
+
+
+def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
     device = hidden_states.device
     mode = os.environ.get("QFNMX_MOE_MODE", "decode_cpu")
     if mode.startswith("prefill_gpu") and hidden_states.numel() // hidden_states.shape[-1] >= int(
