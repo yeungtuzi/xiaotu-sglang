@@ -6329,3 +6329,14 @@ qsa 的 DSv4 注意力后端**零 MUSA 适配**（只有 QSA/GDN 被厂商移植
   TileLang 只做热点补充（有 lowering 缺陷风险）；torch 实现只作**数值对拍基准**。
 - 内核清单：T1 rope/norm、T2 index top-k（复用 `qfnmx_topk_single_row`）、T3 compress(1/2)、
   T4 MLA 注意力（prefill+decode，最难）、T5 Engram gather/gate。
+
+## J162（2026-11-24）关键发现：mcc 能编 CUDA 风格内核 ⇒ 先试"换编译器"而非重写
+
+- 实测 `mcc -x musa -c t.cu`（内容为标准 `__global__` 内核）**编译成功**；不加 `-x musa` 才报 CUDA 路径错。
+  默认目标 `mp_21`，可用 `-arch=mp_31` 指定 S5000。
+- qsa 的运行时 JIT 把编译器硬编码为 `nvcc`（`kernels/jit/utils/compile/ninja.py` 第 103/114 行）；
+  改成 `mcc -x musa` 是**一个文件**的改动。
+- 但 `sgl_kernel` 框架头（`kernels/jit/include/sgl_kernel/`）里 **MUSA 分支为 0**，
+  能否编过取决于它是否用了 CUDA 专有原语。
+- ⇒ 下一轮先做**试金石**：用正确 include 路径编 `rope.cuh`（无 MMA、最小），
+  过则 15 个 DSv4 JIT 内核整体可期（工作量从"重写"降为"换编译器"），不过则转 Triton 重写。

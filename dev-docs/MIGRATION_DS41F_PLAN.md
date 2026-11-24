@@ -659,3 +659,38 @@ Failed to build JIT module sgl_kernel_jit_dpsk_v4_fused_rope_false
 T4 落地前，先用 **torch 参考实现**（`QFNMX_TORCH_MLA=1`）把 **C1=0 / 语义闸门** 跑通——
 它只用于"证明数值链路正确"，然后再逐个把 T1–T4 换成 Triton 内核并用它做对拍基准。
 这样"正确性"和"性能"两条线不会互相阻塞。
+
+---
+
+## 附录 J · round 10：mcc 能编 CUDA 风格内核——"JIT 换编译器"这条路值得先试
+
+### J.1 实测：`mcc -x musa` 能编 `__global__` 内核
+
+```
+$ printf 'extern "C" __global__ void k(float* x){ x[0]=1.0f; }\n' > t.cu
+$ mcc -x musa -c t.cu -o t.o        ⇒ t.o (34 KB)  ✅
+$ mcc -c t.cu                        ⇒ 报错：找不到 CUDA 安装（默认按 CUDA 处理）
+$ 不加 -arch 时默认目标 = mp_21
+```
+
+⇒ **MUSA 工具链本身兼容 CUDA 风格源码**，只要显式 `-x musa`（并按需 `-arch=mp_31`）。
+
+### J.2 现状差异
+
+| 项 | qsa 的 JIT | MUSA 需要 |
+|---|---|---|
+| 编译器 | `nvcc`（硬编码在 `kernels/jit/utils/compile/ninja.py`） | `mcc -x musa` |
+| arch | `-gencode=arch=compute_31,code=sm_31` | `-arch=mp_31`（S5000） |
+| 头文件 | `sgl_kernel/*`（`kernels/jit/include/sgl_kernel/`） | 同左，但**框架头里没有任何 MUSA 分支**（`grep musa` = 0 命中） |
+
+### J.3 两条路线，先试便宜的那条
+
+| 路线 | 做法 | 代价 | 风险 |
+|---|---|---|---|
+| **J-a（先试）** | 把 JIT 的 `nvcc` 换成 `mcc -x musa`，用 `sgl_kernel` 头直接编 DSv4 内核（`fused_norm_rope` 等） | 改 1 个文件 + 若干 arch 参数 | 框架头若用了 CUDA 专有原语（`cp.async`/`__nv_fp8`/wgmma），编不过 |
+| **J-b（兜底）** | 按附录 I 用 Triton 重写 T1–T4 | 大（数轮） | 低（Triton 已在 qfn 验证） |
+
+**下一轮先做 J-a 的可行性验证**：选 `rope.cuh`（最小、无 MMA）作为试金石，
+用正确的 include 路径（`kernels/jit/csrc` 需要挂到 `sgl_kernel/` 下）跑一次 mcc 编译。
+编过 ⇒ DSv4 的 15 个 JIT 内核很可能整体可用，工作量从"重写"降到"改编译器";
+编不过 ⇒ 立刻转 J-b，不再纠缠。
