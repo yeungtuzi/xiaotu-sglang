@@ -48,8 +48,18 @@ def _cache_limit() -> int:
     return int(gb * (1 << 30))
 
 
-def _lut_device() -> torch.Tensor:
-    return _LUT
+_LUT_CACHE = {}
+
+
+def _lut_device(device=None) -> torch.Tensor:
+    if device is None:
+        return _LUT
+    key = str(device)
+    hit = _LUT_CACHE.get(key)
+    if hit is None:
+        hit = _LUT.to(device)
+        _LUT_CACHE[key] = hit
+    return hit
 
 
 def dequant_fp4(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -57,10 +67,10 @@ def dequant_fp4(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     rows, half = weight.shape
     b = weight.view(torch.uint8)
     lo = (_LUT.long()[b & 0x0F] if False else None)  # 占位，实际走下面
-    lut = _lut_device()
+    lut = _lut_device(weight.device)
     lo_v = lut[(b & 0x0F).long()]
     hi_v = lut[(b >> 4).long()]
-    out = torch.empty(rows, half * 2, dtype=torch.float32)
+    out = torch.empty(rows, half * 2, dtype=torch.float32, device=weight.device)
     out[:, 0::2] = lo_v
     out[:, 1::2] = hi_v
     sc = torch.pow(2.0, scale.view(torch.uint8).to(torch.float32) - 127.0)
@@ -142,9 +152,84 @@ def _get_expert(layer, layer_id: int, e: int) -> tuple[torch.Tensor, torch.Tenso
     return w13, w2
 
 
+# ---------------------------------------------------------------- GPU prefill
+_GPU_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+_GPU_CACHE_BYTES = 0
+
+
+def _gpu_cache_limit() -> int:
+    gb = float(os.environ.get("QFNMX_GPU_EXPERT_CACHE_GB", "20"))
+    return int(gb * (1 << 30))
+
+
+def _get_expert_gpu(layer, layer_id: int, e: int, device):
+    """把某专家的**打包权重**搬到 GPU 后**在 GPU 上反量化**（H2D 只传 fp4 体量）。
+
+    反量化结果按 LRU 缓存在显存里，容量由 QFNMX_GPU_EXPERT_CACHE_GB 控制。
+    """
+    key = (layer_id, e)
+    with _LOCK:
+        hit = _GPU_CACHE.get(key)
+        if hit is not None:
+            _GPU_CACHE.move_to_end(key)
+            return hit
+
+    w13 = layer.w13_weight[e].detach().to(device)
+    w2 = layer.w2_weight[e].detach().to(device)
+    s13 = getattr(layer, "w13_weight_scale_inv", None)
+    s2 = getattr(layer, "w2_weight_scale_inv", None)
+    w13 = _materialize(w13, s13[e].detach().to(device) if s13 is not None else None)
+    w2 = _materialize(w2, s2[e].detach().to(device) if s2 is not None else None)
+
+    with _LOCK:
+        global _GPU_CACHE_BYTES
+        _GPU_CACHE[key] = (w13, w2)
+        _GPU_CACHE_BYTES += w13.numel() * 2 + w2.numel() * 2
+        limit = _gpu_cache_limit()
+        while _GPU_CACHE_BYTES > limit and len(_GPU_CACHE) > 1:
+            _, (a, b) = _GPU_CACHE.popitem(last=False)
+            _GPU_CACHE_BYTES -= a.numel() * 2 + b.numel() * 2
+    return w13, w2
+
+
+def gpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
+    """**全 GPU** 专家计算：用于 prefill（权重按需流入显存，不常驻）。"""
+    device = hidden_states.device
+    x = hidden_states.reshape(-1, hidden_states.shape[-1])
+    T, H = x.shape
+    ids = topk_output.topk_ids.to(torch.long)
+    wts = topk_output.topk_weights.to(torch.float32)
+    K = ids.shape[1]
+    flat_ids = ids.reshape(-1)
+    flat_w = wts.reshape(-1)
+
+    out = torch.zeros(T, H, dtype=torch.float32, device=device)
+    layer_id = _layer_key(layer)
+    xb = x.to(torch.bfloat16)
+    for e in torch.unique(flat_ids).tolist():
+        if e < 0:
+            continue
+        sel = (flat_ids == e).nonzero().flatten()
+        tok = sel // K
+        w13, w2 = _get_expert_gpu(layer, layer_id, e, device)
+        xi = xb.index_select(0, tok)
+        half = w13.shape[0] // 2
+        g = torch.nn.functional.linear(xi, w13[:half])
+        u = torch.nn.functional.linear(xi, w13[half:])
+        act = torch.nn.functional.silu(g) * u
+        y = torch.nn.functional.linear(act, w2)
+        out.index_add_(0, tok, y.float() * flat_w[sel].unsqueeze(-1))
+    return out.to(hidden_states.dtype)
+
+
 def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
     """混合解码的 CPU 专家计算：路由在 GPU 上算好，本函数把命中的专家在 CPU 上算完。"""
     device = hidden_states.device
+    mode = os.environ.get("QFNMX_MOE_MODE", "decode_cpu")
+    if mode.startswith("prefill_gpu") and hidden_states.numel() // hidden_states.shape[-1] >= int(
+        os.environ.get("QFNMX_PREFILL_GPU_MIN_TOKENS", "64")
+    ):
+        return gpu_moe_forward(layer, hidden_states, topk_output)
     topk_ids = topk_output.topk_ids          # [T, K] int32
     topk_w = topk_output.topk_weights        # [T, K] float
 

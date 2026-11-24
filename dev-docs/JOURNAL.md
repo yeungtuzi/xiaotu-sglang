@@ -6614,3 +6614,11 @@ kcache=(834, 256, 1, 584)  dtype=uint8   slot_min=-1  slot_max=257  sink=True
   VERDICT: PASS
   ```
 - 遗留：2-token 前缀（k=1）有 0.295 偏差，属极短前缀边界，记 TODO。
+
+## J179（2026-11-24）GPU prefill 第一版跑通但对拍后暴露带宽瓶颈；标定 H2D 21.4 GB/s
+
+- 新增 `gpu_moe_forward()`（按专家 H2D + GPU 反量化 + GPU GEMM），与 CPU 路径对拍 **rel 2.75e-3 PASS**。
+- 实测性能：T=1024 时单层 3.14 s ⇒ 40 层等效 **8.2 tok/s**，明显还不够。
+- 实测 pageable H2D：**8.7 GB/s 冷 / 21.4 GB/s 热** ⇒ 277 GiB 全量扫描的理论地板 ≈ **13 s**。
+- 第一版只跑到 2.2 GB/s（热峰值的 1/10），根因是**逐专家小拷贝且无重叠**。
+- 结论：改成"**整层批量 + pinned 暂存 + 双缓冲分块流水**"，目标每层 318 ms ⇒ 8K prefill ≈ 645 tok/s。
