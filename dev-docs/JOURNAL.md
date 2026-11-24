@@ -6971,3 +6971,12 @@ MoE skip 相对正常 fused：T=2048 节省约 16.0 s（80%）；T=8192 节省�
 - 当前服务端口 31010 使用 ds41f，最近实例 fused3，已由 ruler 验证，health=200。
 - 当前性能未达目标；**下一步优先 rollback 到 bulk（实测更快），然后通过同一有效进程内 CUDA/MUSA event 计时定位 MoE 设备时间与 host 发射时间**。不要在未定位前继续写 TileLang kernel。
 - CED/SWA 保持术语区分：本条只讨论 MoE / prefill；完全不涉及 SWA 或 CED。
+
+## J194（2026-11-24）回滚到 bulk 服务；正确性恢复 PASS；8192 基线重测 217 tok/s
+
+- fused3 的 T=8192 warm=45.20s/181.2 tok/s，低于此前 bulk=34.68s/236.2 tok/s。经 8192 kernel sweep，GPU2 驻卡合成权重 BM64/BN64/BH64/W8=221.6ms/层；但这不能代表线上路由/H2D路径。
+- 已按 PID 31891 优雅停止 fused3，并恢复 `KERNEL=bulk` 服务；GPU1/GPU2 停服后均 0MiB。新服务 health=200。
+- `ruler --len 70 100`：C1=0、C2=0、C3=4.77e-7/3.28e-7，PASS。
+- 同一 bulk 服务 T=8192 冷/热=35.56/37.70s，warm 217.3 tok/s。与前 bulk 236.2 tok/s 同量级（系统波动/冷页缓存影响），明显好于 fused3。
+- fused 代码保留为实验开关，不是默认；服务现正运行 bulk。J193 更正：MoE-skip 对照表明 MoE 占 2048 的 80.6%、8192 的 68.0%，此前“MoE 不是主项”的推断撤回。
+- 下一阶段：用有效 MUSA event（区分 host enqueue 和 device 执行；DMA 区间单独标记）对 bulk/fused 各测一层，再决定 TileLang 路线；不要仅凭驻卡合成权重 benchmark 写融合 kernel。
