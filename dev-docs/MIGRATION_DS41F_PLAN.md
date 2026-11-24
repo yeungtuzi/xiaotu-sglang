@@ -832,3 +832,56 @@ max_abs_err=0.00000  rel=0.00000  ⇒ PASS
 
 每替换一个内核就重启服务（约 7 分钟）并看下一个报错——**由真实调用链驱动**，
 不预先猜顺序。当前已从"第一个 prefill 就死"推进到"KV cache 写入阶段"。
+
+---
+
+## 附录 M · round 16：**注意力第一次在真模型里跑通**；CPU MoE 修了两处；新卡点是 Triton-MUSA 的 fp8 cast
+
+### M.1 本轮接上的东西（都在 `QFNMX_MUSA_MLA=1` 开关下）
+
+| 项 | 内容 |
+|---|---|
+| `fused_k_norm_rope_flashmla` | 新增 MUSA 版：**带 weight** 的 RMSNorm + RoPE + `triton_fused_store_flashmla`（V4 布局） |
+| `fused_store_cache` | MUSA 下 V4 布局走 qsa 自带的 Triton store（HIP 路径复用） |
+| `silu_and_mul_clamp` | MUSA 版：gate 截断到 `swiglu_limit`、up 截到 ±limit 的 torch 实现 |
+| **`flash_mla_sparse_fwd`** | **用 vLLM 的可移植 Triton 稀疏 MLA 内核替换 FlashMLA**（`accumulate_indexed_sparse_mla_attention_chunk` + `finish_sparse_mla_attention_with_sink`） |
+
+### M.2 效果：注意力真的跑起来了
+
+错误位置一路推进：
+
+```
+第一个 prefill 就死（nvcc）
+ → fused_rope / main_q_norm_rope / fused_k_norm_rope_flashmla（K 写入）
+ → flash_mla_sparse_fwd（稀疏 MLA）        ← 本轮打通
+ → silu_and_mul_clamp（SwiGLU）
+ → **CPU MoE（我们自己的代码）**            ← 说明 attention 已成功
+```
+
+能在 traceback 里看到 `run_attn_hc(state)` 返回、进入 `run_ffn_hc`，即**注意力模块整体通过**。
+
+### M.3 CPU MoE 的两个真 bug（都是 fp4 打包细节）
+
+| # | 现象 | 根因 | 修法 |
+|---:|---|---|---|
+| 1 | `mat1 2x5120 @ mat2 2560x2304` | `w13_weight[e]` 是 **fp4 打包** `[4608, 2560]`，dtype 是 **`torch.int8`**（不是 uint8），我的 `_materialize` 没识别 | 整数 dtype 一律按 fp4 打包处理，先 `view(uint8)` |
+| 2 | `size of tensor a (160) must match b (640)` | scale 是 **int32 容器**（每个 int32 只放 1 个 ue8m0 字节，其余 3 字节填充），`view(uint8)` 后列数 ×4 | 新增 `_scale_to_u8`：`[rows, expected, 4][..., 0]` 取小端首字节 |
+
+### M.4 新卡点：Triton-MUSA 的 fp8 转换 codegen 崩溃
+
+```
+scheduler: .../TritonMTGPUToLLVM/ElementwiseOpToLLVM.cpp:454:
+  TruncFOpConversion::create... (f32 → fp8)
+Fatal Python error: Aborted
+```
+
+这是 **Triton-MUSA 编译器**在把 f32 转 fp8(e4m3) 时的断言/崩溃，不是我们的逻辑错误。
+触发者几乎肯定是 `triton_fused_store_flashmla`（V4 布局要把 nope 部分量化成 fp8）。
+**旁证**：xiaotu-llm 的补丁 `0003-fix-DSv4.1-SM80-remove-Triton-fp8e4nv-dependenc` 就是同一类问题的修复。
+
+### M.5 下一步（两个方案）
+
+1. **绕开 Triton 的 fp8 cast**：用 torch 做量化（`x.to(torch.float8_e4m3fn)`，torch_musa 走厂商实现），
+   Triton 只负责搬运字节（uint8 store），彻底不碰 `tl.cast(..., float8e4nv)`；
+2. 若 torch 侧 fp8 也有问题，则退化为 **KV 存 bf16**（V4 布局里 rope 部分本来就是 bf16，
+   nope 存 fp8 只是省带宽），先把正确性打通，性能后议。

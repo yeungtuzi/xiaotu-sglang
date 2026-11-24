@@ -6393,3 +6393,16 @@ qsa 的 DSv4 注意力后端**零 MUSA 适配**（只有 QSA/GDN 被厂商移植
 - 读 `main_norm_rope.cuh` 确认：这些 norm **不乘 weight**，RoPE 为交错式，与 `apply_rotary_emb_triton` 一致。
 - 当前阻塞点推进到 **`main_k_norm_rope_flashmla`**（K 的 norm+rope+分页写入，KVLayout V4.1 布局）。
 - 剩余 JIT 内核约 7 个：K 写入、indexer q 的 Hadamard+FP4、topk_v1/v2、compress 等。
+
+## J168（2026-11-24）**注意力首次在真模型里跑通**；CPU MoE 修两处 fp4 打包 bug
+
+- 本轮接上：K 的 norm+rope+分页写入（V4 布局，带 weight 的 RMSNorm）、`fused_store_cache` 走 Triton、
+  `silu_and_mul_clamp` 的 MUSA 实现、**`flash_mla_sparse_fwd` 换成 vLLM 可移植 Triton 稀疏 MLA**。
+- 错误位置推进到：`run_attn_hc` 返回 → 进入 `run_ffn_hc` → silu → **我们自己的 CPU MoE**，
+  证明**注意力模块整体已通过**（这是本项目第一次在真模型里跑通 MLA 注意力）。
+- CPU MoE 两个 bug：
+  1. `w13_weight[e]` 是 fp4 打包 `[4608,2560]` 且 dtype 为 **int8**（我的代码只认 uint8）⇒ 整数 dtype 一律按 fp4 处理；
+  2. scale 是 **int32 容器**（每 int32 只放 1 个 ue8m0 字节）⇒ `view(uint8)` 列数 ×4，新增 `_scale_to_u8` 取小端首字节。
+- 新卡点：**Triton-MUSA 编译器在 f32→fp8 cast 时崩溃**（`ElementwiseOpToLLVM.cpp:454 TruncFOpConversion`），
+  触发者是 V4 布局的 fp8 量化 store；xiaotu-llm 的 `0003-fix-DSv4.1-SM80-remove-Triton-fp8e4nv-dependenc` 是同类修复。
+- 下一步：绕开 Triton fp8 cast（torch 侧量化 + Triton 只搬字节），或先退化为 bf16 KV 保正确性。

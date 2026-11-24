@@ -51,20 +51,52 @@ def dequant_fp4(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return out.view(rows, half * 2).to(torch.bfloat16)
 
 
+
+def _scale_to_u8(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """把各种容器形态的 e8m0 scale 转成 [rows, cols/32] 的 uint8。
+
+    SGLang 里 fp4 专家的 scale 常见是 **int32 容器**（每个 int32 只放一个 ue8m0 字节，
+    其余 3 字节是填充），所以 `scale.view(uint8)` 会得到 4 倍列数；这里按小端取每 4 字节的第 0 个。
+    """
+    expected = (weight.shape[-1] * 2) // 32
+    su = scale.view(torch.uint8)
+    if su.shape[-1] == expected:
+        return su.contiguous()
+    if su.shape[-1] == expected * 4:
+        return su.view(scale.shape[0], expected, 4)[..., 0].contiguous()
+    raise RuntimeError(
+        f"scale 形状 {tuple(scale.shape)}（view 后 {tuple(su.shape)}）与期望列数 {expected} 不匹配"
+    )
+
 def _materialize(weight: torch.Tensor, scale: Optional[torch.Tensor]) -> torch.Tensor:
-    """把 [rows, cols] 的量化权重变成 bf16。"""
-    if weight.dtype == torch.bfloat16 or weight.dtype == torch.float16:
+    """把量化权重变成 bf16。
+
+    支持三种 checkpoint 形态：
+    - bf16/fp16：直接返回；
+    - fp8 e4m3 + block scale：`scale` 的列数 = cols / group；
+    - **fp4（E2M1）打包**：整数 dtype，最后一维是 `cols/2`，`scale` 的列数 = cols / 32。
+      注意 SGLang 里这类参数常见 dtype 是 `torch.int8`（不是 uint8），必须先 view 成 uint8。
+    """
+    if weight.dtype in (torch.bfloat16, torch.float16):
         return weight
-    if weight.dtype == torch.float8_e4m3fn or weight.dtype == torch.float8_e5m2:
+    if weight.dtype in (torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e4m3fnuz):
         w = weight.to(torch.bfloat16)
         if scale is not None:
-            # block scale: [rows, cols/128] 或 [rows, cols/32]
             g = weight.shape[1] // scale.shape[1]
-            w = (w.view(rows := weight.shape[0], -1, g) * scale.to(torch.bfloat16).unsqueeze(-1)).view(rows, weight.shape[1])
+            rows = weight.shape[0]
+            w = (w.view(rows, -1, g) * scale.to(torch.bfloat16).unsqueeze(-1)).view(rows, weight.shape[1])
         return w
-    if weight.dtype == torch.uint8:  # fp4 打包
+    # 整数 dtype ⇒ fp4 打包（E2M1 两个一组）
+    if weight.dtype in (torch.uint8, torch.int8, torch.uint32, torch.int32, torch.int16, torch.uint16):
         assert scale is not None, "fp4 experts need scales"
-        return dequant_fp4(weight, scale)
+        w8 = weight.view(torch.uint8)
+        if w8.shape[-1] * 2 != scale.shape[-1] * 32:
+            # 不是 (cols/2, cols/32) 的形状组合，给出明确信息便于排查
+            raise RuntimeError(
+                f"fp4 权重形状 {tuple(weight.shape)} 与 scale {tuple(scale.shape)} 不匹配"
+                f"（期望 weight[-1]*2 == scale[-1]*32）"
+            )
+        return dequant_fp4(w8, _scale_to_u8(weight, scale))
     return weight.to(torch.bfloat16)
 
 
