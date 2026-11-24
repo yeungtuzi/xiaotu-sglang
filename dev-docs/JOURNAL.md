@@ -6980,3 +6980,34 @@ MoE skip 相对正常 fused：T=2048 节省约 16.0 s（80%）；T=8192 节省�
 - 同一 bulk 服务 T=8192 冷/热=35.56/37.70s，warm 217.3 tok/s。与前 bulk 236.2 tok/s 同量级（系统波动/冷页缓存影响），明显好于 fused3。
 - fused 代码保留为实验开关，不是默认；服务现正运行 bulk。J193 更正：MoE-skip 对照表明 MoE 占 2048 的 80.6%、8192 的 68.0%，此前“MoE 不是主项”的推断撤回。
 - 下一阶段：用有效 MUSA event（区分 host enqueue 和 device 执行；DMA 区间单独标记）对 bulk/fused 各测一层，再决定 TileLang 路线；不要仅凭驻卡合成权重 benchmark 写融合 kernel。
+
+## J195（2026-11-24）把 MoE phase 拆开计时；compact uint8 scale pinned cache 减少重复 scale 处理，但端到端收益有限
+
+### 1. MUSA event / host phase 采样（真实服务，T=2048，40 层）
+
+服务 `ds41f_phase1` 开启 `QFNMX_PHASE_TIMING=1`，每层只在末尾 synchronize 一次。测量字段分别是主机 wall/事件区间，**并非可直接相加的总时间线**（队列中有重叠）。常见采样：
+
+| 阶段 | 每层实测 |
+|---|---:|
+| 路由 host（`unique(...).tolist()` 等） | 64–74 ms |
+| 权重 host→pinned staging | 69–79 ms（warm） |
+| 权重 H2D device event | 114–120 ms |
+| scale conversion + dispatch host（原始实现） | 153–180 ms，少数抖动值更高 |
+| scale DMA device event（原始实现） | 38–56 ms，少数异常值更高 |
+| experts device event（原始 bulk） | 约 80–130 ms，受 layer/路由偏斜影响，有少量长尾 |
+
+T=2048 instrumented E2E=23.05 s（88.9 tok/s），同步测量会影响吞吐，不能与 217 tok/s 正常基线直接比较。GPU2 scale transfer probe：34 MiB pageable copy+sync 约 1.46–2.07 ms；预先 pinned 后 nonblocking host enqueue 约 0.01 ms、DMA event 约 0.44–0.65 ms。
+
+### 2. 定位 int32 scale 的重复压缩是主要 host 开销之一
+
+源码 `_scale_to_u8` 支持两个容器格式：连续 FP8 e8m0 直接 uint8 view；int32 容器则从每 4 byte 取第 0 byte 并 `.contiguous()`。GPU2 实测：模拟 32 experts 的 22.5 MiB compact scale chunk，`[...,0].contiguous()` + pageable H2D 每次约 **11.0 ms**；缓存 compact uint8 再 pinned DMA，每次约 **0.47 ms**。单层 384 experts 的 270 MiB compact scale 一次构建/拷贝约 **92 ms**。证据说明重复的 host compact copy 可避免；实际 checkpoint 运行路径通过 ruler 正确性验证。
+
+实现 `QFNMX_PIN_SCALES=1`：按 layer 缓存完整 compact uint8 scales（默认上限 24 GiB），host pinned 后每次仅切 chunk 与 DMA；默认关闭。启用后真实服务 phase：scale_host **~1.0–1.6 ms/层**、scale device **~7.2–7.5 ms/层**，相比未缓存采样的 ~150–180 / ~40–50 ms。`ruler --len 70 100` PASS（C1/C2=0，C3=4.77e-7/3.28e-7）。
+
+### 3. 端到端性能结论谨慎
+
+开启缓存 + 关闭同步诊断后，T=8192：第一次运行 46.27s（177.1 tok/s，cold）；后续两样本 32.59/33.81s，median **33.20s / 246.8 tok/s**。另一组 35.44s cold；warm 33.79/33.90/35.27s，median **33.90s / 241.7 tok/s**。相比 J194 bulk 217.3 tok/s 有约 11–14% 提升，但与更早 bulk 236.2 tok/s 重叠，仍有缓存/OS/系统波动，证据不足以称为稳定大幅优化。ruler 在同一缓存代码的 phase-on 服务 PASS；上述 phase-off 性能服务未再次跑 ruler，明确记为验证范围差异。
+
+→ compact scale cache 留作**可选实验**，启动默认仍关闭；暂不把约 242 tok/s 当生产基线。当前恢复普通 bulk、不加载 phase 计时、`QFNMX_PIN_SCALES` unset。下轮可交叉 A/B（baseline/cache 各 3 warm samples + ruler）确认稳定性，再以真实 T=8192 phase 选择是否默认启用。
+
+- 所有结论仅涉及 MoE scale + prefill；不涉及 SWA/CED。Engram 日志为 `replication=none`，无 TP=2 Engram pin 行为变更。

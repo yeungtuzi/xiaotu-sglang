@@ -27,6 +27,37 @@ def _configure_threads():
 
 _configure_threads()
 
+_SCALE_PIN_CACHE: "OrderedDict[tuple, torch.Tensor]" = OrderedDict()
+_SCALE_PIN_CACHE_BYTES = 0
+
+
+def _pinned_scale_cache_limit() -> int:
+    return int(float(os.environ.get("QFNMX_SCALE_PIN_CACHE_GB", "24")) * (1 << 30))
+
+
+def _pinned_scale_u8(layer, which: str) -> torch.Tensor:
+    """Cache full-layer scales in compact uint8 pinned form for repeatable async DMA."""
+    global _SCALE_PIN_CACHE_BYTES
+    weight = getattr(layer, "w13_weight" if which == "w13" else "w2_weight")
+    scale = getattr(layer, "w13_weight_scale_inv" if which == "w13" else "w2_weight_scale_inv")
+    key = (_layer_key(layer), str(which), int(scale.data_ptr()), tuple(scale.shape), str(scale.dtype))
+    hit = _SCALE_PIN_CACHE.get(key)
+    if hit is not None:
+        _SCALE_PIN_CACHE.move_to_end(key)
+        return hit
+    flat_w = weight.reshape(-1, weight.shape[-1])
+    flat_s = scale.reshape(-1, scale.shape[-1])
+    compact = _scale_to_u8(flat_w, flat_s).view(weight.shape[0], weight.shape[1], -1)
+    pinned = compact.pin_memory()
+    _SCALE_PIN_CACHE[key] = pinned
+    _SCALE_PIN_CACHE_BYTES += int(pinned.numel() * pinned.element_size())
+    limit = _pinned_scale_cache_limit()
+    while _SCALE_PIN_CACHE_BYTES > limit and len(_SCALE_PIN_CACHE) > 1:
+        _, old = _SCALE_PIN_CACHE.popitem(last=False)
+        _SCALE_PIN_CACHE_BYTES -= int(old.numel() * old.element_size())
+    return pinned
+
+
 _E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32)
 _LUT = torch.cat([_E2M1, -_E2M1])
 _GROUP = 32
@@ -267,8 +298,19 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
     layer_id = _layer_key(layer)
     xb = x.to(torch.bfloat16)
 
+    _phase_on = os.environ.get("QFNMX_PHASE_TIMING") == "1"
+    _phase_host = {k: 0.0 for k in ("route", "host_stage", "h2d_enqueue", "scale_host", "dequant_gemm_host")}
+    _phase_dev = {k: [] for k in ("h2d", "scale", "dequant_gemm")}
+    _phase_t0 = time.perf_counter() if _phase_on else 0.0
+    _e0 = torch.musa.Event(enable_timing=True) if _phase_on else None
+    _e1 = torch.musa.Event(enable_timing=True) if _phase_on else None
+    if _phase_on:
+        _e0.record()
+    _route0 = time.perf_counter() if _phase_on else 0.0
     experts = torch.unique(flat_ids)
     experts = experts[experts >= 0].tolist()
+    if _phase_on:
+        _phase_host["route"] = time.perf_counter() - _route0
     chunk = int(os.environ.get("QFNMX_GPU_PREFILL_CHUNK", "32"))
 
     e0 = 0
@@ -283,6 +325,11 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         s2_host = getattr(layer, "w2_weight_scale_inv", None)
         s13_host = s13_host[lo:hi] if s13_host is not None else None
         s2_host = s2_host[lo:hi] if s2_host is not None else None
+        _cached_s13 = _cached_s2 = None
+        if os.environ.get("QFNMX_PIN_SCALES", "0") == "1":
+            # Cache compacted uint8 scales once, avoiding per-request int32-byte extraction.
+            _cached_s13 = _pinned_scale_u8(layer, "w13")[lo:hi]
+            _cached_s2 = _pinned_scale_u8(layer, "w2")[lo:hi]
 
         b13 = w13_host.numel()
         b2 = w2_host.numel()
@@ -300,21 +347,52 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
             st13.copy_(w13_host)                   # host → pinned（一次 memcpy）
             st2 = stage[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
             st2.copy_(w2_host)
-
+            if _phase_on:
+                _phase_host["host_stage"] += time.perf_counter() - _tc
+            _d0, _d1 = ((torch.musa.Event(enable_timing=True), torch.musa.Event(enable_timing=True))
+                        if _phase_on else (None, None))
+            if _phase_on:
+                _d0.record()
             g13 = gpu[:b13].view(w13_host.dtype).view(w13_host.shape)
             g13.copy_(st13, non_blocking=True)     # pinned → GPU（DMA）
             g2 = gpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
             g2.copy_(st2, non_blocking=True)
+            if _phase_on:
+                _d1.record()
+                _phase_dev["h2d"].append((_d0, _d1))
+        else:
+            if _phase_on:
+                _phase_host["host_stage"] += time.perf_counter() - _tc
 
-        def _flat_scale(w, sc):
-            w2d = w.reshape(-1, w.shape[-1])
-            out = _scale_to_u8(w2d, sc.reshape(-1, sc.shape[-1]))
-            return out.view(*w.shape[:-1], out.shape[-1]).to(device)
+        def _flat_scale(w, sc, cached):
+            if cached is not None:
+                o = cached.reshape(-1, cached.shape[-1])
+                target_shape = tuple(cached.shape)
+            else:
+                w2d = w.reshape(-1, w.shape[-1])
+                o = _scale_to_u8(w2d, sc.reshape(-1, sc.shape[-1]))
+                target_shape = (*w.shape[:-1], o.shape[-1])
+            # Cached compact scale is pinned; enqueue DMA without host-side blocking.
+            return o.to(device, non_blocking=o.is_pinned()).view(*target_shape)
 
         _BULK_TIMING["copy"] += time.perf_counter() - _tc
-        s13_g = _flat_scale(w13_host, s13_host) if s13_host is not None else None
-        s2_g = _flat_scale(w2_host, s2_host) if s2_host is not None else None
+        _s0, _s1 = ((torch.musa.Event(enable_timing=True), torch.musa.Event(enable_timing=True))
+                    if _phase_on else (None, None))
+        if _phase_on:
+            _st = time.perf_counter()
+            _s0.record()
+        s13_g = _flat_scale(w13_host, s13_host, _cached_s13) if s13_host is not None else None
+        s2_g = _flat_scale(w2_host, s2_host, _cached_s2) if s2_host is not None else None
+        if _phase_on:
+            _phase_host["scale_host"] += time.perf_counter() - _st
+            _s1.record()
+            _phase_dev["scale"].append((_s0, _s1))
 
+        _c0, _c1 = ((torch.musa.Event(enable_timing=True), torch.musa.Event(enable_timing=True))
+                    if _phase_on else (None, None))
+        if _phase_on:
+            _c0.record()
+        _comp_host0 = time.perf_counter() if _phase_on else 0.0
         for e in group:
             sel = (flat_ids == e).nonzero().flatten()
             if sel.numel() == 0:
@@ -330,8 +408,28 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
             act = torch.nn.functional.silu(g) * u
             y = torch.nn.functional.linear(act, w2)
             out.index_add_(0, tok, y.float() * flat_w[sel].unsqueeze(-1))
+        if _phase_on:
+            _c1.record()
+            _phase_dev["dequant_gemm"].append((_c0, _c1))
+            _phase_host["dequant_gemm_host"] += time.perf_counter() - _comp_host0
         e0 = e1
 
+    if _phase_on:
+        _e1.record()
+        # 只在这一层结束时同步一次，避免每个专家引入同步扰动。
+        torch.musa.synchronize()
+        def _sum_ev(name):
+            return sum(a.elapsed_time(b) for a, b in _phase_dev[name])
+        _wall_ms = (time.perf_counter() - _phase_t0) * 1000.0
+        print(
+            f"[phase] T={T} route={_phase_host['route']*1000:.1f}ms "
+            f"stage_host={_phase_host['host_stage']*1000:.1f}ms "
+            f"h2d_dev={_sum_ev('h2d'):.1f}ms scale_host={_phase_host['scale_host']*1000:.1f}ms "
+            f"scale_dev={_sum_ev('scale'):.1f}ms "
+            f"expert_host={_phase_host['dequant_gemm_host']*1000:.1f}ms "
+            f"expert_dev={_sum_ev('dequant_gemm'):.1f}ms total_wall={_wall_ms:.1f}ms",
+            flush=True,
+        )
     if os.environ.get("QFNMX_MOE_TIMING") == "1":
         _BULK_TIMING["calls"] += 1
         if _BULK_TIMING["calls"] % 10 == 0:
