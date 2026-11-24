@@ -6829,3 +6829,63 @@ grouped 内核，参照 xiaotu-llm `gpu_prefill.py` 的 `_gate_up_kernel_split` 
 - **Engram 应只 pin 一份**（与 TP 无关）：`engram.py` 里 `replication=per_node` 走 memfd 共享
   （TP 组共用一张表），`none` 则是**每 rank 一份匿名 mmap** ⇒ TP=2 会变 378 GiB。
   ⇒ 上 TP=2 前必须显式设 per_node，否则内存直接翻倍。
+
+## J191（2026-11-24）自写融合 MoE 内核首次跑通：**78.2 ms/层，比线上逐专家路径快 5.0×**（数值 PASS）
+
+### 1. 成果
+
+`tools/qfnmx_fused_moe.py`（新文件，本地真源）用 Triton 把
+**反量化(fp4→bf16) + gate/up + silu + down + 加权归约** 融进两个 grouped 内核，
+按专家分段（segmentation）一次算完整层，**全程不物化 bf16 权重**。
+
+| 路径 | ms/层（T=2048，384 专家） | 相对 |
+|---|---:|---:|
+| 线上逐专家（J190 微基准） | 393.1 | 1.00× |
+| **融合内核 BM64/BN64/BH64/W8** | **78.2** | **5.03×** |
+| 同 BM64/BN128/BH128/W8 | 164.2 | 2.39× |
+| 同 BM128/BN64/BH64/W8 | 233.4 | 1.68× |
+| 同 BM64/BN64/BH64/W4 | 103.0 | 3.82× |
+
+数值：`max|diff|=1.28e+02, rel=4.255e-03` vs 纯 torch 参考（fp32 逐专家）
+⇒ bf16 累加的正常量级，**PASS**。
+
+### 2. 三个移植中踩到的坑（都已修，写在这里省下一次重踩）
+
+1. **`from __future__ import annotations` 会让 Triton 认不出 `GKS: tl.constexpr = 32`**
+   —— 注解变成字符串后，内核里引用全局常量直接 `NameError`。
+   必须写成 `GKS = tl.constexpr(32)` 的**赋值**形式，且文件里不能有该 future import。
+2. **MUSA Triton 不支持 bf16 原子加**（`atomic_add does not support bf16`）。
+   xiaotu-llm 的 `_down_acc_is_fp32` 是同一个坑。改法：累加到 fp32 缓冲再 `copy_` 回 bf16。
+3. **尺度 broadcast 的维度顺序**：group 号必须是 `j // (GKS//2)`。
+   写成 `broadcast_to(scf[:, None, :], (BN, GKS//2, BK//GKS))` 再 reshape，
+   得到的组号是 `j % 2` ⇒ rel=1.077 的错结果。正确写法是 `scf[:, :, None]` → `(BN, BK//GKS, GKS//2)`。
+
+### 3. 一个决定后续路线的实测交叉验证（与 AGENTS.md §3 一致）
+
+- 本项目 `probe/tdot_sweep.py` 实测：**Triton `tl.dot` fp8 = 74 TFLOPS，bf16 = 90–95 TFLOPS**
+  ⇒ **在 Triton 里把权重换成 fp8 不会更快**（后端 fp8 路径差，且 `num_stages≥3` 还会非法访存）。
+- 本机 fp8 的 **703 TFLOPS 是厂商手写 GEMM** 的数字。
+⇒ 要吃到那份算力，必须走厂商 `_scaled_mm` 或 **TileLang 手写 tensor-core 调度**，
+而不是继续在 Triton 里调 block size。E2M1 的 8 个取值 × 2 的幂尺度在 e4m3 里**精确可表示**
+（本项目已验证 `MXFP4→FP8 LUT 展开 0 误差`），所以 fp8 计算在数值上是**无损**的。
+
+### 4. 术语纠正（用户 2026-11-24 明确）
+
+**SWA ≠ CED**，此前有 agent 混用过：
+- **SWA** = sliding-window attention（`sliding_window=128`），本树里对应
+  `decoder_swa_bounded_replay` / `DecoderReplayTail` 那条线。
+- **CED** = causal encoder-decoder：20 层因果编码器 + 20 层解码器，decoder 的全局 KV
+  由 encoder 末层隐状态投影得到，prefill 只跑编码器（激活 8B vs decode 16B）。
+
+### 5. CED 在本 checkpoint 上的真实状态（源码 + config 双向确认）
+
+- `config.json` 的 `text_config` **没有** encoder/decoder 计数字段：
+  `num_hidden_layers=40`、架构名 `DeepseekV41ForCausalLM`、`model_type=deepseek_v41_text`。
+- 跨层 KV 复用靠的是 `kv_source_layer_ids=[2,8,14,20]` + `candidate_source_layer_id=20`：
+  `kv_cache_configurator.py:2121` 只给 `kv_source_layers` 分配 KV 池，
+  `deepseek_v4.py:1495` 只给这些层建 compressor/indexer
+  ⇒ **层 21–39 共用第 20 层的压缩 KV**。
+- ⇒ 这是"跨层 KV 复用"，**不等于**"prefill 只算 20 层"。若强行按 CED 跳过 21–39 层的
+  全 token 计算，**prompt logprobs 会丢**（后 20 层只对最后一个 token 算），
+  而 `ruler` 的 C2/C3 正是比对 prompt logprob ⇒ 这是一次需要单独评估的架构改动，
+  不能和算子改造混做。上游主线（含 PR #40874 encoder-only prefill）可作参考实现。
