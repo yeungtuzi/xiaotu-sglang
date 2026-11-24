@@ -6493,3 +6493,17 @@ k8s 系统容器（dcgm-exporter/gpu-exporter 等）已自动恢复。
   8192×40×6 ≈ **200 万次专家调用** ⇒ 卡在第一次前向里。
 - **结论**：prefill 的专家必须走 **GPU 流式 + 分组 GEMM**（也正是目标里的硬性要求），
   CPU MoE 只用于 decode。下一步先 `--skip-server-warmup` 验证 decode 出 token，再实现 prefill 的 GPU 专家路径。
+
+## J172（2026-11-24）`--skip-server-warmup` 后服务**首次健康(200)**；单 token 前向 13 s 待剖析
+
+- 加 `--skip-server-warmup` 后：`/health` 从 503 变成 **200**（在容器内 curl；宿主侧因网络命名空间差异看到 000）。
+- 日志里的 prefill 批次：
+  ```
+  10:35:42  Prefill #new-token: 1     ← 首次（含 Triton JIT 编译）
+  10:38:05  Prefill #new-token: 1     ← 间隔 143 s
+  10:38:18  Prefill #new-token: 1     ← 间隔 13 s（稳态）
+  ```
+  ⇒ 稳态下 **1 token 前向 ≈ 13 s**（0.077 tok/s），远慢于"纯 CPU MoE 73 ms/token"的估算，
+  说明瓶颈不在 CPU 专家，而在**别的地方**（qsa DSv4 每层的 python/同步开销、或某个每层重算）。
+- `/generate` 请求 210 s 空返回、日志里没有对应 prefill 批次 ⇒ 请求没进调度器（API 侧问题，待查）。
+- 下一步：给 CPU MoE 与每层前后加计时探针，定位这 13 s 花在哪儿（预期是 per-layer 的 python 调度或设备同步）。
