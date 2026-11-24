@@ -785,3 +785,20 @@ max_abs_err=0.00000  rel=0.00000  ⇒ PASS
 
 **剩余待对拍**：带 top-k 索引的 fp8 全局槽位解码（`accumulate_fp8ds_global_slots_*`）与 sink 合并——
 这是 DSv4 真实解码"窗口 + 稀疏 top-k 两段合并"的第二种形态。
+
+### K.6 T4 全部四种形态在 MUSA 上对拍通过
+
+| 形态 | 内核入口 | 用途 | 结果 |
+|---|---|---|---|
+| ① 稀疏索引预填累加 | `accumulate_indexed_sparse_mla_attention_chunk` | prefill（top-k 块） | rel **2.2e-4** ✅ |
+| ② fp8 分页解码 | `accumulate_fp8ds_paged_sparse_mla_attention_chunk_multihead` | decode 的**最近窗口**段 | 误差 **0** ✅ |
+| ③ fp8 全局槽位（top-k）解码 | `accumulate_fp8ds_global_slots_sparse_mla_attention_chunk_multihead` | decode 的**稀疏 top-k** 段 | 误差 **0** ✅ |
+| ④ 两段合并 + attention sink | `merge_two_sparse_mla_subsets_with_sink` | 窗口 ⊕ top-k ⊕ sink | 误差 **0** ✅ |
+
+测试脚本：`tools/smoke_sparse_mla_triton.py`、`smoke_fp8ds_paged_mla.py`、`smoke_fp8ds_slots_mla.py`、`smoke_mla_merge_sink.py`。
+
+**语义确认**：sink 等价于"softmax 分母里多一个 logit 为 `attn_sink[h]` 的项"，
+两段输出按各自 lse 加权合并 —— 我们的 torch 参考按此写，与内核**逐元素零误差**，说明语义理解正确。
+
+⇒ **DSv4 的 MLA 注意力在 MUSA 上已经"数学完备"**（预填/解码/合并三种计算都有验证过的内核），
+剩下的工作是**工程对接**：把这些内核接到 qsa 的 KV cache 与 metadata 上，替换 flash_mla 调用。

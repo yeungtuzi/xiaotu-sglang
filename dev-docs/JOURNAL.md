@@ -6372,3 +6372,16 @@ qsa 的 DSv4 注意力后端**零 MUSA 适配**（只有 QSA/GDN 被厂商移植
   与 torch 参考（fp8 解码 + 软注意力）对拍：**max_abs_err=0, rel=0 ⇒ PASS**。
 - 说明：自写的 `_e4m3_uint8_to_f32` 与 torch 的 fp8 转换完全一致；KV 布局理解正确。
 - 至此**预填 + 解码两条 MLA 主路径都已在 MUSA 上验证**，剩下带 top-k 索引的 fp8 全局槽位解码与 sink 合并待对拍。
+
+## J166（2026-11-24）T4 收官：四种 MLA 形态全部在 MUSA 对拍通过
+
+| 形态 | 结果 |
+|---|---|
+| 稀疏索引预填累加 | rel 2.2e-4 ✅ |
+| fp8 分页解码（最近窗口段） | 误差 0 ✅ |
+| fp8 全局槽位解码（top-k 段） | 误差 0 ✅ |
+| 两段合并 + attention sink | 误差 0 ✅ |
+
+- 新增 `tools/smoke_fp8ds_slots_mla.py`、`tools/smoke_mla_merge_sink.py`。
+- sink 语义经对拍确认：分母多一个 logit=`attn_sink[h]` 的项；两段按 lse 加权合并。
+- ⇒ **DSv4 的 MLA 注意力在 MUSA 上已数学完备**，接下来是工程对接（接进 qsa 的 KV cache/metadata，替换 flash_mla）。
