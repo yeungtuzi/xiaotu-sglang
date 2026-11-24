@@ -2,12 +2,12 @@
 import sys, time
 sys.path.insert(0, "/h/sglang-qsa/python")
 import torch
-from sglang.kernels.ops.kvcache.qfnmx_store_v4 import store_v4, NOPE_DIM, ROPE_DIM, TOKEN_BYTES, SCALE_DIM
+from sglang.kernels.ops.kvcache.qfnmx_store_v4 import store_v4, NOPE_DIM, ROPE_DIM, TOKEN_BYTES, TOKEN_STRIDE, SCALE_DIM
 
 dev = "musa:0"
 torch.manual_seed(0)
 PAGE, NB, T = 256, 6, 700
-cache = torch.zeros(NB, PAGE, 1, TOKEN_BYTES + SCALE_DIM, dtype=torch.uint8, device=dev)
+cache = torch.zeros(NB, PAGE, 1, TOKEN_STRIDE, dtype=torch.uint8, device=dev)
 ref = cache.clone()
 x = (torch.randn(T, 512, device=dev) * 2).to(torch.bfloat16)
 idx = torch.randperm(NB * PAGE, device=dev)[:T].to(torch.int32)
@@ -27,7 +27,7 @@ qb = q.view(torch.uint8).view(T, NOPE_DIM)
 sb = (exp + 127).to(torch.uint8)
 bs = ref.stride(0)
 for t in range(T):
-    base = int(idx[t]) // PAGE * bs + int(idx[t]) % PAGE * TOKEN_BYTES
+    base = int(idx[t]) // PAGE * bs + int(idx[t]) % PAGE * TOKEN_STRIDE
     flat[base:base + NOPE_DIM] = qb[t]
     flat[base + NOPE_DIM:base + TOKEN_BYTES] = rope[t].view(torch.uint8)
     flat[base + TOKEN_BYTES:base + TOKEN_BYTES + 7] = sb[t]

@@ -1269,3 +1269,30 @@ BYTES_PER_PAGE = cache.shape[1]            # 实测 149760
 3. 对齐后再把写入换成对应的实现（upstream 内核或我们的向量化版），并复跑 ruler。
 
 在此之前，默认配置保持已验证的"循环版 store_v4 + CPU decode + GPU prefill"。
+
+### R.15 关键推理：**我们的 decode 内核很可能不是 cache 的真实读者**
+
+第 4 次尝试（把写入步长改成 584，与 decode 内核的 `stride(1)=584` 对齐）：
+
+- 独立对拍：**逐字节相同 ✅，0.60 ms / 700 token**（原 105 ms，约 175 倍）；
+- 接进真服务：health=200 能起，但第一个请求就让调度器**挂死**（watchdog 报 py-spy dump）。
+
+把四次实验排在一起看，得到一个重要的反向推论：
+
+| 写入步长 | 独立对拍 | 真服务 |
+|---|---|---|
+| 576（当前"已知可用"） | — | ✅ C3=0，正常 |
+| 585（= block_stride/page_size） | 不一致 | ❌ 1 token 4 分钟 |
+| upstream block-split | 不一致 | ❌ 请求超时 |
+| 584（= decode stride(1)） | **一致** | ❌ 挂死 |
+
+**如果 decode 真的按 584 读我们写的字节，那么"写到 584"只会更一致、不可能变慢/挂死。**
+⇒ 实际读 cache 的并不是我们那个解码内核（它可能读到的是另一块缓冲，或真实 `token_stride` 是别人写的），
+我们改写入布局只是**破坏了 qsa 自己的 prefill 反量化路径**（该路径才真正读这个 cache）。
+
+### R.16 决策：停止盲改 KV 写入，先把"谁读这个 cache"查明
+
+后续只有在**地面真值**下才动这块：
+在 prefill 后用 torch 独立算出若干 token 的 K，再**全块扫描** cache 找到它到底落在哪个偏移，
+以及运行时真实读它的代码路径（在 qsa 的 `dequantize_k_cache_paged_dsv4` 上加一次计数打印即可确认）。
+在那之前，默认配置保持"循环版 store_v4（576）+ CPU decode + GPU prefill"这一已验证组合。
