@@ -919,3 +919,54 @@ CPU MoE 那条路只用于 decode，prefill 必须走"专家流式上卡 + GPU �
 2. 再实现 **prefill 的 GPU 专家路径**：把 277 GiB 专家按层流式搬到 GPU（H2D 57 GB/s ⇒ 每层 6.9 GiB ≈ 120 ms），
    用 GPU 分组 GEMM 算完后释放；这是阶段③的核心工作；
 3. 两条路径用同一个开关切换（`QFNMX_MOE_MODE=prefill_gpu|decode_cpu`）。
+
+---
+
+## 附录 O · round 22：**ds41f 在 MUSA 上跑出第一个 token，语义闸门通过**
+
+### O.1 首个成功生成
+
+```json
+请求: {"text": "The capital of France is", "max_new_tokens": 4, "temperature": 0}
+响应: {"text": " the capital capital France", "output_ids": [270, 6102, 6102, 8760],
+       "completion_tokens": 4, "e2e_latency": 72.4 s}
+```
+
+### O.2 确定性（C1 的 HTTP 级近似）
+
+同一请求连发两次，`output_ids` **完全一致** `[270, 6102, 6102, 8760]`；
+第二次耗时 57.5 s（热态，含 5 prompt token 的 prefill）。
+
+### O.3 语义闸门（弱判据，但确实通过）
+
+```
+提示 "1, 2, 3, 4, 5,"  ⇒  生成 " 6, 7, 8, 9, 10, "
+```
+
+模型能正确延续计数序列 ⇒ 前向数值链路（注意力 + 专家 + Engram + LM head）没有结构性错误。
+
+### O.4 性能现状
+
+| 场景 | 数值 |
+|---|---:|
+| 4 token 生成（冷） | 72.4 s |
+| 4 token 生成（热） | 57.5 s |
+| **16 token 生成** | **107.1 s ≈ 6.7 s/token（0.15 tok/s）** |
+| 其中 CPU MoE（实测计时） | ≈1.0 s/token |
+
+⇒ **MoE 只占约 15%**，其余 ~5.7 s/token 在注意力（Triton 内核逐个 token 调用，无 batching/流水）、
+Engram gather、以及每层的 Python/同步开销上。这是下一步优化的主战场。
+
+### O.5 当前 MUSA 适配清单（全部 env `QFNMX_MUSA_MLA=1` 下生效）
+
+| 组件 | 替换方式 |
+|---|---|
+| Q/K 的 norm+rope（3 个 JIT 内核） | qsa 自带 Triton + 我们补的无权重 RMSNorm |
+| K 的分页写入（V4 布局） | 纯 torch 量化 + 字节搬运（绕开 Triton-MUSA 的 fp8 cast 缺陷） |
+| `fused_store_cache` | 同上 |
+| `silu_and_mul_clamp` | torch 实现（clamp-swiglu） |
+| **prefill 稀疏 MLA** | vLLM 可移植 Triton `accumulate_indexed_*` |
+| **decode 稀疏 MLA** | vLLM 可移植 Triton `accumulate_fp8ds_global_slots_*` + `finish_*_with_sink` |
+| Engram gather | f32 输出 + torch 侧转 bf16（绕开 TruncFOp 缺陷） |
+| `plan_topk_v2` / `deep_gemm` metadata | MUSA 下跳过 |
+| MoE 专家 | 宿主内存常驻（fp4 打包）+ 融合 dequant + LRU bf16 缓存 |

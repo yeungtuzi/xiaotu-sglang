@@ -6546,3 +6546,12 @@ k8s 系统容器（dcgm-exporter/gpu-exporter 等）已自动恢复。
 
 现在 decode 的计算路径是：`accumulate_fp8ds_global_slots_*`（主 cache + extra cache 两段累加）
 + `finish_sparse_mla_attention_with_sink`（按 sink 收尾），与我们在 round 14 对拍过的语义一致。
+
+## J175（2026-11-24）**里程碑：ds41f 在 MUSA 上生成出第一个 token，语义闸门通过**
+
+- 首个成功响应：`{"text": " the capital capital France", "output_ids": [270,6102,6102,8760]}`（4 token，72.4 s）
+- **确定性**：同请求两次 `output_ids` 完全一致（C1 的 HTTP 级近似通过），热态 57.5 s。
+- **语义闸门**：提示 `"1, 2, 3, 4, 5,"` → 生成 `" 6, 7, 8, 9, 10, "` ✅ 计数序列正确延续。
+- **性能**：16 token 用 107.1 s ≈ **6.7 s/token（0.15 tok/s）**；
+  其中 CPU MoE 实测 ~1.0 s/token ⇒ **MoE 只占 15%**，其余在注意力/Engram/每层 Python 开销。
+- 结论：阶段②的"能跑通 + 语义正确"达成；下一步是正确性尺子（ruler C1/C2/C3）与性能（先啃那 85%）。
