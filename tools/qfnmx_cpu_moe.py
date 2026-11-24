@@ -12,18 +12,35 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from collections import OrderedDict
 from typing import Optional
 
 import torch
+
+def _configure_threads():
+    n = int(os.environ.get("QFNMX_CPU_MOE_THREADS", "64"))
+    if n > 0:
+        torch.set_num_threads(n)
+    return n
+
+
+_configure_threads()
 
 _E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32)
 _LUT = torch.cat([_E2M1, -_E2M1])
 _GROUP = 32
 
 _CACHE: "OrderedDict[tuple, torch.Tensor]" = OrderedDict()
+_TIMING = {"calls": 0, "s": 0.0}
 _CACHE_BYTES = 0
 _LOCK = threading.Lock()
+
+
+def _layer_key(layer) -> int:
+    """稳定的层标识：优先 layer_id，否则用模块实例 id（每层一个 FusedMoE 实例）。"""
+    lid = getattr(layer, "layer_id", None)
+    return int(lid) if isinstance(lid, int) and lid >= 0 else id(layer)
 
 
 def _cache_limit() -> int:
@@ -139,8 +156,9 @@ def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
 
     K = ids.shape[1]
     out = torch.zeros(T, H, dtype=torch.float32)
+    _t0 = time.perf_counter() if os.environ.get("QFNMX_MOE_TIMING") == "1" else 0.0
 
-    layer_id = int(getattr(layer, "layer_id", -1))
+    layer_id = _layer_key(layer)
     flat_ids = ids.reshape(-1)
     flat_w = wts.reshape(-1)
     for e in torch.unique(flat_ids).tolist():
@@ -150,10 +168,20 @@ def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
         tok = sel // K
         w13, w2 = _get_expert(layer, layer_id, e)
         xi = xc[tok]                                  # [n, H]
-        g = xi @ w13[: w13.shape[0] // 2].T
-        u = xi @ w13[w13.shape[0] // 2 :].T
+        half = w13.shape[0] // 2
+        g = torch.nn.functional.linear(xi, w13[:half])
+        u = torch.nn.functional.linear(xi, w13[half:])
         act = torch.nn.functional.silu(g) * u         # [n, I]
-        y = act @ w2.T                                # [n, H]
+        y = torch.nn.functional.linear(act, w2)       # [n, H]
         out.index_add_(0, tok, y.float() * flat_w[sel].unsqueeze(-1))
 
+    if _t0:
+        _TIMING["calls"] += 1
+        _TIMING["s"] += time.perf_counter() - _t0
+        if _TIMING["calls"] % 40 == 0:
+            print(
+                f"[qfnmx moe] calls={_TIMING['calls']} avg={_TIMING['s']/_TIMING['calls']*1000:.1f} ms"
+                f" total={_TIMING['s']:.1f}s cache={len(_CACHE)} experts",
+                flush=True,
+            )
     return out.to(device, non_blocking=False).to(hidden_states.dtype)

@@ -6507,3 +6507,27 @@ k8s 系统容器（dcgm-exporter/gpu-exporter 等）已自动恢复。
   说明瓶颈不在 CPU 专家，而在**别的地方**（qsa DSv4 每层的 python/同步开销、或某个每层重算）。
 - `/generate` 请求 210 s 空返回、日志里没有对应 prefill 批次 ⇒ 请求没进调度器（API 侧问题，待查）。
 - 下一步：给 CPU MoE 与每层前后加计时探针，定位这 13 s 花在哪儿（预期是 per-layer 的 python 调度或设备同步）。
+
+## J173（2026-11-24）CPU MoE 提速 12 倍；请求首次**跑完 prefill 进入 decode**
+
+### 三个真 bug / 优化
+1. **缓存键错误**：`layer_id = getattr(layer, "layer_id", -1)` 在 FusedMoE 上不存在 ⇒ 所有层共用键 `-1`，
+   缓存互相覆盖（既慢又可能用错权重）。改成 `_layer_key(layer)`（优先 layer_id，否则模块实例 id）。
+2. **线程数**：服务进程默认线程数远小于最优值 ⇒ 加 `_configure_threads()`，默认 64（`QFNMX_CPU_MOE_THREADS` 可覆盖）。
+3. **矩阵乘走慢路径**：`xi @ w13[:half].T` 的转置视图让 CPU BLAS 走慢路径 ⇒ 改 `F.linear(xi, w13[:half])`。
+
+效果（同一 token，`QFNMX_MOE_TIMING=1` 实测）：
+
+| 指标 | 修改前 | 修改后 |
+|---|---:|---:|
+| 冷启动首 token（40 层） | 64.2 s | **15.4 s** |
+| 热态每 token | ~3.6 s | **~1.0 s**（≈0.83 tok/s） |
+
+### 又清掉两个 JIT/依赖卡点
+- `dsv4/metadata.py`：`import deep_gemm` → MUSA 下跳过（该库是 CUDA 专用）；
+- `dsv4/topk.py::plan_topk_v2`：其 plan 只被 CUDA topk_v2 内核消费，MUSA 下**保持"未写入"**即可
+  （源码注释本身说明小 batch / 无 cluster 设备就是这样）。
+
+### 里程碑
+带 `--skip-server-warmup` 后：`/health` = 200；`/generate` 请求**能跑完 prefill 并进入 decode**，
+在 decode 的 indexer metadata 处被 `topk_v2` JIT 挡住（已patch）。
