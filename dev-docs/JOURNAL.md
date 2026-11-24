@@ -6351,3 +6351,15 @@ qsa 的 DSv4 注意力后端**零 MUSA 适配**（只有 QSA/GDN 被厂商移植
 
 ⇒ **J-a（换编译器）放弃**，判定依据是两次实测 + 版本对照，不是猜测。
 ⇒ **J-b（Triton 重写 T1–T4）成为主路线**；torch C++ 扩展（C++17）只作为单点性能备选。
+
+## J164（2026-11-24）重大进展：可移植 Triton sparse-MLA 在 MUSA 上对拍通过
+
+- 在 xiaotu-llm 的 `patches/upstream/pr3-sm80-port.patch` 里挖到 **3517 行的 `sparse_mla_kernels.py`**（23 个 Triton 内核），
+  即他们为 SM80（无 FlashMLA）写的**可移植稀疏 MLA**：预填累加、fp8 分页解码、在线 softmax 合并、sink。
+  已 vendor 到 `third_party/ref_vllm_sparse_mla/`（Apache-2.0）。
+- 自建最小 `vllm` 垫片（`tools/musa_shim/`）+ 烟雾测试 `tools/smoke_sparse_mla_triton.py`：
+  在 MUSA GPU1 上跑 `accumulate_indexed_sparse_mla_attention_chunk`，与 torch 参考对拍
+  **max_abs_err=1e-5, rel=2.2e-4 ⇒ PASS**。
+- 适配点全是机械性的：119 处 `.is_cuda` 断言改 `device.type != "cpu"`；`vllm.platforms` 用垫片；
+  `_e4m3_uint8_to_f32` 自写（fp8 路径待对拍）；内核吃 gather 好的 `kv_flat`，不绑定 cache 布局。
+- ⇒ **T4（MLA 注意力）从"自写"变成"现成且已验证"**，下一步对拍 fp8 分页解码，再接进 qsa 后端。

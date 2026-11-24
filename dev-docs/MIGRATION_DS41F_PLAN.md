@@ -723,3 +723,49 @@ $ 不加 -arch 时默认目标 = mp_21
 | torch C++ 扩展（`-std=c++17` + mcc） | **局部备选**：若某个 Triton 内核性能不达标，可把该内核用 C++17 写（绕开 concepts），单点优化 |
 
 一句话：**不再和工具链较劲，用 Triton 把 DSv4 的注意力链路重写出来。**
+
+---
+
+## 附录 K · round 12：**找到了可移植 Triton sparse-MLA，并在 MUSA 上跑通对拍**
+
+### K.1 来源：xiaotu-llm 的 SM80 移植补丁
+
+`/root/lvllm/repos/xiaotu-llm/patches/upstream/pr3-sm80-port.patch`（272 KB）里以**新文件**形式包含：
+
+| 文件 | 行数 | 内容 |
+|---|---:|---|
+| `vllm/v1/attention/backends/mla/sparse_mla_kernels.py` | **3517** | **23 个 Triton 内核**：稀疏 MLA 预填累加、fp8 KV 分页解码、在线 softmax 合并、sink 处理 |
+| `sparse_mla_env.py` | 119 | 开关与块大小选择 |
+| `nvidia/ops/{fp8_einsum,sm12x_mqa,sm12x_deep_gemm_fallbacks}.py` | 320/756/711 | fp8 einsum、MQA、SM12x 退化路径 |
+
+已 vendor 到 `third_party/ref_vllm_sparse_mla/`（Apache-2.0，保留 SPDX 头）。
+
+### K.2 实测：在 MUSA 上跑通并逐元素对拍
+
+自建最小 `vllm` 垫片（`tools/musa_shim/`，只提供 `triton_utils`/`next_power_of_2`/`fp8_utils`/`envs`/`platforms` 的最小实现）
++ `tools/smoke_sparse_mla_triton.py`，在 MUSA（GPU1）上跑 `accumulate_indexed_sparse_mla_attention_chunk`：
+
+```
+T=4, H=2, D=512, N=2048, C=128, lens=[128,96,64,32]
+max_abs_err=0.00001   rel=0.00022   ⇒ PASS
+```
+
+（参考值用 torch 逐 token 算 softmax@gather(kv) 得到。）
+
+⇒ **T4（MLA 注意力）从"要自己写"变成"已验证可用的现成内核"**，这是本轮最大的收益。
+
+### K.3 适配清单（很小，且全是机械性的）
+
+| 项 | 改动 |
+|---|---|
+| `.is_cuda` 断言 | 119 处，MUSA 张量恒 False ⇒ 改成 `device.type != "cpu"`（已在垫片里验证） |
+| `vllm.platforms` 依赖 | MUSA 一律视为"可移植 Triton 路径"（垫片已实现） |
+| `_e4m3_uint8_to_f32` | 自写等价实现（e4m3 位展开），fp8 解码路径才用到，**待对拍** |
+| KV 布局 | 内核吃"gather 好的 `kv_flat` + indices/lens"，**不绑定具体 cache 布局** ⇒ 我们自己 gather |
+| 在线 softmax 状态 | `max_score/denom/acc` 由调用方持有 ⇒ 与 qsa 的 metadata 结构可对接 |
+
+### K.4 下一步
+
+1. 对拍 **fp8 分页解码内核**（`accumulate_fp8ds_paged_sparse_mla_attention_chunk_multihead`）——decode 主路径；
+2. 把这两条（预填累加 / 解码分页）接进 qsa 的 `DeepseekV4AttnBackend`，替换 flash_mla 调用；
+3. 预填跑通后即满足"**GPU prefill**"硬性要求，再谈性能。
