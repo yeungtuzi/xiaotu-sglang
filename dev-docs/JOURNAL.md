@@ -6363,3 +6363,12 @@ qsa 的 DSv4 注意力后端**零 MUSA 适配**（只有 QSA/GDN 被厂商移植
 - 适配点全是机械性的：119 处 `.is_cuda` 断言改 `device.type != "cpu"`；`vllm.platforms` 用垫片；
   `_e4m3_uint8_to_f32` 自写（fp8 路径待对拍）；内核吃 gather 好的 `kv_flat`，不绑定 cache 布局。
 - ⇒ **T4（MLA 注意力）从"自写"变成"现成且已验证"**，下一步对拍 fp8 分页解码，再接进 qsa 后端。
+
+## J165（2026-11-24）fp8 分页解码内核在 MUSA 对拍通过（误差 0）
+
+- 新增 `tools/smoke_fp8ds_paged_mla.py`：按参考内核源码确定的 V4.1 KV 布局构造真实分页 cache
+  （每 token 448B fp8(e4m3) + 64×bf16 + 8B e8m0 scale；每个 block 末尾是 scale 区）。
+- 在 MUSA GPU1 跑 `accumulate_fp8ds_paged_sparse_mla_attention_chunk_multihead`，
+  与 torch 参考（fp8 解码 + 软注意力）对拍：**max_abs_err=0, rel=0 ⇒ PASS**。
+- 说明：自写的 `_e4m3_uint8_to_f32` 与 torch 的 fp8 转换完全一致；KV 布局理解正确。
+- 至此**预填 + 解码两条 MLA 主路径都已在 MUSA 上验证**，剩下带 top-k 索引的 fp8 全局槽位解码与 sink 合并待对拍。

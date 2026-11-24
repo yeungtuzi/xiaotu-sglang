@@ -769,3 +769,19 @@ max_abs_err=0.00001   rel=0.00022   ⇒ PASS
 1. 对拍 **fp8 分页解码内核**（`accumulate_fp8ds_paged_sparse_mla_attention_chunk_multihead`）——decode 主路径；
 2. 把这两条（预填累加 / 解码分页）接进 qsa 的 `DeepseekV4AttnBackend`，替换 flash_mla 调用；
 3. 预填跑通后即满足"**GPU prefill**"硬性要求，再谈性能。
+
+### K.5 解码路径也对拍通过（fp8 分页）
+
+`tools/smoke_fp8ds_paged_mla.py` 构造真实的 V4.1 KV 分页布局（每 token 448B fp8 + 64×bf16 + 8B e8m0 scale），
+在 MUSA GPU1 上跑 `accumulate_fp8ds_paged_sparse_mla_attention_chunk_multihead`：
+
+```
+T=4, H=2, block_size=64, seq_lens=[100,80,60,40], gather_lens 同上
+max_abs_err=0.00000  rel=0.00000  ⇒ PASS
+```
+
+⇒ 预填（稀疏索引累加）与解码（fp8 分页）**两条主路径都已在 MUSA 验证**，
+自写的 `_e4m3_uint8_to_f32` 也与 torch 的 fp8 解码完全一致（误差 0）。
+
+**剩余待对拍**：带 top-k 索引的 fp8 全局槽位解码（`accumulate_fp8ds_global_slots_*`）与 sink 合并——
+这是 DSv4 真实解码"窗口 + 稀疏 top-k 两段合并"的第二种形态。
