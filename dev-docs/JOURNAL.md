@@ -6385,3 +6385,11 @@ qsa 的 DSv4 注意力后端**零 MUSA 适配**（只有 QSA/GDN 被厂商移植
 - 新增 `tools/smoke_fp8ds_slots_mla.py`、`tools/smoke_mla_merge_sink.py`。
 - sink 语义经对拍确认：分母多一个 logit=`attn_sink[h]` 的项；两段按 lse 加权合并。
 - ⇒ **DSv4 的 MLA 注意力在 MUSA 上已数学完备**，接下来是工程对接（接进 qsa 的 KV cache/metadata，替换 flash_mla）。
+
+## J167（2026-11-24）T1 替换 3/10：rope 与两处 norm+rope 已走 Triton
+
+- `fused_rope`：qsa 自带 HIP/XPU 分支已有 Triton 实现，把 MUSA 加进条件即可；
+- `fused_norm_rope`、`main_q_norm_rope`：新增 `qfnmx_musa_ops.py`，用"torch 无权重 RMSNorm + qsa 的 Triton RoPE"组合；
+- 读 `main_norm_rope.cuh` 确认：这些 norm **不乘 weight**，RoPE 为交错式，与 `apply_rotary_emb_triton` 一致。
+- 当前阻塞点推进到 **`main_k_norm_rope_flashmla`**（K 的 norm+rope+分页写入，KVLayout V4.1 布局）。
+- 剩余 JIT 内核约 7 个：K 写入、indexer q 的 Hadamard+FP4、topk_v1/v2、compress 等。

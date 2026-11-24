@@ -802,3 +802,33 @@ max_abs_err=0.00000  rel=0.00000  ⇒ PASS
 
 ⇒ **DSv4 的 MLA 注意力在 MUSA 上已经"数学完备"**（预填/解码/合并三种计算都有验证过的内核），
 剩下的工作是**工程对接**：把这些内核接到 qsa 的 KV cache 与 metadata 上，替换 flash_mla 调用。
+
+---
+
+## 附录 L · round 15：开始替换 nvcc-JIT 内核（T1 已完成 3/10）
+
+### L.1 已替换（走 qsa 自带的 Triton 实现）
+
+| JIT 内核 | 替换方式 | 状态 |
+|---|---|---|
+| `fused_rope` | qsa 本来就有 HIP/XPU 分支用 `apply_rotary_emb_triton`，把 MUSA 加进条件 | ✅ |
+| `fused_norm_rope` | 新增 `qfnmx_musa_ops.fused_norm_rope_inplace_triton_musa`（无权重 RMSNorm + Triton RoPE） | ✅ |
+| `main_q_norm_rope` | 新增 `qfnmx_musa_ops.fused_q_norm_rope_triton`（同上，写 q_output） | ✅ |
+
+关键事实（读 `main_norm_rope.cuh` 确认）：这些 norm 都是**无权重**的
+（只乘 `rsqrt(mean(x²)+eps)`，不乘 `q_norm.weight`），RoPE 是**交错式**（`(2i,2i+1)` 成对），
+与 qsa 自带 Triton `apply_rotary_emb_triton` 的约定一致。
+
+### L.2 剩余 JIT 内核（按阻塞顺序）
+
+| # | 内核 | 作用 | 状态 |
+|---:|---|---|---|
+| 1 | `main_k_norm_rope_flashmla` | K：RMSNorm + RoPE + **写入分页 KV cache**（KVLayout V4.1：448B fp8 + 64×bf16 + 8B scale） | ⏳ **当前阻塞点** |
+| 2 | `main_q_indexer_rope_hadamard_fp4_quant` | indexer 的 q：RoPE + Hadamard + FP4 量化 | 待做 |
+| 3 | `topk_v1/v2/bf16_small` | 候选块打分后的 top-k | 待做（qfn 有可复用 topk 内核） |
+| 4 | `kv_norm_rope_store` / `compress.*` | 压缩 KV 的构建（ratio 1/2） | 待做 |
+
+### L.3 迭代方式
+
+每替换一个内核就重启服务（约 7 分钟）并看下一个报错——**由真实调用链驱动**，
+不预先猜顺序。当前已从"第一个 prefill 就死"推进到"KV cache 写入阶段"。
