@@ -6710,3 +6710,67 @@ kcache=(834, 256, 1, 584)  dtype=uint8   slot_min=-1  slot_max=257  sink=True
 - `store_v4` 现支持 `QFNMX_STORE_LAYOUT=legacy|block` + `QFNMX_STORE_V4_VECTOR=0|1`。
 - 已用 **block + 向量化 + 探针** 在干净 GPU（0MiB）上重跑真服务，待验证 C3 与 prefill 耗时。
 - 新增交接文档 `dev-docs/HANDOFF_DS41F_2026-11-24.md`（含新会话启动 prompt）。
+
+## J189（2026-11-24）**block 布局在真服务全绿（C1=C2=C3=0）**；prefill 2048 提升 2.03×；定位并修掉向量化 store 的非法访存
+
+### 1. 结论先行
+
+| 项 | 结果 |
+|---|---|
+| block + 向量化 store，ruler `--len 520 560` | **C1=0 / C2=0（518 位）/ C3=0 / VERDICT: PASS** |
+| prefill 2048 token | 冷 22.41 s（91.4 tok/s）→ 热 **19.85 s（103.2 tok/s）**；旧基线 40.3 s（50.9）⇒ **2.03×** |
+| prefill 8192 token | 冷 **34.32 s（238.7 tok/s）**；旧基线 42.9 s（190.9）⇒ **1.25×** |
+| 探针 | **store ptr == dequant ptr == 1102512652288**，`s_off=147456=page_size*576` ⇒ 两侧确实同一块 cache、且都是 block 布局 |
+| MoE 路由 | `uniq_experts` 每层 39–167 / 384（T=100）⇒ **没有路由退化** |
+
+⇒ **J188 的"legacy 才是历史可用、block 未在真服务验证"彻底翻案**：block 是真服务里第一个全绿布局，
+且比 legacy 循环版快 2 倍（正是 prefill 里原来占 42% 的那块）。
+
+### 2. 崩溃与修复（本轮最重要的工程发现）
+
+第二次 8192 token prefill 时服务**整个 abort**：
+
+```
+RuntimeError: MUSA error: an illegal memory access was encountered
+  ... qfnmx_cpu_moe.py:271  experts = torch.unique(flat_ids)   ← 只是最先撞到同步点
+Fatal Python error: Aborted
+```
+
+**根因**：`out_loc` 里带 **-1**（该 token 尚未分配 KV 槽）。
+- 循环版 `flat[-2880:...] = ...` 用 Python 负索引**回绕**，只是写错位置、不崩；
+- 向量化版 `index_copy_` 拿到**负索引 = 非法访存** ⇒ 异步炸在下一个 `torch.unique`。
+
+**修法**（`tools/qfnmx_store_v4.py`）：
+1. 入口先滤掉 `idx < 0` 的 token（并用 `[who] store idx: neg=N` 打印计数）；
+2. data/scale 两侧都加**地址越界断言**（Python 侧报错，绝不踩显存）。
+
+修后独立对拍：`layout=block vector=1 逐字节相同: True PASS`，1.11 ms / 700 token。
+
+> ⚠️ 教训：`index_copy_` 与 Python 切片对"负索引"语义**完全不同**（前者不校验、直接野指针）。
+> 任何从 SGLang `out_loc` 取来的槽位，用前必须先滤负值。
+
+### 3. CPU prefill 路径的效率问题（用户指出，实测确认）
+
+| 实测 | 值 |
+|---|---|
+| 100 token 走 CPU prefill（阈值 512 时） | **约 240 s ⇒ 0.42 tok/s**（日志 `input throughput 0.36`） |
+| 参考：xiaotu-llm 在 2×EPYC 9654 上 CPU prefill | **≈100 tok/s** |
+| 参考：xiaotu-llm 在 2×Hygon 7385 上 CPU prefill | ≈15–19.5 tok/s |
+
+本机是 2×EPYC 9T34（Genoa 64 核、AVX-512 BF16/VNNI），与 9654 同代 ⇒ **应有 ~50–100 tok/s 量级，
+当前慢了 200×**。已定位的两个结构性原因：
+
+1. **`_materialize` 每次都把 fp4 反量化成 bf16**（torch LUT + 两次 gather，~25–70 ms/专家），
+   而缓存只有 64 GiB（≈1800 个专家 / 共 15360 个，命中率约 12%）⇒ 100 token 一层要反量化 ~80 个专家；
+2. **逐专家小 GEMM**（每专家只摊到约 10 个 token）⇒ 算术强度极低。
+
+⇒ 正确做法（与 xiaotu-moe 一致）：**融合 dequant + GEMM**，绝不物化 bf16；配合 NUMA 分片 + 每片 ~32 线程。
+本轮先把阈值降到 64（短 prompt 也走 GPU prefill），CPU 路径的提速列为下一轮专项。
+
+### 4. 环境/运维
+
+- 崩溃后 GPU1 仍显示 71694 MiB（teardown 里 "Waiting 60 s for CUDA coredumps"），
+  服务自己的 `kill_process_tree` 结束后**自动归零**，未人工 kill。
+- 再次实证：**`pgrep -f sglang.launch_server` 会匹配到自己的命令行**（返回 1，误判"还有进程"）；
+  必须 `ps -eo args | grep [s]glang`。
+- 容器里只有 defunct 僵尸（`[sglang::schedul] <defunct>`），不占显存。

@@ -32,6 +32,7 @@ GROUP = 64
 FP8_MAX = 448.0
 
 _DEBUG_PTR = [False]
+_DEBUG_IDX = [False]
 
 
 def _layout() -> str:
@@ -49,6 +50,31 @@ def store_v4(
         return
     assert input.shape[1] == NOPE_DIM + ROPE_DIM, f"unexpected head dim {input.shape[1]}"
 
+    idx = indices.to(torch.int64).view(-1)
+    if idx.numel() != T:
+        raise RuntimeError(f"store_v4: indices {idx.numel()} != T {T}")
+
+    # ⛔ **必须先滤掉负槽位**：SGLang 的 out_loc 里可能带 -1（该 token 尚未分配 KV 槽，
+    #    例如 chunked prefill 的填充位）。循环版写 `flat[-N:]` 只会静默回绕写错位置；
+    #    而向量化版 `index_copy_` 遇到负索引 = **非法访存**（2026-11-24 实测：8192 token
+    #    第二次 prefill 直接 `MUSA error: an illegal memory access was encountered`）。
+    neg = idx < 0
+    n_neg = int(neg.sum())
+    if n_neg:
+        keep = ~neg
+        input = input[keep]
+        idx = idx[keep]
+        T = input.shape[0]
+        if T == 0:
+            return
+    if os.environ.get("QFNMX_WHO_READS") == "1" and not _DEBUG_IDX[0]:
+        _DEBUG_IDX[0] = True
+        print(
+            f"[who] store idx: n={idx.numel()} neg={n_neg} "
+            f"min={int(idx.min())} max={int(idx.max())}",
+            flush=True,
+        )
+
     x = input.to(torch.float32)
     nope, rope = x[:, :NOPE_DIM], input[:, NOPE_DIM:].contiguous()
 
@@ -65,7 +91,6 @@ def store_v4(
     q_bytes = q.view(torch.uint8).view(T, NOPE_DIM).contiguous()
     scale_bytes = (exp + 127).to(torch.uint8)              # [T, 7]
 
-    idx = indices.to(torch.int64).view(-1)
     block_idx = (idx // page_size)
     pos = (idx % page_size)
     block_stride = cache.stride(0)
@@ -81,6 +106,7 @@ def store_v4(
         )
 
     block_base = block_idx * block_stride
+    n_flat = flat.numel()
 
     if layout == "block":
         # 权威布局：数据在块首按 pos*576 排，scale 在块尾按 pos*8 排
@@ -91,6 +117,18 @@ def store_v4(
         # 注意：这里必须与历史版本逐字节一致（C3=0 的基线），不要改成 pos*584
         data_base = block_base + pos * TOKEN_BYTES
         s_base = data_base + TOKEN_BYTES
+
+    # 地址越界在 Python 侧就拦下（宁可报错，也不要踩爆显存/静默写坏）
+    if int(data_base.max()) + TOKEN_BYTES > n_flat or int(data_base.min()) < 0:
+        raise RuntimeError(
+            f"store_v4({layout}): data 越界 [{int(data_base.min())}, "
+            f"{int(data_base.max()) + TOKEN_BYTES}) vs n_flat={n_flat}"
+        )
+    if int(s_base.max()) + SCALE_DIM > n_flat or int(s_base.min()) < 0:
+        raise RuntimeError(
+            f"store_v4({layout}): scale 越界 [{int(s_base.min())}, "
+            f"{int(s_base.max()) + SCALE_DIM}) vs n_flat={n_flat}"
+        )
 
     if os.environ.get("QFNMX_STORE_V4_VECTOR", "0") != "1":
         # 逐 token 路径（历史版本，C3=0 已验证；T=2048 时约 19 s）
