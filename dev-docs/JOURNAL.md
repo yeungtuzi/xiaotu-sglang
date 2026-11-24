@@ -6452,3 +6452,35 @@ qsa 的 DSv4 注意力后端**零 MUSA 适配**（只有 QSA/GDN 被厂商移植
   docker info | grep "Docker Root Dir"   # 应显示 /data/docker
   ```
   预计停机 = rsync 时间（156 GB，本机跨 LV 约 5–15 分钟）。
+
+### J169 续二：docker data-root 迁到 /data —— **已完成**（`/` 从 100% → 12%）
+
+按用户指示用 `sudo`（密码同用户名）执行：
+
+| 步骤 | 结果 |
+|---|---|
+| `mkdir -p /data/docker` | ✅ |
+| 第一遍 rsync（docker 仍在跑，不影响业务） | 355 G 复制完成 |
+| `systemctl stop docker` → 第二遍增量 rsync | 秒级完成 |
+| `/etc/docker/daemon.json` 加 `"data-root": "/data/docker"` | ✅（JSON 校验通过） |
+| `systemctl start docker` | ✅ `Docker Root Dir: /data/docker`，47 个镜像、173 个容器都在 |
+| 删除旧 `/var/lib/docker` | ✅ **`/` 从 146G 用/87G 可用 → 27G 用/207G 可用（12%）** |
+
+副作用处理：`sgl52run` 首次 `docker start` 报了一次瞬时失败（daemon 启动竞态），重试即成功；
+k8s 系统容器（dcgm-exporter/gpu-exporter 等）已自动恢复。
+
+### 运维注意（已改）
+- `sgltest` 容器已被先前 prune 删除；**上传工具改用 sgl52run**：
+  `SGL_CONTAINER=sgl52run python3 tools/put.py <本地> /h/<名字>`（容器内挂载点是 `/h`，不是 `/home/mccuseradmin/s5000`）。
+
+## J170（2026-11-24）定位并绕开 Triton-MUSA 的 fp8/bf16 cast 崩溃：是 **engram_gather**
+
+- 用 `tools/smoke_engram_gather.py` 在**独立脚本**里复现了 abort（不再是 7 分钟一次的服务重启）：
+  ```
+  ElementwiseOpToLLVM.cpp:454 Assertion `inElemTy.isF32() && "unsupported conversion"' failed
+  ```
+- 二分实验：把内核的 `out.to(tl.bfloat16)` 改成 `out.to(tl.float32)`、输出缓冲改 f32
+  ⇒ **编译通过且与 torch 参考逐元素误差 0.0**。
+  ⇒ 触发者就是 engram gather 里的 **f32→bf16 截断**（Triton-MUSA 的 TruncFOp 只接受 f32 源）。
+- 落地修法（`QFNMX_MUSA_MLA=1` 下）：`engram.py::_owned_rows` 让 gather 写 **f32**，再在 torch 侧 `.to(bfloat16)`。
+- 顺带修 `engram_gather.py` 的 `ids.is_cuda` 断言（MUSA 张量恒 False → 改 `device.type != "cpu"`）。
