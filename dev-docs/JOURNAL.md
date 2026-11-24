@@ -6531,3 +6531,18 @@ k8s 系统容器（dcgm-exporter/gpu-exporter 等）已自动恢复。
 ### 里程碑
 带 `--skip-server-warmup` 后：`/health` = 200；`/generate` 请求**能跑完 prefill 并进入 decode**，
 在 decode 的 indexer metadata 处被 `topk_v2` JIT 挡住（已patch）。
+
+## J174（2026-11-24）decode 注意力接上 Triton 内核；连清 4 个卡点
+
+本轮把 decode 的 MLA 也换成了已验证的可移植 Triton 内核（`flash_mla_with_kvcache_musa`），
+过程中依次清掉 4 个卡点：
+
+| # | 卡点 | 处理 |
+|---:|---|---|
+| 1 | `AttributeError: _flash_mla_with_kvcache` | decode 分支改为派发到 `flash_mla_with_kvcache_musa` |
+| 2 | `AttributeError: _swa_interleaved`（只有 flashmla 初始化路径才设置） | MUSA 下跳过 flashmla 的 sched-meta 预计算 |
+| 3 | `_PAGE_SIZE` 未定义 | 用 `QFNMX_KV_PAGE_SIZE`（默认 256，与 `--page-size` 一致） |
+| 4 | `assert k_cache.dtype == torch.uint8` | 缓存是 fp8 视图 ⇒ 调内核前 `view(torch.uint8)` |
+
+现在 decode 的计算路径是：`accumulate_fp8ds_global_slots_*`（主 cache + extra cache 两段累加）
++ `finish_sparse_mla_attention_with_sink`（按 sink 收尾），与我们在 round 14 对拍过的语义一致。
