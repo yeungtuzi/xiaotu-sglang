@@ -694,3 +694,32 @@ $ 不加 -arch 时默认目标 = mp_21
 用正确的 include 路径（`kernels/jit/csrc` 需要挂到 `sgl_kernel/` 下）跑一次 mcc 编译。
 编过 ⇒ DSv4 的 15 个 JIT 内核很可能整体可用，工作量从"重写"降到"改编译器";
 编不过 ⇒ 立刻转 J-b，不再纠缠。
+
+### J.4 试金石结果：**J-a 不可行**（工具链级阻塞，不是内核代码问题）
+
+用 mcc 编 `deepseek_v4/rope.cuh`（最小、无 MMA）实测：
+
+| 尝试 | 结果 |
+|---|---|
+| `-std=c++20` | ❌ 失败在 **libstdc++ 11 的 `<bits/iterator_concepts.h>:979`**（`ranges::__cust_access::__begin`），由 `tvm_ffi` 的 `std::array<std::pair<DLDeviceType,const char*>,16>` 触发 |
+| `-std=c++17` | ❌ 失败在 `sgl_kernel/bits.h`：`std::unsigned_integral` / `std::has_single_bit` / `std::bit_ceil` 全是 **C++20** |
+
+根因（工具链层面，非我们代码）：
+
+| 组件 | 现状 | 需要 |
+|---|---|---|
+| 编译器 | mcc = **clang 14.0.0**（`/usr/local/musa/bin/clang++`） | C++20 稳定需 clang ≥ 15 |
+| 标准库 | **GCC 11**（系统唯一，`apt` 无 g++-12） | GCC ≥ 12（clang14+GCC11 的 concepts/ADL 缺陷是已知问题） |
+| 框架头 | `sgl_kernel/{vec,type,utils,deepseek_v4/*}.cuh` 用 **concepts/requires/ranges** | 需 C++20 |
+
+⇒ **J-a 放弃**。要在 MUSA 用这批内核，得先解决"clang14 + libstdc++11 + C++20"这个与本项目无关的工具链矛盾，代价不可控。
+
+### J.5 定案：走 J-b（Triton 重写），并把 C++ 扩展作为局部备选
+
+| 路线 | 结论 |
+|---|---|
+| **Triton 重写 T1–T4** | **主路线**（Triton-MUSA 3.6.0，qfn 已验证；不需要 nvcc/clang14-C++20） |
+| torch 参考实现 | 只做数值对拍基准 |
+| torch C++ 扩展（`-std=c++17` + mcc） | **局部备选**：若某个 Triton 内核性能不达标，可把该内核用 C++17 写（绕开 concepts），单点优化 |
+
+一句话：**不再和工具链较劲，用 Triton 把 DSv4 的注意力链路重写出来。**

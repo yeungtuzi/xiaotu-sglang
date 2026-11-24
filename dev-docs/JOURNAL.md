@@ -6340,3 +6340,14 @@ qsa 的 DSv4 注意力后端**零 MUSA 适配**（只有 QSA/GDN 被厂商移植
   能否编过取决于它是否用了 CUDA 专有原语。
 - ⇒ 下一轮先做**试金石**：用正确 include 路径编 `rope.cuh`（无 MMA、最小），
   过则 15 个 DSv4 JIT 内核整体可期（工作量从"重写"降为"换编译器"），不过则转 Triton 重写。
+
+## J163（2026-11-24）试金石判定：mcc 走不通（clang14+libstdc++11+C++20），转 Triton 重写
+
+试编 `deepseek_v4/rope.cuh`：
+- `-std=c++20` ❌ 卡在 libstdc++ 11 的 `iterator_concepts.h:979`（clang14 的 concepts/ADL 缺陷，由 tvm_ffi 的 `std::array` 触发）；
+- `-std=c++17` ❌ 卡在 `sgl_kernel/bits.h`（`std::unsigned_integral`/`has_single_bit`/`bit_ceil` 都是 C++20）。
+
+环境：mcc = clang 14.0.0；系统只有 GCC 11（`apt` 无 g++-12）；框架头大量用 concepts/requires/ranges。
+
+⇒ **J-a（换编译器）放弃**，判定依据是两次实测 + 版本对照，不是猜测。
+⇒ **J-b（Triton 重写 T1–T4）成为主路线**；torch C++ 扩展（C++17）只作为单点性能备选。
