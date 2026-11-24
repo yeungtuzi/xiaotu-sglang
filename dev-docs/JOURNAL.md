@@ -6555,3 +6555,24 @@ k8s 系统容器（dcgm-exporter/gpu-exporter 等）已自动恢复。
 - **性能**：16 token 用 107.1 s ≈ **6.7 s/token（0.15 tok/s）**；
   其中 CPU MoE 实测 ~1.0 s/token ⇒ **MoE 只占 15%**，其余在注意力/Engram/每层 Python 开销。
 - 结论：阶段②的"能跑通 + 语义正确"达成；下一步是正确性尺子（ruler C1/C2/C3）与性能（先啃那 85%）。
+
+## J176（2026-11-24）正确性尺子首测：C1=0、C2=0 ✅，C3 不一致 ❌（下一步的靶子）
+
+在真服务上跑 `tools/ruler.py --ids data/ids_src.json --len 6 9 --port 31010`：
+
+| 判据 | 结果 |
+|---|---|
+| **C1 确定性**（同一请求两次，9 个 prompt logprob） | **max|diff| = 0.000e+00 ✅** |
+| **C2 因果性**（L1=6 与 L2=9 的前 4 个位置） | **max|diff| = 0.000e+00 ✅** |
+| **C3 prefill↔decode 一致** | ❌ k=5: -18.56 vs -3.82（差 14.7）；k=8: -11.28 vs -4.44（差 6.8） |
+
+解读：
+- C1/C2 为 0 ⇒ 前向是**确定且因果**的，没有随机性/越界读取；
+- C3 偏大且 **decode 侧 logprob 明显更高（更"自信"）** ⇒ 典型的"decode 只看少了/看错了 KV"——
+  即 **decode 的 KV 读取（slot/page 翻译）或窗口长度与 prefill 不一致**。
+
+排查顺序（下一轮）：
+1. 用 **前缀长度 1** 复测 C3：prefill 与 decode 都只应看到同一个 KV，能立即区分"写错"还是"读错"；
+2. 检查 `swa_page_indices` 的语义（HIP 路径里是 `translate_loc_from_full_to_swa(raw_indices)` 后的**token 槽位**），
+   确认 SWA 子池的页大小/槽位空间与我们 kernel 里 `slot//page_size` 的假设一致；
+3. 若解码窗口来自 `swa_topk_lengths`，核对其与实际缓存 token 数的一致性。
