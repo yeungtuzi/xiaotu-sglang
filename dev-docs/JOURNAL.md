@@ -7283,3 +7283,33 @@ pinned bulk 的 phase（稳定层）：`route=301 ms, stage_host=0, scale_host=1
 
 - 269 GiB pinned 对宿主内存是硬约束（本机 2.2 TiB 可用）；cold 请求会慢 ~50 s，生产上应改为启动后后台预热 pin。
 - 本轮所有实验开关默认关闭；服务已恢复 baseline bulk。
+
+## J203（2026-11-25）候选配置定型：bulk + pinned 权重 + pinned scales，8192 稳定 **287.3 tok/s**；fused+pinned 反而回退
+
+### 1. bulk + pinned（无 phase 同步）——当前最佳
+
+同一进程、ruler `--len 70 100` **PASS**（C1/C2=0、C3=4.77e-7/3.28e-7），随后 T=8192 连续三次：
+
+| trial | e2e | tok/s |
+|---|---:|---:|
+| cold | 28.33 s | 289.1 |
+| warm | 28.46 s | 287.9 |
+| warm | 28.58 s | 286.7 |
+| **median** | **28.52 s** | **287.3** |
+
+- 相比 J202 的 phase-on 单样本 291.6 基本一致；三次极差 <1%，比历史 baseline 稳定。
+- 对比 baseline 210–236 tok/s：**+22%～+36%**，且不再依赖 stage memcpy（`stage_host=0`）。
+- cold 不再异常慢：ruler 的小请求已遍历 40 层、把 269 GiB pin 完；生产应改为启动后后台预热，避免首个大请求承担 ~50 s pin 成本。
+
+### 2. fused + pinned（新加：fused 路径也用 pinned 直连 DMA）
+
+- `[wall]` MoE 仅 **303 ms/层**（host 侧），但 `[qfnmx fused gpu] last_device=609–654 ms`；T=8192 三次 43.37/42.90/43.48 s ⇒ **median 43.19 s / 189.7 tok/s**。
+- 比 fused+pinned 之前的 45.2 s 略好，但仍远差于 bulk+pinned（28.5 s）。
+- **归因未定**：host wall 303 ms 与 device 609 ms 不一致，且 e2e 反推的非 MoE 时间异常增大；怀疑与 fused 的 2×slot pinned/device 缓冲（约 2.2 GiB）在紧张显存下与 attention/KV 争用、分配器同步有关。没有证据前不采信任何单一解释。
+- 结论：fused 继续 park；不因为 wall 变好就切换到它。
+
+### 3. 当前配置与状态
+
+- 运行中：`KERNEL=bulk`、`QFNMX_PIN_WEIGHTS_GB=300`、`QFNMX_PIN_SCALES=1`，health=200，ruler PASS。
+- `launch_ds41f.sh` 默认仍未设置这两个变量；重启会回到 baseline（210–236）。这是有意的：pinned 配置需要 269 GiB 宿主常驻，先作为候选而非硬默认。
+- 下一步冲 400+：在 bulk 上验证「route 同步 301 ms」能否与 pinned 直连的 DMA 真正重叠；候选方案是 fused 的 `nslots=4` 小 slot 版本（显存账要先算），或把逐专家循环换成 group 化调用但保留 pinned 源。
