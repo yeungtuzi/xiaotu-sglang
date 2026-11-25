@@ -7011,3 +7011,29 @@ T=2048 instrumented E2E=23.05 s（88.9 tok/s），同步测量会影响吞吐，
 → compact scale cache 留作**可选实验**，启动默认仍关闭；暂不把约 242 tok/s 当生产基线。当前恢复普通 bulk、不加载 phase 计时、`QFNMX_PIN_SCALES` unset。下轮可交叉 A/B（baseline/cache 各 3 warm samples + ruler）确认稳定性，再以真实 T=8192 phase 选择是否默认启用。
 
 - 所有结论仅涉及 MoE scale + prefill；不涉及 SWA/CED。Engram 日志为 `replication=none`，无 TP=2 Engram pin 行为变更。
+
+## J196（2026-11-25）A/B 交叉测量完成 + RADAR 调研：prefill 应走「稠密流式 + GPU 侧路由」，预测式预取留给 decode
+
+### 1. compact scale cache 的 A/B 结果（不同进程，各 3 个 warm 样本）
+
+| 组 | 配置 | warm 样本（s / tok/s） | warm 中位 |
+|---|---|---|---:|
+| A1 | baseline bulk，cache off | 35.72/229.4、37.02/221.3、36.04/227.3 | **227.3 tok/s** |
+| B | bulk + `QFNMX_PIN_SCALES=1` | 35.90/228.2、34.72/236.0、34.28/239.0 | **236.0 tok/s** |
+
+差异约 +3.8%，仍落在系统波动与进程差异内；两组 `ruler --len 70 100` 均 PASS。结论：scale 缓存确实把 phase 里的 scale 开销从 ~150–180 ms/层降到 ~1 ms/层（J195），但端到端收益不足以证明稳定；**继续 opt-in，不默认启用**。
+
+### 2. RADAR 调研（完整文档：`dev-docs/RESEARCH_MOE_PREFILL_2026-11-25.md`）
+
+本机 T=8192 关键事实：路由 host **约 302 ms/层**、staging 78 ms、H2D 119 ms、专家 dequant+GEMM 161 ms（device）、层 wall 669 ms；真实命中专家 **349–378/384（91–98%）**，整层全量 6.72 GiB。外部工作（Speculating Experts、PreScope、MoE-Balance、HybriMoE、MegaBlocks、BR-MoE）的共识：
+
+- prefill 阶段所有专家基本都活跃，**专家预测/预取都会退化为加载全部专家**；预测式方案的价值主要在 decode（TPOT 5–14%）。
+- 跨层双缓冲 + chunked 异步传输 + pinned 内存可把 copy 与 compute 重叠，PCIe 利用率可到 ~79%。
+- 把 top-k 后的 token 重排、用单个 grouped GEMM 执行全部专家，可消除大量 kernel launch。
+
+**决策**：下一阶段主线 =「GPU 侧路由/分组（低风险，直接消除 302 ms/层）」+「大 T 稠密流式 + 跨层双缓冲（利用 91–98% 命中率，连续 DMA 并重叠计算）」。预测式预取留给 decode；K′ 削减不采纳（精度/正确性风险）；TileLang/vendor fp8 列为第二阶段（fp8 GEMM 本机 703 TFLOPS，但需先让计算成为主项）。诚实预期：该组合把 T=8192 推到约 400–500 tok/s 量级；1000 tok/s 还需同时优化非 MoE 的 ~278 ms/层（attention vs Engram 待拆）与 fp8 计算。
+
+### 3. 状态
+
+- 当前运行的是 cache B 服务（health=200，ruler PASS）；本条目提交后恢复 baseline bulk（cache off）。
+- 本轮未改生产代码，无回归风险。
