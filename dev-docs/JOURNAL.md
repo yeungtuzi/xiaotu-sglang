@@ -7707,3 +7707,34 @@ indexer 的子模块 hook 没有打印出数据（很可能跑在 alt stream 上
 
 - 服务恢复 TP=2 最优配置，8192 = 385.8 tok/s，ruler PASS（instrumented run 20.67 s/396 是 hook 噪声）。
 - 本轮未改性能，只把 attention 成本形状钉死：**每层均匀、随 T² 增长**。
+
+## J215（2026-11-26）side-stream 计时补丁导致看门狗杀进程；回滚并记录恢复方式
+
+### 1. 做了什么
+
+为了拆 `_forward_prepare_*_multi_stream` 里的三条 side stream，用 monkeypatch 包了
+`DeepseekV4AttnBackend.forward_low_ratio_sources`、`_compute_kv_to_cache`，
+包装器里每 40 次调用 `torch.musa.synchronize()` 并 `elapsed_time`。
+
+### 2. 结果
+
+- 服务在第一个 8192 请求中**被看门狗杀掉**（`All pyspy dump attempts failed` → `kill_process_tree`），
+  客户端 `RemoteDisconnected`；
+- 崩溃前抓到两组不完整数据：
+  - `[side] kv_to_cache mean=1.3–16.8 ms/call`（说明 KV 写回很小，不是 200 ms 的大头）；
+  - `[attn-timing] mean=3.8 ms/layer`（明显是请求早期/异常路径的样本，**不可用**）。
+
+### 3. 教训
+
+- **不要在 side stream 上做周期性 `synchronize()`**：三条流 + 主流的 join 语义被破坏，
+  轻则计时失真，重则卡死到看门狗；
+- 安全做法：包装器只 **append event**、不做同步；打印放到父模块 hook 里（那里已经在
+  `torch.musa.synchronize()` 之后），跨文件用共享 list（backend 模块暴露一个全局，model 侧 import）。
+- 已用 `.bak_side_j215` 回滚两个文件，服务恢复。
+
+### 4. 现状
+
+- 服务：TP=2 + pinned 权重 + pinned scales + split_fast，8192 = 385.8 tok/s（J209，ruler PASS）。
+- attention 的 ~200 ms 仍未定位；已排除：投影（47–65 ms）、sparse MLA（2.2 ms）、
+  prep（0.4 ms）、mega（未用）、topk 后端（无差异）、kv_to_cache（1.3–16.8 ms，且不完整）。
+- 下一轮按上面「只 append event、父 hook 打印」的安全方案重做，且一次只包一个方法。
