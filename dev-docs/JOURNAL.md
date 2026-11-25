@@ -7501,3 +7501,46 @@ if sel.numel() == 0: continue
 
 1. TP=2 + dense（去 route 282 ms）+ split_fast：wall 有望 ~250 ms，e2e ~18 s ⇒ 450+；
 2. 用 MoE-skip 在 TP=2 下重测非 MoE 下限（预期 attention ≈140–150 ms/层），确认下一步该投 attention 还是 MoE。
+
+## J210（2026-11-26）TP=2 下 attention 不再变快；非 MoE 下限反升，MoE 已减半
+
+### 1. TP=2 dense（去 route 同步）
+
+同一 TP=2 配置加 `QFNMX_DENSE_ALL=1`：
+
+- ruler **PASS**（C1/C2=0、C3_69=0、C3_99=2.98e-8）；
+- T=8192 三次 21.73/21.57/20.96 s ⇒ **warm 中位 21.26 s / 385.3 tok/s**（2 warm）；
+- phase：`route=0`，但 `wall=404 ms` 与稀疏（405 ms）完全一致。
+
+⇒ route 的 282 ms 不是「额外开销」，它只是**排队等待已被 CPU 抢占的 GPU 工作**；dense 把它挪到 host，
+总量不变。稀疏 + split_fast 仍是最优点（少搬 8–16% 字节）。
+
+### 2. TP=2 的 MoE-skip（非 MoE 下限）
+
+| T | TP=1 skip | TP=2 skip |
+|---|---:|---:|
+| 2048 | 3.81 s | 4.03 s |
+| 8192 | 14.49 s | **15.10 s** |
+
+⇒ **TP=2 的 attention 没有变快，反而略慢**（allreduce/通信开销）。
+按 T² 分解（TP=2）：`a + c = 100.8 ms`、`16a + c = 377.5 ms` ⇒ a=18.4、c=82.4
+⇒ 8192 时 attention ≈ **295 ms/层**（TP=1 是 285 ms/层）。
+
+带 MoE 的 TP=2 是 21.3 s ⇒ **MoE 净增 6.2 s = 155 ms/层**（TP=1 是 291 ms/层，已减半）。
+⇒ 现在 8192 的 40 层预算：attention ≈11.8 s、MoE ≈6.2 s、其他 ≈3.3 s。
+**attention 成为单一最大项，且不吃 TP。**
+
+### 3. 尝试给 attention 加事件计时（未成）
+
+在 `deepseek_v2.py` 的 decoder forward 里插了 `[attn-timing]` 事件，运行后一条都没打印，
+且 e2e 看着变慢（57 s，后确认是首请求 pin 冷启动）。定位到 ds41f 走的是
+`deepseek_v4.py` 的 `DeepseekV4PlatformDecoderLayer`（MUSA 非 CUDA 分支），
+`deepseek_v2.py` 的 forward 不是热路径。已把该文件恢复原样（`.bak_attn_j210`）。
+下一轮要在 `deepseek_v4.py` + `deepseek_common` 的 platform 分支里挂计时。
+
+### 4. 状态
+
+- 服务恢复 TP=2 最优配置（pinned 权重 + pinned scales + split_fast），
+  8192 = **385.8 tok/s**（J209，ruler PASS）。
+- 目标（1000 tok/s）下一步必须动 attention：先按 `DeepseekV4PlatformDecoderLayer` 的实际调用链
+  做 event 归因（MLA 主体 / DSA indexer / allreduce / norm），再决定改内核还是改并行策略。
