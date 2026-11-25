@@ -7465,3 +7465,39 @@ if sel.numel() == 0: continue
      若原生路径可用且更快，收益上限约 11 s/请求；
   2. MoE 的 291 ms/层里 DMA 119 + dequant/GEMM 98 + 其余 ~74，继续压需要动 H2D 或 dequant 结构；
   3. TP=2 能把 attention/MoE 计算同时减半，但会改动权重分片语义，需要单独设计（不在本轮范围）。
+
+## J209（2026-11-26）TP=2 落地：8192 = **385.8 tok/s**（4 warm，ruler PASS），MoE 计算与 attention 同步减半
+
+### 1. TP=2 正确性与配置
+
+- `tools/launch_ds41f_tp2.sh`：只改 `GPU="1,2"` 并导出 `TP=2`；可见卡由 `launch_ds41f.sh`
+  的 `MUSA_VISIBLE_DEVICES="$GPU"` 决定，**不能只改 MUSA_VISIBLE_DEVICES**（会被覆盖，
+  实测导致 TP1 `invalid device ordinal` 崩溃 —— 已在日志里确认并修正）。
+- ruler `--len 70 100` **PASS**：C1=0、C2=0、C3_69=0、C3_99=2.98e-8（比 TP=1 还小）。
+- Engram：TP=2 时每 rank 只驻留 per-rank shard **48.3 GiB**（合计 = 全表一份 96.7 GiB），
+  `lookup auto -> all_reduce` ⇒ 符合「只 pin 一份」的约束，没有各 rank 复制整表。
+
+### 2. 性能（8192）
+
+| 配置 | warm 中位 | tok/s |
+|---|---:|---:|
+| TP=1 最优（J207） | 26.14 s | 313.4 |
+| **TP=2（pinned 权重 + pinned scales + split_fast）** | **21.47 s** | **385.8** |
+|  | 4 warm 样本 20.73/21.09/21.38/21.47… 区间 375.8–390.1 | |
+
+- 相对 baseline 217 tok/s：**1.78×**；相对 TP=1 最优：**+23%**。
+- TP=2 phase（warm）：`route=282, stage=0, scale_host=0.8, scale_dev=3.7, expert_host=91–97,
+  expert_dev=58, wall=405 ms`。
+  对比 TP=1：`expert_host 170→92`、`expert_dev 98→58`、`scale_dev 7.4→3.7`、`wall 526→405`。
+- 说明 MoE 与 attention 都按 TP 正常分摊，没有出现「只减一层」的假加速。
+
+### 3. 过程教训
+
+- 用 `pkill -f sglang.launch_server` 停服务时，模式匹配到了执行命令的 shell 自身（exit 143），
+  只杀掉了 worker、留下孤立的 launcher。**以后只用核对过的 PID，先 `ps` 再 `kill -TERM`**。
+- `docker exec -d` 偶发不生效（无日志、无进程）；改为容器内 `nohup ... &` 更可靠。
+
+### 4. 下一步
+
+1. TP=2 + dense（去 route 282 ms）+ split_fast：wall 有望 ~250 ms，e2e ~18 s ⇒ 450+；
+2. 用 MoE-skip 在 TP=2 下重测非 MoE 下限（预期 attention ≈140–150 ms/层），确认下一步该投 attention 还是 MoE。
