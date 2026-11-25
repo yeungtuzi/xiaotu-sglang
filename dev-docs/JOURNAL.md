@@ -7142,3 +7142,50 @@ T=8192 时每专家平均约 128–141 token ⇒ 384 个专家纯 GEMM 约 **51�
 
 - `QFNMX_BULK_PIPE` 默认关闭；服务恢复 baseline bulk（health 启动中）。
 - 已确认：双缓冲实现本身正确（ruler PASS），只是不是瓶颈。
+
+## J200（2026-11-25）分块 bmm：正确性 PASS、8192 到 248.5 tok/s；仍受 bf16 物化限制；附容器自愈记录
+
+### 1. 用户校正与 GEMM 实测口径
+
+- 本机真实峰值：**bf16 约 340 TFLOPS、fp8 约 700 TFLOPS**（用户实测口径）；J199 里 M=128 的 59.5/68.7 是**小 M 未打满**，不是硬件上限。
+- 补测（GPU2，H=5120/I=2304，权重预转置为连续 [K,N]）：
+  - bf16 M=512/1024/2048：157 / 254 / **311 TFLOPS**；
+  - bf16 bmm（N=8,M=128）：**133 TFLOPS**；N=16/32,M=128：151/154；
+  - bf16 `_grouped_mm`（累积 int32 offsets）：G=8,m≈128 → 94；G=8,m≈256 → 160；G=32 → 119；
+  - fp8 `_scaled_mm` M=512/2048：211 / 428 TFLOPS；
+  - `torch._grouped_mm` 与 `torch._scaled_grouped_mm` 均存在；前者签名已验证为 `(a2d, b3d, offs_cum_int32[, bias, out_dtype])`。
+- 经验口径记录：**prefill 用大 M（tile/批次都要大），decode 用小 m**；当前每专家 m≈128 是路由固有，只能靠分块批量把一次调用的总 M 做大。
+
+### 2. 分块 bmm 实现（`QFNMX_BMM_CHUNK=8`，默认关闭）
+
+- 每块最多 8 个「专家-分段」：按 `argsort(flat_ids)` 得到连续 token 段，构造 `[N,Mmax]` gather 索引；
+- 权重按块批量 dequant，并转置成 `[N,H,2I]` / `[N,I,H]`，用两次 `torch.bmm` 完成 gate/up + down；
+- 超大专家按 cap=512 切段，避免 `Mmax` padding 爆炸（首版在 T=8192 因 Mmax>512 崩过，已修）。
+- 数值：`ruler --len 70 100` **PASS**，C1/C2=0，C3=4.77e-7/3.28e-7，与 bulk 完全一致。
+
+### 3. 性能
+
+| 配置 | T=8192 warm | tok/s |
+|---|---:|---:|
+| bulk baseline（本轮） | 35.4–38.9 s | 210–227 |
+| bulk + pipe | 35.13 s | 233.2 |
+| **bulk + bmm8** | **32.79 / 33.15 s（median 32.97）** | **248.5**（2 样本） |
+
+- MoE 层 wall 仍 700–957 ms；崩溃前曾出现 130 ms/层的样本，但该样本不具代表性（随后因 Mmax>512 异常终止），不能用作收益证据。
+- 提升约 5–9%，但远未到预期：**bf16 物化仍是主项**——每层 384 专家 × 70.8 MB ≈ 27 GiB 写入，加上 `_materialize` 的 fp32 临时（再 27 GiB）和转置拷贝，合计 ~80 GiB/层的 HBM 流量，bmm 省下的 GEMM 时间被吃掉。
+
+### 4. 环境事故（非代码）
+
+- 8192 基准跑到一半，**容器 `sgl52run` 自行退出**（`docker inspect`: exit=0、oom=false）；宿主内存充足。
+- 处理：`docker start sgl52run` 后容器恢复，`/h` 挂载与 sglang 树均在；随后重启 baseline bulk。记录以备复查。
+
+### 5. 下一步（优先级）
+
+1. **消除 bf16 物化**：写一个 fp4→fp8 的融合 dequant kernel（保留 group-32 e8m0 scale），再用 `_scaled_mm`/`_scaled_grouped_mm`；目标把每层权重流量从 ~80 GiB 降到 ~27 GiB。
+2. **把 M 做大**：优先 `_scaled_grouped_mm` 一调用覆盖整层所有 token（M≈49152，offs 分段），或按 chunk 把 N/M 同时做大；用大 BM tile（128/256）验证。
+3. 以上都要求 ruler PASS + 同进程 A/B ≥5 warm 样本；bmm 保持 opt-in，baseline 仍是默认。
+
+### 6. 状态
+
+- `QFNMX_BMM_CHUNK` 默认 0；服务恢复 baseline bulk。
+- 本轮提交包含 bmm 实现（默认关闭）与 J200。

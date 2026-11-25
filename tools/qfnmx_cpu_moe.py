@@ -234,6 +234,7 @@ def gpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
     device = hidden_states.device
     x = hidden_states.reshape(-1, hidden_states.shape[-1])
     T, H = x.shape
+    I = int(layer.w2_weight.shape[-1]) * 2
     ids = topk_output.topk_ids.to(torch.long)
     wts = topk_output.topk_weights.to(torch.float32)
     K = ids.shape[1]
@@ -304,6 +305,69 @@ def _bulk_buffers(nbytes: int, device):
     return _BULK["stage"], _BULK["gpu"]
 
 
+
+# ------------------------------------------------- 分块 bmm（J200）
+_BMM = {"key": None, "n": 0, "w13": None, "w2": None, "cap": 512, "idx": None}
+
+
+def _bmm_buffers(device, n: int, H: int, I: int):
+    st = _BMM
+    key = (str(device), n, H, I)
+    if st["key"] != key:
+        st.update(
+            key=key, n=n,
+            w13=torch.empty((n, H, 2 * I), dtype=torch.bfloat16, device=device),
+            w2=torch.empty((n, I, H), dtype=torch.bfloat16, device=device),
+            idx=torch.zeros((n, st["cap"]), dtype=torch.long, device=device),
+        )
+    return st
+
+
+def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
+                       group, lo, g13, g2, s13_g, s2_g, H, I, n_max):
+    """按 ≤n_max 个「专家-分段」组成一批，两次 bmm；大专家按 cap 切分避免 padding 爆炸。"""
+    dev = xb.device
+    st = _bmm_buffers(dev, n_max, H, I)
+    cap = st["cap"]
+    tasks = []
+    for e in group:
+        c, o0 = counts_l[e], offs_l[e]
+        while c > 0:
+            n = min(c, cap)
+            tasks.append((e, o0, n))
+            o0 += n
+            c -= n
+    for b0 in range(0, len(tasks), n_max):
+        batch = tasks[b0:b0 + n_max]
+        gn = len(batch)
+        Mmax = max(t[2] for t in batch)
+        idx = st["idx"][:gn, :Mmax]
+        idx.zero_()
+        for j, (e, o0, cj) in enumerate(batch):
+            idx[j, :cj] = order[o0:o0 + cj] // K
+        xg = xb.index_select(0, idx.reshape(-1)).view(gn, Mmax, H)
+
+        sel = torch.tensor([e - lo for e, _, _ in batch], dtype=torch.long, device=dev)
+        g13s = g13.index_select(0, sel)
+        g2s = g2.index_select(0, sel)
+        s13s = s13_g.index_select(0, sel) if s13_g is not None else None
+        s2s = s2_g.index_select(0, sel) if s2_g is not None else None
+        w13_flat = _materialize(g13s.reshape(gn * 2 * I, -1),
+                                s13s.reshape(gn * 2 * I, -1) if s13s is not None else None)
+        st["w13"][:gn].copy_(w13_flat.view(gn, 2 * I, H).transpose(1, 2))
+        w2_flat = _materialize(g2s.reshape(gn * H, -1),
+                               s2s.reshape(gn * H, -1) if s2s is not None else None)
+        st["w2"][:gn].copy_(w2_flat.view(gn, H, I).transpose(1, 2))
+
+        gu = torch.bmm(xg, st["w13"][:gn])
+        act = torch.nn.functional.silu(gu[..., :I]) * gu[..., I:]
+        y = torch.bmm(act, st["w2"][:gn])
+
+        for j, (e, o0, cj) in enumerate(batch):
+            sel_tok = order[o0:o0 + cj]
+            out.index_add_(0, sel_tok // K, y[j, :cj].float() * flat_w[sel_tok].unsqueeze(-1))
+
+
 def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
     """GPU prefill：把**一层命中的专家按块批量**搬上卡（pinned 暂存），再在 GPU 上反量化+GEMM。
 
@@ -313,6 +377,7 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
     device = hidden_states.device
     x = hidden_states.reshape(-1, hidden_states.shape[-1])
     T, H = x.shape
+    I = int(layer.w2_weight.shape[-1]) * 2
     ids = topk_output.topk_ids.to(torch.long)
     wts = topk_output.topk_weights.to(torch.float32)
     K = ids.shape[1]
@@ -351,6 +416,9 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
     _stage_fence = os.environ.get("QFNMX_STAGE_FENCE", "0") == "1"
     _dma_ev = torch.musa.Event() if _stage_fence else None
     _staged_any = False
+    _bmm_n = int(os.environ.get("QFNMX_BMM_CHUNK", "0"))
+    if _bmm_n > 0:
+        chunk = min(chunk, _bmm_n)
     _pipe_on = os.environ.get("QFNMX_BULK_PIPE", "0") == "1"
     _pipe_state = None
     _pipe_k = -1
@@ -361,6 +429,14 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
             _span = max(_span, _g[-1] - _g[0] + 1)
         _per = layer.w13_weight[0].numel() + layer.w2_weight[0].numel()
         _pipe_state = _bulk_pipe_state(_span * _per, device)
+    _order = None
+    _offs_l = _counts_l = None
+    if _bmm_n > 0:
+        _order = torch.argsort(flat_ids, stable=True)
+        _counts = torch.bincount(flat_ids, minlength=_n_experts)
+        _offs = torch.cat([_counts.new_zeros(1), _counts.cumsum(0)])
+        _counts_l = _counts.tolist()
+        _offs_l = _offs.tolist()
     e0 = 0
     while e0 < len(experts):
         e1 = min(e0 + chunk, len(experts))
@@ -468,21 +544,25 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         if _phase_on:
             _c0.record()
         _comp_host0 = time.perf_counter() if _phase_on else 0.0
-        for e in group:
-            sel = (flat_ids == e).nonzero().flatten()
-            if sel.numel() == 0:
-                continue
-            tok = sel // K
-            i = e - lo
-            w13 = _materialize(g13[i].detach(), s13_g[i].detach() if s13_g is not None else None)
-            w2 = _materialize(g2[i].detach(), s2_g[i].detach() if s2_g is not None else None)
-            xi = xb.index_select(0, tok)
-            half = w13.shape[0] // 2
-            g = torch.nn.functional.linear(xi, w13[:half])
-            u = torch.nn.functional.linear(xi, w13[half:])
-            act = torch.nn.functional.silu(g) * u
-            y = torch.nn.functional.linear(act, w2)
-            out.index_add_(0, tok, y.float() * flat_w[sel].unsqueeze(-1))
+        if _bmm_n > 0 and len(group) <= _bmm_n:
+            _bmm_compute_chunk(layer, xb, out, flat_w, K, _order, _offs_l, _counts_l,
+                               group, lo, g13, g2, s13_g, s2_g, H, I, _bmm_n)
+        else:
+            for e in group:
+                sel = (flat_ids == e).nonzero().flatten()
+                if sel.numel() == 0:
+                    continue
+                tok = sel // K
+                i = e - lo
+                w13 = _materialize(g13[i].detach(), s13_g[i].detach() if s13_g is not None else None)
+                w2 = _materialize(g2[i].detach(), s2_g[i].detach() if s2_g is not None else None)
+                xi = xb.index_select(0, tok)
+                half = w13.shape[0] // 2
+                g = torch.nn.functional.linear(xi, w13[:half])
+                u = torch.nn.functional.linear(xi, w13[half:])
+                act = torch.nn.functional.silu(g) * u
+                y = torch.nn.functional.linear(act, w2)
+                out.index_add_(0, tok, y.float() * flat_w[sel].unsqueeze(-1))
         if _phase_on:
             _c1.record()
             _phase_dev["dequant_gemm"].append((_c0, _c1))
