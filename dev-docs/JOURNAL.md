@@ -7544,3 +7544,41 @@ if sel.numel() == 0: continue
   8192 = **385.8 tok/s**（J209，ruler PASS）。
 - 目标（1000 tok/s）下一步必须动 attention：先按 `DeepseekV4PlatformDecoderLayer` 的实际调用链
   做 event 归因（MLA 主体 / DSA indexer / allreduce / norm），再决定改内核还是改并行策略。
+
+## J211（2026-11-26）attention 实测 272 ms/层（TP=2, 8192），占端到端 51%
+
+### 1. 正确的挂点：forward hook，不是改 forward 源码
+
+前一轮改 `deepseek_v2.py` 无效（ds41f 走 `deepseek_v4.py` 的 platform 分支）。这次改为在
+`DeepseekV4DecoderLayerBase.__init__` 里给 `self.self_attn` 注册 **forward pre/post hook**
+（`tools/patch_attn_hooks.py`，幂等、先备份 `.bak_attn_j211`）：
+
+- pre-hook 记开始 event，post-hook 记结束 event，按 `layer_id` 存；
+- 收满 40 层（一个 8192 请求正好 40 层）后同步并打印 `[attn-timing] mean=… ms/layer`；
+- 只读 `QFNMX_ATTN_TIMING=1`，默认关闭；hook 走 `nn.Module.__call__`，与具体 forward 实现无关。
+
+这一招也适用于之后任何子模块（MLA 主体、indexer、allreduce）的归因。
+
+### 2. 结果（TP=2，8192）
+
+| 请求 | e2e | `[attn-timing]` |
+|---|---:|---:|
+| cold（首次 pin 权重） | 56.83 s | 327.6 / 328.0 ms/层 |
+| warm | 21.38 s | **271.9 / 271.8 ms/层** |
+
+- 与 J210 用 MoE-skip 反推的 295 ms/层一致（hook 略低，因为不含 hook 外的边界操作）。
+- 40 层 × 272 ms = **10.9 s**，占 warm e2e 21.4 s 的 **51%**；MoE 6.2 s、其他 ~3.3 s。
+- cold 的 328 vs warm 272 说明首请求还有约 56 ms/层的首次触达成本。
+
+### 3. 结论
+
+- 当前 8192 的 385.8 tok/s 已到「attention 一半、MoE 三成、其他两成」的结构。
+- 要把 1000 tok/s 作为目标，**必须先把 attention 的 272 ms/层拆开并优化**；继续压 MoE 最多再拿 6 s，
+  而 attention 有 10.9 s 的池子。
+- 下一步：把同一 hook 技巧下沉到 attention 内部（MLA 主体 / DSA topk-indexer / TP allreduce / norm），
+  并试 `dsv4_prefill_backend` 的其它取值；在有子项数据前不动内核。
+
+### 4. 状态
+
+- 服务恢复 TP=2 最优配置（pinned 权重 + pinned scales + split_fast），8192 = 385.8 tok/s，ruler PASS。
+- hook 补丁留在部署树里但默认关闭；`tools/patch_attn_hooks.py` 已入库，可随时复现/回滚（`.bak_attn_j211`）。
