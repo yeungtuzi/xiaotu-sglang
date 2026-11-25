@@ -7189,3 +7189,55 @@ T=8192 时每专家平均约 128–141 token ⇒ 384 个专家纯 GEMM 约 **51�
 
 - `QFNMX_BMM_CHUNK` 默认 0；服务恢复 baseline bulk。
 - 本轮提交包含 bmm 实现（默认关闭）与 J200。
+
+## J201（2026-11-25）对照 xiaotu-llm 的 S5000 预填：640 tok/s 是 CPU 专家路径；可借的是「pinned K-major + 跨层预取」的集成，不是内核
+
+### 1. 口径澄清
+
+`xiaotu-llm` 的 `feature/s5000-musa` 已合并进 main（分支删除，本地只剩 main）。其中 640 tok/s 的出处是
+`dev-docs/HANDOFF_DS41F_MUSA_2026-11-13.md` §20：15K 提示、TP=2、n=2、**22.5 s 出首 token（≈656 tok/s）**，
+同时记录 **GPU 利用率只有 4–5%、load≈59** ⇒ **这是 CPU 专家路径的天花板，不是 GPU 预填**。
+`docs/STATUS_2026-11-25.md` 另列：131K 冷 prefill ≈1,034 tok/s（8700/A100 线）；国产卡 prefill 640 tok/s（MUSA 早期）。
+
+同一 main 的 `docs/EXPERIMENTS.md` 记录其 **GPU 预填**（`gpu_prefill.py`）在 ds41f 上约 **425–429 tok/s**（nslots=4、4.5 GiB staging）；
+关掉 GPU 预填则 ~158 tok/s。⇒ 他们的 GPU 预填比我们当前的 248–253 更高，值得对照。
+
+### 2. 直接基准他们的 GPU 预填内核（GPU2，H=5120/I=2304/E=384/T=8192）
+
+把 `vllm_xiaotu_moe/gpu_prefill.py` 原样拷到 `/h/gp.py`，用合成权重：
+
+- 首版（含每层 GPU 侧 `.transpose(1,2).contiguous()`）：T=2048 **356.7 ms/层**、T=8192 **929.9 ms/层**；
+- 预先构建 K-major 并 monkeypatch `_kmajor_bytes` 去掉转置后：T=2048 **326.1 ms/层**、T=8192 **933.9 ms/层**；
+- 对比：我们的 Triton fused 内核在 T=8192 为 **219.6 ms/层**（BM64/BN64/BH64）。
+
+⇒ **他们的 kernel 本身不比我们快**；关键在于他们的**集成开销接近零**（e2e ≈ 内核时间）。
+
+### 3. 可借的四条（按价值）
+
+1. **`_pinned_kmajor`：host 侧一次性 K-major 字节转置 + pinned 缓存**
+   - 代码：`_kmajor_cached` / `_pinned_kmajor` / `_kmajor_bytes`（`gpu_prefill.py:1664-1760`）。
+   - 收益：H2D 直接落到内核要的 `[K,N]` 布局，省掉每层 3.4 GiB 的 GPU 侧读+写；注释里明确这是「最大 in-kernel 开销」。
+   - 若 host 转置太慢，可借 `byte_transpose.ktranspose_bytes`（Triton 分块，注释实测 ~600 GB/s vs `transpose().contiguous()` ~90 GB/s）。
+2. **`PrefetchSlot` / `prefetch_layer`：跨层预取**
+   - 代码：`gpu_prefill.py:3238-3393`；槽位 ready/busy 事件，下一层 H2D 与当前层内核重叠。
+   - 正是我们 J199「双缓冲没有收益」缺的那一半：我们只重叠了 host memcpy，没有让 **下一层的权重 DMA** 提前跑。
+3. **显式 pin + 可测降级**：`_register_host`（`gpu_prefill.py:1594`）失败时回退并打日志；与我们 J199 计划一致。
+4. **stage/tile 预算**：`staging_bytes` / `stage_tiles` / `staging_tile_experts`（`gpu_prefill.py:2388-2477`）按显存反推 tile 数；对应我们每层 6–7 GiB staging 的预算问题。
+
+### 4. 本轮新测（同一台 S5000）
+
+| 配置 | T=8192 warm | tok/s |
+|---|---:|---:|
+| baseline bulk | 35.4–38.9 s | 210–236 |
+| bmm8 | 32.97 s | 248.5 |
+| **bmm8 + dense + pinned scales** | **32.42 s（2 样本 31.97/32.87）** | **252.7** |
+
+- bmmdense 的 MoE wall 仍 ~850 ms/层；说明 scale 与路由同步不是全部，**host/集成路径**仍是主项。
+- 三者均未跑满 ruler 的新组合只有 bmm8+dense+pinscale 尚未 ruler（bmm8 已 PASS）；下一轮先补。
+
+### 5. 下一步（明确）
+
+1. 给我们的 bulk/fused 加 **pinned K-major host cache**（每层首次构建、常驻；40 层约 269 GiB 宿主，需 LRU/上限）→ H2D 变纯 DMA。
+2. 在 bulk 上接 **PrefetchSlot 式跨层预取**：第 L 层计算时把 L+1 层 K-major 权重 DMA 到第二个 device 槽。
+3. 复用我们的 fused 内核（219.6 ms/层）；若集成开销压掉，按 J199 的账本预期 e2e ≈ 内核 + attention ≈ 300–350 ms/层 ⇒ **500–650 tok/s**。
+4. 验收：ruler PASS + 同进程 A/B ≥5 warm；不达标就回退。
