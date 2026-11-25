@@ -7582,3 +7582,44 @@ if sel.numel() == 0: continue
 
 - 服务恢复 TP=2 最优配置（pinned 权重 + pinned scales + split_fast），8192 = 385.8 tok/s，ruler PASS。
 - hook 补丁留在部署树里但默认关闭；`tools/patch_attn_hooks.py` 已入库，可随时复现/回滚（`.bak_attn_j211`）。
+
+## J212（2026-11-26）attention 272 ms 不在稀疏 MLA 内核：内核仅 1.1 ms/次，topk 后端切换无差异
+
+### 1. 稀疏 prefill 内核与 workspace 准备
+
+用 `QFNMX_MLA_SUB=1` 在 `_forward_prefill_sparse` 里插两段事件：
+`_build_sparse_prefill_chunk_cache` + SWA/compressed dequant（prep），以及
+`flash_mla_sparse_fwd`（mla）。T=8192、TP=2、warm：
+
+| 子项 | ms/次 |
+|---|---:|
+| prep（cache + dequant 到 workspace） | **0.1–0.2** |
+| flash_mla_sparse_fwd（sparse MLA 主体） | **1.1** |
+
+- 每层即使按 2 次调用算，也只有 ~2.6 ms/层，**远小于 attention hook 的 272 ms/层**。
+- 结论：**272 ms/层不是稀疏 MLA 内核**；此前的猜测（内核慢）被实测否掉。
+
+### 2. topk 后端切换（`--dsa-topk-backend torch`）
+
+- ruler **PASS**（C1/C2=0、C3_69=0、C3_99=2.98e-8）；
+- T=8192：21.56/20.86/21.34 s ⇒ **warm 中位 21.10 s / 388.3 tok/s**，与默认 `sgl-kernel`
+  （385.8）在噪声内一致 ⇒ **topk 后端也不是主项**。
+
+### 3. attention 的 272 ms 还能在哪
+
+已排除：稀疏 MLA 内核（1.1 ms）、topk（无差异）、workspace 准备（0.2 ms）。
+剩下的候选（都在 `self.self_attn` 内、当前未拆分）：
+- **DSA indexer / compressor**（`self.indexer`，含 c4/c128 压缩卷积与打分）；
+- q/kv 投影与 o 投影（8192 规模）；
+- TP allreduce / norm+rope / KV 写回。
+
+尝试给 `self.self_attn` 的子模块挂 hook 时崩了：
+`RuntimeError: Both events must be completed before calculating elapsed time` ——
+indexer 在 alt stream 上跑，跨流事件未同步就取 `elapsed_time`。下一轮修法：
+打印前 `torch.musa.synchronize()` + 对每个事件对 `try/except`，并且只统计本流事件。
+
+### 4. 状态
+
+- 服务恢复 TP=2 最优配置（pinned 权重 + pinned scales + split_fast，默认 sgl-kernel topk），
+  8192 = 385.8 tok/s，ruler PASS。
+- 本轮两次否证（内核、topk 后端）都写进账本；attention 的真实大头仍未定位，下一轮继续拆 indexer/投影。
