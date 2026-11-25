@@ -7623,3 +7623,44 @@ indexer 在 alt stream 上跑，跨流事件未同步就取 `elapsed_time`。下
 - 服务恢复 TP=2 最优配置（pinned 权重 + pinned scales + split_fast，默认 sgl-kernel topk），
   8192 = 385.8 tok/s，ruler PASS。
 - 本轮两次否证（内核、topk 后端）都写进账本；attention 的真实大头仍未定位，下一轮继续拆 indexer/投影。
+
+## J213（2026-11-26）attention 277 ms 的二次项不在 sparse MLA、也不在投影：指向 DSA indexer
+
+### 1. 子模块级计时（forward hook，40 层一个窗口）
+
+| 子模块 | ms/层 |
+|---|---:|
+| `wqkv_a` | 6.4 |
+| `wq_b` | 10.4–10.7 |
+| `wo_b`（含 allreduce） | 28.5–47.7 |
+| `q_norm` | 0.1 |
+| 合计 | **47–65** |
+
+而 `[attn-timing]` 总计 **277 ms/层** ⇒ 约 **215 ms 不在这些投影里**。
+
+### 2. 继续否证
+
+- `_forward_mega_prefill`（mega attention）**未被调用**：`mega_n=0`、`mega_calls_total=0`；
+- `flash_mla_sparse_fwd` 每层约 2 次、1.1 ms/次 ⇒ **2.2 ms/层**；
+- prep（cache+dequant）0.2 ms/次。
+
+⇒ spare MLA 内核 + mega 路径加起来也只占 ~3 ms/层，**不是 215 ms 的来源**。
+
+### 3. 关键线索：二次项
+
+跨长度数据（J210/J212）：attention ≈18 ms/层 @2048、≈277 ms/层 @8192，比值 **15.4×**
+（T 的比值平方 = 16×）⇒ 存在**按 T² 增长**的分量。
+
+sparse MLA 是 T×topk（topk 固定）⇒ 线性；投影是线性。唯一天然 T² 的是
+**DSA indexer 的全局打分/topk 选择**。这与「切换 topk 后端（sgl-kernel→torch）无差异」并不矛盾：
+慢的是打分本身或选择算法的常数，不是后端差异。
+
+indexer 的子模块 hook 没有打印出数据（很可能跑在 alt stream 上，跨流事件被跳过），
+下一轮要在 `C4Indexer`/`DeepseekV41Indexer` 的 forward 里直接埋点，确认它的占比。
+
+### 4. 状态
+
+- 服务恢复 TP=2 最优配置，8192 = 385.8 tok/s，ruler PASS。
+- 本轮性能未变（instrumented run 373–382 是 hook 开销/噪声）。
+- 下一步：indexer 直测 → 若确认是主项，优先看它的打分规模（是否真的全量 T²）、
+  以及能否在 prefill 用分块/近似 topk（需 ruler 验证数值）。
