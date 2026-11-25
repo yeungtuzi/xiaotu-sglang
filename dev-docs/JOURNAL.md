@@ -7664,3 +7664,46 @@ indexer 的子模块 hook 没有打印出数据（很可能跑在 alt stream 上
 - 本轮性能未变（instrumented run 373–382 是 hook 开销/噪声）。
 - 下一步：indexer 直测 → 若确认是主项，优先看它的打分规模（是否真的全量 T²）、
   以及能否在 prefill 用分块/近似 topk（需 ruler 验证数值）。
+
+## J214（2026-11-26）attention 275 ms 是**每层均匀**的二次成本，不是少数重层
+
+### 1. 逐层分布（T=8192，TP=2，warm）
+
+`[attn-timing] mean=274.8 ms/layer n=40 min=89.2 p50=266.7 p90=299.0 max=479.2`
+
+逐层值（升序）：
+
+```
+89.2 90.0 | 258.8 258.9 259.0 259.5 259.8 260.6 260.7 260.9 261.0 261.0
+261.2 261.3 261.6 262.3 264.3 264.4 266.5 266.7 266.7 266.7 266.9 266.9
+267.0 267.2 267.8 268.0 268.0 268.9 | 285.2 285.5 286.8 295.8 298.1 298.3
+299.0 | 438.7 462.0 479.2
+```
+
+- 2 层 ~90 ms（轻），**36 层集中在 258–299 ms**，3 层 438–479 ms；
+- ⇒ 不是「某几层 full attention 拖慢」，而是**几乎每层都背着 ~260 ms 的二次成本**。
+
+### 2. 已测子项加总仍远小于 275
+
+| 子项 | ms/层 |
+|---|---:|
+| 投影类（wqkv_a + wq_b + wo_b + q_norm） | 47–65 |
+| sparse MLA（~2 次 × 1.1） | 2.2 |
+| prep（cache + dequant） | 0.4 |
+| mega attention | 0（未调用） |
+| **未解释** | **≈200** |
+
+### 3. 未解释部分的去处
+
+`_forward_prepare_*_multi_stream` 里有三条 side stream：
+`_compute_kv_to_cache`（KV 量化写回）、`forward_core_compressor`（c4/c128 压缩）、
+`self.indexer(...)`（DSA 打分/topk）。三者都在 `wait_stream` 汇合，**父模块的 event 会把最慢那条计入**，
+而现有的子模块 hook 没有抓到它们（可能跑在非默认流，跨流事件被跳过）。
+
+下一轮：在这三个调用点**分别在各自 stream 上**记录 event（`e.record(stream)`），
+并且按层号存、在父 hook 里汇总——这样能给出 kv/compressor/indexer 三条的真实占比。
+
+### 4. 状态
+
+- 服务恢复 TP=2 最优配置，8192 = 385.8 tok/s，ruler PASS（instrumented run 20.67 s/396 是 hook 噪声）。
+- 本轮未改性能，只把 attention 成本形状钉死：**每层均匀、随 T² 增长**。
