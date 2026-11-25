@@ -307,12 +307,25 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
     if _phase_on:
         _e0.record()
     _route0 = time.perf_counter() if _phase_on else 0.0
-    experts = torch.unique(flat_ids)
-    experts = experts[experts >= 0].tolist()
+    _n_experts = int(layer.w13_weight.shape[0])
+    if (
+        os.environ.get("QFNMX_DENSE_ALL", "0") == "1"
+        and T >= int(os.environ.get("QFNMX_DENSE_MIN_T", "4096"))
+    ):
+        # J198：大 T 下命中率 91–98%，按命中的专家分块要 `unique().tolist()` 每层同步，
+        # 会把上一层的设备工作 drain 掉，host staging 与 GPU 计算无法重叠。此时直接
+        # 流式搬全部专家（多传 2–16% 字节），换掉每层同步与路由依赖。
+        experts = list(range(_n_experts))
+    else:
+        experts = torch.unique(flat_ids)
+        experts = experts[experts >= 0].tolist()
     if _phase_on:
         _phase_host["route"] = time.perf_counter() - _route0
     chunk = int(os.environ.get("QFNMX_GPU_PREFILL_CHUNK", "32"))
 
+    _stage_fence = os.environ.get("QFNMX_STAGE_FENCE", "0") == "1"
+    _dma_ev = torch.musa.Event() if _stage_fence else None
+    _staged_any = False
     e0 = 0
     while e0 < len(experts):
         e1 = min(e0 + chunk, len(experts))
@@ -343,6 +356,9 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
 
         _tc = time.perf_counter()
         if stage is not None:
+            if _stage_fence and _staged_any:
+                # 只等上一块的 DMA，不等它的 compute：允许 host staging 与 GPU 计算重叠。
+                _dma_ev.synchronize()
             st13 = stage[:b13].view(w13_host.dtype).view(w13_host.shape)
             st13.copy_(w13_host)                   # host → pinned（一次 memcpy）
             st2 = stage[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
@@ -357,6 +373,9 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
             g13.copy_(st13, non_blocking=True)     # pinned → GPU（DMA）
             g2 = gpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
             g2.copy_(st2, non_blocking=True)
+            if _stage_fence:
+                _dma_ev.record()
+                _staged_any = True
             if _phase_on:
                 _d1.record()
                 _phase_dev["h2d"].append((_d0, _d1))
@@ -555,14 +574,19 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
         t_copy += time.perf_counter() - tc
 
         # 尺度：int32 容器 / float8_e8m0 → [rows, cols/32] uint8（n-major，内核直接读）
-        s13_g = FK.scale_to_u8(
-            w13_host.reshape(-1, w13_host.shape[-1]),
-            s13_all[lo:hi].reshape(-1, s13_all.shape[-1]),
-        ).view(hi - lo, 2 * I, -1).to(device)
-        s2_g = FK.scale_to_u8(
-            w2_host.reshape(-1, w2_host.shape[-1]),
-            s2_all[lo:hi].reshape(-1, s2_all.shape[-1]),
-        ).view(hi - lo, H, -1).to(device)
+        if os.environ.get("QFNMX_PIN_SCALES", "0") == "1":
+            # J198：复用 compact pinned scale 缓存；否则每块重复 int32→u8 压缩（~11 ms/块）。
+            s13_g = _pinned_scale_u8(layer, "w13")[lo:hi].to(device, non_blocking=True)
+            s2_g = _pinned_scale_u8(layer, "w2")[lo:hi].to(device, non_blocking=True)
+        else:
+            s13_g = FK.scale_to_u8(
+                w13_host.reshape(-1, w13_host.shape[-1]),
+                s13_all[lo:hi].reshape(-1, s13_all.shape[-1]),
+            ).view(hi - lo, 2 * I, -1).to(device)
+            s2_g = FK.scale_to_u8(
+                w2_host.reshape(-1, w2_host.shape[-1]),
+                s2_all[lo:hi].reshape(-1, s2_all.shape[-1]),
+            ).view(hi - lo, H, -1).to(device)
 
         tg = time.perf_counter()
         seg_local = (seg[lo:hi + 1] - row0).contiguous()

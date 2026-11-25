@@ -7063,3 +7063,40 @@ J196 把 RADAR 当成了通用「Read→Analyze→Decide→Act→Report」协议
 
 - 已恢复 baseline bulk（cache/phase 均关）；启动较慢，提交时仍在 Engram 初始化，随后复测 health。
 - 本轮只写文档，未改服务代码。
+
+## J198（2026-11-25）三个负结果：去每层同步只省 13% MoE、fused+scale 缓存仍慢于 bulk；下一步必须先做时间线对齐
+
+### 1. 基线（bulk，cache/phase 全关）
+
+- T=8192 单次 warm：38.87 s / 210.8 tok/s（本轮机器状态下；历史同配置 217–236，跨重启波动约 ±8%）。
+- `[wall]` 40 层 MoE：min 664.0 / **median 868.3** / max 1245.1 ms，合计 35.39 s，占 e2e 91%。
+
+### 2. 稠密流式（`QFNMX_DENSE_ALL=1` + `QFNMX_STAGE_FENCE=1`）
+
+- 大 T 时直接用 `range(384)` 替代 `unique().tolist()`，去掉每层一次设备 drain；块间只等上一块 DMA，不等其 compute。
+- T=8192 warm：35.07 / 35.67 s，median **35.37 s / 231.6 tok/s**（2 样本）；MoE wall median **757.0 ms**（−13%），合计 33.12 s。
+- 结论：**每层 `tolist()` 同步不是主因**；e2e 仍在噪声内。省下的 ~110 ms/层被多搬 2–16% 权重抵消。单 staging 缓冲下，DMA 与 compute 仍按同一条流串行。
+
+### 3. fused + compact scale 缓存（`KERNEL=fused`，`QFNMX_PIN_SCALES=1`，phase on）
+
+| T | 结果 |
+|---|---|
+| 2048 | 22.35 s / 91.6 tok/s |
+| 8192 | cold 43.94 s / 186.4；warm **43.78 s / 187.1** |
+
+- 相比 J193 的 fused（181.2），scale 缓存只带回 ~3%；**仍明显慢于 bulk（210–236）**。
+- `[wall]` MoE median 385 ms，但 `[qfnmx fused gpu] last_device` 采样 644–838 ms，且 e2e 43.78 s（1094 ms/层）⇒ **host wall 与 device 事件严重不一致**：host 早已把 19 s 的活排完，GPU 仍在追队列；此时「e2e − Σwall」推非 MoE 时间会得到荒谬的 ~450 ms/层。
+- 结论：fused 继续 park；不能再用「phase 求和」解释层时间，必须先做**每层 host/device 时间线对齐**（同层起止事件 + 队列深度），否则会重复 J192 的错误归因。
+
+### 4. 现在的判断与下一步
+
+- 目前真正的主项仍是**逐专家 384 次 Python 循环 + 单缓冲串行**：bulk 的 GPU 物理工作约「DMA 119 + 计算 161 ms」，但层 wall 868 ms。
+- 下一步（按顺序）：
+  1. 在 bulk 上做**双缓冲 + 独立 copy stream + 后台 staging 线程**，让 host memcpy、DMA、compute 三者重叠；先只改 bulk，ruler + 8192 验收。
+  2. 同时给每层加「起始/结束事件 + 队列深度」采样，替代当前求和口径。
+  3. grouped kernel 只有在**设备时间 < 161 ms/层**时才值得替换逐专家路径；当前 fused 内核在该形状不达标（221.6 ms 隔离、线上更差）。
+- 新开关（`QFNMX_DENSE_ALL`、`QFNMX_STAGE_FENCE`、fused 的 scale 缓存）全部**默认关闭**；服务恢复 baseline bulk。
+
+### 5. 测量纪律
+
+- 本轮再次出现同配置 210.8 vs 227.3 vs 236.0 的跨重启差异 ⇒ 后续 A/B 必须同进程交替、≥5 warm 样本、报中位数+极差+H2D 字节/带宽，否则不结论。
