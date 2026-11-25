@@ -267,6 +267,31 @@ _BULK = {
 }
 
 
+
+# ------------------------------------------------- 双缓冲流水（J199）
+_BULK_PIPE = {"key": None, "cap": 0, "stages": [], "gpus": [], "dma": [], "comp": [], "stream": None}
+
+
+def _bulk_pipe_state(nbytes: int, device):
+    """两层 pinned/device 缓冲 + 专用 copy stream；供 bulk 的 host/DMA/compute 三者重叠。"""
+    st = _BULK_PIPE
+    cap = st["cap"]
+    if st["key"] != str(device) or cap < nbytes:
+        cap = max(int(nbytes), 1)
+        stages, gpus = [], []
+        for _ in range(2):
+            try:
+                stages.append(torch.empty(cap, dtype=torch.uint8, pin_memory=True))
+            except Exception:
+                stages.append(torch.empty(cap, dtype=torch.uint8))
+            gpus.append(torch.empty(cap, dtype=torch.uint8, device=device))
+        st.update(key=str(device), cap=cap, stages=stages, gpus=gpus,
+                  dma=[torch.musa.Event() for _ in range(2)],
+                  comp=[torch.musa.Event() for _ in range(2)])
+        if st["stream"] is None:
+            st["stream"] = torch.musa.Stream(device=device)
+    return st
+
 def _bulk_buffers(nbytes: int, device):
     stage = _BULK["stage"]
     if stage is None or stage.numel() < nbytes:
@@ -326,6 +351,16 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
     _stage_fence = os.environ.get("QFNMX_STAGE_FENCE", "0") == "1"
     _dma_ev = torch.musa.Event() if _stage_fence else None
     _staged_any = False
+    _pipe_on = os.environ.get("QFNMX_BULK_PIPE", "0") == "1"
+    _pipe_state = None
+    _pipe_k = -1
+    if _pipe_on:
+        _span = 0
+        for _i in range(0, len(experts), chunk):
+            _g = experts[_i:_i + chunk]
+            _span = max(_span, _g[-1] - _g[0] + 1)
+        _per = layer.w13_weight[0].numel() + layer.w2_weight[0].numel()
+        _pipe_state = _bulk_pipe_state(_span * _per, device)
     e0 = 0
     while e0 < len(experts):
         e1 = min(e0 + chunk, len(experts))
@@ -346,11 +381,35 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
 
         b13 = w13_host.numel()
         b2 = w2_host.numel()
+        stage = gpu = None
         if os.environ.get("QFNMX_GPU_PREFILL_STAGE", "1") != "1":
             # 不做 CPU 侧暂存：直接 pageable→GPU 整块拷贝（由驱动内部 staging）
             g13 = w13_host.to(device, non_blocking=True)
             g2 = w2_host.to(device, non_blocking=True)
-            stage = None
+        elif _pipe_on:
+            _pipe_k += 1
+            _slot = _pipe_k % 2
+            _pst = _pipe_state["stages"][_slot]
+            _pgpu = _pipe_state["gpus"][_slot]
+            _cstream = _pipe_state["stream"]
+            if _pipe_k >= 2:
+                # 该槽两轮前的 DMA 必须读完 pinned，host 才能覆盖。
+                _pipe_state["dma"][_slot].synchronize()
+            st13 = _pst[:b13].view(w13_host.dtype).view(w13_host.shape)
+            st13.copy_(w13_host)
+            st2 = _pst[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
+            st2.copy_(w2_host)
+            g13 = _pgpu[:b13].view(w13_host.dtype).view(w13_host.shape)
+            g2 = _pgpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
+            with torch.musa.stream(_cstream):
+                if _pipe_k >= 2:
+                    # 该 GPU 缓冲两轮前被 compute 用过；等它完成再覆盖。
+                    _cstream.wait_event(_pipe_state["comp"][_slot])
+                g13.copy_(st13, non_blocking=True)
+                g2.copy_(st2, non_blocking=True)
+                _pipe_state["dma"][_slot].record(_cstream)
+            # compute 留在当前流：等本块的 DMA 完成即可，后续层/attention 天然有序。
+            torch.musa.current_stream().wait_event(_pipe_state["dma"][_slot])
         else:
             stage, gpu = _bulk_buffers(b13 + b2, device)
 
@@ -379,9 +438,6 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
             if _phase_on:
                 _d1.record()
                 _phase_dev["h2d"].append((_d0, _d1))
-        else:
-            if _phase_on:
-                _phase_host["host_stage"] += time.perf_counter() - _tc
 
         def _flat_scale(w, sc, cached):
             if cached is not None:
@@ -431,6 +487,8 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
             _c1.record()
             _phase_dev["dequant_gemm"].append((_c0, _c1))
             _phase_host["dequant_gemm_host"] += time.perf_counter() - _comp_host0
+        if _pipe_on:
+            _pipe_state["comp"][_pipe_k % 2].record()
         e0 = e1
 
     if _phase_on:

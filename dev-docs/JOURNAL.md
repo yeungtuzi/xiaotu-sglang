@@ -7100,3 +7100,45 @@ J196 把 RADAR 当成了通用「Read→Analyze→Decide→Act→Report」协议
 ### 5. 测量纪律
 
 - 本轮再次出现同配置 210.8 vs 227.3 vs 236.0 的跨重启差异 ⇒ 后续 A/B 必须同进程交替、≥5 warm 样本、报中位数+极差+H2D 字节/带宽，否则不结论。
+
+## J199（2026-11-25）双缓冲 + 独立 copy stream 无收益；vendor GEMM 探针揭示真正病灶是「逐专家物化 bf16」
+
+### 1. bulk 双缓冲流水（`QFNMX_BULK_PIPE=1`）
+
+实现：2 组 pinned + device 缓冲 + 专用 copy stream；块 k 的 host memcpy 与块 k−1 的 compute 重叠，DMA 走 copy stream，compute 留在当前流；槽位复用分别等 `dma` 事件（pinned）与 `comp` 事件（device）。
+
+- `ruler --len 70 100`：C1/C2=0，C3=4.77e-7/3.28e-7，**PASS**（跨流同步正确）。
+- T=8192：cold 35.59 s/230.2；warm 34.55/237.1、35.71/229.4，median **35.13 s / 233.2 tok/s**。
+- 对比 baseline 210.8–236 ⇒ **仍在噪声内，没有可复现收益**。MoE 层 wall 仍 703–937 ms。
+
+结论：host 侧 384 次逐专家循环（每次 `index_select` + 3 个小 GEMM + `index_add`）本身就是关键路径；把 memcpy/DMA 挪到别的流并不能让 host 变快。这解释了为什么 dense、sync 消除、scale 缓存、双缓冲都只有 ±5%。
+
+### 2. vendor GEMM 真实形状探针（GPU2，H=5120 / I=2304）
+
+| M | bf16 两次 mm | TFLOPS | fp8 `_scaled_mm` | TFLOPS |
+|---:|---:|---:|---:|---:|
+| 64 | 0.160 ms | 28.3 | — | — |
+| 128 | **0.152 ms** | **59.5** | 0.132 ms | 68.7 |
+| 256 | 0.178 ms | 101.8 | 0.146 ms | 124.3 |
+| 512 | 0.199 ms | 182.1 | — | — |
+
+T=8192 时每专家平均约 128–141 token ⇒ 384 个专家纯 GEMM 约 **51–58 ms/层**；而 bulk 实测专家阶段约 **161 ms/层**。差额来自 `_materialize`：每专家 bf16 权重 2I·H + H·I ≈ 35.4M 元素 ×2 B = 70.8 MB，384 专家/层 ⇒ **约 27 GiB/层的写入 + 再读回**；fp4 原权重只有 17.7 MB/专家。
+
+⇒ 真正病灶是 **逐专家物化 bf16 的 4× 内存放大**，不是 H2D、不是路由同步。
+
+### 3. 下一步方案（下一轮实现）
+
+**按 chunk 批量 fp8 路径**，目标把「每层 ~2000 次内核 + 27 GiB bf16 物化」换成「每层 ~50 次 + 13.6 GiB fp8 物化」：
+
+1. 每 32 专家一块：由排序/计数得到 `[N, Mmax]` 的 token gather 索引与 mask（一次 GPU 计算）；
+2. `xg = xb[idx]` → `[N, Mmax, H]`；
+3. 一个融合 Triton kernel 把 fp4→fp8（`[N, 2I, H/2] → [N, 2I, H]` fp8），**不落 bf16**；
+4. 用 vendor `_scaled_mm`/bmm 做 `[N,Mmax,H]×[N,H,2I]` 与 `[N,Mmax,2I]×[N,2I,H]`；
+5. 按 mask/路由权重 scatter-add 回 `out`。
+
+验收：ruler PASS；`[phase]` 里 expert 阶段 < 100 ms/层；8192 同进程 A/B ≥5 warm 样本中位数提升 ≥15% 才保留。
+
+### 4. 状态
+
+- `QFNMX_BULK_PIPE` 默认关闭；服务恢复 baseline bulk（health 启动中）。
+- 已确认：双缓冲实现本身正确（ruler PASS），只是不是瓶颈。
