@@ -7738,3 +7738,41 @@ indexer 的子模块 hook 没有打印出数据（很可能跑在 alt stream 上
 - attention 的 ~200 ms 仍未定位；已排除：投影（47–65 ms）、sparse MLA（2.2 ms）、
   prep（0.4 ms）、mega（未用）、topk 后端（无差异）、kv_to_cache（1.3–16.8 ms，且不完整）。
 - 下一轮按上面「只 append event、父 hook 打印」的安全方案重做，且一次只包一个方法。
+
+## J216（2026-11-26）安全 side-stream 计时成功：low_ratio_sources 单次可达 180 ms，但只覆盖 8 次/请求
+
+### 1. 安全方案（可复用）
+
+- backend 侧：包装器**只 append event**，不 `synchronize`；
+- model 侧：父 hook 在全局 `torch.musa.synchronize()` 之后，从 `sys.modules` 取 backend 的
+  `_QFN_SIDE_EV`，算 mean 并清空；
+- 结果：服务全程无崩溃，e2e 21.48 s（hook 开销 ~0.4 s），说明方案安全。
+
+### 2. 数据（T=8192，TP=2，warm）
+
+`[side-print] low_ratio mean=... n=8`（每窗 8 次调用）：
+
+```
+4.0  4.3  29.5  29.9  46.4  78.0  179.9  183.0  ms/call
+```
+
+- `forward_low_ratio_sources`（ratio 1/2 层的 indexer/compressor）**单次最高 ~180 ms**，
+  但每请求只有 **8 次**调用 ⇒ 合计约 **0.55 s/请求**，摊到 40 层只有 ~14 ms/层；
+- 同一窗口的 attention 仍是 `mean=277.7 ms/layer`（min 87、p50 267、max 511）。
+
+⇒ side sources 不是 277 ms/层 的主项，但它自身波动极大（4–183 ms），说明 **ratio 1/2 的 indexer/compressor
+在长序列下确实很贵**，只是层数少。
+
+### 3. 下一步（明确）
+
+- 逐层的 attention 时间与 **`compress_ratio`** 强相关：p50 267 ms 的那 36 层很可能就是
+  **ratio 0（full attention）**层——它们的 MLA 要在 8192 个 key 上做稠密注意力；
+- 便宜验证：在父 hook 的 `[attn-dist]` 里同时打印每层 `compress_ratio`，一次请求即可确认；
+- 若确认，优化方向变成「full-attention 层的 prefill MLA」：
+  分块（chunked Q × 全量 K/V）、或用 fp8 KV + 厂商 GEMM 重写这条路径；
+  ratio 128 的 SWA 层本来就轻（87–90 ms）。
+
+### 4. 状态
+
+- 服务恢复 TP=2 最优配置，8192 = 385.8 tok/s，ruler PASS。
+- 本轮仍无性能变化，但把 attention 的组成进一步收敛，并给出安全计时方案。
