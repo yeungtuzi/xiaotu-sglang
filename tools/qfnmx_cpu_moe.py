@@ -748,14 +748,21 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
         tc = time.perf_counter()
         # 只有当这个槽**两轮前**用过时才需要等（第一轮为 None）
         ev.wait()                          # 事件未记录过时立即返回
-        st13 = stage[:b13].view(w13_host.dtype).view(w13_host.shape)
-        st13.copy_(w13_host)
-        st2 = stage[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
-        st2.copy_(w2_host)
+        _p13 = _pinned_weight(layer, "w13")
+        _p2 = _pinned_weight(layer, "w2")
         g13 = gpu[:b13].view(w13_host.dtype).view(w13_host.shape)
-        g13.copy_(st13, non_blocking=True)
         g2 = gpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
-        g2.copy_(st2, non_blocking=True)
+        if _p13 is not None and _p2 is not None:
+            # J203：源权重已 pinned ⇒ 直连 DMA，跳过 host→pinned memcpy。
+            g13.copy_(_p13[lo:hi], non_blocking=True)
+            g2.copy_(_p2[lo:hi], non_blocking=True)
+        else:
+            st13 = stage[:b13].view(w13_host.dtype).view(w13_host.shape)
+            st13.copy_(w13_host)
+            st2 = stage[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
+            st2.copy_(w2_host)
+            g13.copy_(st13, non_blocking=True)
+            g2.copy_(st2, non_blocking=True)
         ev.record()                        # 标记"这块 pinned 已被 DMA 读完"
         t_copy += time.perf_counter() - tc
 
