@@ -7345,3 +7345,39 @@ pinned bulk 的 phase（稳定层）：`route=301 ms, stage_host=0, scale_host=1
 - 本轮新增 dense-fused 与 dequant 内核均为 opt-in/未启用；不改变默认路径。
 - 下一轮若继续：先给 fused 的 800 ms/层做一次真实的 MUSA event 归因（DMA、scale、两个内核各占多少），
   再判断是否值得修；否则把精力放回 bulk 的 host 发射成本（292 ms/层）。
+
+## J205（2026-11-25）fused 服务内归因：per-chunk 内核 41–49 ms（≈550 ms/层）+ DMA 同流串行；BM=32 与 skew 假设均被否
+
+### 1. 归因方法
+
+`gpu_moe_forward_fused` 新增 `QFNMX_FUSED_PHASE=1`：每块（32 专家）在
+`[copy 前] → [copy 后] → [scale 后] → [内核后]` 各记一个 MUSA timing event，层末同步后取均值打印
+`[fused-phase] chunk dma=… scale=… kernel=… ms`。只用于诊断，默认关闭。
+
+### 2. 结果（T=8192，dense + pinned 权重）
+
+| 配置 | dma/块 | scale/块 | kernel/块 | 折算/层 |
+|---|---:|---:|---:|---:|
+| BM=64 | 69–83 ms | 11 ms | **41–49 ms** | dma ~900 + scale ~130 + kernel ~550 |
+| BM=32 | 71–90 ms | 11–12 ms | **41–49 ms** | 同上 |
+
+- 与 J191 驻卡合成基准（整层 219.6 ms ⇒ ~18 ms/块）相比，服务里内核慢 **2.5×**。
+- **BM=32 完全没变** ⇒ 「真实路由偏斜导致 padding 浪费」的假设不成立，可以排除。
+- dma 事件包含 `ev.wait()` 等上一块内核完成的时间（copy 与 compute 在同一条流）⇒ 实测意义是
+  **copy 与 kernel 完全串行**：~900 + 550 ≈ 1450 ms/层，与 e2e 43 s（fused 无 phase）自洽。
+- 新的最可能解释（**推断，未验证**）：融合内核在片内做 dequant，本身是 HBM 带宽型；
+  与同期 DMA 争 HBM ⇒ 内核有效带宽腰斩。bulk 是「先物化 bf16、再独立 GEMM」，不出现这种争用。
+  若要验证，需要把 copy 放到独立 stream 并单独测 kernel-only 时间。
+
+### 3. 诊断副作用（记录教训）
+
+给 bulk 的 pinned 直连分支临时加 h2d timing event 后，服务从 28.5 s 掉到 **76.3 s**（107 tok/s）：
+MUSA timing event 紧贴异步 DMA 会显著拖慢流水。已回退，**生产路径不再在 DMA 两侧记事件**。
+（该次仍读到可信的 DMA 时间：**119 ms/层**，约 50 GB/s，与历史 stage 路径一致。）
+
+### 4. 结论与状态
+
+- fused 路线正式 park：服务内 kernel 550 ms/层 + 同流串行，结构上打不过 bulk 的 164 ms/层 dequant+GEMM。
+- 主线回到 **bulk + pinned 权重 + pinned scales：28.5 s / 287.3 tok/s**（J203，ruler PASS），服务已恢复该配置。
+- 下轮方向：bulk 的 host 发射成本 289 ms/层仍是最大可动项；优先试「把 384 次逐专家调用合并成
+  少量 `_grouped_mm` 调用（offs 留在 GPU、无同步）」——但先做小样本 PoC，不直接进服务。

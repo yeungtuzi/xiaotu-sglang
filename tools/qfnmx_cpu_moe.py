@@ -730,6 +730,8 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
     nslots = int(os.environ.get("QFNMX_FUSED_SLOTS", "2"))
 
     t_copy = t_gpu = 0.0
+    _phase = os.environ.get("QFNMX_FUSED_PHASE", "0") == "1"
+    _pevs = []
     dev_start = torch.musa.Event(enable_timing=True)
     dev_end = torch.musa.Event(enable_timing=True)
     dev_start.record()
@@ -751,6 +753,9 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
         stage, gpu, ev = stages[slot], gpus[slot], evs[slot]
 
         tc = time.perf_counter()
+        if _phase:
+            _e0 = torch.musa.Event(enable_timing=True)
+            _e0.record()
         # 只有当这个槽**两轮前**用过时才需要等（第一轮为 None）
         ev.wait()                          # 事件未记录过时立即返回
         _p13 = _pinned_weight(layer, "w13")
@@ -769,6 +774,9 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
             g13.copy_(st13, non_blocking=True)
             g2.copy_(st2, non_blocking=True)
         ev.record()                        # 标记"这块 pinned 已被 DMA 读完"
+        if _phase:
+            _e1 = torch.musa.Event(enable_timing=True)
+            _e1.record()
         t_copy += time.perf_counter() - tc
 
         # 尺度：int32 容器 / float8_e8m0 → [rows, cols/32] uint8（n-major，内核直接读）
@@ -786,6 +794,9 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
                 s2_all[lo:hi].reshape(-1, s2_all.shape[-1]),
             ).view(hi - lo, H, -1).to(device)
 
+        if _phase:
+            _e2 = torch.musa.Event(enable_timing=True)
+            _e2.record()
         tg = time.perf_counter()
         if _dense:
             # 传全局 seg + 全量 tok/wts/inter：内核按 seg 的全局行号索引，无需切片。
@@ -804,8 +815,19 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
                 num_warps=NW, num_warps_down=NWD,
             )
         t_gpu += time.perf_counter() - tg
+        if _phase:
+            _e3 = torch.musa.Event(enable_timing=True)
+            _e3.record()
+            _pevs.append((_e0, _e1, _e2, _e3))
 
     dev_end.record()
+    if _phase and _pevs:
+        torch.musa.synchronize()
+        _dma = sum(a.elapsed_time(b) for a, b, _c, _d in _pevs) / len(_pevs)
+        _scl = sum(b.elapsed_time(c) for _a, b, c, _d in _pevs) / len(_pevs)
+        _ker = sum(c.elapsed_time(d) for _a, _b, c, d in _pevs) / len(_pevs)
+        print(f"[fused-phase] chunk dma={_dma:.2f} scale={_scl:.2f} kernel={_ker:.2f} ms "
+              f"(dense={_dense})", flush=True)
     if os.environ.get("QFNMX_MOE_TIMING") == "1":
         _BULK_TIMING["calls"] += 1
         _BULK_TIMING["copy"] += t_copy
