@@ -7241,3 +7241,45 @@ T=8192 时每专家平均约 128–141 token ⇒ 384 个专家纯 GEMM 约 **51�
 2. 在 bulk 上接 **PrefetchSlot 式跨层预取**：第 L 层计算时把 L+1 层 K-major 权重 DMA 到第二个 device 槽。
 3. 复用我们的 fused 内核（219.6 ms/层）；若集成开销压掉，按 J199 的账本预期 e2e ≈ 内核 + attention ≈ 300–350 ms/层 ⇒ **500–650 tok/s**。
 4. 验收：ruler PASS + 同进程 A/B ≥5 warm；不达标就回退。
+
+## J202（2026-11-25）pinned K-major/权重直连 DMA：8192 从 248 → **291.6 tok/s**（+17%）；dense/bmm 组合均无叠加收益
+
+### 1. 关键修复：pinned 源权重 + 直连 DMA
+
+`_pinned_weight()`：按层把 packed 权重 `pin_memory()` 一次并缓存（`QFNMX_PIN_WEIGHTS_GB` 预算，LRU，默认 0=关）。
+批量循环里若源已 pinned，则直接 `g13.copy_(pinned_src[lo:hi], non_blocking=True)`，跳过每层 6.7 GiB 的 host→pinned memcpy。
+
+- 首版有 bug：pinned 分支仍把 `stage` 设成非 None，导致后面又走一遍 staging；修复后 `stage_host` 才真正归零。
+- cold 请求 66–84 s（首次把 40 层、约 269 GiB 权重 pin 下来）；warm 正常。
+
+### 2. T=8192 实测（phase on，除 baseline 外均有 pinned）
+
+| 配置 | warm e2e | tok/s |
+|---|---:|---:|
+| baseline bulk（无 pinned） | 35.4–38.9 s | 210–236 |
+| **bulk + pinned weights + pinned scales** | **28.09 s** | **291.6** |
+| + dense all-experts | 28.59 s | 286.5 |
+| + bmm8 | 29.74 s | 275.4 |
+| + dense + bmm8 | 29.79 s | 275.0 |
+
+pinned bulk 的 phase（稳定层）：`route=301 ms, stage_host=0, scale_host=1.3, scale_dev=7.4, expert_host=292, expert_dev=168, wall=595 ms`。
+
+⇒ **最大单项收益来自去掉 host→pinned memcpy**（约 −110 ms/层，e2e −17%）。dense（去 route 同步但多搬 2–16%）与 bmm（换 GEMM 但加 dequant/转置）都只是重新分配同一笔开销，没有叠加收益。
+
+### 3. 剩余账本（wall 595 ms/层）
+
+- `route=301 ms`：`unique().tolist()` 的每层同步，会把上一层设备队列 drain 掉；dense 可去掉它，但多出的权重搬运正好抵消。
+- `expert_host=292 ms`：384 次逐专家 Python 循环（`index_select` + 3 个小 GEMM + `index_add`）的 host 发射成本；bmm 能降 host 但把成本转到设备 dequant/转置。
+- `expert_dev=168 ms`：实际 dequant+GEMM 设备时间。
+
+### 4. 下一步（最有希望的一步）
+
+把 **pinned 权重直连 + scale 缓存** 用到 **fused 内核** 上（fused 内核 219.6 ms/层，且没有 384 次逐专家循环）：
+
+- 预期：DMA 122 ms 与内核 220 ms 重叠后 wall ≈ 300–350 ms/层 ⇒ e2e ≈ 18–20 s ⇒ **400–450 tok/s**；
+- 需要补的事件：pinned 直连分支目前没有记录 `h2d_dev`（stage 分支才有），下一轮先在直连拷贝两侧加事件，再做 A/B。
+
+### 5. 备注
+
+- 269 GiB pinned 对宿主内存是硬约束（本机 2.2 TiB 可用）；cold 请求会慢 ~50 s，生产上应改为启动后后台预热 pin。
+- 本轮所有实验开关默认关闭；服务已恢复 baseline bulk。

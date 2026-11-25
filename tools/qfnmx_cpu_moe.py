@@ -35,6 +35,45 @@ def _pinned_scale_cache_limit() -> int:
     return int(float(os.environ.get("QFNMX_SCALE_PIN_CACHE_GB", "24")) * (1 << 30))
 
 
+
+_WEIGHT_PIN: "OrderedDict[tuple, torch.Tensor]" = OrderedDict()
+_WEIGHT_PIN_BYTES = 0
+
+
+def _pinned_weight_budget() -> int:
+    return int(float(os.environ.get("QFNMX_PIN_WEIGHTS_GB", "0")) * (1 << 30))
+
+
+def _pinned_weight(layer, which: str):
+    """Pin a layer's full packed weight once; DMA can then read it directly.
+
+    True ds41f expert weights live in pageable host memory. Copying them into a
+    pinned staging ring every layer costs ~0.3-0.6 s/layer (host memcpy of
+    ~6.7 GiB at 10-20 GB/s). Pinning the source removes that copy entirely.
+    Budget is bounded (QFNMX_PIN_WEIGHTS_GB, 0 = disabled); eviction is LRU.
+    """
+    global _WEIGHT_PIN_BYTES
+    if _pinned_weight_budget() <= 0:
+        return None
+    key = (_layer_key(layer), str(which))
+    hit = _WEIGHT_PIN.get(key)
+    if hit is not None:
+        _WEIGHT_PIN.move_to_end(key)
+        return hit
+    src = getattr(layer, "w13_weight" if which == "w13" else "w2_weight")
+    try:
+        pinned = src.pin_memory()
+    except Exception as e:  # noqa: BLE001
+        print(f"[pin-weight] {which} failed: {type(e).__name__}: {str(e)[:80]}", flush=True)
+        return None
+    _WEIGHT_PIN[key] = pinned
+    _WEIGHT_PIN_BYTES += int(pinned.numel() * pinned.element_size())
+    limit = _pinned_weight_budget()
+    while _WEIGHT_PIN_BYTES > limit and len(_WEIGHT_PIN) > 1:
+        _, old = _WEIGHT_PIN.popitem(last=False)
+        _WEIGHT_PIN_BYTES -= int(old.numel() * old.element_size())
+    return pinned
+
 def _pinned_scale_u8(layer, which: str) -> torch.Tensor:
     """Cache full-layer scales in compact uint8 pinned form for repeatable async DMA."""
     global _SCALE_PIN_CACHE_BYTES
@@ -458,7 +497,16 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         b13 = w13_host.numel()
         b2 = w2_host.numel()
         stage = gpu = None
-        if os.environ.get("QFNMX_GPU_PREFILL_STAGE", "1") != "1":
+        _p13 = _pinned_weight(layer, "w13")
+        _p2 = _pinned_weight(layer, "w2")
+        if _p13 is not None and _p2 is not None:
+            # J202：源权重已 pinned ⇒ 直接 DMA，省掉每层 6.7 GiB 的 host→pinned memcpy。
+            _, gpu = _bulk_buffers(b13 + b2, device)   # 只要 device 缓冲；pinned 源已是权重本体
+            g13 = gpu[:b13].view(w13_host.dtype).view(w13_host.shape)
+            g2 = gpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
+            g13.copy_(_p13[lo:hi], non_blocking=True)
+            g2.copy_(_p2[lo:hi], non_blocking=True)
+        elif os.environ.get("QFNMX_GPU_PREFILL_STAGE", "1") != "1":
             # 不做 CPU 侧暂存：直接 pageable→GPU 整块拷贝（由驱动内部 staging）
             g13 = w13_host.to(device, non_blocking=True)
             g2 = w2_host.to(device, non_blocking=True)
