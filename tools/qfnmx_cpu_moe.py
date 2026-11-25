@@ -704,8 +704,10 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
 
     tok, wts_s, seg, A = FK.build_segmentation(ids, wts, E, device)
     inter = torch.empty((A, 2 * I), dtype=torch.bfloat16, device=device)
-    seg_cpu = seg.cpu().tolist()        # 每层**一次**同步
-    if _PROBE_ONCE[0] < 3 and T >= 512:
+    # J204：dense 模式不取回分段 ⇒ 没有每层同步；kernel 全按全局行号寻址。
+    _dense = os.environ.get("QFNMX_DENSE_ALL", "0") == "1"
+    seg_cpu = None if _dense else seg.cpu().tolist()   # 每层**一次**同步
+    if (not _dense) and _PROBE_ONCE[0] < 3 and T >= 512:
         # 【诊断】只对第一批大 T 打印：真实命中专家数与搬运字节，决定 H2D 下限
         _PROBE_ONCE[0] += 1
         _nz = sum(1 for i in range(E) if seg_cpu[i + 1] > seg_cpu[i])
@@ -734,9 +736,12 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
     k = -1
     for lo in range(0, E, chunk):
         hi = min(lo + chunk, E)
-        row0, row1 = seg_cpu[lo], seg_cpu[hi]
-        if row1 <= row0:
-            continue                      # 本块无 token 命中 ⇒ 连搬都不用搬
+        if _dense:
+            row0, row1 = 0, None          # 保持"全量视图"，kernel 用全局 seg
+        else:
+            row0, row1 = seg_cpu[lo], seg_cpu[hi]
+            if row1 <= row0:
+                continue                  # 本块无 token 命中 ⇒ 连搬都不用搬
         k += 1
         w13_host = layer.w13_weight[lo:hi]
         w2_host = layer.w2_weight[lo:hi]
@@ -782,13 +787,22 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
             ).view(hi - lo, H, -1).to(device)
 
         tg = time.perf_counter()
-        seg_local = (seg[lo:hi + 1] - row0).contiguous()
-        FK.moe_tile_launch(
-            xb, tok[row0:row1], wts_s[row0:row1], seg_local,
-            g13, s13_g, g2, s2_g, inter[row0:row1], out32,
-            H, I, BM=BM, BN=BN, BK=BK, BH=BH, NS=NS,
-            num_warps=NW, num_warps_down=NWD,
-        )
+        if _dense:
+            # 传全局 seg + 全量 tok/wts/inter：内核按 seg 的全局行号索引，无需切片。
+            FK.moe_tile_launch(
+                xb, tok, wts_s, seg[lo:hi + 1],
+                g13, s13_g, g2, s2_g, inter, out32,
+                H, I, BM=BM, BN=BN, BK=BK, BH=BH, NS=NS,
+                num_warps=NW, num_warps_down=NWD,
+            )
+        else:
+            seg_local = (seg[lo:hi + 1] - row0).contiguous()
+            FK.moe_tile_launch(
+                xb, tok[row0:row1], wts_s[row0:row1], seg_local,
+                g13, s13_g, g2, s2_g, inter[row0:row1], out32,
+                H, I, BM=BM, BN=BN, BK=BK, BH=BH, NS=NS,
+                num_warps=NW, num_warps_down=NWD,
+            )
         t_gpu += time.perf_counter() - tg
 
     dev_end.record()

@@ -7313,3 +7313,35 @@ pinned bulk 的 phase（稳定层）：`route=301 ms, stage_host=0, scale_host=1
 - 运行中：`KERNEL=bulk`、`QFNMX_PIN_WEIGHTS_GB=300`、`QFNMX_PIN_SCALES=1`，health=200，ruler PASS。
 - `launch_ds41f.sh` 默认仍未设置这两个变量；重启会回到 baseline（210–236）。这是有意的：pinned 配置需要 269 GiB 宿主常驻，先作为候选而非硬默认。
 - 下一步冲 400+：在 bulk 上验证「route 同步 301 ms」能否与 pinned 直连的 DMA 真正重叠；候选方案是 fused 的 `nslots=4` 小 slot 版本（显存账要先算），或把逐专家循环换成 group 化调用但保留 pinned 源。
+
+## J204（2026-11-25）两条否证：dense-fused（去同步）仍 189.6 tok/s；自写 K-major dequant 内核带宽不足
+
+### 1. dense-fused：去掉每层同步，e2e 不变
+
+`gpu_moe_forward_fused` 新增 `QFNMX_DENSE_ALL=1` 分支：分段只留在 GPU，不取回 `seg_cpu`，
+按 384 专家静态循环；`moe_tile_launch` 传全局 `seg` + 全量 `tok/wts/inter`（内核按全局行号索引，无需切片）。
+
+- ruler PASS（C1/C2=0，C3=4.77e-7/3.28e-7）；
+- `[wall]` MoE 掉到 **2.9 ms/层**（主机确实不再同步）；
+- 但 T=8192 三次 43.13/43.09/43.33 s ⇒ **median 43.21 s / 189.6 tok/s**，与 sparse fused（189.7）逐位相同；
+- `[qfnmx fused gpu] last_device=812–858 ms/层`。
+
+⇒ **融合内核在服务里就是 ~800 ms/层**，与是否同步无关。J191 的 219.6 ms/层是驻卡合成基准，
+服务里的真实差距（路由分布、与 attention 交替、显存压力）需单独归因；在归因前 fused 不进入主线。
+
+### 2. 自写 fp4→bf16 K-major dequant 内核：数值正确，但带宽只有 ~150 GB/s
+
+`tools/qfnmx_dequant_kmajor.py`：一次读 packed+e8m0、直接写 `[K,N]` bf16，无 fp32 中间。
+
+- 与 `dequant_fp4` 参考逐位一致（maxerr=0）；
+- 单专家 w13（4608×5120）：最好 **0.39 ms、154 GB/s**（BR=64/BC=128）；
+- 试过 BR/BC 组合（64/128…1024/32）：最差 22 GB/s，没有更好；
+- 算术解码替代 LUT gather **没有变快**（101 GB/s）⇒ 瓶颈是转置写，不是 LUT；
+- 每层折算 ≈384×(0.39+~0.2)≈230 ms，**不优于**现有 `_materialize`（~170 ms），因此不接入。
+
+### 3. 状态
+
+- 主线仍是 **bulk + pinned 权重 + pinned scales：28.5 s / 287.3 tok/s**（J203，ruler PASS）。
+- 本轮新增 dense-fused 与 dequant 内核均为 opt-in/未启用；不改变默认路径。
+- 下一轮若继续：先给 fused 的 800 ms/层做一次真实的 MUSA event 归因（DMA、scale、两个内核各占多少），
+  再判断是否值得修；否则把精力放回 bulk 的 host 发射成本（292 ms/层）。
