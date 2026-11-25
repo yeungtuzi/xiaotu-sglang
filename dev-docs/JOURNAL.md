@@ -7425,3 +7425,43 @@ if sel.numel() == 0: continue
 - MoE 的 GPU 时间已降到 ~217 ms/层（DMA 119 + dequant/GEMM 98），而 e2e 仍 ~650 ms/层
   ⇒ **非 MoE 部分（attention/其他层）已成为主项**。下一轮应先按层测 attention 段（同 J205 的事件法，
   但避开 DMA 两侧），再决定是否把精力转到 attention / CED 上游方案。
+
+## J208（2026-11-25）非 MoE 段拆出来了：attention ≈285 ms/层（8192），固定开销 ≈77 ms/层
+
+### 1. MoE-skip 归因（`QFNMX_MOE_SKIP=1`，输出无效，仅计时）
+
+配置：bulk + pinned 权重 + pinned scales + split_fast，其余时间开关关闭。
+
+| T | warm e2e | tok/s | 层均值 |
+|---|---:|---:|---:|
+| 2048 | 3.81 s | 537.5 | 95 ms |
+| 8192 | 14.49 s | 565.5 | 362 ms |
+
+对照带 MoE 的 26.14 s ⇒ **MoE 净增 11.65 s = 291 ms/层**；非 MoE = **362 ms/层**。
+
+### 2. 用 T 的二次/一次项分解非 MoE
+
+设 attention = a·(T/2048)²、固定开销 = c（每层）：
+
+- 2048：a + c = 95 ms
+- 8192：16a + c = 362 ms
+⇒ **a = 17.8 ms（2048）、c = 77 ms** ⇒ 8192 时 **attention ≈ 285 ms/层**，固定部分 ≈ 77 ms/层。
+
+⇒ 当前 8192 的 40 层预算：attention ≈11.4 s、MoE ≈11.7 s、其他 ≈3.1 s。
+两者几乎各占一半，**只优化 MoE 已到尽头**。
+
+### 3. attention 路径确认
+
+`launch_ds41f.sh` 固定 `QFNMX_NO_FLASHMLA=1` + `QFNMX_MUSA_MLA=1`，即走我们自己的
+`qfnmx_musa_ops.py`（vLLM 可移植 Triton 稀疏 MLA）+ `/h/shim`。server_args 里
+`attention_backend='dsv4'`、`dsv4_attn_backend='flashmla'`、KV cache fp8、TP=1。
+⇒ 285 ms/层的 attention 是这套 Triton MLA 的实测成本，不是 flashmla 原生路径。
+
+### 4. 现状
+
+- 服务已恢复最优配置（bulk + pinned + split_fast），8192 = **313.4 tok/s**（J207，ruler PASS）。
+- 下一轮方向（按收益排序）：
+  1. **attention**：先试 `QFNMX_NO_FLASHMLA=0`（走原生 flashmla）或 per-length 的 MLA tile 参数；
+     若原生路径可用且更快，收益上限约 11 s/请求；
+  2. MoE 的 291 ms/层里 DMA 119 + dequant/GEMM 98 + 其余 ~74，继续压需要动 H2D 或 dequant 结构；
+  3. TP=2 能把 attention/MoE 计算同时减半，但会改动权重分片语义，需要单独设计（不在本轮范围）。
