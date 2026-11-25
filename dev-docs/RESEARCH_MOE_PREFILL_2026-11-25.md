@@ -1,140 +1,105 @@
-# RADAR 调研：ds41f GPU prefill 还能借什么（2026-11-25）
+# RADAR 对比：ds41f MUSA 预填还能借什么（2026-11-25）
 
-> 依据 RADAR 协议（Read → Analyze → Decide → Act → Report）完成一轮文献 + 本机实测调研。
-> 本轮不改变生产默认路径；产出是决策与下一阶段实施方案。
+> 依据 `xiaotu-llm` 的**参考项目雷达**（`dev-docs/REFERENCE_RADAR.md`，最后核对 2026-11-01；
+> 每月 1 号由 `scripts/radar_cron.sh` 刷新，下次 2026-12-01）做一轮「已借 / 还能借 / 不该借」对照。
+> 口径：雷达是**为 A100 + CPU 专家线**写的，其性能数字一律不移植；本机数字标来源。
+> 触发：J195 phase 采样显示 T=8192 的 MoE 层时间是「编排开销」而非纯 H2D/计算。
 
-## 1. Phase R：Read（读上下文）
+## 0. 三份材料的分工（先别重复读）
 
-### 1.1 本机已测事实（来源：实测，J193/J195）
+| 材料 | 日期 | 回答什么 | 对当前 sglang 线的可信度 |
+|---|---|---|---|
+| `xiaotu-llm/dev-docs/REFERENCE_RADAR.md` | 核对 11-01 / 写入 11-02 | 项目索引 + 每个项目的具体机制 + 否决表 §6 | 二手（读 README/论文/代码，未在本机跑）；**机制可借，数字不可借** |
+| `xiaotu-llm/dev-docs/RADAR_COMPARATIVE_2026-10-30.md` | 10-30 | 那一条 CPU 专家线的「已借 / 还能借 7 条」 | 多数条目（槽位配额、置信度截断、CPU 屏障）属于 vLLM CPU 专家，不在本线 |
+| 本仓 `dev-docs/JOURNAL.md` J193/J195 | 11-24 | **我们自己的** MoE phase 拆解与 scale 缓存 A/B | 一手实测，本线唯一可用的基线 |
 
-T=8192、bulk 路径、单层（40 层之一）的 phase 采样中位数：
+雷达里与**本线（SGLang + MUSA S5000 + ds41f GPU 预填）**直接相关的 P0：FreeToken（full-layer 双缓冲 prefill、prefill 判定法）、Lsglang（pinned-host async H2D ring、`[tier]` 显存定尺、pin 失败可测降级）、xtier（每层槽位配额，只读）；P1：KTransformers（CPU 内核）、moe-routing-observability（测量方法）。
 
-| 阶段 | 每层耗时 | 说明 |
-|---|---:|---|
-| 路由 host（`torch.unique` + 每专家 `(ids==e).nonzero()`） | **约 302 ms** | Python/主机侧，串行 |
-| 权重 host→pinned staging | 约 78 ms | 主机 memcpy |
-| 权重 pinned→GPU DMA | 约 119 ms | 设备事件，约 48–52 GB/s |
-| scale（compact 缓存后） | 1.5 ms host / 7.4 ms dev | J195 |
-| 专家 dequant+GEMM（设备） | 约 161 ms | 逐专家物化，bf16 GEMM |
-| 单层 wall | 约 669 ms | phase-on，含每层一次同步 |
+## 1. 已经借完 / 不要重复提案
 
-其他关键事实：
+| 机制 | 出处 | 本线状态 |
+|---|---|---|
+| 大块 pinned staging + H2D DMA（替代逐专家 18 MB 拷贝） | 本仓 J190 | 已上线（bulk） |
+| compact uint8 scale 缓存（消除重复 int32→u8 压缩） | 本仓 J195 | 已上线，**opt-in**；A/B 仅 +3.8%（噪声内） |
+| 融合 dequant+GEMM Triton 内核 | 本仓 J191 | 已实现，**线上回退**（45.2 s vs 34.7 s），暂停不作为默认 |
+| 分层 phase profiling（host/device 分开） | 本仓 J195 | 已上线（`QFNMX_PHASE_TIMING=1`） |
+| INT8×MXFP4 GEMV、热专家驻留、CUDA graph、tile 双缓冲、radix cache | 雷达 §1（xiaotu-llm 线） | 属于 CPU 专家线，**本线不复用**；仅「双缓冲 prefill」概念对应本线 B1 |
 
-- T=8192 时真实命中专家 **349–378 / 384（91–98%）**，命中权重 5.75–6.23 GiB/层；整层全量是 6.72 GiB/层。
-- T=2048 时命中 258–366 / 384；因此"稠密流式"只适合大 T。
-- MoE 占 T=8192 端到端约 68%（J193）；当前 warm 236 tok/s 量级。
-- 本机 fp8 能力：厂商 GEMM 4096³ 实测 703 TFLOPS，bf16 374–397 TFLOPS；Triton fp8 仅 74 TFLOPS（J 系列早期标定）。
-- 融合 Triton kernel 在驻卡合成权重上 T=8192 为 221.6 ms/层，但线上集成为 45.20 s/181 tok/s，慢于 bulk（34.68 s/236 tok/s）——**线上集成问题未解释清楚前不能重启该路线**。
+## 2. 还能借的（按 ROI 排序）
 
-### 1.2 外部工作（来源：论文/公开实现）
+### B1. 全层双缓冲 prefill 流式 + 跨层预取 —— 雷达 FreeToken / Lsglang
 
-1. **Speculating Experts**（[ar5iv 2603.19289](https://ar5iv.labs.arxiv.org/html/2603.19289)）
-   - 用 quasi-hidden state 预测下一层专家，H2D 与当前层计算重叠；YALIS 实现中 TPOT 降 5–14%。
-   - **明确结论：prefill 阶段所有专家基本都活跃，任何专家预测/预取都退化为"加载全部专家"**；该文因此只分析 decode。
-   - 实现要点：pinned CPU 专家权重、双缓冲、跨层异步拷贝、等待-预取与计算重叠。
-   - 理论上界：`ΔT = Σ min(t_copy, t_compute)`，最大 2×。
-2. **PreScope**（[ar5iv 2509.23638](https://ar5iv.labs.arxiv.org/html/2509.23638)）
-   - 预测驱动的跨层专家调度；pinned host memory + 异步传输，达到 **79% PCIe 带宽利用率**。
-3. **MoE-Balance**（[ACM 3770743.3803978](https://unpaywall.org/10.1145/3770743.3803978)）
-   - 跨层预取 + **分块（chunked）异步传输**，让权重加载与计算重叠，减少 GPU 空闲。
-4. **HybriMoE**（[IEEE 11133274](https://ieeexplore.ieee.org/document/11133274)）
-   - intra-layer CPU/GPU 动态负载均衡 + impact-driven inter-layer prefetch。
-5. **MegaBlocks**（[MLSys 2023](https://proceedings.mlsys.org/paper_files/paper/2023/file/5a54f79333768effe7e8927bcccffe40-Paper-mlsys2023.pdf)）
-   - 按专家分块、block-sparse 计算，避免逐专家小算子的调度开销。
-6. **BR-MoE**（[ACM 3832810.3832877](https://dl.acm.org/doi/10.1145/3832810.3832877)）
-   - 把 top-k 后的 token 重排成紧凑布局，**单个 grouped GEMM 内核执行所有专家**，消除大量 kernel launch。
-7. **Structured Expert Routing**（[ACM 3770743.3807684](https://dl.acm.org/doi/pdf/10.1145/3770743.3807684)）
-   - 主动减少激活专家数 K′，报告生成吞吐 +60%；但需要模型侧改造/精度权衡。
+- 出处：FreeToken「full-layer 双缓冲 prefill」（`moe/offload_cache.py`、`pool_policy.py`、arXiv:2608.16157 §3.2/§4.1）；Lsglang「pinned-host async H2D ring」「CUTLASS GPU-prefill 默认（`LK_GPU_PREFILL_ENGINE=cutlass`）」。
+- 为什么现在能借：本机 T=8192 命中 **349–378/384（91–98%）**，整层 6.72 GiB、实际命中 5.75–6.23 GiB ⇒ 按命中专家分块只省 8–16% 字节，却制造了路由依赖与 384 次小拷贝。文献（Speculating Experts）也明确：prefill 下任何专家预测都退化为「加载全部」。
+- 怎么落地：第 L 层计算时异步预取第 L+1 层（整层按固定 chunk 连续流式），双缓冲交替；T 阈值（建议 ≥4096）启用，小 T 保留现有按命中专家路径。
+- 判据：单层 wall ≈ max(copy, compute)，且显存不增长；e2e 8192 与 ruler 同时通过。
+- 风险：中（跨层事件正确性、GPU 缓冲翻倍）。
 
-## 2. Phase A：Analyze（备选方案）
+### B2. copy-bound vs compute-bound 判定法 —— 雷达 FreeToken `docs/performance/prefill.md`
 
-### 备选 1：大 T 稠密流式 + 跨层双缓冲预取（Dense-Stream）
+- 方法：固定 overlap，逐步加大 prefill 长度；吞吐随 chunk 近似线性 ⇒ copy-bound；几乎不动 ⇒ compute-bound；再看每层 HtoD 是否与 compute stream 并行。
+- 为什么适合我们：我们的 phase 数据是「host 编排 302 ms + stage 78 ms + H2D 119 ms + 计算 161 ms」，**既不是纯 copy-bound 也不是纯 compute-bound**，而是 host-bound。这个判定法能验证 B3/B1 是否真的把主项换掉。
+- 判据：改造前后各做一次长度扫描；报告「线性度」与 HtoD/compute 重叠率。
+- 风险：低（只测不改）。
 
-prefill 不再按"命中专家"分块，而是把整层 6.72 GiB 按固定 chunk 连续流式搬上卡；第 L 层计算时异步预取第 L+1 层，双缓冲交替。
+### B3. GPU 侧路由与分组（grouped GEMM）—— 雷达「跳过零权 GPU job」+ 外部 BR-MoE/MegaBlocks
 
-- Pros：路由依赖消失；H2D 变成单条连续流，易跑满带宽；与计算重叠后层时间 ≈ max(copy, compute)；与本机 91–98% 命中率吻合（多传仅 2–16% 字节）。
-- Contras：小 T 浪费带宽（T=2048 命中 67–95%）；需要 pinned/注册内存或大 pinned ring；需要跨层事件/双缓冲，正确性风险；需要按 T 切换策略。
-- Impact：`tools/qfnmx_cpu_moe.py` bulk 路径、`launch_ds41f.sh` 新开关。
-- Risk：**中**（内存与同步）。
+- 出处：雷达 FreeToken「跳过 CPU 已算的零权 GPU 路由」（#665，GPU 侧 MoE 层 ~3×，内核基准）；BR-MoE 用单 grouped GEMM 消除大量 kernel launch；MegaBlocks block-sparse。
+- 本机证据：T=8192 每层路由 host **约 302 ms**（`torch.unique` + 384 次 `(ids==e).nonzero()` 的 Python 循环），占层时间约 45%。
+- 怎么落地：一次 `argsort(flat_ids)` + 设备端 `bincount`/前缀和得到专家分段；Python 只按 chunk 循环；token 重排后交 grouped GEMM（可复用现有 Triton 内核的分段，但必须先把 J191 的线上回退原因逐项归因）。
+- 判据：route host < 20 ms/层；ruler 不变；8192 e2e 提升可复现（≥3 warm 样本）。
+- 风险：低–中（纯性能路径，无精度语义变化）。
 
-### 备选 2：GPU 侧路由与分组（GPU-Route）
+### B4. pin 失败显式降级 + 可测代价 —— 雷达 Lsglang 1.6.6
 
-把 `unique`、`(ids==e).nonzero()` 的 384 次主机循环替换为一次 GPU `argsort`/`bincount` + 设备端偏移表；Python 只做固定次数（如 chunk 数）的循环。
+- 出处：`cudaHostRegister` 失败时按 granule/aligned chunk 注册、失败打一行；`LK_PIN_FORCE_FAIL=1` 量出 6.5K prefill **8.48 → 9.62 s（−13.5%）**（其自报，未在本机复现）。
+- 与本线关系：我们 staging 只 pin 单块 ring（约 6 GiB），**没有把 269 GiB 专家全 pin**；如果将来尝试更大 pin 窗口，必须先有「强制失败」开关量出自己的代价，而不是静默退化成 pageable。
+- 判据：新增 `QFNMX_FORCE_PIN_FAIL=1`，同请求对比；日志必须显式打印 pin 状态。
+- 风险：低（可靠性改进）。
 
-- Pros：直击实测 **302 ms/层**（约占 T=8192 层时间 45%）；无精度风险；与备选 1 可叠加。
-- Contras：排序/前缀和本身有成本，需要实测；此前 fused kernel 已做 segmentation 但线上仍回退，说明还有别的集成开销，必须逐项归因。
-- Impact：同上，另需改造分段与 token 重排。
-- Risk：**低–中**。
+### B5. staging 不单独占 VRAM、启动定尺 —— 雷达 Lsglang 1.7.0
 
-### 备选 3：预测式专家预取（Predictive-Prefetch）
+- 出处：GPU-pool 的 staging 改为在 pool 已拥有的显存内做；所有 MoE VRAM 区域启动定尺，服务期不分配/不 resize，启动打 `[tier]` geometry。
+- 与本线关系：我们每层 GPU 暂存约 6.2 GiB + 计算 buffer，若再加双缓冲会翻倍；应把「pool + KV + staging」放进同一本账，启动时一次规划。
+- 判据：启动日志给 geometry；服务期显存不增长；双缓冲后仍不 OOM。
+- 风险：低–中（需要显存预算改造）。
 
-照搬 Speculating Experts / PreScope，用隐状态预测下一层专家，异步预取。
+### B6. 每层槽位配额（max(GPU, CPU)）—— 雷达 xtier（只读）
 
-- Pros：decode 阶段有 5–14% TPOT 实测收益；参数-free 版本可直接用；有开源实现。
-- Contras：**论文明确指出 prefill 退化为 load-all**；我们的目标是 prefill；预测误差还可能影响精度。
-- Impact：decode 路径，非当前瓶颈。
-- Risk：**低收益 / 中复杂度**（对 prefill 而言）。
+- 出处：xtier `planner/`、`cache/pool.py`，按层分配 GPU/CPU 槽位 + TP=2 每 rank 独立 CPU 引擎。
+- 与本线关系：**不能跑**（SM86+ 边界；MUSA 更不可能），只读设计。若将来做热专家驻留/decode，可借「按层配额」而不是全局池。
+- 判据：仅在 decode 优化阶段评估；当前 prefill 不投入。
 
-### 备选 4：减少激活专家数 / 结构化路由（K′-Reduction）
+### B7. 实验方法论 —— 雷达 moe-routing-observability
 
-- Pros：线性减少 H2D 与计算，文献报告 +60% throughput。
-- Contras：需要模型改造/校准，直接威胁 ruler 正确性与模型质量；不符合"不改模型"的当前约束。
-- Risk：**高**。
+- 出处：第三方 4×V100 的 7 个 findings：dtype 审计、PCIe 计数器、重复试验。
+- 为什么需要：我们自己的 A/B 出现 227.3 vs 236.0 tok/s（+3.8%），不同进程、各 3 样本，**无法区分真实收益与波动**。
+- 怎么落地：同进程内交替 A/B/A/B，≥5 warm 样本，报中位数与极差；同时记录 H2D 字节与实测带宽（而非只看 tok/s）。
+- 判据：任何优化必须给出「中位数 + 极差 + 带宽达成率」，否则不算通过。
+- 风险：低。
 
-### 备选 5：TileLang / 厂商 fp8 计算（FP8-Compute）
+## 3. 明确不该借的
 
-- Pros：本机 fp8 GEMM 703 TFLOPS，显著高于 bf16 374–397；expert_dev 161 ms 有下压空间。
-- Contras：Triton fp8 实测只有 74 TFLOPS；需要布局/scale 适配；在路由与 H2D 未解决前，收益被掩盖。
-- Risk：**中**（工程量大，放在第二阶段）。
+| 方向 | 原因 |
+|---|---|
+| FreeToken 的 q* 自适应 | 雷达 §9.2 已在本机否决（宿主 212 GB/s，pin 命中 32% 仅 C=1 −1.9%）；本线链路与模型也不同 |
+| 预测式专家预取用于 prefill | Speculating Experts 自己写明：prefill 下所有专家活跃，预取退化为 load-all；只适合 decode |
+| 减少激活专家数 K′ | 需模型改造/校准，直接威胁 ruler 正确性；本线不改模型 |
+| 直接跑 xtier / bloomery | 均要求 SM86+；MUSA 无法运行，只能读机制 |
+| 把 72GB 卡自报的 4,894/4,593 tok/s 当目标 | 不同 GPU、不同栈、不同口径；只能作行为对照 |
+| 移植 CUTLASS/DeepGEMM/FlashMLA | MUSA 无对应栈；读设计，不移植 |
+| 照搬雷达里 A100 的 CPU 专家数字 | 本线专家在宿主 DRAM、计算在 GPU，瓶颈结构不同 |
 
-## 3. Phase D：Decide（决策）
+## 4. 结论：下一步三条（按顺序）
 
-**决策：采用「备选 1 + 备选 2」的组合，作为下一阶段主线；备选 3 仅用于 decode；备选 4 不采纳；备选 5 列为第二阶段。**
+1. **B3 GPU 侧路由/分组**（最低风险，直接消除约 302 ms/层）→ 8192 + ruler，按 B7 口径测量。
+2. **B1 全层双缓冲流式 + 跨层预取**（T≥4096）→ 用 B2 判定法验收，确认层时间 ≈ max(copy, compute)。
+3. **B5 显存定尺 + B4 pin 显式降级**作为配套，避免双缓冲后 OOM 或静默退化。
 
-理由（基于本机实测，而非直觉）：
+**诚实预期**：B3+B1 把 T=8192 从 236 tok/s 推到约 400–500 tok/s 量级；要到 1000 tok/s，还需拆解非 MoE 的约 278 ms/层（attention vs Engram）并上 fp8 计算（本机厂商 fp8 GEMM 703 TFLOPS）。本轮不承诺 1000。
 
-1. 当前层时间 669 ms 中，路由 host 302 ms + staging 78 ms 是纯编排开销，H2D 119 ms、计算 161 ms 才是"物理工作"。即便 H2D 不变，去掉编排并让 copy/compute 重叠，层时间有望降到约 200–250 ms（MoE 部分），这是 2–3× 的空间。
-2. 大 T 命中率 91–98%，"稠密流式"只多传 2–16% 字节，却换来无路由依赖的连续 DMA——与 Speculating Experts 对 prefill 的结论一致。
-3. GPU-Route 风险最低、收益最直接，且是稠密流式的前置（分段表必须先在 GPU 上算好）。
-4. 预测式预取在 prefill 被论文自己否定；K′ 削减会破坏正确性；fp8 要等编排开销消失后才成为主项。
+## 5. 与其它文档的关系
 
-**失效条件（何时重新考虑）**：
-
-- 实测整层连续 H2D 带宽低于 40 GB/s，或 pinned/注册大内存不可行；
-- T=8192 真实命中率降到 80% 以下（稠密流式浪费变大）；
-- 改造后 ruler 任一指标失败，或端到端 8192 无改善；
-- 非 MoE 部分（attention/Engram）实测占比超过 MoE，成为新主项。
-
-**可逆性：中等**——保留现有 bulk 路径与开关，新增 dense-stream 作为可选模式，失败可回退。
-
-**预期边界（诚实估计）**：该组合主要压缩 MoE 编排与重叠拷贝，预计 T=8192 从 236 tok/s 提升到约 400–500 tok/s 量级；要达到 1000 tok/s 还需同时优化非 MoE 部分（约 278 ms/层，需进一步拆 attention vs Engram）以及 fp8 计算。本轮不承诺 1000。
-
-## 4. Phase A：Act（本轮执行）
-
-- [x] 记录 A/B 交叉测量：baseline A1 warm 中位 227.3 tok/s（3 样本：229.4/221.3/227.3），compact-scale-cache B warm 中位 236.0 tok/s（3 样本：228.2/236.0/239.0），差异约 +3.8%，落在系统波动内；两组 ruler 均 PASS → **缓存继续 opt-in，不默认启用**。
-- [x] 形成本调研文档与 JOURNAL J196。
-- [ ] 下一步实现顺序（下轮开始）：
-  1. GPU-Route：单次 `argsort(flat_ids)` + `bincount` 得到专家分段；用固定 chunk 循环替代 384 次 Python 迭代；先只改 bulk，保持数值路径不变，跑 ruler + 8192。
-  2. Dense-Stream：按 T 阈值（如 ≥4096）启用整层连续流式；双缓冲 + 跨层预取；测量实际带宽与层时间。
-  3. 重新评估 fused/TileLang：只有当编排开销消失、计算成为主项时。
-- [ ] 每步写 JOURNAL 并同步 `master` / `exp/causal-dump`。
-
-## 5. Phase R：Report（报告）
-
-### 决策
-采用 Dense-Stream + GPU-Route 组合；预测式预取留给 decode；K′ 削减不采纳；fp8 第二阶段。
-
-### 变更
-- 新增 `dev-docs/RESEARCH_MOE_PREFILL_2026-11-25.md`（本文件）。
-- `dev-docs/JOURNAL.md` 增加 J196（A/B 结果 + 调研结论）。
-
-### 验证
-- 本机 phase 数据、unique-expert 探测、scale 缓存 A/B 均为实测；外部结论均附链接。
-- 本轮未改服务代码，无回归风险。
-
-### 技术债
-- A/B 仅各 3 个 warm 样本（不同进程），需在同一进程内交替更稳；B 组 ruler 已补跑 PASS。
-- fused 线上回退原因仍未逐项解释（staging/分块/同步），在 Dense-Stream 前必须先归因，否则可能重蹈覆辙。
-
-### 下一步
-实现 GPU-Route（低风险、直接消除 302 ms/层），再叠加 Dense-Stream；同步拆解非 MoE 的 278 ms/层。
+- 本文件**取代**同日早些时候基于通用 RADAR 协议写的那版草稿（同路径已重写）。
+- `xiaotu-llm/dev-docs/REFERENCE_RADAR.md` 是只读参考，不在本仓修改；它的下次刷新是 2026-12-01。
+- 本仓实现与实测记录仍以 `dev-docs/JOURNAL.md` 为准（J195/J196/J197）。

@@ -7037,3 +7037,29 @@ T=2048 instrumented E2E=23.05 s（88.9 tok/s），同步测量会影响吞吐，
 
 - 当前运行的是 cache B 服务（health=200，ruler PASS）；本条目提交后恢复 baseline bulk（cache off）。
 - 本轮未改生产代码，无回归风险。
+
+## J197（2026-11-25）RADAR 口径更正：指的是 xiaotu-llm 的周期性「参考项目雷达」，已按它的格式重做对比
+
+### 1. 更正
+
+J196 把 RADAR 当成了通用「Read→Analyze→Decide→Act→Report」协议；实际用户指的是 `xiaotu-llm/dev-docs/REFERENCE_RADAR.md`——每月 1 号由 `scripts/radar_cron.sh`（系统 cron 指向 `vllm-xiaotu-moe/scripts/radar_cron.sh`）刷新的参考项目雷达，最后核对 **2026-11-01**，下次 **2026-12-01**。J196 的调研文档已按雷达的「已借 / 还能借 / 不该借」格式重写（同路径 `dev-docs/RESEARCH_MOE_PREFILL_2026-11-25.md`）。
+
+### 2. 雷达里与本线（SGLang + MUSA S5000 + ds41f 预填）直接相关的机制
+
+- **FreeToken**：full-layer 双缓冲 prefill；`docs/performance/prefill.md` 的 copy-bound/compute-bound 判定法（固定 overlap，加大 prefill 长度看线性度，再查 HtoD 是否与 compute stream 并行）。
+- **Lsglang**：pinned-host async H2D ring；GPU-pool staging 不再单独占 VRAM、启动 `[tier]` 定尺；`LK_PIN_FORCE_FAIL=1` 量出 6.5K prefill 8.48→9.62 s（−13.5%，其自报，本机未复现）。
+- **xtier**：每层槽位配额 + TP=2 每 rank CPU 引擎；**SM86+，本机不能跑**，只读。
+- **moe-routing-observability**：dtype 审计、PCIe 计数器、重复试验——正好补我们 A/B 只有 3 样本、无法区分波动的短板。
+
+### 3. 决策（按 ROI）
+
+1. **B3 GPU 侧路由/分组**：本机实测 T=8192 路由 host 约 302 ms/层（384 次 Python nonzero），占层时间约 45%，最低风险，先做。
+2. **B1 大 T 全层双缓冲流式 + 跨层预取**：命中 349–378/384（91–98%），分块只省 8–16% 字节却制造路由依赖；阈值 ≥4096 启用。
+3. **B5 显存定尺 + B4 pin 显式降级**作为配套；**B2** 作为验收判定法；**B7** 作为测量口径。
+
+不借：q*（本机已否决）、prefill 预测式预取（文献自述退化为 load-all）、K′ 削减（正确性风险）、直接跑 xtier/bloomery（SM86+）、移植 CUTLASS/DeepGEMM。
+
+### 4. 状态
+
+- 已恢复 baseline bulk（cache/phase 均关）；启动较慢，提交时仍在 Engram 初始化，随后复测 health。
+- 本轮只写文档，未改服务代码。
