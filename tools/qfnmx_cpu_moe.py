@@ -470,7 +470,8 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         _pipe_state = _bulk_pipe_state(_span * _per, device)
     _order = None
     _offs_l = _counts_l = None
-    if _bmm_n > 0:
+    _split_fast = os.environ.get("QFNMX_SPLIT_FAST", "0") == "1"
+    if _bmm_n > 0 or _split_fast:
         _order = torch.argsort(flat_ids, stable=True)
         _counts = torch.bincount(flat_ids, minlength=_n_experts)
         _offs = torch.cat([_counts.new_zeros(1), _counts.cumsum(0)])
@@ -501,11 +502,27 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         _p2 = _pinned_weight(layer, "w2")
         if _p13 is not None and _p2 is not None:
             # J202：源权重已 pinned ⇒ 直接 DMA，省掉每层 6.7 GiB 的 host→pinned memcpy。
-            _, gpu = _bulk_buffers(b13 + b2, device)   # 只要 device 缓冲；pinned 源已是权重本体
-            g13 = gpu[:b13].view(w13_host.dtype).view(w13_host.shape)
-            g2 = gpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
-            g13.copy_(_p13[lo:hi], non_blocking=True)
-            g2.copy_(_p2[lo:hi], non_blocking=True)
+            if _pipe_on:
+                # J206：pinned 源 + 专用 copy stream + 双设备槽 ⇒ DMA 与 compute 重叠。
+                _pipe_k += 1
+                _slot = _pipe_k % 2
+                _pgpu = _pipe_state["gpus"][_slot]
+                _cstream = _pipe_state["stream"]
+                g13 = _pgpu[:b13].view(w13_host.dtype).view(w13_host.shape)
+                g2 = _pgpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
+                with torch.musa.stream(_cstream):
+                    if _pipe_k >= 2:
+                        _cstream.wait_event(_pipe_state["comp"][_slot])
+                    g13.copy_(_p13[lo:hi], non_blocking=True)
+                    g2.copy_(_p2[lo:hi], non_blocking=True)
+                    _pipe_state["dma"][_slot].record(_cstream)
+                torch.musa.current_stream().wait_event(_pipe_state["dma"][_slot])
+            else:
+                _, gpu = _bulk_buffers(b13 + b2, device)   # 只要 device 缓冲；pinned 源已是权重本体
+                g13 = gpu[:b13].view(w13_host.dtype).view(w13_host.shape)
+                g2 = gpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
+                g13.copy_(_p13[lo:hi], non_blocking=True)
+                g2.copy_(_p2[lo:hi], non_blocking=True)
         elif os.environ.get("QFNMX_GPU_PREFILL_STAGE", "1") != "1":
             # 不做 CPU 侧暂存：直接 pageable→GPU 整块拷贝（由驱动内部 staging）
             g13 = w13_host.to(device, non_blocking=True)
@@ -597,10 +614,20 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
                                group, lo, g13, g2, s13_g, s2_g, H, I, _bmm_n)
         else:
             for e in group:
-                sel = (flat_ids == e).nonzero().flatten()
-                if sel.numel() == 0:
-                    continue
-                tok = sel // K
+                if _split_fast:
+                    # J207：用一次 argsort/bincount 的排序结果切片，避免每个专家一次
+                    # `.nonzero().numel()` 的**隐式同步**（384 次/层，此前是 host 时间主项）。
+                    _a = _offs_l[e]
+                    _b = _offs_l[e + 1]
+                    if _b <= _a:
+                        continue
+                    sel = _order[_a:_b]
+                    tok = sel // K
+                else:
+                    sel = (flat_ids == e).nonzero().flatten()
+                    if sel.numel() == 0:
+                        continue
+                    tok = sel // K
                 i = e - lo
                 w13 = _materialize(g13[i].detach(), s13_g[i].detach() if s13_g is not None else None)
                 w2 = _materialize(g2[i].detach(), s2_g[i].detach() if s2_g is not None else None)

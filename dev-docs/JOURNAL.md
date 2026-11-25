@@ -7381,3 +7381,47 @@ MUSA timing event 紧贴异步 DMA 会显著拖慢流水。已回退，**生产�
 - 主线回到 **bulk + pinned 权重 + pinned scales：28.5 s / 287.3 tok/s**（J203，ruler PASS），服务已恢复该配置。
 - 下轮方向：bulk 的 host 发射成本 289 ms/层仍是最大可动项；优先试「把 384 次逐专家调用合并成
   少量 `_grouped_mm` 调用（offs 留在 GPU、无同步）」——但先做小样本 PoC，不直接进服务。
+
+## J207（2026-11-25）找到 host 时间主因：逐专家 `.nonzero()` 隐式同步；新路径 8192 = **313.4 tok/s**（5 warm，ruler PASS）
+
+### 1. 根因
+
+bulk 的逐专家循环里每个专家都做
+
+```python
+sel = (flat_ids == e).nonzero().flatten()
+if sel.numel() == 0: continue
+```
+
+`.nonzero()` 输出形状是动态的，`.numel()` 读它 ⇒ **每个专家一次隐式设备同步**。384 专家/层
+⇒ 384 次同步/层，把 host 发射时间推到 289 ms/层，并让 GPU 在两次同步之间反复空转。
+
+### 2. 修复（`QFNMX_SPLIT_FAST=1`，默认关闭）
+
+每层只做一次 `argsort(flat_ids)` + `bincount`，取回 `counts.tolist()`（一次同步），之后逐专家用
+`_order[_offs[e]:_offs[e+1]]` 切片，不再有 per-expert 同步。
+
+### 3. 实测（T=8192，bulk + pinned 权重 + pinned scales）
+
+| 配置 | warm | tok/s |
+|---|---:|---:|
+| J203 基线（无 split_fast） | 28.5 s | 287.3 |
+| **split_fast（稀疏）** | **26.14 s（5 样本 312.9–314.4）** | **313.4** |
+| split_fast + dense | 26.03 s（2 样本） | 314.7 |
+| pinned + pipe（J206） | 28.96 s | 282.9 |
+| pinned + bmm16 | 28.94 s | 283.1 |
+
+- ruler `--len 70 100` **PASS**（C1/C2=0，C3 4.77e-7/3.28e-7）。
+- phase 对比：`expert_host 289 → 170 ms`、`expert_dev 164 → 98 ms`、`wall 595 → 526 ms`。
+- dense 虽然把 `route` 压到 0，但 wall 仍是 527 ms、e2e 26.0 s ⇒ **稀疏 + split_fast 最优**（少搬 8–16% 字节）。
+- 此前「pinned+BULK_PIPE」无收益（282.9）：copy 与 compute 重叠了，但 host 同步造成的空转没有被解决；
+  split_fast 解决的正是这一段。
+- cold 76 s 的解释确认：那是首次把 40 层权重 pin 下来的成本；预热后 cold/warm 都是 ~26 s。
+
+### 4. 现状与下一步
+
+- 当前服务：`bulk + QFNMX_PIN_WEIGHTS_GB=300 + QFNMX_PIN_SCALES=1 + QFNMX_SPLIT_FAST=1`，
+  health=200，ruler PASS，**8192 = 313.4 tok/s**（基线 217 的 1.44×）。
+- MoE 的 GPU 时间已降到 ~217 ms/层（DMA 119 + dequant/GEMM 98），而 e2e 仍 ~650 ms/层
+  ⇒ **非 MoE 部分（attention/其他层）已成为主项**。下一轮应先按层测 attention 段（同 J205 的事件法，
+  但避开 DMA 两侧），再决定是否把精力转到 attention / CED 上游方案。
