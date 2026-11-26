@@ -1,0 +1,33 @@
+_SCALE_PIN_CACHE: "OrderedDict[tuple, torch.Tensor]" = OrderedDict()
+_SCALE_PIN_CACHE_BYTES = 0
+
+
+def _pinned_scale_cache_limit() -> int:
+    return int(float(os.environ.get("QFNMX_SCALE_PIN_CACHE_GB", "24")) * (1 << 30))
+
+
+def _pinned_scale(layer, which: str, scale: torch.Tensor) -> torch.Tensor:
+    """Lazily pin checkpoint scales once, then reuse pinned source for asynchronous DMA.
+
+    True ds41f scale tensors are pageable CPU float8_e8m0. Copying each 34MiB chunk
+    directly to MUSA synchronously costs ~2.07ms/chunk; pinned DMA measured ~0.65ms
+    device time and ~0.02ms host enqueue. Cache is bounded (default 24GiB) to avoid
+    unbounded pinned-memory growth. Eviction is safe because each `.to(device)` is
+    ordered on the current stream before the next same-layer invocation.
+    """
+    global _SCALE_PIN_CACHE_BYTES
+    layer_id = _layer_key(layer)
+    key = (layer_id, str(which), int(scale.data_ptr()), tuple(scale.shape), str(scale.dtype))
+    hit = _SCALE_PIN_CACHE.get(key)
+    if hit is not None:
+        _SCALE_PIN_CACHE.move_to_end(key)
+        return hit
+    pinned = scale.pin_memory()
+    nbytes = int(pinned.numel() * pinned.element_size())
+    _SCALE_PIN_CACHE[key] = pinned
+    _SCALE_PIN_CACHE_BYTES += nbytes
+    limit = _pinned_scale_cache_limit()
+    while _SCALE_PIN_CACHE_BYTES > limit and len(_SCALE_PIN_CACHE) > 1:
+        _, old = _SCALE_PIN_CACHE.popitem(last=False)
+        _SCALE_PIN_CACHE_BYTES -= int(old.numel() * old.element_size())
+    return pinned

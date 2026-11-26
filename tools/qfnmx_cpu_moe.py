@@ -2,7 +2,7 @@
 
 设计要点（对齐 xiaotu-llm 的"融合 dequant + GEMM"）：
 - 专家权重保持 checkpoint 原样（fp4 打包 uint8 或 fp8），只有"当前 token 命中的专家"才反量化；
-- 每个 (layer, expert) 的 bf16 副本进入 LRU 缓存（可用 QFNMX_CPU_MOE_CACHE_GB 限制），
+- 每个 (layer, expert) 的 bf16 副本进入 LRU 缓存（可用 XTS_CPU_MOE_CACHE_GB 限制），
   缓存命中时只剩 matvec；
 - 线程数由 torch.set_num_threads 控制（实测 64 最优，见 JOURNAL J158）。
 
@@ -18,8 +18,26 @@ from typing import Optional
 
 import torch
 
+# ---- J239：环境变量统一用项目前缀 XTS_（本项目 = xiaotu-sglang）--------------
+# 旧名 QFNMX_* 仅作兼容：仍可用，但会打一次告警；新代码一律用 XTS_*。
+_WARNED_OLD_ENV = set()
+
+
+def _env(name: str, default=None):
+    v = os.environ.get("XTS_" + name)
+    if v is not None:
+        return v
+    old = os.environ.get("QFNMX_" + name)  # 兼容旧名
+    if old is not None:
+        if name not in _WARNED_OLD_ENV:
+            _WARNED_OLD_ENV.add(name)
+            print(f"[env] 旧变量 QFNMX_{name} 已废弃，请改用 XTS_{name}", flush=True)
+        return old
+    return default
+
+
 def _configure_threads():
-    n = int(os.environ.get("QFNMX_CPU_MOE_THREADS", "64"))
+    n = int(_env("CPU_MOE_THREADS", "64"))
     if n > 0:
         torch.set_num_threads(n)
     return n
@@ -32,7 +50,7 @@ _SCALE_PIN_CACHE_BYTES = 0
 
 
 def _pinned_scale_cache_limit() -> int:
-    return int(float(os.environ.get("QFNMX_SCALE_PIN_CACHE_GB", "24")) * (1 << 30))
+    return int(float(_env("SCALE_PIN_CACHE_GB", "24")) * (1 << 30))
 
 
 
@@ -41,7 +59,7 @@ _WEIGHT_PIN_BYTES = 0
 
 
 def _pinned_weight_budget() -> int:
-    return int(float(os.environ.get("QFNMX_PIN_WEIGHTS_GB", "0")) * (1 << 30))
+    return int(float(_env("PIN_WEIGHTS_GB", "0")) * (1 << 30))
 
 
 def _pinned_weight(layer, which: str):
@@ -50,7 +68,7 @@ def _pinned_weight(layer, which: str):
     True ds41f expert weights live in pageable host memory. Copying them into a
     pinned staging ring every layer costs ~0.3-0.6 s/layer (host memcpy of
     ~6.7 GiB at 10-20 GB/s). Pinning the source removes that copy entirely.
-    Budget is bounded (QFNMX_PIN_WEIGHTS_GB, 0 = disabled); eviction is LRU.
+    Budget is bounded (XTS_PIN_WEIGHTS_GB, 0 = disabled); eviction is LRU.
     """
     global _WEIGHT_PIN_BYTES
     if _pinned_weight_budget() <= 0:
@@ -106,6 +124,77 @@ _TIMING = {"calls": 0, "s": 0.0}
 _CACHE_BYTES = 0
 _LOCK = threading.Lock()
 
+# ---- J238：decode 步分解计时（env 开关）-------------------------------------
+_STEP = {}
+
+
+def _install_step_timing() -> None:
+    if _env("STEP_TIMING") != "1":
+        return
+    try:
+        from sglang.srt.layers.logits_processor import LogitsProcessor
+        from sglang.srt.models.deepseek_v4 import DeepseekV4Model
+    except Exception as _e:  # noqa: BLE001
+        print(f"[step-t] install failed: {_e}", flush=True)
+        return
+
+    orig_model = DeepseekV4Model.forward
+    orig_logits = LogitsProcessor.forward
+
+    def model_forward(self, *a, **k):
+        t0 = time.perf_counter()
+        r = orig_model(self, *a, **k)
+        dt = (time.perf_counter() - t0) * 1000.0
+        now = time.perf_counter()
+        prev = _STEP.get("t_end")
+        _STEP["t_end"] = now
+        _STEP.setdefault("n", 0)
+        _STEP["n"] += 1
+        if prev is not None and _STEP["n"] > 3:
+            step = (now - prev) * 1000.0
+            lg = _STEP.pop("logits", 0.0) * 1000.0
+            ln = _STEP.pop("logits_n", 0)
+            _STEP.setdefault("steps", []).append(step)
+            if len(_STEP["steps"]) > 200:
+                _STEP["steps"] = _STEP["steps"][-200:]
+            ly = _STEP.pop("layer", 0.0) * 1000.0
+            ln2 = _STEP.pop("layer_n", 0)
+            moe_ms = (_TIMING.get("eng_pre", 0.0) + _TIMING.get("eng_call", 0.0)
+                      + _TIMING.get("eng_post", 0.0)) * 1000.0
+            for _k in ("eng_pre", "eng_call", "eng_post"):
+                _TIMING[_k] = 0.0
+            print(f"[step-t] step={step:.1f}ms model={dt:.1f}ms layers={ly:.1f}(n={ln2}) "
+                  f"moe={moe_ms:.1f} rest_layer={ly - moe_ms:.1f} logits={lg:.1f}",
+                  flush=True)
+        return r
+
+    try:
+        from sglang.srt.models.deepseek_v4 import DeepseekV4CudaDecoderLayer
+
+        orig_layer = DeepseekV4CudaDecoderLayer.forward
+
+        def layer_forward(self, *a, **k):
+            t0 = time.perf_counter()
+            r = orig_layer(self, *a, **k)
+            _STEP["layer"] = _STEP.get("layer", 0.0) + (time.perf_counter() - t0)
+            _STEP["layer_n"] = _STEP.get("layer_n", 0) + 1
+            return r
+
+        DeepseekV4CudaDecoderLayer.forward = layer_forward
+    except Exception as _e:  # noqa: BLE001
+        print(f"[step-t] layer hook failed: {_e}", flush=True)
+
+    def logits_forward(self, *a, **k):
+        t0 = time.perf_counter()
+        r = orig_logits(self, *a, **k)
+        _STEP["logits"] = _STEP.get("logits", 0.0) + (time.perf_counter() - t0)
+        _STEP["logits_n"] = _STEP.get("logits_n", 0) + 1
+        return r
+
+    DeepseekV4Model.forward = model_forward
+    LogitsProcessor.forward = logits_forward
+    print("[step-t] installed: step/model/logits timing", flush=True)
+
 # ---- CPU 引擎（xiaotu_moe，AVX-512 packed4）——J230：decode 的 CPU MoE 直接复用
 _ENGINES = {}
 _ENGINE_FAILED = set()
@@ -121,7 +210,7 @@ def _engine_enabled() -> bool:
     进程里构建 NUMA 池（实测段错误）。所以用 arm 文件把引擎限定在
     「服务已 ready、由人在外部 touch 文件」之后才启用。
     """
-    if os.environ.get("QFNMX_CPU_ENGINE", "0") != "1":
+    if _env("CPU_ENGINE", "0") != "1":
         return False
     try:
         return os.path.exists(_ENGINE_ARM_FILE)
@@ -136,7 +225,7 @@ def _layer_key(layer) -> int:
 
 
 def _cache_limit() -> int:
-    gb = float(os.environ.get("QFNMX_CPU_MOE_CACHE_GB", "64"))
+    gb = float(_env("CPU_MOE_CACHE_GB", "64"))
     return int(gb * (1 << 30))
 
 
@@ -256,14 +345,14 @@ _GPU_CACHE_BYTES = 0
 
 
 def _gpu_cache_limit() -> int:
-    gb = float(os.environ.get("QFNMX_GPU_EXPERT_CACHE_GB", "20"))
+    gb = float(_env("GPU_EXPERT_CACHE_GB", "20"))
     return int(gb * (1 << 30))
 
 
 def _get_expert_gpu(layer, layer_id: int, e: int, device):
     """把某专家的**打包权重**搬到 GPU 后**在 GPU 上反量化**（H2D 只传 fp4 体量）。
 
-    反量化结果按 LRU 缓存在显存里，容量由 QFNMX_GPU_EXPERT_CACHE_GB 控制。
+    反量化结果按 LRU 缓存在显存里，容量由 XTS_GPU_EXPERT_CACHE_GB 控制。
     """
     key = (layer_id, e)
     with _LOCK:
@@ -449,7 +538,7 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
     layer_id = _layer_key(layer)
     xb = x.to(torch.bfloat16)
 
-    _phase_on = os.environ.get("QFNMX_PHASE_TIMING") == "1"
+    _phase_on = _env("PHASE_TIMING") == "1"
     _phase_host = {k: 0.0 for k in ("route", "host_stage", "h2d_enqueue", "scale_host", "dequant_gemm_host")}
     _phase_dev = {k: [] for k in ("h2d", "scale", "dequant_gemm")}
     _phase_t0 = time.perf_counter() if _phase_on else 0.0
@@ -460,8 +549,8 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
     _route0 = time.perf_counter() if _phase_on else 0.0
     _n_experts = int(layer.w13_weight.shape[0])
     if (
-        os.environ.get("QFNMX_DENSE_ALL", "0") == "1"
-        and T >= int(os.environ.get("QFNMX_DENSE_MIN_T", "4096"))
+        _env("DENSE_ALL", "0") == "1"
+        and T >= int(_env("DENSE_MIN_T", "4096"))
     ):
         # J198：大 T 下命中率 91–98%，按命中的专家分块要 `unique().tolist()` 每层同步，
         # 会把上一层的设备工作 drain 掉，host staging 与 GPU 计算无法重叠。此时直接
@@ -472,15 +561,15 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         experts = experts[experts >= 0].tolist()
     if _phase_on:
         _phase_host["route"] = time.perf_counter() - _route0
-    chunk = int(os.environ.get("QFNMX_GPU_PREFILL_CHUNK", "32"))
+    chunk = int(_env("GPU_PREFILL_CHUNK", "32"))
 
-    _stage_fence = os.environ.get("QFNMX_STAGE_FENCE", "0") == "1"
+    _stage_fence = _env("STAGE_FENCE", "0") == "1"
     _dma_ev = torch.musa.Event() if _stage_fence else None
     _staged_any = False
-    _bmm_n = int(os.environ.get("QFNMX_BMM_CHUNK", "0"))
+    _bmm_n = int(_env("BMM_CHUNK", "0"))
     if _bmm_n > 0:
         chunk = min(chunk, _bmm_n)
-    _pipe_on = os.environ.get("QFNMX_BULK_PIPE", "0") == "1"
+    _pipe_on = _env("BULK_PIPE", "0") == "1"
     _pipe_state = None
     _pipe_k = -1
     if _pipe_on:
@@ -492,7 +581,7 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         _pipe_state = _bulk_pipe_state(_span * _per, device)
     _order = None
     _offs_l = _counts_l = None
-    _split_fast = os.environ.get("QFNMX_SPLIT_FAST", "0") == "1"
+    _split_fast = _env("SPLIT_FAST", "0") == "1"
     if _bmm_n > 0 or _split_fast:
         _order = torch.argsort(flat_ids, stable=True)
         _counts = torch.bincount(flat_ids, minlength=_n_experts)
@@ -512,7 +601,7 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         s13_host = s13_host[lo:hi] if s13_host is not None else None
         s2_host = s2_host[lo:hi] if s2_host is not None else None
         _cached_s13 = _cached_s2 = None
-        if os.environ.get("QFNMX_PIN_SCALES", "0") == "1":
+        if _env("PIN_SCALES", "0") == "1":
             # Cache compacted uint8 scales once, avoiding per-request int32-byte extraction.
             _cached_s13 = _pinned_scale_u8(layer, "w13")[lo:hi]
             _cached_s2 = _pinned_scale_u8(layer, "w2")[lo:hi]
@@ -545,7 +634,7 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
                 g2 = gpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
                 g13.copy_(_p13[lo:hi], non_blocking=True)
                 g2.copy_(_p2[lo:hi], non_blocking=True)
-        elif os.environ.get("QFNMX_GPU_PREFILL_STAGE", "1") != "1":
+        elif _env("GPU_PREFILL_STAGE", "1") != "1":
             # 不做 CPU 侧暂存：直接 pageable→GPU 整块拷贝（由驱动内部 staging）
             g13 = w13_host.to(device, non_blocking=True)
             g2 = w2_host.to(device, non_blocking=True)
@@ -684,7 +773,7 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
             f"expert_dev={_sum_ev('dequant_gemm'):.1f}ms total_wall={_wall_ms:.1f}ms",
             flush=True,
         )
-    if os.environ.get("QFNMX_MOE_TIMING") == "1":
+    if _env("MOE_TIMING") == "1":
         _BULK_TIMING["calls"] += 1
         if _BULK_TIMING["calls"] % 10 == 0:
             print(
@@ -754,7 +843,7 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
     tok, wts_s, seg, A = FK.build_segmentation(ids, wts, E, device)
     inter = torch.empty((A, 2 * I), dtype=torch.bfloat16, device=device)
     # J204：dense 模式不取回分段 ⇒ 没有每层同步；kernel 全按全局行号寻址。
-    _dense = os.environ.get("QFNMX_DENSE_ALL", "0") == "1"
+    _dense = _env("DENSE_ALL", "0") == "1"
     seg_cpu = None if _dense else seg.cpu().tolist()   # 每层**一次**同步
     if (not _dense) and _PROBE_ONCE[0] < 3 and T >= 512:
         # 【诊断】只对第一批大 T 打印：真实命中专家数与搬运字节，决定 H2D 下限
@@ -768,18 +857,18 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
 
     s13_all = getattr(layer, "w13_weight_scale_inv", None)
     s2_all = getattr(layer, "w2_weight_scale_inv", None)
-    chunk = int(os.environ.get("QFNMX_GPU_PREFILL_CHUNK", "32"))
-    BM = int(os.environ.get("QFNMX_FUSED_BM", "64"))
-    BN = int(os.environ.get("QFNMX_FUSED_BN", "64"))
-    BK = int(os.environ.get("QFNMX_FUSED_BK", "64"))
-    BH = int(os.environ.get("QFNMX_FUSED_BH", "64"))
-    NS = int(os.environ.get("QFNMX_FUSED_STAGES", "2"))
-    NW = int(os.environ.get("QFNMX_FUSED_WARPS", "8"))
-    NWD = int(os.environ.get("QFNMX_FUSED_WARPS_DOWN", str(NW)))
-    nslots = int(os.environ.get("QFNMX_FUSED_SLOTS", "2"))
+    chunk = int(_env("GPU_PREFILL_CHUNK", "32"))
+    BM = int(_env("FUSED_BM", "64"))
+    BN = int(_env("FUSED_BN", "64"))
+    BK = int(_env("FUSED_BK", "64"))
+    BH = int(_env("FUSED_BH", "64"))
+    NS = int(_env("FUSED_STAGES", "2"))
+    NW = int(_env("FUSED_WARPS", "8"))
+    NWD = int(_env("FUSED_WARPS_DOWN", str(NW)))
+    nslots = int(_env("FUSED_SLOTS", "2"))
 
     t_copy = t_gpu = 0.0
-    _phase = os.environ.get("QFNMX_FUSED_PHASE", "0") == "1"
+    _phase = _env("FUSED_PHASE", "0") == "1"
     _pevs = []
     dev_start = torch.musa.Event(enable_timing=True)
     dev_end = torch.musa.Event(enable_timing=True)
@@ -829,7 +918,7 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
         t_copy += time.perf_counter() - tc
 
         # 尺度：int32 容器 / float8_e8m0 → [rows, cols/32] uint8（n-major，内核直接读）
-        if os.environ.get("QFNMX_PIN_SCALES", "0") == "1":
+        if _env("PIN_SCALES", "0") == "1":
             # J198：复用 compact pinned scale 缓存；否则每块重复 int32→u8 压缩（~11 ms/块）。
             s13_g = _pinned_scale_u8(layer, "w13")[lo:hi].to(device, non_blocking=True)
             s2_g = _pinned_scale_u8(layer, "w2")[lo:hi].to(device, non_blocking=True)
@@ -877,7 +966,7 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
         _ker = sum(c.elapsed_time(d) for _a, _b, c, d in _pevs) / len(_pevs)
         print(f"[fused-phase] chunk dma={_dma:.2f} scale={_scl:.2f} kernel={_ker:.2f} ms "
               f"(dense={_dense})", flush=True)
-    if os.environ.get("QFNMX_MOE_TIMING") == "1":
+    if _env("MOE_TIMING") == "1":
         _BULK_TIMING["calls"] += 1
         _BULK_TIMING["copy"] += t_copy
         if _BULK_TIMING["calls"] % 10 == 0:
@@ -938,7 +1027,7 @@ def gpu_moe_forward_pipelined(layer, hidden_states: torch.Tensor, topk_output):
 
     experts = torch.unique(flat_ids)
     experts = experts[experts >= 0].tolist()
-    chunk = int(os.environ.get("QFNMX_GPU_PREFILL_CHUNK", "32"))
+    chunk = int(_env("GPU_PREFILL_CHUNK", "32"))
 
     chunks = []
     e0 = 0
@@ -1076,7 +1165,7 @@ def _get_engine(layer, layer_id: int):
     cfg.top_k = int(layer.top_k) if hasattr(layer, "top_k") else 6
     cfg.hidden_size = int(hidden)
     cfg.intermediate_size = int(inter)
-    cfg.max_batch_size = int(os.environ.get("QFNMX_ENGINE_MAX_BS", "32"))   # J234：decode 专用，scratch 越小越热
+    cfg.max_batch_size = int(_env("ENGINE_MAX_BS", "32"))   # J234：decode 专用，scratch 越小越热
     cfg.max_num_seqs = 256
     cfg.stride = 32
     cfg.group_min_len = 10
@@ -1141,7 +1230,7 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
     _t2 = time.perf_counter()
     b["out_gpu"].copy_(b["out"])
     _r = b["out_gpu"].to(hidden_states.dtype)
-    if os.environ.get("QFNMX_DECODE_TIMING") == "1":
+    if _env("DECODE_TIMING") == "1":
         _TIMING["eng_pre"] = _TIMING.get("eng_pre", 0.0) + (_t1 - _t0)
         _TIMING["eng_call"] = _TIMING.get("eng_call", 0.0) + (_t2 - _t1)
         _TIMING["eng_post"] = _TIMING.get("eng_post", 0.0) + (time.perf_counter() - _t2)
@@ -1164,7 +1253,7 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
 def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
     """混合解码的 CPU 专家计算：路由在 GPU 上算好，本函数把命中的专家在 CPU 上算完。"""
     _t_moe = time.perf_counter()
-    if os.environ.get("QFNMX_MOE_SKIP") == "1":
+    if _env("MOE_SKIP") == "1":
         # 【仅归因用】直接跳过 MoE（返回全零），用于量出 MoE 在 prefill 里的真实占比。
         # ⚠️ 数值必然错，绝不可用于正确性结论。
         return torch.zeros_like(hidden_states)
@@ -1185,19 +1274,19 @@ def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
 
 def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
     device = hidden_states.device
-    mode = os.environ.get("QFNMX_MOE_MODE", "decode_cpu")
+    mode = _env("MOE_MODE", "decode_cpu")
     if mode.startswith("prefill_gpu") and hidden_states.numel() // hidden_states.shape[-1] >= int(
-        os.environ.get("QFNMX_PREFILL_GPU_MIN_TOKENS", "64")
+        _env("PREFILL_GPU_MIN_TOKENS", "64")
     ):
-        if os.environ.get("QFNMX_GPU_PREFILL_PIPE", "0") == "1":
+        if _env("GPU_PREFILL_PIPE", "0") == "1":
             return gpu_moe_forward_pipelined(layer, hidden_states, topk_output)
-        if os.environ.get("QFNMX_MOE_KERNEL", "").lower() == "fused":
+        if _env("MOE_KERNEL", "").lower() == "fused":
             # J191：融合 dequant+GEMM 内核（78.2 ms/层 vs 逐专家 393 ms，数值 rel=4.3e-3）
             return gpu_moe_forward_fused(layer, hidden_states, topk_output)
-        if os.environ.get("QFNMX_GPU_PREFILL_BULK", "1") == "1":
+        if _env("GPU_PREFILL_BULK", "1") == "1":
             return gpu_moe_forward_bulk(layer, hidden_states, topk_output)
         return gpu_moe_forward(layer, hidden_states, topk_output)
-    _DT = os.environ.get("QFNMX_DECODE_TIMING") == "1"
+    _DT = _env("DECODE_TIMING") == "1"
     _t_all = time.perf_counter() if _DT else 0.0
     layer_id = _layer_key(layer)
     if _engine_enabled() and layer_id not in _ENGINE_FAILED:
@@ -1221,7 +1310,7 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
 
     K = ids.shape[1]
     out = torch.zeros(T, H, dtype=torch.float32)
-    _t0 = time.perf_counter() if os.environ.get("QFNMX_MOE_TIMING") == "1" else 0.0
+    _t0 = time.perf_counter() if _env("MOE_TIMING") == "1" else 0.0
 
     layer_id = _layer_key(layer)
     flat_ids = ids.reshape(-1)
@@ -1272,3 +1361,6 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
                   f"h2d={_TIMING.get('h2d',0)/_n*1000:.1f} "
                   f"hit={_TIMING.get('n_hit',0)} miss={_TIMING.get('n_miss',0)}", flush=True)
     return _r
+
+
+_install_step_timing()

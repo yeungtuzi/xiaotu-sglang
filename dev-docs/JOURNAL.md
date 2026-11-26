@@ -8520,3 +8520,38 @@ fused_q (1 个 Triton kernel)       0.031 ms   ← 7.6×
    indexer（sparse 打分/topk）、`lm_head`、sampler、以及 MLA 前后的 reshape/scale；
 2. 计数器只在 `QFNMX_DECODE_TIMING=1` 时累加，每 40 次调用（= 1 token）打印一次；
 3. 依据占比决定下一个融合目标（候选：indexer 的 Python 链、lm_head 的 fp8 GEMV）。
+
+## J239（2026-11-27）环境变量改用项目前缀 XTS_；确认 decode 的剩余 236 ms 在 model.forward 内
+
+### 1. 命名规范（用户裁定）
+
+- 本项目 = **xiaotu-sglang**（基于 sglang-musa 衍生），模型架构与 "QFN" 无关 ⇒
+  通用开关一律用 **`XTS_`** 前缀；只有**某个模型特有**的开关才允许带模型名。
+- 已改：`qfnmx_cpu_moe.py` 里 41 处 `os.environ.get("QFNMX_X")` → `_env("X")`（读 `XTS_X`），
+  旧名 `QFNMX_X` 仍可用但会打一次废弃告警（`_env()` 里统一处理）；
+  两个融合 kernel 模块与 fork 里我们加的开关（`XTS_KSTORE_FUSED` / `XTS_QFUSED` /
+  `XTS_STORE_LAYOUT` / `XTS_STORE_V4_VECTOR`）同样改成「新名优先、旧名兼容」；
+- 启动脚本改用 `XTS_CPU_ENGINE=1 XTS_KSTORE_FUSED=1 XTS_QFUSED=1 XTS_STEP_TIMING=1`。
+
+### 2. 步分解计时（TAG=st2，`XTS_STEP_TIMING=1`）
+
+```
+[step-t] step=320.6ms model=317.0ms logits=0.2ms(n=1)
+[step-t] step=319.9ms model=316.4ms logits=0.2ms(n=1)
+```
+
+- **logits/lm_head + 采样只占 0.2 ms**（129k 词表也不慢，之前的怀疑排除）；
+- **model.forward = 317 ms = 99% 的步时**，其中我们的 CPU MoE 只有 ~81 ms
+  ⇒ **~236 ms 在 model 内部、MoE 之外**（attention/indexer/norm/glue 的 eager 链）。
+
+### 3. 新增每层打点
+
+`DeepseekV4CudaDecoderLayer.forward` 也挂上计时，每 token 打印
+`step / model / layers(n=40) / moe / rest_layer / logits`，用来确认这 236 ms 是
+「每层均匀 ~5.9 ms」还是集中在少数层/少数算子。
+
+### 4. 工作方式（用户要求）
+
+- **大改动前必须先 commit**，保证可回滚；
+- **本地（harness）仓库是唯一真源**：worker 上的部署文件都由仓库文件 `put` 上去，
+  对 fork 的修改以 `tmp/patch_*.py` 脚本形式留档。

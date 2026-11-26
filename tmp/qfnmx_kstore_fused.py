@@ -84,7 +84,7 @@ def k_norm_rope_store(kv: torch.Tensor, weight: torch.Tensor, eps: float,
         T = kv.shape[0]
         if T == 0:
             return
-    layout = os.environ.get("QFNMX_STORE_LAYOUT", "legacy")
+    layout = os.environ.get("XTS_STORE_LAYOUT", os.environ.get("QFNMX_STORE_LAYOUT", "legacy"))
     block_base = (idx // page_size) * cache.stride(0)
     pos_in_page = idx % page_size
     data_base = block_base + pos_in_page * TOKEN_BYTES
