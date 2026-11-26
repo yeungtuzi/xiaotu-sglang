@@ -7804,3 +7804,46 @@ indexer 的子模块 hook 没有打印出数据（很可能跑在 alt stream 上
   1. **降低稀疏度参数**（topk / 压缩率）——会改数值，必须 ruler 验证且需模型方确认可接受；
   2. **提高每 token 的有效算力**（更大 batch/tile、更少同步），属于 kernel 重写级工作。
 - 下轮先把「当前最优配置」固化成默认启动（避免重启回到 217），再评估是否值得动稀疏度。
+
+## J218（2026-11-26）最优配置固化为默认启动；8192 warm **396.7 tok/s**（ruler PASS）
+
+### 1. 改动
+
+`tools/launch_ds41f.sh` 现在默认导出：
+
+```
+QFNMX_PIN_WEIGHTS_GB=200   # 可用 PIN_WEIGHTS_GB=0 关闭
+QFNMX_PIN_SCALES=1         # PIN_SCALES=0 关闭
+QFNMX_SPLIT_FAST=1         # SPLIT_FAST=0 关闭
+```
+
+`launch_ds41f_tp2.sh` 不变（只设 GPU=1,2 + TP=2）。这样重启**不会**再回到 217 tok/s 的 baseline，
+除非显式关掉这三个开关。
+
+### 2. 验证（干净部署树，默认参数，T=8192）
+
+| trial | e2e | tok/s |
+|---|---:|---:|
+| cold（首次 pin） | 57.82 s | 141.7 |
+| warm | 21.54 s | 380.3 |
+| warm | 20.89 s | 392.2 |
+| warm | 20.42 s | **401.2** |
+| 中位（warm） | 20.65 s | **396.7** |
+
+- ruler `--len 70 100` **PASS**：C1=0、C2=0、C3_69=0、C3_99=2.98e-8。
+- 相对最初 baseline 217 tok/s：**1.83×**。
+
+### 3. 事故与教训（重要）
+
+切换默认启动后连续两次 8192 请求 **`MUSA error: an illegal memory access`**。
+排查后确认：**部署树里还残留着前几轮的 attention 计时补丁**（`deepseek_v4.py` 的 hook/ratio patch、
+`deepseek_v4_backend.py` 的 side-stream wrapper）。用干净备份恢复这两个文件后，同一配置立刻恢复正常。
+
+⇒ 规则：**任何性能测量/交付前，必须把 `/h` 部署树恢复到 `.bak_*` 干净版本**；
+计时代码只允许留在短生命周期实验里，且测完立即回滚。
+
+### 4. 状态
+
+- 服务：TP=2 + 默认 pinned/split_fast，health=200。
+- 当前最优：**8192 warm 396.7 tok/s**（区间 380–401），ruler PASS。
+- 下一轮：在干净树上评估「降低 topk / 压缩率」这类稀疏度参数的收益-风险（需 ruler + 模型方口径）。

@@ -41,9 +41,18 @@ export QFNMX_FUSED_BK=${FUSED_BK:-64}
 export QFNMX_FUSED_BH=${FUSED_BH:-64}
 export QFNMX_FUSED_WARPS=${FUSED_WARPS:-8}
 export MUSA_VISIBLE_DEVICES="$GPU"
+# J218：把已验证的最优组合做成默认（217→385.8 tok/s，J207/J209）。
+# 需要回退时：PIN_WEIGHTS_GB=0 PIN_SCALES=0 SPLIT_FAST=0。
+export QFNMX_PIN_WEIGHTS_GB=${PIN_WEIGHTS_GB:-200}
+export QFNMX_PIN_SCALES=${PIN_SCALES:-1}
+export QFNMX_SPLIT_FAST=${SPLIT_FAST:-1}
 export SGLANG_OPT_USE_TILELANG_MHC_PRE=0
 export SGLANG_OPT_USE_TILELANG_MHC_POST=0
 export EXTRA='--engram-config {"placement":"cpu"} --skip-server-warmup'
 
-echo "[launch] gpu=$GPU port=$PORT layout=$LAYOUT vector=$VECTOR min_tokens=$MINTOK kernel=$KERNEL log=$LOG" >&2
+# 显式 0 = 关闭该优化（默认 1/200 是已验证最优）
+[ "${QFNMX_PIN_SCALES}" = "0" ] && unset QFNMX_PIN_SCALES
+[ "${QFNMX_SPLIT_FAST}" = "0" ] && unset QFNMX_SPLIT_FAST
+[ "${QFNMX_PIN_WEIGHTS_GB}" = "0" ] && unset QFNMX_PIN_WEIGHTS_GB
+echo "[launch] gpu=$GPU port=$PORT layout=$LAYOUT vector=$VECTOR min_tokens=$MINTOK kernel=$KERNEL log=$LOG pinw=${QFNMX_PIN_WEIGHTS_GB:-off} splfast=${QFNMX_SPLIT_FAST:-0}" >&2
 exec bash /h/run_qsa_ds41f.sh
