@@ -8766,3 +8766,33 @@ NENG=40 threads=64 hugepage=1 → 0.737 ms/call
 
 `tmp/launch_st2.sh`：XTS_CPU_ENGINE / KSTORE_FUSED / QFUSED / STEP_TIMING +
 `XIAOTU_MOE_THREADS=64` + `XIAOTU_MOE_SHARD_HUGEPAGE=1`。
+
+## J246（2026-11-27）图捕获专项收尾：确认 decode 图配置生效但启动即 OOM，先转 prefill
+
+### 1. 关键观察（server_args 摘录）
+
+去掉 `--disable-cuda-graph` 后，实际生效的图配置是：
+
+```
+cuda_graph_config = {
+  'decode':  {'backend': 'full', 'max_bs': 1, 'bs': [1]},          # 我们传的 --cuda-graph-max-bs-decode 1
+  'prefill': {'backend': 'disabled', 'max_bs': 2048, 'bs': [...]}, # prefill 图没开
+}
+```
+
+但启动仍在 **层构造**阶段 OOM（4.22 GiB，`max_prefill_tokens` 已降到 2048/1024 无变化，
+memfrac 0.55/0.60/0.70 无变化）⇒ 这块分配与这些参数都无关，
+且发生在 `DeepseekV4DecoderLayer(...)` 构造内部（层内内存打点尚未打印出来，说明更早/更底层）。
+
+### 2. 决策
+
+- 图捕获路线**暂时搁置**（继续追需要逐子模块打点，收益不确定）；
+- decode 侧已确认的边界：per-layer 2.2 ms 中 ~1.3 ms 是「GPU 执行被 CPU 逐 kernel 启动拖住」，
+  在 open 的融合空间里我们已把 K 写、Q norm+rope 融到 0.03 ms/层，剩余主要是线性层/MLA/glue 的固定启动成本；
+- **转向目标 (1) prefill ≥1000 tok/s**（当前 313.4）：这是相对差距最大的指标，
+  且不依赖图捕获（prefill 批量大、启动开销被摊薄）。
+
+### 3. 已恢复无图基线（health=200）
+
+`tmp/launch_st2.sh`（XTS_CPU_ENGINE / KSTORE_FUSED / QFUSED / STEP_TIMING，
+XIAOTU_MOE_THREADS=64，XIAOTU_MOE_SHARD_HUGEPAGE=1）。

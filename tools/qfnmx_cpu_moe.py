@@ -1426,4 +1426,30 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
     return _r
 
 
+def _install_alloc_debug() -> None:
+    """XTS_DEBUG_ALLOC=1：按层打印 MUSA 显存增量，用于定位层构造里的大分配。"""
+    if os.environ.get("XTS_DEBUG_ALLOC") != "1":
+        return
+    try:
+        import sglang.srt.models.deepseek_v4 as dv
+
+        orig = dv.DeepseekV4DecoderLayer
+
+        class _LayerProbe(orig):  # type: ignore[misc, valid-type]
+            def __init__(self, *a, **k):
+                before = torch.musa.memory_allocated()
+                super().__init__(*a, **k)
+                after = torch.musa.memory_allocated()
+                lid = k.get("layer_id", "?")
+                print(f"[alloc] layer={lid} d_gpu={(after - before) / 2**20:.1f} MiB "
+                      f"total={after / 2**20:.1f} MiB", flush=True)
+
+        dv.DeepseekV4DecoderLayer = _LayerProbe
+        print("[alloc] layer-alloc probe installed", flush=True)
+    except Exception as _e:  # noqa: BLE001
+        print(f"[alloc] probe install failed: {_e}", flush=True)
+
+
+_install_alloc_debug()
+
 _install_step_timing()
