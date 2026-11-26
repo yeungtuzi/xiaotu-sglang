@@ -7871,3 +7871,37 @@ QFNMX_SPLIT_FAST=1         # SPLIT_FAST=0 关闭
 - MoE 侧可调参数（bmm、chunk）都已试过，没有额外收益；
 - 剩余时间池（T=8192、~21 s）里 attention ≈10.9 s、MoE ≈6.2 s、其他 ≈3.3 s，
   要进一步必须改 attention 的算法规模（topk/压缩率）或重写 kernel，两者都超出「换参数」范畴。
+
+## J220（2026-11-26）最终跨长度验证：8192 397.7、16384 388.3；**32768 崩溃**；状态文档落盘
+
+### 1. 默认配置（J218 固化）下的最终测量
+
+| T | warm e2e | tok/s |
+|---|---:|---:|
+| 2048 | 9.35 s | 219.0 |
+| 8192 | 20.60 s | **397.7** |
+| 16384 | 42.20 s | 388.3 |
+| 32768 | — | **illegal memory access（崩溃）** |
+
+- ruler **PASS**（C1/C2=0、C3_69=0、C3_99=2.98e-8）。
+- 8192 从基线 217 → 397.7 tok/s，**1.83×**；16384 与 8192 基本同速，说明吞吐没有随长度退化。
+- 2048 只有 219 tok/s：固定开销（每层 MoE 搬运/同步）在小 T 下占比更高。
+
+### 2. 32768 崩溃
+
+- 请求 32768 token 时 scheduler 报 `MUSA error: an illegal memory access` 并退出；
+- KV 池 `max_total_num_tokens=27,814,656`，容量不是原因；`chunked_prefill_size=8192`，
+  请求会被切成 4 个 prefill chunk；
+- 不是 `max_prefill_tokens=16384` 的限制（那会报参数错误而不是非法访存）；
+- 暂记为首个已知 bug：下一步用「同一服务先跑 16384 再跑 32768」复现，并在
+  chunk 编号/层号上打点，判断是我们 MoE 的 T 拆分路径还是 attention 的 KV 写入越界。
+
+### 3. 文档
+
+新增 `dev-docs/STATUS_DS41F_PREFILL_2026-11-26.md`：默认配置、跨长度吞吐、成本账本、
+已知问题（32768 崩溃、冷 pin、attention 未归因）与复现命令。
+
+### 4. 本轮否证
+
+`SGLANG_OPT_USE_PREFILL_LITE_TOPK=1`：ruler PASS，T=8192 warm 中位 **387.2 tok/s**，
+与默认 396.7 无差异 ⇒ prefill lite topk 不是杠杆。
