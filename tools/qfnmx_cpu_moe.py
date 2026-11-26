@@ -163,15 +163,70 @@ def _install_step_timing() -> None:
                       + _TIMING.get("eng_post", 0.0)) * 1000.0
             for _k in ("eng_pre", "eng_call", "eng_post"):
                 _TIMING[_k] = 0.0
+            at = _STEP.pop("attn", 0.0) * 1000.0
+            an = _STEP.pop("attn_n", 0)
+            ix = _STEP.pop("idx", 0.0) * 1000.0
+            ixn = _STEP.pop("idx_n", 0)
             print(f"[step-t] step={step:.1f}ms model={dt:.1f}ms layers={ly:.1f}(n={ln2}) "
-                  f"moe={moe_ms:.1f} rest_layer={ly - moe_ms:.1f} logits={lg:.1f}",
+                  f"attn={at:.1f}(n={an}) idx={ix:.1f}(n={ixn}) moe={moe_ms:.1f} "
+                  f"rest={dt - moe_ms - at - ix:.1f} logits={lg:.1f}",
                   flush=True)
+            _cls = [(k, v * 1000.0) for k, v in _STEP.items()
+                    if not k.startswith("_") and k not in ("attn", "idx", "layer", "steps")]
+            _cls.sort(key=lambda kv: -kv[1])
+            for _k, _v in _cls[:8]:
+                _STEP.pop(_k, None)
+            if _cls:
+                print("[cls-t] " + "  ".join(f"{k}={v:.1f}" for k, v in _cls[:8]), flush=True)
         return r
 
     try:
-        from sglang.srt.models.deepseek_v4 import DeepseekV4CudaDecoderLayer
+        from sglang.srt.models.deepseek_v4 import DeepseekV4PlatformDecoderLayer
+        from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
 
-        orig_layer = DeepseekV4CudaDecoderLayer.forward
+        orig_attn = DeepseekV4AttnBackend.forward
+
+        def attn_forward(self, *a, **k):
+            t0 = time.perf_counter()
+            r = orig_attn(self, *a, **k)
+            _STEP["attn"] = _STEP.get("attn", 0.0) + (time.perf_counter() - t0)
+            _STEP["attn_n"] = _STEP.get("attn_n", 0) + 1
+            return r
+
+        DeepseekV4AttnBackend.forward = attn_forward
+        # 类名计时的白名单（decoder layer 内部的模块）
+        _WATCH_KEY = ("Linear", "LayerNorm", "Layernorm", "Norm", "Engram", "Compressor",
+                      "Indexer", "Attention", "MoE", "Moe", "MLP", "Head", "Router", "Gate")
+        _orig_call = torch.nn.Module.__call__
+
+        def _timed_call(self, *a, **k):
+            tn = type(self).__name__
+            if any(x in tn for x in _WATCH_KEY):
+                t0 = time.perf_counter()
+                r = _orig_call(self, *a, **k)
+                _STEP[tn] = _STEP.get(tn, 0.0) + (time.perf_counter() - t0)
+                _STEP["_cls_n"] = _STEP.get("_cls_n", 0) + 1
+                return r
+            return _orig_call(self, *a, **k)
+
+        torch.nn.Module.__call__ = _timed_call
+
+        try:
+            from sglang.srt.layers.attention.dsv4.indexer import C4Indexer
+
+            orig_idx = C4Indexer.forward
+
+            def idx_forward(self, *a, **k):
+                t0 = time.perf_counter()
+                r = orig_idx(self, *a, **k)
+                _STEP["idx"] = _STEP.get("idx", 0.0) + (time.perf_counter() - t0)
+                _STEP["idx_n"] = _STEP.get("idx_n", 0) + 1
+                return r
+
+            C4Indexer.forward = idx_forward
+        except Exception as _e:  # noqa: BLE001
+            print(f"[step-t] indexer hook failed: {_e}", flush=True)
+        orig_layer = DeepseekV4PlatformDecoderLayer.forward
 
         def layer_forward(self, *a, **k):
             t0 = time.perf_counter()
@@ -180,7 +235,7 @@ def _install_step_timing() -> None:
             _STEP["layer_n"] = _STEP.get("layer_n", 0) + 1
             return r
 
-        DeepseekV4CudaDecoderLayer.forward = layer_forward
+        DeepseekV4PlatformDecoderLayer.forward = layer_forward
     except Exception as _e:  # noqa: BLE001
         print(f"[step-t] layer hook failed: {_e}", flush=True)
 

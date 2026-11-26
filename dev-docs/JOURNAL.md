@@ -8624,3 +8624,38 @@ torch.OutOfMemoryError: MUSA out of memory. Tried to allocate 4.22 GiB.
    attention backend 的 forward 上，确认每层 ~5.7 ms 里 attention 包装层占多少；
 2. 若确认是十几次小 kernel：优先把 MLA 前的 reshape/scale 链与 indexer 的 Python 链融合；
 3. 图捕获留作后续专项（需要先解决启动期多出的 63 GB 占用）。
+
+## J242（2026-11-27）类级计时：attention 只 13 ms，FusedMoE 与其余「模块调用」占大头（计数方式待修）
+
+### 1. 本次新增的两级打点
+
+- `DeepseekV4AttnBackend.forward`：**attn = 12.9-13.0 ms/token（n=40，0.32 ms/层）** —— attention 本身确实便宜；
+- `torch.nn.Module.__call__` 上按类名白名单计时（Linear/Norm/MoE/MLP/Head/...），
+  每 token 打印 top-8 类名累计：
+
+```
+[cls-t] DeepseekV2MoE=481.6  FusedMoE=342.5  DeepseekV2MLP=74.3  ReplicatedLinear=70.1 ...
+[step-t] step=299.1ms model=295.9ms attn=53.0(n=160) rest=242.8 logits=0.8
+```
+
+### 2. 两个已知的计数缺陷（下轮修）
+
+1. 类名累计**没有每 token 清零**（只 pop 了 top-8，其余跨 token 累加）⇒
+   `DeepseekV2MoE=481 ms` 明显大于 step=300 ms，说明是跨多个 token 的累计；
+2. `_STEP` 里的 `t_end` / `n` 被误当成类名打印并 pop 掉，会干扰后续 step 计算；
+3. `attn n=160` = 每层 4 次（SWA/全注意力/verify 等），需要按层归一。
+
+### 3. 仍然可靠的结论
+
+- attention backend 每次 0.32 ms 量级，40 层 13 ms ⇒ 不是瓶颈；
+- `FusedMoE`（= 我们的 CPU 专家路径 + 共享专家）在类级统计里是最大项，
+  这与「engine 调用本身 0.55 ms/层」并不矛盾——**FusedMoE 包装层（Python）自身**也要计时，
+  说明包装/编排开销可能被低估了，下一轮把包装层与 engine 调用分开计。
+
+### 4. 下一步
+
+1. 修好类级计时的清零与过滤；
+2. 把 `FusedMoE` 的时间拆成「包装层 Python」与「engine.cpu_prefill」两部分，
+   目标是判断 300 ms/token 里到底有多少是我们自己的编排（而不是 GPU 算子）；
+3. 若编排占比大，就用 xiaotu-llm CUDA 分支的做法：pinned + 异步拷贝 + 单次同步，
+   把 40 次逐层同步压掉（或做成 host-func 等价物）。
