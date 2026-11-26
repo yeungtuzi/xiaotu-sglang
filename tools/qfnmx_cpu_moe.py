@@ -126,6 +126,7 @@ _LOCK = threading.Lock()
 
 # ---- J238：decode 步分解计时（env 开关）-------------------------------------
 _STEP = {}
+_CLS = {}
 
 
 def _install_step_timing() -> None:
@@ -163,6 +164,7 @@ def _install_step_timing() -> None:
                       + _TIMING.get("eng_post", 0.0)) * 1000.0
             for _k in ("eng_pre", "eng_call", "eng_post"):
                 _TIMING[_k] = 0.0
+            _TIMING["n_prev"] = _TIMING.get("eng_n", 0)
             at = _STEP.pop("attn", 0.0) * 1000.0
             an = _STEP.pop("attn_n", 0)
             ix = _STEP.pop("idx", 0.0) * 1000.0
@@ -171,13 +173,12 @@ def _install_step_timing() -> None:
                   f"attn={at:.1f}(n={an}) idx={ix:.1f}(n={ixn}) moe={moe_ms:.1f} "
                   f"rest={dt - moe_ms - at - ix:.1f} logits={lg:.1f}",
                   flush=True)
-            _cls = [(k, v * 1000.0) for k, v in _STEP.items()
-                    if not k.startswith("_") and k not in ("attn", "idx", "layer", "steps")]
-            _cls.sort(key=lambda kv: -kv[1])
-            for _k, _v in _cls[:8]:
-                _STEP.pop(_k, None)
+            _cls = sorted(((_k, _v * 1000.0) for _k, _v in _CLS.items()), key=lambda kv: -kv[1])
+            _CLS.clear()
             if _cls:
-                print("[cls-t] " + "  ".join(f"{k}={v:.1f}" for k, v in _cls[:8]), flush=True)
+                _tot = sum(v for _, v in _cls)
+                print("[cls-t] tot=%.1f  " % _tot
+                      + "  ".join(f"{k}={v:.1f}" for k, v in _cls[:16]), flush=True)
         return r
 
     try:
@@ -204,8 +205,7 @@ def _install_step_timing() -> None:
             if any(x in tn for x in _WATCH_KEY):
                 t0 = time.perf_counter()
                 r = _orig_call(self, *a, **k)
-                _STEP[tn] = _STEP.get(tn, 0.0) + (time.perf_counter() - t0)
-                _STEP["_cls_n"] = _STEP.get("_cls_n", 0) + 1
+                _CLS[tn] = _CLS.get(tn, 0.0) + (time.perf_counter() - t0)
                 return r
             return _orig_call(self, *a, **k)
 
@@ -1296,12 +1296,13 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
             _last = _TIMING.get("tok_t", _now)
             _step_ms = (_now - _last) * 1000.0
             _moe_ms = (_TIMING["eng_pre"] + _TIMING["eng_call"] + _TIMING["eng_post"]) * 1000.0
-            print(f"[eng-t] calls={_n} pre={_TIMING['eng_pre']/_n*1000:.2f} "
-                  f"call={_TIMING['eng_call']/_n*1000:.2f} post={_TIMING['eng_post']/_n*1000:.2f} ms/layer "
+            _nl = max(1, _n - _TIMING.get("n_prev", 0))
+            _TIMING["n_prev"] = _n
+            print(f"[eng-t] pre={_TIMING['eng_pre']/_nl*1000:.2f} "
+                  f"call={_TIMING['eng_call']/_nl*1000:.2f} post={_TIMING['eng_post']/_nl*1000:.2f} ms/layer "
                   f"| step={_step_ms:.1f}ms moe40={_moe_ms:.1f}ms rest={_step_ms-_moe_ms:.1f}ms",
                   flush=True)
             _TIMING["tok_t"] = _now
-            _TIMING["eng_pre"] = _TIMING["eng_call"] = _TIMING["eng_post"] = 0.0
     return _r
 
 

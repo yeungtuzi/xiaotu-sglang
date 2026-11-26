@@ -8659,3 +8659,38 @@ torch.OutOfMemoryError: MUSA out of memory. Tried to allocate 4.22 GiB.
    目标是判断 300 ms/token 里到底有多少是我们自己的编排（而不是 GPU 算子）；
 3. 若编排占比大，就用 xiaotu-llm CUDA 分支的做法：pinned + 异步拷贝 + 单次同步，
    把 40 次逐层同步压掉（或做成 host-func 等价物）。
+
+## J243（2026-11-27）干净的逐类分解：MoE 路径 ≈156 ms/token（其中 engine 88），其余 ≈150
+
+### 1. 修好的两个计数问题
+
+- 类名累计改为独立字典 `_CLS`、每 token 清零（此前跨 token 累加，`DeepseekV2MoE=481ms` 是假值）；
+- `eng-t` 与 `step-t` 抢同一个 `_TIMING` 累加器 → `eng-t` 不再清零，`step-t` 每 token 清零并重置计数。
+
+### 2. 每 token（40 层）实测分解，tot≈342 ms
+
+| 类/项 | ms/token | 说明 |
+|---|---:|---|
+| DeepseekV2MoE（外层） | 156.3 | 含下面的 FusedMoE + 共享专家 + gate |
+| ├ FusedMoE（路由专家路径） | 121.9 | 含 engine 88.4 + 包装/D2H ≈33 |
+| ├ DeepseekV2MLP（共享专家） | 18.2 | |
+| └ MoEGate | 2.4 | |
+| RowParallelLinear | 12.6 | o_proj 等 |
+| ReplicatedLinear | 8.6 | |
+| RMSNorm | 6.6 | |
+| Merged/ColumnParallelLinear | 11.7 | |
+| Engram(+Hasher/Embedding) | 3.2 | 只有 2 层 |
+| attention backend | 13.0 | 0.32 ms/层 |
+| logits+采样 | 0.2 | |
+
+- **MoE 路径占 ~50%**；engine 本体 **88.4 ms/token = 2.2 ms/层**；
+- 物理下限：每层只读 6 个专家 × 18 MB = 108 MB，按实测 228 GB/s 应 ≈0.47 ms/层
+  ⇒ 当前只有 ~49 GB/s，**差 4.7×**（怀疑 NUMA 跨 socket + pageable 内存 TLB）；
+- 首次 token 出现 `step=190183 ms`（≈3.2 min），即 40 个引擎的惰性构建成本，属一次性。
+
+### 3. 下一步（按收益排序）
+
+1. **engine 带宽**：调 `XIAOTU_MOE_THREADS` / 分片巨大页 / NUMA 绑定，把 2.2 ms/层拉向 0.5；
+   先用独立探针扫参数（40 引擎、真随机路由），再把最优值写进启动脚本；
+2. **FusedMoE 包装层 ~33 ms**：按 xiaotu-llm CUDA 分支做 pinned + 异步 D2H/H2D + 单次同步；
+3. 线性层 ~33 ms 与 attention 13 ms 暂不动。
