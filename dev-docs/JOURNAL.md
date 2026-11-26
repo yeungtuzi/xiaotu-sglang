@@ -8325,3 +8325,44 @@ trial1: per_token=319.0 ms  decode=3.13 tok/s
 2. **decode attention 是主战场**：先量 QFNMX_MUSA_MLA 路径每层耗时，
    再和「原生 flashmla / MATE FlashAttention」对比；目标是 ≤0.5 ms/层（≤20 ms/token）；
 3. 若原生路径不可用，考虑 decode 走 vendor 的 MLA decode kernel（MATE 0.2.6+）。
+
+## J233（2026-11-26）per-op 计时与 pinned 缓冲：attention 只 0.32 ms/层，瓶颈是逐层 D2H 延迟
+
+### 1. 打开 `QFNMX_OPS_TIMING=1` 后的实测（TP=1，prompt=64）
+
+```
+[qfnmx ops] flash_mla_with_kvcache_musa: calls=1480 total=0.48s avg=0.32 ms   ← decode attention
+[qfnmx ops] engram_gather:               calls=80   total=0.01s avg=0.16 ms
+[qfnmx ops] fused_k_norm_rope_store_musa: calls=1680 total=17.1s avg=10.19 ms ← 被 prefill 污染
+```
+
+- **decode attention（自定义 MUSA MLA）其实只要 0.32 ms/层**（40 层 ≈ 13 ms/token），
+  上一轮「attention 200 ms」的推断作废；
+- `fused_k_norm_rope_store_musa` 的 10 ms 均值来自 8192-token 的 **prefill** KV 写入（同一计数器混算），
+  不是 decode 成本——这条对 prefill 优化有价值，单列。
+
+### 2. Python 转换：复用 pinned 缓冲后 pre 仍 1.60 ms/层
+
+```
+[eng-t] calls=2680 pre=1.60 call=0.61 post=0.10 ms/layer
+```
+
+- 已经改成 pinned 的 `ids/wts/x/out` 复用缓冲，但 `pre` 一点没降；
+- ⇒ 时间不在 numpy 转换，而在**每层 3 次同步 D2H** 的延迟（每次 ~0.5 ms）；
+- 40 层合计 MoE ≈ 40×(1.60+0.61+0.10) ≈ **92 ms/token**。
+
+### 3. 当前 decode 实测
+
+| 运行 | per_token | tok/s |
+|---|---:|---:|
+| eng7（引擎 + 旧转换） | 319 ms | 3.13 |
+| ops1 | 126 ms | **7.92** |
+| conv1（pinned 复用） | 221 / 341 ms | 4.52 / 2.93 |
+
+波动很大（同配置不同 run 差 2–3×），说明还有别的排队/竞争项未定位。
+
+### 4. 下一步
+
+1. 把 3 次同步 D2H 合成 1 次（`non_blocking=True` + 一次 `synchronize`），目标 pre ≤0.6 ms/层；
+2. decode 期间单独统计 per-op（不要和 prefill 混算），把剩余 ~100 ms 找出来；
+3. 再谈 dspark（GPU 在 CPU decode 期间空闲，verify 可能划算）。

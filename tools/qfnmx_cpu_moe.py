@@ -1096,28 +1096,53 @@ def _get_engine(layer, layer_id: int):
     return eng
 
 
+_CONV = {}
+
+
+def _conv_bufs(T: int, H: int, K: int):
+    key = (T, H, K)
+    b = _CONV.get(key)
+    if b is None:
+        b = {
+            "ids": torch.empty((T, K), dtype=torch.int32, pin_memory=True),
+            "wts": torch.empty((T, K), dtype=torch.float32, pin_memory=True),
+            "x": torch.empty((T, H), dtype=torch.uint16, pin_memory=True),
+            "out": torch.empty((T, H), dtype=torch.float32, pin_memory=True),
+            "out_gpu": torch.empty((T, H), dtype=torch.float32, device="musa"),
+        }
+        _CONV[key] = b
+    return b
+
+
 def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
     import numpy as np
 
     device = hidden_states.device
     x = hidden_states.reshape(-1, hidden_states.shape[-1])
     T = x.shape[0]
+    K = topk_output.topk_ids.shape[-1]
+    H = x.shape[-1]
     layer_id = _layer_key(layer)
     eng = _ENGINES.get(layer_id)
     if eng is None:
         eng = _get_engine(layer, layer_id)
         _ENGINES[layer_id] = eng
+    b = _conv_bufs(T, H, K)
     _t0 = time.perf_counter()
-    ids = topk_output.topk_ids.to("cpu", non_blocking=False).to(torch.int32).numpy()
-    wts = topk_output.topk_weights.to("cpu", non_blocking=False).to(torch.float32).numpy()
-    xb = x.to(torch.bfloat16).cpu().contiguous()
-    x_np = xb.view(torch.uint16).numpy()
-    out = np.zeros((T, x.shape[-1]), dtype=np.float32)
+    # J233：复用 pinned 缓冲，把「逐层 D2H + numpy 转换」从 ~1.7 ms 压到接近纯拷贝
+    b["ids"].copy_(topk_output.topk_ids.to(torch.int32))
+    b["wts"].copy_(topk_output.topk_weights.to(torch.float32))
+    b["x"].view(torch.bfloat16).copy_(x.to(torch.bfloat16))
+    ids = b["ids"].numpy()
+    wts = b["wts"].numpy()
+    x_np = b["x"].numpy()
+    out = b["out"].numpy()
     _t1 = time.perf_counter()
     eng.cpu_prefill(int(T), int(ids.shape[1]), np.ascontiguousarray(ids),
                     np.ascontiguousarray(wts), np.ascontiguousarray(x_np), out)
     _t2 = time.perf_counter()
-    _r = torch.from_numpy(out).to(device).to(hidden_states.dtype)
+    b["out_gpu"].copy_(b["out"])
+    _r = b["out_gpu"].to(hidden_states.dtype)
     if os.environ.get("QFNMX_DECODE_TIMING") == "1":
         _TIMING["eng_pre"] = _TIMING.get("eng_pre", 0.0) + (_t1 - _t0)
         _TIMING["eng_call"] = _TIMING.get("eng_call", 0.0) + (_t2 - _t1)
