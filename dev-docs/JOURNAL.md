@@ -7905,3 +7905,47 @@ QFNMX_SPLIT_FAST=1         # SPLIT_FAST=0 关闭
 
 `SGLANG_OPT_USE_PREFILL_LITE_TOPK=1`：ruler PASS，T=8192 warm 中位 **387.2 tok/s**，
 与默认 396.7 无差异 ⇒ prefill lite topk 不是杠杆。
+
+## J221（2026-11-26）32768 崩溃可复现；随后堡垒机登录失效，远端控制中断
+
+### 1. T=32768 崩溃复现
+
+- 在 warm 服务上再次请求 32768：仍然 `MUSA error: an illegal memory access`，scheduler 退出；
+- 说明不是冷启动/首次 pin 的偶发问题，是稳定复现的 bug；
+- 排查所需：同一服务先 16384 再 32768、在 chunk/层号打点，判断是 MoE 的 T 拆分还是 attention 的 KV 写入越界。
+  （KV 池 27.8M token，容量不是原因。）
+
+### 2. 堡垒机登录失效（阻塞）
+
+现象（2026-11-26 10:20 起）：
+
+- `bssh_daemon.py` 启动后，登录序列走到 **Account list**（`1 [ ssh : 22 ] mccuseradmin`）并选中，
+  TUI 随后退出备用屏（`\x1b[?1049l`），**但此后既无 shell 提示符、也无任何输出**；
+- daemon 等 `__DAEMON_READY__` 探针 90 s 超时，socket 未建立 ⇒ 所有远端命令不可用；
+- 直接 `ssh mccuseradmin@10.121.32.93` 连接超时（本来就不通，属预期）。
+
+已尝试：
+
+1. 原 daemon（3 次 `1\r`、4 s 间隔）→ 超时；
+2. 加长到 6 s、5 次选择 → 仍超时；
+3. 等待 TUI 退出（匹配 `1049l`）后再发探针 → 仍无回显；
+4. 检测 password 提示并发送 `target_cred` → 屏上没有 password 提示，未生效；
+5. 冷却 4–5 分钟后重试 → 同样停在「TUI 退出后无 shell」。
+
+⇒ 判断为堡垒机侧/账号侧变化（会话被拒或需要人工认证），不是本机脚本能绕过的问题。
+为避免触发登录封禁，已停止所有 `bssh_daemon*` 进程，**不再自动重试**。
+
+### 3. 当前远端状态（需要在访问恢复后确认）
+
+- GPU 服务：**down**（32768 崩溃后未重启）；
+- 部署树 `/h` 已恢复为干净版本（J218 之前 revert 过 attention 补丁），可直接用
+  `bash /h/launch_ds41f_tp2.sh` 重启；
+- 重启后应先 `curl 127.0.0.1:31010/health`，再跑一次 ruler 与 8192 基准确认 397 tok/s 仍成立。
+
+### 4. 下一步（需人工恢复访问）
+
+请确认堡垒机 `10.121.61.10`（zhangyongkang）到 `worker32093`（mccuseradmin）的会话是否可用，
+或提供新的登录方式/口令。访问恢复后：
+1. 重启 TP=2 服务并验证 health + ruler；
+2. 按 J220/J221 的计划定位 32768 的非法访存；
+3. 继续 attention 的 kernel 级归因。
