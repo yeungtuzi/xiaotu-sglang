@@ -127,6 +127,7 @@ _LOCK = threading.Lock()
 # ---- J238：decode 步分解计时（env 开关）-------------------------------------
 _STEP = {}
 _CLS = {}
+_CLS_PREV = {}
 
 
 def _install_step_timing() -> None:
@@ -869,6 +870,14 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
             f"expert_dev={_sum_ev('dequant_gemm'):.1f}ms total_wall={_wall_ms:.1f}ms",
             flush=True,
         )
+        if _env("PHASE_CLS", "0") == "1":
+            _cls = sorted(((_k, _v - _CLS_PREV.get(_k, 0.0)) for _k, _v in _CLS.items()),
+                          key=lambda kv: -kv[1])
+            _CLS_PREV.clear()
+            _CLS_PREV.update(_CLS)
+            _cls = [(k, v * 1000.0) for k, v in _cls if v > 0.0005]
+            if _cls:
+                print("[cls-l] " + "  ".join(f"{k}={v:.1f}" for k, v in _cls[:8]), flush=True)
     if _env("MOE_TIMING") == "1":
         _BULK_TIMING["calls"] += 1
         if _BULK_TIMING["calls"] % 10 == 0:

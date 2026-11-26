@@ -8895,3 +8895,34 @@ expert_host=171-178ms  expert_dev=98ms  total_wall=605-612ms
    让所有层都走「直接 DMA 自 pinned 源」，去掉每层 ~340 ms 的 staging；
 2. 用干净服务重做 DOUBLE / BMM / PCHUNK 三个实验（此前结论无效）；
 3. 非 MoE 侧（355 ms/层）需要单独专项：sparse MLA prefill 在 MUSA 上是否走厂商算子/能否融合。
+
+## J250（2026-11-27）prefill 289 → **345 tok/s**（DENSE_ALL=1 去掉每层路由同步）
+
+### 1. 关键数据（干净服务，T=8192，warm）
+
+| 配置 | tok/s | 每层 total_wall |
+|---|---:|---:|
+| 基线（逐专家 unique 路由） | ~289 | ~605 ms |
+| **DENSE_ALL=1** | **345**（23.7 s） | 527 ms |
+| MoE 全跳过（上限参考） | 577（14.2 s） | — |
+
+- DENSE_ALL 去掉「每层 `unique().tolist()` 的同步」后，MoE 侧从 ~13.5 s 降到 ~9.5 s；
+- 把 `PIN_WEIGHTS_GB` 从 200 提到 340 **没有进一步收益**（345.4 → 345.4），
+  说明 pin 预算已够（LRU 覆盖热点层）。
+
+### 2. 一个接线 bug（已修）
+
+`launch_ds41f.sh` 读的是 **`PIN_WEIGHTS_GB`（无前缀）**，而我们的 launcher 只导出
+`XTS_PIN_WEIGHTS_GB` ⇒ 之前设 PINW=340 其实一直没生效（真实用的是默认 200）。
+已在 `tmp/launch_pf1.sh` 里同时导出两者，并把原来「一行里带注释导致后半行被吞」的写法拆成多行。
+
+### 3. 现状分解（345 tok/s，23.7 s）
+
+- 非 MoE（attention/indexer/线性层）：**14.2 s ≈ 355 ms/层** ← 现在是最大项；
+- MoE：~9.5 s ≈ 237 ms/层（expert_host 165 + expert_dev 98 + scale 9 + 等待）。
+
+### 4. 下一步
+
+1. 非 MoE 侧做归因（`XTS_PHASE_CLS=1` 每层打印类名增量；此轮该 env 没传进子进程，已修 launcher）；
+2. MoE 侧：用干净服务重做 DOUBLE/BMM 两个实验（此前结论因旧进程作废）；
+3. 目标 1000 需要「非 MoE ≤4 s + MoE 全重叠」，两者都要动。
