@@ -8496,3 +8496,27 @@ fused_q (1 个 Triton kernel)       0.031 ms   ← 7.6×
 1. 给 indexer（`deepseek_v4_backend` 的 sparse 打分/topk）与 `lm_head` 打点，量出各自占比；
 2. 按占比决定：融合 indexer 的 Python 链，或换厂商算子；
 3. 保留 `QFNMX_KSTORE_FUSED` / `QFNMX_QFUSED` 两个开关（默认关，验证过的加速路径）。
+
+## J237（2026-11-27）torch profiler 可用但会把 decode 拖到 22.7 s/token，逐步打点更现实
+
+### 1. 做了什么
+
+- 发现 SGLang 自带 `/start_profile` / `/stop_profile`（`http_server.py:1240/1250`），
+  但需要 `--admin-api-key`；用 `EXTRA_OVERRIDE` 加上后成功开启并抓到 trace；
+- 踩坑：`EXTRA_OVERRIDE` 会**整体替换**默认 EXTRA，默认里的
+  `--engram-config {"placement":"cpu"}` 被一并覆盖 ⇒ Engram 落到 GPU，
+  启动时 `Tried to allocate 91.55 GiB` OOM。必须把 engram-config 显式带上；
+- `--skip-system-warmup` 在本 fork 里是**非法参数**（`unrecognized arguments`），去掉即可。
+
+### 2. 结果与结论
+
+- trace 能产出（`/h/probe/trace2/*.trace.json.gz`，261 MB），但**开启 profiler 后
+  单个 token 从 ~300 ms 变成 22.7 s**，kernel 相对占比已严重失真 ⇒ 不适合做归因；
+- 该次 trace 已删除，服务恢复为「引擎 + K 融合 + Q 融合」的正常配置（TAG=qk5）。
+
+### 3. 下一步（更现实的归因手段）
+
+1. 不用 torch profiler，改为**在 decode 路径的关键函数上加轻量计数器**：
+   indexer（sparse 打分/topk）、`lm_head`、sampler、以及 MLA 前后的 reshape/scale；
+2. 计数器只在 `QFNMX_DECODE_TIMING=1` 时累加，每 40 次调用（= 1 token）打印一次；
+3. 依据占比决定下一个融合目标（候选：indexer 的 Python 链、lm_head 的 fp8 GEMV）。
