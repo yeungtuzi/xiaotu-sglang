@@ -8456,3 +8456,43 @@ kfused (1 个 Triton kernel)             0.034 ms      ← 30×
 2. 用 `QFNMX_OPS_TIMING` 给每个 decode 段打点，列出「每层 launch 数 × 单次开销」清单，
    算清还剩多少可融合空间；
 3. 评估 decode 图化（MoE 用 host-func 等价机制，或至少把 MoE 之外的链图化）。
+
+## J236（2026-11-26）Q 侧融合 kernel 也跑通（逐位一致、7.6×），但端到端仍不见改善 ⇒ 成本不在这些算子
+
+### 1. Q 侧融合（Triton，单 launch）
+
+`qfnmx_q_fused.py`：RMSNorm(无 weight，可选) + RoPE(末 64 维) + 写 q_out 一次完成，
+支持 bf16 / fp8 输出、3D 形状 `[T, heads, D]`。
+关键点：参考实现先 `normed → bf16` 再做 rope，所以 kernel 里也必须先舍入到 bf16，
+否则差 341/9216 个值；修正后 **0/9216，逐位一致**。
+
+计时（T=1, H=16, D=576）：
+
+```
+ref_q  (torch norm + rope + copy)  0.235 ms
+fused_q (1 个 Triton kernel)       0.031 ms   ← 7.6×
+```
+
+### 2. 服务内（引擎 + K 融合 + Q 融合，TAG=qk3）
+
+```
+[eng-t] step=310.4 / 310.7 ms   moe40=77.9 / 78.2 ms   rest=232.5 / 232.4 ms
+解码最好 5.34 tok/s（trial1 187 ms、trial2 320 ms，抖动仍大）
+```
+
+对比：未融合 325 ms、仅 K 融合 301-305 ms、K+Q 融合 310 ms ⇒ **在噪声范围内，没有实质改善**。
+`rest` 仍稳定在 ~232 ms，且 `QFNMX_MOE_SKIP=1` 时 step 也是 ~306 ms。
+
+### 3. 结论（重要）
+
+- decode 的 ~230 ms「rest」**不是** K 写、也不是 Q 的 norm+rope（这两处融合后合计只省几 ms 量级）；
+- 剩下的是尚未打点的部分：**indexer（top-512 选择）**、`lm_head`、采样器、
+  以及 MLA 前后的一堆 reshape/scale 小算子；
+- 也就是说：单点融合的边际收益已耗尽，下一步必须先**把 rest 拆开**（indexer / lm_head / sampler / glue），
+  再决定融哪个；否则就是盲融。
+
+### 4. 下一步
+
+1. 给 indexer（`deepseek_v4_backend` 的 sparse 打分/topk）与 `lm_head` 打点，量出各自占比；
+2. 按占比决定：融合 indexer 的 Python 链，或换厂商算子；
+3. 保留 `QFNMX_KSTORE_FUSED` / `QFNMX_QFUSED` 两个开关（默认关，验证过的加速路径）。
