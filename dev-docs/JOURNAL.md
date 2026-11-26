@@ -7847,3 +7847,27 @@ QFNMX_SPLIT_FAST=1         # SPLIT_FAST=0 关闭
 - 服务：TP=2 + 默认 pinned/split_fast，health=200。
 - 当前最优：**8192 warm 396.7 tok/s**（区间 380–401），ruler PASS。
 - 下一轮：在干净树上评估「降低 topk / 压缩率」这类稀疏度参数的收益-风险（需 ruler + 模型方口径）。
+
+## J219（2026-11-26）TP=2 下 bmm 与更大 chunk 都无收益
+
+### 1. bmm（`QFNMX_BMM_CHUNK=8`，其余为默认最优配置）
+
+- ruler **PASS**（C1/C2=0、C3_69=0、C3_99=2.98e-8）；
+- T=8192：22.94/24.18/23.02 s ⇒ **warm 中位 23.60 s / 347.1 tok/s**；
+- 对比默认 bulk（pinned + split_fast）：**396.7 tok/s** ⇒ bmm 在 TP=2 下反而**慢 13%**。
+
+原因与 J203 一致：bmm 把「逐专家 GEMM」换成「分块 dequant + 批量 GEMM」，
+在 TP=2 时每卡只算半个 intermediate，dequant/转置的相对开销更大。
+
+### 2. 更大搬运块（`QFNMX_GPU_PREFILL_CHUNK=64`）
+
+- ruler **PASS**；
+- T=8192：20.60/21.00/21.10 s ⇒ **warm 中位 21.05 s / 389.2 tok/s**；
+- 与 chunk=32（396.7）在噪声内（略低）⇒ 块大小不是杠杆，保持 32。
+
+### 3. 结论
+
+- 默认配置（TP=2 + pinned 权重 + pinned scales + split_fast + chunk 32）仍是全局最优；
+- MoE 侧可调参数（bmm、chunk）都已试过，没有额外收益；
+- 剩余时间池（T=8192、~21 s）里 attention ≈10.9 s、MoE ≈6.2 s、其他 ≈3.3 s，
+  要进一步必须改 attention 的算法规模（topk/压缩率）或重写 kernel，两者都超出「换参数」范畴。
