@@ -8694,3 +8694,47 @@ torch.OutOfMemoryError: MUSA out of memory. Tried to allocate 4.22 GiB.
    先用独立探针扫参数（40 引擎、真随机路由），再把最优值写进启动脚本；
 2. **FusedMoE 包装层 ~33 ms**：按 xiaotu-llm CUDA 分支做 pinned + 异步 D2H/H2D + 单次同步；
 3. 线性层 ~33 ms 与 attention 13 ms 暂不动。
+
+## J244（2026-11-27）逐层 2.2 ms 的真实构成：sync 等 attention 执行 ≈1.3 ms，拷贝只 0.12 ms
+
+### 1. 引擎独立基准（探针 `tmp/probe_engine_bw.py`，随机路由 ⇒ 冷权重）
+
+```
+NENG=4  threads=32 → 1.243 ms/call
+        threads=64 → 0.612 ms/call   ← 最好
+        threads=96 → 0.869 ms/call
+        threads=128→ 0.664 ms/call
+NENG=40 threads=64 hugepage=1 → 0.737 ms/call
+```
+
+- 每层读 6×18 MB = 108 MB ⇒ 0.61-0.74 ms 对应 **150-185 GB/s**（接近实测 228 GB/s 的 70-80%）；
+- **40 引擎与 4 引擎耗时相同** ⇒ 不是规模/内存放置问题。
+
+### 2. 服务内逐层拆解（`eng-t` 新增 copy/sync 分量）
+
+```
+[eng-t] pre=1.46 (copy=0.12 sync≈1.3) call=0.65-1.04 post=0.10 ms/layer
+```
+
+- **D2H 拷贝本身只有 0.12 ms**（pinned + 异步，符合预期）；
+- `pre` 的其余 ~1.3 ms 全部是 `current_stream().synchronize()` 在**等 GPU 把本层 attention 执行完**；
+- 服务里 engine 调用 0.65-1.04 ms，仅比独立基准 0.74 略高 ⇒ **CPU MoE 已接近其独立水平**。
+
+### 3. 结论：per-layer 2.2 ms 的构成
+
+| 分量 | ms/层 | 性质 |
+|---|---:|---|
+| attention（GPU 执行，被 sync 等待） | ≈1.3 | 由 MUSA 逐 kernel 启动/执行串起来 |
+| D2H 拷贝 | 0.12 | 已优化（pinned+异步） |
+| CPU MoE（engine） | 0.65-1.0 | 接近独立基准 |
+| H2D + dtype 转换 | 0.10 | |
+| Python/分发 | ~0.3 | |
+
+### 4. 下一步
+
+1. **attention 侧仍是最大项**：其 Python 侧只有 0.32 ms，但 GPU 执行要 1.3 ms ⇒
+   说明该路径是「多次小 kernel 串行 + MUSA 启动间隔」，与之前 decode 全链诊断一致；
+   这也是为什么「图捕获」收益会最大；
+2. 图捕获上一轮 OOM 的 63 GB 很可能是**按 max_prefill_tokens（16384）分配的捕获缓冲**，
+   下轮先试把 `--max-prefill-tokens` / chunked-prefill 调小再开图；
+3. 若图仍不可用，退而求其次：把 MLA 前后的 reshape/scale/quant 与 o_proj epilogue 融合成 1-2 个 kernel。

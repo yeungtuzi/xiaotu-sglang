@@ -1277,8 +1277,12 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
     b["ids"].copy_(topk_output.topk_ids, non_blocking=True)
     b["wts"].copy_(topk_output.topk_weights, non_blocking=True)
     b["x"].view(torch.bfloat16).copy_(x, non_blocking=True)
+    _tc = time.perf_counter()
     torch.musa.current_stream().synchronize()   # 三次 D2H 只等一次（J234）
-    _t1 = time.perf_counter()
+    _ts = time.perf_counter()
+    _TIMING["cp"] = _TIMING.get("cp", 0.0) + (_tc - _t0)
+    _TIMING["sy"] = _TIMING.get("sy", 0.0) + (_ts - _tc)
+    _t1 = _ts
     # J234：binding 同时接受裸指针与 numpy；这里传 data_ptr，避免每层构造 numpy 视图
     eng.cpu_prefill(int(T), int(K), int(b["ids"].data_ptr()), int(b["wts"].data_ptr()),
                     int(b["x"].data_ptr()), int(b["out"].data_ptr()))
@@ -1299,9 +1303,12 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
             _nl = max(1, _n - _TIMING.get("n_prev", 0))
             _TIMING["n_prev"] = _n
             print(f"[eng-t] pre={_TIMING['eng_pre']/_nl*1000:.2f} "
+                  f"(copy={_TIMING.get('cp',0.0)/_nl*1000:.2f} sync={_TIMING.get('sy',0.0)/_nl*1000:.2f}) "
                   f"call={_TIMING['eng_call']/_nl*1000:.2f} post={_TIMING['eng_post']/_nl*1000:.2f} ms/layer "
                   f"| step={_step_ms:.1f}ms moe40={_moe_ms:.1f}ms rest={_step_ms-_moe_ms:.1f}ms",
                   flush=True)
+            _TIMING["cp"] = 0.0
+            _TIMING["sy"] = 0.0
             _TIMING["tok_t"] = _now
     return _r
 
