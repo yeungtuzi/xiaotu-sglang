@@ -8127,3 +8127,37 @@ TP=1 跑 12288（8192+4096 两个 chunk）要 87.5 s，而 8192 单 chunk 约 26
 - 用 `--engram-config {"placement":"none"}` 或临时关 Engram，验证 TP=2 下是否为 Engram 的
   `all_reduce` 在 >8192 token 时越界（这是目前最可疑的 TP-only 组件）；
 - 或在 `wo_b` 的 allreduce 前后加 event/打印，确认崩在 allreduce 还是 attention 内核。
+
+## J228（2026-11-26）长请求崩溃的精确边界：第二个 chunk 的新 token 数（256 OK / 2048 崩）
+
+### 1. 边界扫描（TP=2，chunk 8192，默认配置）
+
+| T | chunk 划分 | 结果 |
+|---:|---|---|
+| 8192 | 8192 | ✅ 451.6 tok/s |
+| 8448 | 8192 + **256** | ✅ 但 59.15 s（142.8 tok/s，极慢） |
+| 10240 | 8192 + **2048** | ❌ illegal memory access |
+| 12288 | 8192 + 4096 | ❌ |
+| 16384 | 8192 + 8192 | ❌ |
+| 16384 | 16384 单 chunk | ❌ |
+
+⇒ 崩溃取决于**后续 chunk 的新 token 数**：256（=1 个 page）正常，2048（=8 pages）崩。
+加上「TP=1 不崩」「`MUSA_LAUNCH_BLOCKING=1` 不崩（J226）」，可定位为
+**TP=2 下多 page 的 chunked prefill 索引/写入的异步竞争**，且 256-token 路径虽然正确但极慢
+（8192+256 用 59 s，比纯 8192 的 18 s 多 41 s）。
+
+`--page-size 64` 无效：dsv4 后端启动时强制 `setting page_size to 256`。
+
+### 2. 最终状态（本轮收尾验证）
+
+- 服务：TP=2 默认配置（pinned 权重/pinned scales/split_fast），health=200；
+- ruler `--len 70 100`：**PASS**（C1/C2=0、C3_69=0、C3_99=2.98e-8）；
+- T=8192：18.18/18.15/18.13 s ⇒ **warm 中位 451.6 tok/s**；
+- 相对最初 baseline 217 tok/s：**2.08×**。
+
+### 3. 30 轮总结
+
+- 吞吐：217 → **451.6 tok/s**（pinned 权重 + scale 缓存 + split_fast + TP=2，全部已默认化）；
+- 失败实验均已归档：融合 MoE 181–190、bmm 347、chunk64 389、TileLang indexer 380、lite topk 387；
+- 未解：长请求（>1 个 chunk 且新 token > 256）在 TP=2 下崩溃；attention 的 ~200 ms/层仍未归因（需 kernel profiler）；
+- 所有结论都有真实服务端到端测量，未用驻卡微基准做验收。

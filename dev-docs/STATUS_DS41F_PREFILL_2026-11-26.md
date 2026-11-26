@@ -19,12 +19,14 @@ bash /h/launch_ds41f_tp2.sh      # GPU=1,2 + TP=2
 
 | T | e2e | tok/s |
 |---|---:|---:|
-| 2048 | 9.35 s | 219.0 |
-| 8192 | 20.60 s | **397.7** |
-| 16384 | 42.20 s | 388.3 |
-| 32768 | — | **崩溃（illegal memory access）** |
+| 2048 | 7.43 s | 275.6 |
+| 8192 | 18.14 s | **451.6** |
+| 8448 | 59.15 s | 142.8（多 chunk，慢路径） |
+| 10240 | — | **崩溃（illegal memory access）** |
+| 16384 / 32768 | — | **崩溃** |
 
-- 起点 baseline（J-history）：8192 warm **217 tok/s**；当前 **≈397 tok/s（1.83×）**。
+- 起点 baseline（J-history）：8192 warm **217 tok/s**；当前 **451.6 tok/s（2.08×）**。
+- 主机重启后（J225）cold 首次请求也从 45–58 s 降到 18.2 s（pin 惩罚消失，原因待确认）。
 - ruler `--len 70 100`：**PASS**（C1/C2=0、C3_69=0、C3_99=2.98e-8）。
 - 首次请求 cold ≈45–58 s（把 40 层、合计约 270 GiB 权重 pin 下来），之后稳定。
 
@@ -42,8 +44,14 @@ topk 后端（sgl-kernel/torch/TileLang 无差异）、投影（47–65 ms/层�
 
 ## 4. 已知问题
 
-1. **T=32768 单请求崩溃**：`MUSA error: an illegal memory access`；
-   KV 池 27.8M token 足够，`chunked_prefill_size=8192`，属 bug 而非容量。
+1. **长请求崩溃（T>8192，TP=2）**：`MUSA error: an illegal memory access`。
+   已定位：
+   - 与 MoE 无关（`QFNMX_MOE_SKIP=1` 仍崩）；
+   - 与 chunk 大小无关（单 chunk 16384 也崩）；
+   - **TP=1 下 12288 不崩**，故是 TP=2 特有；
+   - 边界取决于「第二个 chunk 的新 token 数」：chunk2=256（8448）OK，chunk2=2048（10240）崩。
+   - `MUSA_LAUNCH_BLOCKING=1` 下不崩 ⇒ 异步竞争型非法访存。
+   - page size 被 dsv4 后端强制为 256，无法用 `--page-size` 规避。
 2. **首次请求 slow pin**：270 GiB pin 需 45–58 s；生产应在启动后后台预热。
 3. attention 的 ~200 ms/层 未归因（见上）。
 
