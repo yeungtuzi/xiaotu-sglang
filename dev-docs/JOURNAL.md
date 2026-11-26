@@ -7949,3 +7949,37 @@ QFNMX_SPLIT_FAST=1         # SPLIT_FAST=0 关闭
 1. 重启 TP=2 服务并验证 health + ruler；
 2. 按 J220/J221 的计划定位 32768 的非法访存；
 3. 继续 attention 的 kernel 级归因。
+
+## J222（2026-11-26 12:20）按用户指示重连 VPN 后仍无法在堡垒机拿到 shell
+
+### 1. 已执行（用户给的操作步骤）
+
+1. 用 GUI 客户端（Hillstone Secure Connect v5.7.1，display `:99`）点 **Disconnect**，
+   截图确认 `Offline / Disconnected`；
+2. 等待 30 s 后点 **Connect**，截图确认 `Online / Connected to s5000`；
+3. `tun0` 从 `200.125.10.234` 变为 `200.125.10.12`，`10.121.61.10` ping 通（6.9 ms）；
+4. 只发起**单次**长连接重试（daemon），失败后未再连环重试。
+
+### 2. 仍然停在「TUI 退出但无 shell」
+
+用 `pyte` 渲染 240×50 屏幕复现（探针 `tmp/s5000-access/probe8.py`）：
+
+- Group list →（`1`+Enter）→ Device list（worker32093）→（`1`+Enter）→ Account list
+  （`1 [ ssh : 22 ] mccuseradmin`）→（`1`+Enter）；
+- 之后 TUI 退出备用屏（`\x1b[?1049l`），屏幕变空，**30 s+ 无任何输出**；
+- 依次试过：额外回车、等 30 s、发 `target_cred`、把选择间隔拉到 2 s/8 s 的自适应循环、
+  5 次选择、以及 `bssh_daemon.py` / `daemon2` / `daemon3` / `daemon4` —— 全部止于同一步；
+- 结论：不是脚本时序问题，是堡垒机侧在「账号确认」后没有把会话交到 worker32093。
+
+### 3. 影响
+
+- worker32093 上的 GPU 服务仍 **down**（32768 触发 illegal memory access 后未重启）；
+- 无法执行任何远端命令，本轮其余实验全部阻塞。
+
+### 4. 需要的支持
+
+请检查堡垒机上 `worker32093` 这个设备会话（4A 代理是否在线、是否有会话数限制/审批），
+或提供另一条可用通道（BMC/IPMI、其他跳板、直连端口）。恢复后我会：
+1. 重启 `/h/launch_ds41f_tp2.sh` 并验 health；
+2. 跑 ruler + 8192 基准确认 397 tok/s；
+3. 继续 32768 非法访存的定位。
