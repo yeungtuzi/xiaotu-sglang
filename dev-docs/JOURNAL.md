@@ -8294,3 +8294,34 @@ trial1: per_token=319.0 ms  decode=3.13 tok/s
 2. 拆 decode attention：用 `QFNMX_ATTN_TIMING`（父级）先量每层 attention 时间，
    再看 indexer / sparse MLA / KV 读写的占比；
 3. 目标顺序：attention ≤15 ms、MoE ≤40 ms、转换 ≤5 ms ⇒ ~40 tok/s。
+
+## J232（2026-11-26）decode 变成 attention 瓶颈：引擎把 CPU MoE 降到 ~102 ms/token 后暴露出的 200 ms
+
+### 1. 关键测量（TP=1，prompt=64，单流，引擎已 arm）
+
+| 配置 | per-token | MoE 组成 |
+|---|---:|---|
+| torch CPU 路径（J229） | 258 ms | get_miss 246 + gemm 8.5 |
+| 引擎路径（J231/J232） | 295–325 ms | pre 1.69×40=68 + call 0.87×40=35 |
+
+- 引擎把 MoE 从 246 ms 压到 ~102 ms（其中 68 ms 是 Python 转换），
+  但**端到端并没有变快**（258 → 295–325 ms）；
+- 说明原来 258 ms 里 GPU 的 attention 是**和 CPU MoE 重叠**的（CPU 忙 246 ms 时 GPU 在算），
+  现在 CPU 只忙 102 ms，暴露了 **GPU attention ≈200 ms/token（≈5 ms/层）**。
+
+### 2. 结论
+
+- decode 的主项已从「CPU 反量化」转为 **decode attention（≈5 ms/层 @ seq≈88）**；
+  这个数字对 88 个 token 的上下文明显不合理 ⇒ 我们用的自定义 MUSA MLA
+  （`QFNMX_MUSA_MLA=1` + `QFNMX_NO_FLASHMLA=1` + `/h/shim`）decode 路径本身慢；
+- 厂商结论（vLLM-MUSA 0.28.0）：MUSA 上 MLA **prefill 固定走 MATE FlashAttention**；
+  官方镜像 `sglang:deepseek-v4-s5000-4.3.5` 应该带可用的 MLA decode 实现；
+- 另：本轮多次「重启」实际没生效（旧进程占端口），后续重启必须确认
+  `ps -eo pid,lstart,args | grep sglang.launch` 的启动时间已更新。
+
+### 3. 下一步
+
+1. 把 Python 转换（68 ms）砍掉：pinned 缓冲 + 异步 D2H、ids/wts 复用、out 直接写回；
+2. **decode attention 是主战场**：先量 QFNMX_MUSA_MLA 路径每层耗时，
+   再和「原生 flashmla / MATE FlashAttention」对比；目标是 ≤0.5 ms/层（≤20 ms/token）；
+3. 若原生路径不可用，考虑 decode 走 vendor 的 MLA decode kernel（MATE 0.2.6+）。
