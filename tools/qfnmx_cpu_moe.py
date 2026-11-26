@@ -111,8 +111,22 @@ _ENGINES = {}
 _ENGINE_FAILED = set()
 
 
+_ENGINE_ARM_FILE = "/h/probe/arm_engine"
+
+
 def _engine_enabled() -> bool:
-    return os.environ.get("QFNMX_CPU_ENGINE", "0") == "1"
+    """J231：必须同时满足 env 开关 + arm 文件存在。
+
+    SGLang 在服务 ready 之前会跑 profiling forward，那时若走引擎会在
+    进程里构建 NUMA 池（实测段错误）。所以用 arm 文件把引擎限定在
+    「服务已 ready、由人在外部 touch 文件」之后才启用。
+    """
+    if os.environ.get("QFNMX_CPU_ENGINE", "0") != "1":
+        return False
+    try:
+        return os.path.exists(_ENGINE_ARM_FILE)
+    except OSError:
+        return False
 
 
 def _layer_key(layer) -> int:
@@ -1046,9 +1060,10 @@ def _get_engine(layer, layer_id: int):
     s13 = getattr(layer, "w13_weight_scale_inv", None)
     s2 = getattr(layer, "w2_weight_scale_inv", None)
     assert s13 is not None and s2 is not None, "engine 需要 fp4 scale"
-    E, two_i, half_h = w13.shape
-    _, H, half_i = w2.shape
-    H2, I2 = H * 2, two_i // 2
+    E, two_i, half_h = w13.shape          # [E, 2I, H/2]
+    _, H, half_i = w2.shape               # [E, H, I/2]
+    hidden = H
+    inter = two_i // 2
     s13u = _scale_to_u8(w13.reshape(-1, w13.shape[-1]), s13.reshape(-1, s13.shape[-1])).reshape(E, two_i, -1)
     s2u = _scale_to_u8(w2.reshape(-1, w2.shape[-1]), s2.reshape(-1, s2.shape[-1])).reshape(E, H, -1)
 
@@ -1059,8 +1074,8 @@ def _get_engine(layer, layer_id: int):
     cfg.has_gate_proj = True
     cfg.expert_num = int(E)
     cfg.top_k = int(layer.top_k) if hasattr(layer, "top_k") else 6
-    cfg.hidden_size = int(H2)
-    cfg.intermediate_size = int(I2)
+    cfg.hidden_size = int(hidden)
+    cfg.intermediate_size = int(inter)
     cfg.max_batch_size = 8192
     cfg.max_num_seqs = 256
     cfg.stride = 32
@@ -1069,7 +1084,7 @@ def _get_engine(layer, layer_id: int):
     cfg.groupN = 1
     cfg.groupK = 32
     cfg.activation_type = 0
-    print(f"[qfnmx engine] arrays s13u={s13u.shape} s2u={s2u.shape} cfg H={cfg.hidden_size} I={cfg.intermediate_size}", flush=True)
+    print(f"[qfnmx engine] arrays s13u={tuple(s13u.shape)} s2u={tuple(s2u.shape)} cfg H={cfg.hidden_size} I={cfg.intermediate_size}", flush=True)
     eng = xm.MOE_MXFP4(
         cfg,
         np.ascontiguousarray(w13.view(torch.uint8).numpy()),
@@ -1092,14 +1107,28 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
     if eng is None:
         eng = _get_engine(layer, layer_id)
         _ENGINES[layer_id] = eng
+    _t0 = time.perf_counter()
     ids = topk_output.topk_ids.to("cpu", non_blocking=False).to(torch.int32).numpy()
     wts = topk_output.topk_weights.to("cpu", non_blocking=False).to(torch.float32).numpy()
     xb = x.to(torch.bfloat16).cpu().contiguous()
     x_np = xb.view(torch.uint16).numpy()
     out = np.zeros((T, x.shape[-1]), dtype=np.float32)
+    _t1 = time.perf_counter()
     eng.cpu_prefill(int(T), int(ids.shape[1]), np.ascontiguousarray(ids),
                     np.ascontiguousarray(wts), np.ascontiguousarray(x_np), out)
-    return torch.from_numpy(out).to(device).to(hidden_states.dtype)
+    _t2 = time.perf_counter()
+    _r = torch.from_numpy(out).to(device).to(hidden_states.dtype)
+    if os.environ.get("QFNMX_DECODE_TIMING") == "1":
+        _TIMING["eng_pre"] = _TIMING.get("eng_pre", 0.0) + (_t1 - _t0)
+        _TIMING["eng_call"] = _TIMING.get("eng_call", 0.0) + (_t2 - _t1)
+        _TIMING["eng_post"] = _TIMING.get("eng_post", 0.0) + (time.perf_counter() - _t2)
+        _TIMING["eng_n"] = _TIMING.get("eng_n", 0) + 1
+        _n = _TIMING["eng_n"]
+        if _n % 40 == 0:
+            print(f"[eng-t] calls={_n} pre={_TIMING['eng_pre']/_n*1000:.2f} "
+                  f"call={_TIMING['eng_call']/_n*1000:.2f} post={_TIMING['eng_post']/_n*1000:.2f} ms/layer",
+                  flush=True)
+    return _r
 
 
 def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):

@@ -8259,3 +8259,38 @@ decode 的 MoE 每层每次 284 ms，40 层 ⇒ **约 11 s/token（0.09 tok/s）
 3. prefill 走 FP8 路线（fp4→fp8 寄存器展开 + 厂商 fp8 GEMM），目标 1000 tok/s（参考 640）。
 4. 访问：直接 `ssh mccuseradmin@10.121.32.93` 目前用现有凭据被拒（publickey/password 都失败），
    仍走堡垒机 daemon；如需改用直连，请给可用的私钥或口令。
+
+## J231（2026-11-26）CPU 引擎接进服务：MoE 降到 2.7 ms/层，暴露出 decode attention ≈210 ms/token
+
+### 1. 崩溃根因与修法
+
+- 引擎在服务里一开就崩，是因为 **SGLang 在 ready 之前会跑 profiling forward**，那时就走引擎 → 段错误；
+- 另一处是**配置维度写错**（`hidden_size` 误用 2H）→ 越界；
+- 修法：`QFNMX_CPU_ENGINE=1` 必须**同时**存在 arm 文件 `/h/probe/arm_engine` 才启用，
+  即服务 ready 后由外部 `touch` 打开；维度改为 `H=5120, I=2304`。
+
+### 2. 接入后的实测（TP=1，prompt=64，单流）
+
+```
+[eng-t] calls=1560 pre=1.69 call=0.87 post=0.10 ms/layer
+trial1: per_token=319.0 ms  decode=3.13 tok/s
+```
+
+- 引擎调用本身 **0.87 ms/层**（40 层 = 35 ms/token），与独立基准 0.34 ms/层同量级；
+- 但 Python 侧转换 `pre` 就有 **1.69 ms/层**（`x.cpu()` + 两次 numpy 转换 + `ascontiguousarray`），
+  `post` 0.10 ms/层 ⇒ MoE 合计 **≈107 ms/token**；
+- 端到端 319 ms/token ⇒ **attention/其他 ≈210 ms/token** 成为新主项（此前被 246 ms 的反量化掩盖）。
+
+### 3. 结论
+
+- 「CPU decode 慢」的原因确实是运行时反量化（我们原来的 246 ms），引擎把它降到 35 ms；
+- 现在瓶颈转移到 **decode attention（≈210 ms/token）** 与 Python 转换开销（68 ms/token）；
+- 40 tok/s 需要 25 ms/token：MoE 35 + 转换 ~5 + attention 必须 ≤-？显然 attention 要砍到 ~15 ms，
+  这是下一阶段的主战场。
+
+### 4. 下一步
+
+1. 先砍转换：`x` 用 pinned 缓冲 + `torch.musa` 异步 D2H、ids/wts 复用缓冲、out 直接写到 GPU 侧张量；
+2. 拆 decode attention：用 `QFNMX_ATTN_TIMING`（父级）先量每层 attention 时间，
+   再看 indexer / sparse MLA / KV 读写的占比；
+3. 目标顺序：attention ≤15 ms、MoE ≤40 ms、转换 ≤5 ms ⇒ ~40 tok/s。
