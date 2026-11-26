@@ -8410,3 +8410,49 @@ CPU MoE（0.55 ms/层）在这个量级面前是次要项。
    xiaotu-llm 的做法是把 CPU MoE 放进 host-func 节点，我们需要等价机制或
    至少把 MoE 之外的算子链图化）；
 4. 之后再看 MoE 的 0.55 ms/层与 dspark。
+
+## J235（2026-11-26）K 侧融合 kernel 跑通（0.034 ms vs 1.03 ms），但端到端只省 ~25 ms/token
+
+### 1. 融合 kernel（Triton，单次 launch）
+
+把 `fused_k_norm_rope_store_musa`（~10 个 eager kernel）合成 1 个 Triton kernel：
+RMSNorm(带 weight) + RoPE(末 64 维，复数对) + ue8m0 每 64 一组的 fp8 量化 + 写入分页 cache，
+布局与 `qfnmx_store_v4.store_v4` 逐字节一致。
+
+- 位置：`/h/sglang-qsa/python/sglang/kernels/ops/kvcache/qfnmx_kstore_fused.py`（仓库内 `tmp/qfnmx_kstore_fused.py`）；
+- 挂接：`qfnmx_musa_ops.fused_k_norm_rope_store_musa` 里 `QFNMX_KSTORE_FUSED=1` 时直接调用；
+- 正确性（真实 bf16 输入，T=1）：与参考链相比 **34/584 字节差 ±1 ULP**（fp32 归约顺序差异），
+  scale 字节全一致；仅"写"那步的融合版本（`store_v4_fast`）是 **0/584 字节差**。
+
+计时（独立进程，T=1）：
+
+```
+ref_chain (torch norm+rope + store_v4)   1.03 ms
+kfused (1 个 Triton kernel)             0.034 ms      ← 30×
+```
+
+### 2. 服务内实测（TP=1，prompt=64，引擎 + 融合 K 写）
+
+```
+[eng-t] step=301-305 ms  moe40=81 ms  rest=220-224 ms
+[ops] fused_k_norm_rope_store_musa avg=8.25 ms/call（**含 prefill 污染**，不能当 decode 值）
+解码最好 6.36 tok/s（trial1 157 ms/token，trial2 320 ms/token，抖动大）
+```
+
+对比未融合时 step=325 ms ⇒ **只省了 ~20-25 ms/token**，远小于预期的 160 ms。
+
+### 3. 结论
+
+- 融合本身成立且正确，但 decode 的 220 ms「rest」并不只在 K 写这一处：
+  **每层还有 Q 侧 norm+rope、indexer、MLA glue 等大量 eager 小 kernel**；
+- 只融一个点是杯水车薪，必须（a）继续把 Q 侧/其它小算子融合，或（b）把 decode 算子链图化。
+  图化的障碍是我们的 CPU MoE 在 Python 侧（D2H→CPU→H2D），需要 host-func 节点式机制；
+- 另外踩坑记录：`kf1` 那次实验**漏了 `QFNMX_CPU_ENGINE=1`**，服务退回 torch CPU 路径
+  （`[qfnmx moe] avg=270 ms/call`），把 ops 计时全部污染成 8-10 ms，已作废该次数据。
+
+### 4. 下一步
+
+1. 用同样手法把 **Q 侧 norm+rope**（以及 MLA 前后的 reshape/scale 小算子）融成 1 个 kernel；
+2. 用 `QFNMX_OPS_TIMING` 给每个 decode 段打点，列出「每层 launch 数 × 单次开销」清单，
+   算清还剩多少可融合空间；
+3. 评估 decode 图化（MoE 用 host-func 等价机制，或至少把 MoE 之外的链图化）。
