@@ -8586,3 +8586,41 @@ fused_q (1 个 Triton kernel)       0.031 ms   ← 7.6×
   节点把 CPU MoE 嵌进图的思路一致；下一轮先在 worker 上用我们自己的启动脚本
   （仓库内 `tmp/run_qsa_ds41f_*.sh`，遵循"本地为唯一真源"）试开 graph，
   看我们的 Python 侧 MoE 是否会破坏捕获，再决定是否给 MoE 做 host-func/图断点。
+
+## J241（2026-11-27）试开 decode 图捕获：**启动期 OOM（固定 4.22 GiB）**，先退回无图基线
+
+### 1. 做法
+
+- 按「本地仓库是唯一真源」新建了两个启动脚本并入库：
+  - `tmp/run_qsa_ds41f_graph.sh`（`GRAPH=1` 时用 `--cuda-graph-max-bs-decode N` 取代 `--disable-cuda-graph`）
+  - `tmp/launch_graph.sh`（设置 XTS_* 开关、MODEL、MEMFRAC、EXTRA）
+- 三轮尝试：`--cuda-graph-max-bs` 有歧义（需 `-decode`/`-prefill` 后缀）；
+  之后分别试了 `MEMFRAC=0.60/0.55/0.70`、`GRAPH_BS=4/1`、去掉 `-prefill` 参数。
+
+### 2. 结果：全部在 **Load weight 阶段** OOM，且数字完全一致
+
+```
+Load weight begin. avail mem=79.06 GB
+torch.OutOfMemoryError: MUSA out of memory. Tried to allocate 4.22 GiB.
+  GPU 0 has a total capacity of 79.91 GiB of which 2.50 GiB is free.
+  Of the allocated memory 76.21 GiB ...
+```
+
+- 失败点在 `DeepseekV4Model.__init__` → `DeepseekV4DecoderLayer(...)` 构造（`deepseek_v4.py:3998`），
+  即**参数分配阶段**，与 KV/memfrac/graph bs 都无关（三次数字一模一样）；
+- 已知可用基线（无图、memfrac=0.70）：`Load weight end ... avail mem=66.37 GB`，
+  `max_total_num_tokens=24909568`。
+
+### 3. 结论
+
+- 单纯去掉 `--disable-cuda-graph` 会触发一条**额外的、约 63 GB 的固定占用**（很可能来自
+  图捕获相关的 workspace/池，或该分支下另一套权重放置逻辑），当前 80 GB 卡放不下；
+- 该路径需要单独排查（读 `model_runner` 的 graph 初始化 + 该分支下的权重放置），
+  暂时**退回无图基线**（服务已恢复，health=200）。
+
+### 4. 下一步
+
+1. 先做**每层 launch 归因**：把计时挂到真正的 `DeepseekV4DecoderLayer.forward` 与
+   attention backend 的 forward 上，确认每层 ~5.7 ms 里 attention 包装层占多少；
+2. 若确认是十几次小 kernel：优先把 MLA 前的 reshape/scale 链与 indexer 的 Python 链融合；
+3. 图捕获留作后续专项（需要先解决启动期多出的 63 GB 占用）。
