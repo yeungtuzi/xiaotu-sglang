@@ -8366,3 +8366,47 @@ trial1: per_token=319.0 ms  decode=3.13 tok/s
 1. 把 3 次同步 D2H 合成 1 次（`non_blocking=True` + 一次 `synchronize`），目标 pre ≤0.6 ms/层；
 2. decode 期间单独统计 per-op（不要和 prefill 混算），把剩余 ~100 ms 找出来；
 3. 再谈 dspark（GPU 在 CPU decode 期间空闲，verify 可能划算）。
+
+## J234（2026-11-26）decode 真正的瓶颈：**每层 ~10 个小 kernel 的启动开销**（不是 MoE）
+
+### 1. 决定性对照：把 MoE 整个关掉
+
+`QFNMX_MOE_SKIP=1`（返回全零，纯归因用）+ TP=1、prompt=64：
+
+```
+trial1: per_token=306.3 ms  decode=3.27 tok/s
+trial2: per_token=306.7 ms  decode=3.26 tok/s
+```
+
+**与开 MoE（318 ms）几乎一样** ⇒ 之前记的「MoE 83 ms + 其余 250 ms」里那 250 ms
+根本不是 MoE，而是 **GPU 侧每层的小 kernel 链**。
+
+### 2. per-op 证据（decode 段，MoE 关闭）
+
+```
+fused_k_norm_rope_store_musa: calls=2800 total=11.25s avg=4.02 ms/call
+flash_mla_with_kvcache_musa : calls=2400 total=0.71s  avg=0.30 ms/call
+```
+
+- K 侧 norm+rope+store **4.0 ms/层**（40 层 = 160 ms/token）；
+- 这个函数是**纯 Python 组合**：`kv.to(fp32)` → `pow(2).mean` → `rsqrt` → `mul`(weight)
+  → `apply_rotary_emb_triton` → `store_v4(...)`，共 ~10 次 kernel 启动；
+- 单次启动 ~0.4 ms ⇒ 4 ms/层，**与算法无关，全是启动开销**；
+- 把 `store_v4` 切到向量化路径（`QFNMX_STORE_V4_VECTOR=1`，去掉逐 token `.item()`）
+  **没有改善**（4.05 ms），进一步说明是 kernel 数量而非同步。
+
+### 3. 根因：`--disable-cuda-graph`
+
+`/h/run_qsa_ds41f.sh:18` 固定带 `--disable-cuda-graph`，日志每步都打 `musa graph: False`
+⇒ decode 全 eager，每层几十次 launch × 0.3–0.4 ms = 每 token ~300 ms。
+CPU MoE（0.55 ms/层）在这个量级面前是次要项。
+
+### 4. 下一步（按用户裁定：先查 Triton，必要时 TileLang 自写）
+
+1. **把 K 侧 norm+rope+store 融成 1 个 kernel**（Triton 优先；MUSA 上 Triton 可跑，
+   但要实测启动开销；不行就 TileLang）。目标 4.0 → ≤0.5 ms/层；
+2. 同样处理 Q 侧 norm+rope（当前未计时，但同类组合）；
+3. 评估把 decode 步做成图（我们 MoE 是 Python 侧 D2H+CPU，不能直接进图；
+   xiaotu-llm 的做法是把 CPU MoE 放进 host-func 节点，我们需要等价机制或
+   至少把 MoE 之外的算子链图化）；
+4. 之后再看 MoE 的 0.55 ms/层与 dspark。

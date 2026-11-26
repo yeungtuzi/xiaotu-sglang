@@ -1076,7 +1076,7 @@ def _get_engine(layer, layer_id: int):
     cfg.top_k = int(layer.top_k) if hasattr(layer, "top_k") else 6
     cfg.hidden_size = int(hidden)
     cfg.intermediate_size = int(inter)
-    cfg.max_batch_size = 8192
+    cfg.max_batch_size = int(os.environ.get("QFNMX_ENGINE_MAX_BS", "32"))   # J234：decode 专用，scratch 越小越热
     cfg.max_num_seqs = 256
     cfg.stride = 32
     cfg.group_min_len = 10
@@ -1130,16 +1130,14 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
     b = _conv_bufs(T, H, K)
     _t0 = time.perf_counter()
     # J233：复用 pinned 缓冲，把「逐层 D2H + numpy 转换」从 ~1.7 ms 压到接近纯拷贝
-    b["ids"].copy_(topk_output.topk_ids.to(torch.int32))
-    b["wts"].copy_(topk_output.topk_weights.to(torch.float32))
-    b["x"].view(torch.bfloat16).copy_(x.to(torch.bfloat16))
-    ids = b["ids"].numpy()
-    wts = b["wts"].numpy()
-    x_np = b["x"].numpy()
-    out = b["out"].numpy()
+    b["ids"].copy_(topk_output.topk_ids, non_blocking=True)
+    b["wts"].copy_(topk_output.topk_weights, non_blocking=True)
+    b["x"].view(torch.bfloat16).copy_(x, non_blocking=True)
+    torch.musa.current_stream().synchronize()   # 三次 D2H 只等一次（J234）
     _t1 = time.perf_counter()
-    eng.cpu_prefill(int(T), int(ids.shape[1]), np.ascontiguousarray(ids),
-                    np.ascontiguousarray(wts), np.ascontiguousarray(x_np), out)
+    # J234：binding 同时接受裸指针与 numpy；这里传 data_ptr，避免每层构造 numpy 视图
+    eng.cpu_prefill(int(T), int(K), int(b["ids"].data_ptr()), int(b["wts"].data_ptr()),
+                    int(b["x"].data_ptr()), int(b["out"].data_ptr()))
     _t2 = time.perf_counter()
     b["out_gpu"].copy_(b["out"])
     _r = b["out_gpu"].to(hidden_states.dtype)
@@ -1150,9 +1148,16 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
         _TIMING["eng_n"] = _TIMING.get("eng_n", 0) + 1
         _n = _TIMING["eng_n"]
         if _n % 40 == 0:
+            _now = time.perf_counter()
+            _last = _TIMING.get("tok_t", _now)
+            _step_ms = (_now - _last) * 1000.0
+            _moe_ms = (_TIMING["eng_pre"] + _TIMING["eng_call"] + _TIMING["eng_post"]) * 1000.0
             print(f"[eng-t] calls={_n} pre={_TIMING['eng_pre']/_n*1000:.2f} "
-                  f"call={_TIMING['eng_call']/_n*1000:.2f} post={_TIMING['eng_post']/_n*1000:.2f} ms/layer",
+                  f"call={_TIMING['eng_call']/_n*1000:.2f} post={_TIMING['eng_post']/_n*1000:.2f} ms/layer "
+                  f"| step={_step_ms:.1f}ms moe40={_moe_ms:.1f}ms rest={_step_ms-_moe_ms:.1f}ms",
                   flush=True)
+            _TIMING["tok_t"] = _now
+            _TIMING["eng_pre"] = _TIMING["eng_call"] = _TIMING["eng_post"] = 0.0
     return _r
 
 
