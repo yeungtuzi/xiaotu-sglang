@@ -7,5 +7,7 @@ export MEMFRAC
 # MEMFRAC 由 run_qsa_ds41f_graph.sh 读取
 export MODEL=${MODEL:-/data/models/deepseek-ai/DeepSeek-V4.1-Flash-1017}
 export LOG=/h/probe/ds41f_${TAG}.log
-export EXTRA='--engram-config {"placement":"cpu"} --skip-server-warmup'
+MAXPF=${MAXPF:-2048}
+CHUNK=${CHUNK:-2048}
+export EXTRA="--engram-config {\"placement\":\"cpu\"} --skip-server-warmup --max-prefill-tokens $MAXPF --chunked-prefill-size $CHUNK"
 exec bash /h/run_qsa_ds41f_graph.sh

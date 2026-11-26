@@ -8738,3 +8738,31 @@ NENG=40 threads=64 hugepage=1 → 0.737 ms/call
 2. 图捕获上一轮 OOM 的 63 GB 很可能是**按 max_prefill_tokens（16384）分配的捕获缓冲**，
    下轮先试把 `--max-prefill-tokens` / chunked-prefill 调小再开图；
 3. 若图仍不可用，退而求其次：把 MLA 前后的 reshape/scale/quant 与 o_proj epilogue 融合成 1-2 个 kernel。
+
+## J245（2026-11-27）图捕获 OOM 定位进展：4.22 GiB 与 max_prefill_tokens 无关，发生在层构造内部
+
+### 1. 尝试记录
+
+| 配置 | 结果 |
+|---|---|
+| `--cuda-graph-max-bs-decode 1`，MEMFRAC 0.70/0.60/0.55 | 均在 **Load weight** 期间 OOM，数字恒为「已分配 76.21 GiB，再要 4.22 GiB」 |
+| 追加 `--max-prefill-tokens 2048 --chunked-prefill-size 2048` | 同样 4.22 GiB（大小不变） |
+| 再降到 1024 | 同样 4.22 GiB |
+
+- 4.22 GiB ≈ **8192 × 129280 × 4 B**（fp32 logits 形状），但与 `max_prefill_tokens` 无关 ⇒
+  说明这块缓冲是按**另一个** token 预算（8192）分配的，且在 **decoder layer 构造内部**；
+- 完整 traceback 末帧：`deepseek_v4.py:3998 → make_pp_layers → layer_list.py:81 → DeepseekV4DecoderLayer(...)`，
+  没有再往下的 Python 帧（分配发生在层内的某个 `__init__`）。
+- 另外确认 `decoder SWA bounded replay` 需要 `is_cuda||is_hip`，MUSA 上恒为 False，**不是**它。
+
+### 2. 结论
+
+- 只要去掉 `--disable-cuda-graph`，就有一条**与 KV/memfrac/prefill 预算都无关的 ~4.2 GiB（或更大）分配**，
+  在层构造阶段把显存吃满 ⇒ 图捕获在当前 80 GB 上不可用；
+- 下一步要么找到这块分配（在 `DeepseekV4DecoderLayer.__init__` 里做内存打点，逐子模块定位），
+  要么先接受无图，继续走「减 kernel 数」的融合路线。
+
+### 3. 已恢复无图基线（服务 health=200）
+
+`tmp/launch_st2.sh`：XTS_CPU_ENGINE / KSTORE_FUSED / QFUSED / STEP_TIMING +
+`XIAOTU_MOE_THREADS=64` + `XIAOTU_MOE_SHARD_HUGEPAGE=1`。
