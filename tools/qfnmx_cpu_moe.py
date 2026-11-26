@@ -473,6 +473,25 @@ _BULK = {
 }
 
 
+# J249：prefill DMA 双缓冲（copy stream + 两个 device 槽），让 DMA(k+1) 与 compute(k) 重叠
+_DBUF = {"key": None, "stream": None, "gpus": None, "dma": None, "comp": None, "k": 0}
+
+
+def _dbuf_state(device, nbytes: int):
+    key = (str(device), int(nbytes))
+    st = _DBUF
+    if st["key"] != key:
+        st.update(
+            key=key,
+            stream=torch.musa.Stream(),
+            gpus=[torch.empty(nbytes, dtype=torch.uint8, device=device) for _ in range(2)],
+            dma=[torch.musa.Event() for _ in range(2)],
+            comp=[torch.musa.Event() for _ in range(2)],
+            k=0,
+        )
+    return st
+
+
 
 # ------------------------------------------------- 双缓冲流水（J199）
 _BULK_PIPE = {"key": None, "cap": 0, "stages": [], "gpus": [], "dma": [], "comp": [], "stream": None}
@@ -683,6 +702,24 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
                     g2.copy_(_p2[lo:hi], non_blocking=True)
                     _pipe_state["dma"][_slot].record(_cstream)
                 torch.musa.current_stream().wait_event(_pipe_state["dma"][_slot])
+            elif _env("GPU_PREFILL_DOUBLE", "0") == "1":
+                # J249：双缓冲 + 独立 copy stream ⇒ DMA(k+1) 与 compute(k) 重叠
+                _db = _dbuf_state(device, b13 + b2)
+                _dbk = _db["k"]
+                _db["k"] = _dbk + 1
+                _slot = _dbk % 2
+                _cst = _db["stream"]
+                _gpu = _db["gpus"][_slot]
+                g13 = _gpu[:b13].view(w13_host.dtype).view(w13_host.shape)
+                g2 = _gpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
+                with torch.musa.stream(_cst):
+                    if _dbk >= 2:
+                        # 该槽两轮前被 compute 用过；等它完成再覆盖
+                        _cst.wait_event(_db["comp"][_slot])
+                    g13.copy_(_p13[lo:hi], non_blocking=True)
+                    g2.copy_(_p2[lo:hi], non_blocking=True)
+                    _db["dma"][_slot].record(_cst)
+                torch.musa.current_stream().wait_event(_db["dma"][_slot])
             else:
                 _, gpu = _bulk_buffers(b13 + b2, device)   # 只要 device 缓冲；pinned 源已是权重本体
                 g13 = gpu[:b13].view(w13_host.dtype).view(w13_host.shape)
@@ -810,6 +847,10 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
             _phase_host["dequant_gemm_host"] += time.perf_counter() - _comp_host0
         if _pipe_on:
             _pipe_state["comp"][_pipe_k % 2].record()
+        if _env("GPU_PREFILL_DOUBLE", "0") == "1":
+            _db2 = _DBUF
+            if _db2["comp"] is not None:
+                _db2["comp"][(_db2["k"] - 1) % 2].record()
         e0 = e1
 
     if _phase_on:

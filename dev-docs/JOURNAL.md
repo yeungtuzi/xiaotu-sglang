@@ -8863,3 +8863,35 @@ expert_host=171-178ms  expert_dev=98ms  total_wall=605-612ms
    目标 total_wall 605 → ~350 ms ⇒ ~500 tok/s；
 2. 减少逐专家循环次数（分组 bmm 已存在但要配对正确的 staging chunk）；
 3. 若要用 fp8 计算路线（参考实现）才可能到 600+。
+
+## J249（2026-11-27）重要更正：此前多轮「重启」其实没生效；用干净服务重测：MoE 占 prefill 的一半
+
+### 1. 发现的问题
+
+`/h/kill_sgl.sh` 只发 TERM，而 sglang 有时不退出；日志里 `left=1` 出现多次被忽略 ⇒
+**前面几轮（DENSE_ALL/BMM/PCHUNK/PIPE/SKIP）测的其实是同一个旧进程**，
+那些「全都 289 tok/s」的结论**作废**。
+
+已把 `kill_sgl.sh` 改成 TERM→等待→KILL→校验 `left=0`（仓库 `tmp/kill_sgl.sh`），
+并在启动前检查 GPU 0MiB 计数。
+
+### 2. 干净重测（T=8192，warm）
+
+| 配置 | tok/s | 说明 |
+|---|---:|---|
+| **MoE 完全跳过**（`XTS_MOE_SKIP=1`，已验证进程内生效、0 条 [phase]） | **577**（14.2 s） | 纯「非 MoE」部分：attention/indexer/线性层 |
+| DENSE_ALL=1（去掉路由同步） | **300**（27.3 s） | route=0，total_wall 616 ms/层 |
+| 基线（bulk） | ~289 | |
+
+- 非 MoE 部分：14.2 s ⇒ **355 ms/层**，说明 **sparse MLA prefill 本身很慢**，
+  这是 1000 tok/s 目标的真正大头（若要 1000，非 MoE 必须降到 <4 s）；
+- MoE 部分：把总时间从 14.2 s 拉到 27.3 s（+13.1 s ⇒ ~330 ms/层），
+  其中 `[phase]`：expert_host=165 ms（主机逐专家循环）、expert_dev=99 ms（GPU）、
+  scale≈9 ms，其余 ~340 ms 是**隐式等待**（很可能是未 pin 层走 host→pinned 的 staging memcpy）。
+
+### 3. 下一步
+
+1. **把 pin 预算从 200 GB 提到 ≥300 GB**（40 层 × 6.9 GB = 276 GB），
+   让所有层都走「直接 DMA 自 pinned 源」，去掉每层 ~340 ms 的 staging；
+2. 用干净服务重做 DOUBLE / BMM / PCHUNK 三个实验（此前结论无效）；
+3. 非 MoE 侧（355 ms/层）需要单独专项：sparse MLA prefill 在 MUSA 上是否走厂商算子/能否融合。
