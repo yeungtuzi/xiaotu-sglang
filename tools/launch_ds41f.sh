@@ -48,7 +48,13 @@ export QFNMX_PIN_SCALES=${PIN_SCALES:-1}
 export QFNMX_SPLIT_FAST=${SPLIT_FAST:-1}
 export SGLANG_OPT_USE_TILELANG_MHC_PRE=0
 export SGLANG_OPT_USE_TILELANG_MHC_POST=0
-export EXTRA='--engram-config {"placement":"cpu"} --skip-server-warmup'
+# 允许实验用 EXTRA_OVERRIDE 追加/替换服务参数（J226：不用再写平行 launcher，
+# 平行 launcher 会漏掉 LAYOUT/VECTOR/KERNEL 等 KV 布局变量，导致 KV 预算算成 0）
+if [ -n "${EXTRA_OVERRIDE:-}" ]; then
+  export EXTRA="$EXTRA_OVERRIDE"
+else
+  export EXTRA='--engram-config {"placement":"cpu"} --skip-server-warmup'
+fi
 
 # 显式 0 = 关闭该优化（默认 1/200 是已验证最优）
 [ "${QFNMX_PIN_SCALES}" = "0" ] && unset QFNMX_PIN_SCALES

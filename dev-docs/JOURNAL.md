@@ -8066,3 +8066,38 @@ ZeroDivisionError: float division by zero
 - 服务：TP=2 默认配置，已重启并健康。
 - 当前最优：**8192 warm 452.1 tok/s（2.08× baseline）**，ruler PASS。
 - 已知 bug：多 chunk prefill 非法访存（≥12288 稳定复现）。
+
+## J226（2026-11-26）多 chunk 崩溃是**异步竞争**（同步启动即不崩）；cl 长度 >8192 才是边界
+
+### 1. 分块实验
+
+| 请求 | chunk | 结果 |
+|---:|---:|---|
+| 8192 | 4096（2 chunk） | ✅ 但极慢：57.81 s（141.7 tok/s） |
+| 16384 | 4096（4 chunk） | ❌ illegal memory access |
+| 12288 | 8192（2 chunk） | ❌（J225） |
+| 8192 | 8192（1 chunk） | ✅ 452 tok/s |
+
+⇒ 多 chunk 本身不崩（8192/4096 正常），**总长度超过 8192 才崩**（12288、16384 都崩）。
+且 8192 拆成两个 4096 后从 18.1 s 变成 57.8 s（3.2×），说明第二 chunk 起走的是很慢的路径。
+
+### 2. 关键：`MUSA_LAUNCH_BLOCKING=1` 下不崩
+
+```
+n_req=12288  trial1 e2e=88.48s => 138.9 tok/s     # 没有 illegal memory access
+```
+
+⇒ 这是**异步/同步顺序竞争**导致的非法访存（同步执行把窗口关掉就不崩），不是纯逻辑越界。
+（结合 J221：MOE_SKIP 下也崩 ⇒ 与 MoE 无关，问题在 attention/KV 侧。）
+
+### 3. 工具链修复
+
+- 上一轮用「平行 launcher」起服务，启动即 `ZeroDivisionError`，原因：平行脚本漏了
+  `LAYOUT/VECTOR/KERNEL` 等 KV 布局变量，导致 `bytes_per_full_token=0`；
+- 已给 `tools/launch_ds41f.sh` 增加 `EXTRA_OVERRIDE` 钩子（可追加服务参数而不复制 launcher），
+  并修掉了首版嵌套引号导致 EXTRA 被当成单个参数的 bug。
+
+### 4. 下一步
+
+- TP=1 跑 12288：若 TP=1 不崩 ⇒ 指向 MCCL allreduce 与 attention 的竞争；
+- 若 TP=1 也崩 ⇒ 在 attention 后端 `_forward_prefill` 的 chunk 边界埋 event，找具体 kernel。
