@@ -8796,3 +8796,41 @@ memfrac 0.55/0.60/0.70 无变化）⇒ 这块分配与这些参数都无关，
 
 `tmp/launch_st2.sh`（XTS_CPU_ENGINE / KSTORE_FUSED / QFUSED / STEP_TIMING，
 XIAOTU_MOE_THREADS=64，XIAOTU_MOE_SHARD_HUGEPAGE=1）。
+
+## J247（2026-11-27）prefill 复测 289 tok/s；逐层拆解显示瓶颈在**逐专家 Python 循环**（0.46 ms/专家）
+
+### 1. 基线复测（T=8192，GPU 预填配置）
+
+```
+cold 66.5 s (123 tok/s) / warm 27.9-28.4 s ⇒ **289-293 tok/s**
+```
+
+（历史最好 313.4，差异在噪声/系统状态范围内。）
+
+### 2. 逐层 `[phase]` 拆解（T=8192，40 层）
+
+```
+route=301ms  stage_host=0  h2d_dev=0  scale_host=1.2  scale_dev=7.4
+expert_host=171-178ms  expert_dev=98ms  total_wall=605-612ms
+```
+
+- 关掉 `unique().tolist()` 的同步（`XTS_DENSE_ALL=1`）后 **route 降到 0**，但 total_wall 不变（605 ms）；
+- 开 `XTS_GPU_PREFILL_PIPE=1`（双缓冲）也无改善（282 tok/s）；
+- `expert_host` 是**主机侧 Python 工作量**：每层 ~384 个专家 × ~0.46 ms 的
+  `_materialize` + `index_select` + 3 次 linear + `index_add_` 的循环 ⇒ **178 ms/层**；
+- `expert_dev` 只有 98 ms ⇒ **GPU 并不是瓶颈，主机循环才是**。
+
+### 3. 结论
+
+- prefill 现状 ≈ 40×(178 主机 + 98 GPU + ~330 等待/其它) ≈ 28 s；
+- 带宽口径：每层要搬 ~6.9 GB（384 专家 × 18 MB），PCIe 约 40 GB/s ⇒ 171 ms 已接近 **PCIe 上限**，
+  所以「搬」不可能再快，只能**让搬运/主机循环与 GPU 计算重叠**、并**减少主机循环次数**；
+- 若能做到「主机循环 ≤ GPU 计算（98 ms）且与 DMA 重叠」，每层 ~180 ms ⇒ 7.2 s ⇒ **~1130 tok/s**，
+  正好是 1000 tok/s 目标需要的量级 ⇒ 方向明确：**把 384 次逐专家调用改成批量/分组调用**。
+
+### 4. 下一步
+
+1. 把逐专家循环改成**分组批量**：按专家分组后一次 `torch.bmm`/`index_select` 批量算（代码里已有 `group`/`_bmm_n` 分支，
+   但当前路径没用上或没生效），目标把主机时间从 178 ms 压到 ≤100 ms；
+2. 保持 DMA 与计算的重叠（双缓冲），把 total_wall 从 605 ms 压到 ~200 ms；
+3. 再考虑 prefill 的 attention 侧（目前约 100 ms/层里的非 MoE 部分）。
