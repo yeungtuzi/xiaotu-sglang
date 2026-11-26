@@ -8834,3 +8834,32 @@ expert_host=171-178ms  expert_dev=98ms  total_wall=605-612ms
    但当前路径没用上或没生效），目标把主机时间从 178 ms 压到 ≤100 ms；
 2. 保持 DMA 与计算的重叠（双缓冲），把 total_wall 从 605 ms 压到 ~200 ms；
 3. 再考虑 prefill 的 attention 侧（目前约 100 ms/层里的非 MoE 部分）。
+
+## J248（2026-11-27）prefill 参数扫描：289 tok/s 是个平台；`GPU_PREFILL_PIPE` 路径会崩
+
+### 1. 扫过的组合（全部 T=8192，warm 中位）
+
+| 配置 | tok/s | 每层 total_wall |
+|---|---:|---:|
+| 基线（chunk=32，DENSE_ALL=0） | **289–293** | 605–612 ms |
+| DENSE_ALL=1（去掉 unique 同步） | 293 | 605–609 ms（route→0，其余不动） |
+| DENSE_ALL=1 + BMM_CHUNK=32（分组 bmm） | 288 | 596–599 ms |
+| DENSE_ALL=1 + PCHUNK=128（更大 DMA 块） | 264 | 729 ms（**更差**） |
+| DENSE_ALL=1 + PIPE=1（双缓冲路径） | — | **服务崩溃**（bench 端 `RemoteDisconnected`，日志 0 条 `[phase]`） |
+
+### 2. 结论
+
+- 这些开关都在 ±10% 内，**289 tok/s 是当前实现的平台**；
+- `gpu_moe_forward_pipelined`（双缓冲）一旦启用就直接把服务打挂，需要单独修；
+- PCIe 口径的现实下界：每层 6.9 GB ÷ ~40 GB/s ≈ **172 ms**，40 层 ≈ 6.9 s ⇒
+  理论 8192/6.9 ≈ **1180 tok/s**，但那要求「DMA 与计算 100% 重叠、主机零开销」；
+  xiaotu-llm 的参考实现是 **640 tok/s**（整层 H2D + 寄存器内 fp4→fp8 + FP8 计算），
+  说明「完全重叠」这条路最多到 600–640，1000 需要在此基础上再省一半字节或双卡带宽；
+- 我们当前 289 ≈ 参考的 45%，差距主要在「主机逐专家循环（170–280 ms/层）」与「无法重叠」。
+
+### 3. 下一步（按收益）
+
+1. **修 `gpu_moe_forward_pipelined`**（它已在代码里但崩溃），把 DMA 与 compute 真正重叠：
+   目标 total_wall 605 → ~350 ms ⇒ ~500 tok/s；
+2. 减少逐专家循环次数（分组 bmm 已存在但要配对正确的 staging chunk）；
+3. 若要用 fp8 计算路线（参考实现）才可能到 600+。
