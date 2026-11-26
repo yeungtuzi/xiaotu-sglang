@@ -1364,6 +1364,14 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
 
 
 def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
+    if _env("PHASE_CLS", "0") == "1":
+        _cls = sorted(((_k, _v - _CLS_PREV.get(_k, 0.0)) for _k, _v in _CLS.items()),
+                      key=lambda kv: -kv[1])
+        _CLS_PREV.clear()
+        _CLS_PREV.update(_CLS)
+        _cls = [(k, v * 1000.0) for k, v in _cls if v > 0.0005]
+        if _cls:
+            print("[cls-pre] " + "  ".join(f"{k}={v:.1f}" for k, v in _cls[:8]), flush=True)
     """混合解码的 CPU 专家计算：路由在 GPU 上算好，本函数把命中的专家在 CPU 上算完。"""
     _t_moe = time.perf_counter()
     if _env("MOE_SKIP") == "1":
