@@ -8161,3 +8161,56 @@ TP=1 跑 12288（8192+4096 两个 chunk）要 87.5 s，而 8192 单 chunk 约 26
 - 失败实验均已归档：融合 MoE 181–190、bmm 347、chunk64 389、TileLang indexer 380、lite topk 387；
 - 未解：长请求（>1 个 chunk 且新 token > 256）在 TP=2 下崩溃；attention 的 ~200 ms/层仍未归因（需 kernel profiler）；
 - 所有结论都有真实服务端到端测量，未用驻卡微基准做验收。
+
+## J229（2026-11-26）新目标启动（TP=1 / prefill 1000 / decode 40 + dspark / 128k）：基线测量与厂商资料
+
+### 1. 目标变更（用户定）
+
+- **只做 TP=1**；(1) GPU prefill ≥1000 tok/s（T=8192）；(2) 单流 decode ≥40 tok/s（开 dspark）；
+  (3) 128k 上下文可跑通；预算 100 轮；要求多查摩尔线程官方文档与 xiter(xLLM) 最新代码。
+
+### 2. 厂商资料（已读）
+
+- [vLLM-MUSA S5000 支持模型](https://docs.mthreads.com/vllm-musa/vllm-musa-doc-online/S5000/compability/)：
+  支持 **DeepSeek-V4-Flash FP8**，Cookbook 给出成组 recipe（模型精度/GPU 数/TP/推测解码/启动参数）。
+- [vLLM-MUSA 0.28.0 发布说明](https://docs.mthreads.com/vllm-musa/vllm-musa-doc-online/S5000/releasenote)：
+  - **DSpark 已进官方支持**（推测解码覆盖 DSpark、Nemotron MTP6、Qwen MTP 等），
+    且注明「DSpark 场景使用 Model Runner V2 override」；
+  - 已知限制：**MUSA MLA prefill 固定使用 MATE FlashAttention**，`output_scale` 未实现；
+  - 0.24.0 起「优化长上下文 prefill indexer、支持 native C4 prefill compression」。
+- [MATE 架构文档](https://mate-docs.mthreads.com/0.2.3/design_and_architecture.html)：
+  MATE 提供 FlashMLA/DeepGEMM 等 CUDA 接口兼容层 + TileLang/JIT/AOT 内核，
+  并有 DeepSeek V4 hyperconnection/routing 调优路径；带 `mate check/show-config/replay` 诊断工具。
+- [DeepSeek-V4 部署指南（官方博客）](https://blog.mthreads.com/blog/AI/2026-04-30-DeepSeek-V4%20%e6%8e%a8%e7%90%86%e6%9c%8d%e5%8a%a1%e9%83%a8%e7%bd%b2%e6%8c%87%e5%8d%97/)：
+  官方镜像是 **sglang:deepseek-v4-s5000-4.3.5**，用镜像内 `start_server.sh` 启动（参数不在文档里）。
+- [xLLM MUSA 文档](https://docs.xllm-ai.com/en/hardware/musa/)：xLLM 支持 MUSA 后端，
+  `xllm serve` 统一启动；模型支持列表需按后端核对。
+
+本机缺 MATE（`import mate` 失败）与 sgl_kernel，因此暂时走 fork 内路径；若要用厂商 FlashMLA，
+需要引入 MATE 0.2.6+（发行说明要求 DeepGEMM 适配 MATE ≥0.2.6）。
+
+### 3. 基线（TP=1，默认 pinned+split_fast，GPU1）
+
+| 项 | 结果 |
+|---|---|
+| prefill 8192 | cold 68.76 s / **warm 29.38 s ⇒ 278.8 tok/s**（2 warm 样本 274.0/283.8） |
+| decode | **极慢**：10 分钟内只跑了 35 个 decode batch，`[qfnmx moe] avg=284.5 ms/call` |
+
+decode 的 MoE 每层每次 284 ms，40 层 ⇒ **约 11 s/token（0.09 tok/s）**，
+与 40 tok/s 目标差 400×，这是当前最大缺口。
+
+### 4. 物理约束（先算清再动手）
+
+- 每 token 需要 top-6 专家 × 40 层；按每专家约 18 MB 估算 ⇒ 每 token 约 **4.3 GB** 权重搬运；
+- PCIe 4.0 x16 实测 DMA 约 4–6 GB/s（本机 bulk 路径观测），即使 25 GB/s 也要 172 ms/token ⇒ **≈6 tok/s 上限**；
+- ⇒ 纯「按需流式」不可能达到 40 tok/s，必须走：
+  1. **GPU 常驻/热专家缓存**（把命中率做上去），或
+  2. **DSpark 推测解码**把 target forward 次数按 4–8× 削减，或
+  3. 两者结合。
+
+### 5. 下一步
+
+1. 拆 decode 的 284 ms/层：DMA、dequant/GEMM、host、同步各占多少（用 MUSA event，注意 J215 的教训）；
+2. 查 fork 里 decode 是否走了 GPU 专家缓存（日志 `cache=970 experts` 的含义要确认）；
+3. 评估 DSpark 在本模型的可用性：模型目录无 MTP 权重（config 无 `num_nextn_predict_layers`），
+   需要单独 draft 模型；先去官方文档/仓库找 DeepSeek-V4-Flash 的 DSpark/MTP draft 权重与启动参数。
