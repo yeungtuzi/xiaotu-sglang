@@ -8011,3 +8011,58 @@ GPU 服务仍为 down 状态；恢复通道后第一件事是重启 TP=2 服务�
 - 新增 `dev-docs/RESUME_PLAYBOOK.md`：访问恢复后的最小动作序列（起 daemon → 重启 TP=2 →
   ruler + 8192 验收 → 32768 复现步骤）。
 - 访问恢复后只需一句「继续」，即可从 playbook 第 1 步接着干。
+
+## J225（2026-11-26）访问恢复（主机被重启过）；8192 提升到 **452 tok/s**；崩溃定位为**多 chunk prefill**
+
+### 1. 访问恢复
+
+- 15:32 重试时堡垒机一次成功（`hostname` = worker32093）；期间主机**被重启过**：
+  `sgl52run` 容器处于 Exited，先 `docker start sgl52run` 再起服务；
+- 已按 `RESUME_PLAYBOOK.md` 执行，服务恢复。
+
+### 2. 重启后的吞吐（默认配置，T=8192）
+
+| trial | e2e | tok/s |
+|---|---:|---:|
+| cold | 18.20 s | 450.2 |
+| warm | 18.12 s | 452.1 |
+| warm | 18.12 s | 452.2 |
+| warm | 18.13 s | 452.0 |
+
+⇒ **warm 中位 452.1 tok/s**（此前 396.7），且 **cold 也只要 18.2 s**（此前 45–58 s）。
+相对最初 baseline 217 → **2.08×**。
+
+其它长度：2048 = 275.6 tok/s（7.43 s，此前 219）。ruler **PASS**（C1/C2=0、C3_69=0、C3_99=2.98e-8）。
+
+推测原因（未证实）：主机重启后内存干净、pin 270 GiB 不再受碎片影响，且没有别的进程占卡/占带宽；
+下一轮应做一次「重启前后对比」确认这是可复现的收益还是偶发。
+
+### 3. 崩溃定位：多 chunk prefill（重要）
+
+| 测试 | 结果 |
+|---|---|
+| 8192（1 chunk） | ✅ 452 tok/s |
+| 12288（2 chunk） | ❌ illegal memory access |
+| 16384（2 chunk） | ❌ illegal memory access |
+| 16384 + `QFNMX_MOE_SKIP=1` | ❌ 仍然崩溃 |
+
+⇒ **与 MoE 无关**（跳过 MoE 也崩），是「一次请求被切成多个 prefill chunk」时触发的
+attention/KV/metadata 路径 bug。此前 16384 曾成功过一次（J220），说明它与状态/分块边界有关，不是纯长度阈值。
+
+### 4. 尝试的绕法（未成功）
+
+`--chunked-prefill-size 16384 --max-prefill-tokens 16384`（让 16384 变成单 chunk）→ 启动即失败：
+
+```
+pool_configurator.calculate_pool_sizes: full_token = int(available_bytes_for_tokens / self.bytes_per_full_token)
+ZeroDivisionError: float division by zero
+```
+
+即把 prefill 缓冲翻倍后 KV 预算被算成 0。下一轮方向：用 `MEMFRAC=0.85` 或减小 `--max-prefill-tokens`
+再试单 chunk；或直接在 `_forward_prefill` 的 chunk 边界打点定位越界处。
+
+### 5. 状态
+
+- 服务：TP=2 默认配置，已重启并健康。
+- 当前最优：**8192 warm 452.1 tok/s（2.08× baseline）**，ruler PASS。
+- 已知 bug：多 chunk prefill 非法访存（≥12288 稳定复现）。
