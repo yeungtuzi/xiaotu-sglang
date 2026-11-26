@@ -8555,3 +8555,34 @@ fused_q (1 个 Triton kernel)       0.031 ms   ← 7.6×
 - **大改动前必须先 commit**，保证可回滚；
 - **本地（harness）仓库是唯一真源**：worker 上的部署文件都由仓库文件 `put` 上去，
   对 fork 的修改以 `tmp/patch_*.py` 脚本形式留档。
+
+## J240（2026-11-27）逐层归因：MoE 之外每层 ~5.7 ms（≈15-18 次 launch），logits 0.2 ms 可排除
+
+### 1. 数据
+
+```
+[step-t] step=302.9 / 343.2 / 312.5 / 312.7 ms
+         model=299.7 / 340.0 / 308.9 / 309.1 ms      ← 99%
+         logits=0.2 ms                                ← 可忽略
+```
+
+- CPU MoE（引擎）≈ 81 ms/token；
+- ⇒ **model 内部、MoE 之外 ≈ 228 ms / 40 层 ≈ 5.7 ms/层**；
+- 已知每层 attention kernel 本身只有 0.29 ms（`flash_mla_with_kvcache_musa`），
+  融合后的 K 写/Q norm+rope 各 ~0.03 ms ⇒ 5.7 ms 基本上是**每层十几次 eager launch 的固定开销**
+  （~15-18 次 × 0.3-0.4 ms）。
+
+### 2. 每层打点的坑
+
+`DeepseekV4CudaDecoderLayer.forward` 的 hook **没有触发**（`layers=0.0(n=0)`）：
+模型实际实例化的是 `DeepseekV4DecoderLayer(...)`（`deepseek_v4.py:4000`），
+并不是 `DeepseekV4CudaDecoderLayer`。下一轮要挂到真正的类上（或直接数 launch 次数）。
+
+### 3. 结论与下一步
+
+- 剩余 ~228 ms 的性质已经清楚：**不是某个算子慢，而是 decode 逐层的 launch 开销**；
+- 单点融合的收益上限就是这十几处 launch（我们已把 K 写、Q norm+rope 各融成 1 次）；
+- 真正的解法是**把 decode 的算子链图化**（CUDA/MUSA graph），这与 xiaotu-llm 用 host-func
+  节点把 CPU MoE 嵌进图的思路一致；下一轮先在 worker 上用我们自己的启动脚本
+  （仓库内 `tmp/run_qsa_ds41f_*.sh`，遵循"本地为唯一真源"）试开 graph，
+  看我们的 Python 侧 MoE 是否会破坏捕获，再决定是否给 MoE 做 host-func/图断点。
