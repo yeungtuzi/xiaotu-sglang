@@ -8214,3 +8214,48 @@ decode 的 MoE 每层每次 284 ms，40 层 ⇒ **约 11 s/token（0.09 tok/s）
 2. 查 fork 里 decode 是否走了 GPU 专家缓存（日志 `cache=970 experts` 的含义要确认）；
 3. 评估 DSpark 在本模型的可用性：模型目录无 MTP 权重（config 无 `num_nextn_predict_layers`），
    需要单独 draft 模型；先去官方文档/仓库找 DeepSeek-V4-Flash 的 DSpark/MTP draft 权重与启动参数。
+
+## J230（2026-11-26）CPU 引擎移植：独立基准 73.6 tok/s（MoE-only），服务内集成仍会崩
+
+### 1. 目标口径订正（用户）
+
+- **640 tok/s 是 prefill**，在本机 S5000 上由 xiaotu-llm 实现：整层 H2D → 寄存器内
+  MXFP4→FP8 位展开 → 走 FP8 计算路径；
+- **decode ≈40 tok/s 是在 A100 的 CPU 上**（与本机 CPU 同代）实现的纯 CPU 解码。
+⇒ decode 走 CPU 是正确方向，prefill 走「整层 H2D + FP8」是正确方向。
+
+### 2. 移植 xiaotu_moe CPU 引擎（已完成构建）
+
+- 把 `xiaotu_moe`（Apache-2.0，含 AVX-512 packed4 CPU MoE 内核）打包上传到 `/h/xtu`，
+  容器内用 `PYTHON=python3.10 XIAOTU_MOE_MUSA=1 scripts/build_engine_variants.sh` 构建成功
+  （g++ 11.4 + python3.10 头文件 + AVX512-BF16 CPU），loader 选中 **`_avx512_bf16_vbmi`**。
+- 用其自带基准 + 我们真实模型（`LAYER=1 BS=1 REP=3 THREADS=96`）：
+
+```
+     B   ms/layer     NL ms    tok/s  TFLOP/s
+     1       0.34      13.6     73.6     1.25
+```
+
+⇒ 单层 0.34 ms，40 层 **13.6 ms/token（MoE-only）≈73.6 tok/s**，
+对比我们现在的 torch CPU 路径 **258 ms/token（0.09 tok/s）**，差 **~19×**。
+这印证了用户判断：40 tok/s 的瓶颈就是「运行时反量化 + torch 小 GEMM」，不是 CPU 算力。
+
+### 3. 服务内集成（代码已写，仍不稳）
+
+- 在 `tools/qfnmx_cpu_moe.py` 增加 `QFNMX_CPU_ENGINE=1` 路径：按层懒建
+  `xiaotu_moe.MOE_MXFP4`（直接吃 SGLang 里的 fp4 packed 权重 + int32 容器 scale），
+  调 `engine.cpu_prefill(T,K,ids,wts,x_bf16bits,out)`；
+- 结果：**开启即启动期崩溃**——eng1/eng2 段错误（Segmentation fault），eng3 卡在 detokenizer；
+  关掉该 env 后同一份代码服务正常（当前 health=200）。
+- 判断：引擎在「torch+MUSA 已初始化、且 SGLang 会跑 profiling forward」的进程里构建/调用不安全
+  （NUMA mbind、线程池、或 profiling 期间建引擎），需要改成：
+  1. 服务 ready 之后、**首个真实 decode 请求**才构建（并跳过 profiling forward）；
+  2. 或先用一个独立进程预热/验证构建路径，再在服务内复现最小用例定位。
+
+### 4. 下一步
+
+1. 修集成（懒建 + 跳过 profiling；必要时给引擎加构造日志）；
+2. 用引擎后的 decode 跑端到端 tok/s，目标 ≥40；
+3. prefill 走 FP8 路线（fp4→fp8 寄存器展开 + 厂商 fp8 GEMM），目标 1000 tok/s（参考 640）。
+4. 访问：直接 `ssh mccuseradmin@10.121.32.93` 目前用现有凭据被拒（publickey/password 都失败），
+   仍走堡垒机 daemon；如需改用直连，请给可用的私钥或口令。

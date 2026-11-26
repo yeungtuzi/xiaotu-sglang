@@ -106,6 +106,14 @@ _TIMING = {"calls": 0, "s": 0.0}
 _CACHE_BYTES = 0
 _LOCK = threading.Lock()
 
+# ---- CPU 引擎（xiaotu_moe，AVX-512 packed4）——J230：decode 的 CPU MoE 直接复用
+_ENGINES = {}
+_ENGINE_FAILED = set()
+
+
+def _engine_enabled() -> bool:
+    return os.environ.get("QFNMX_CPU_ENGINE", "0") == "1"
+
 
 def _layer_key(layer) -> int:
     """稳定的层标识：优先 layer_id，否则用模块实例 id（每层一个 FusedMoE 实例）。"""
@@ -1022,6 +1030,78 @@ def _wall_report(tag=""):
               flush=True)
 
 
+def _get_engine(layer, layer_id: int):
+    """按层懒建 xiaotu_moe CPU 引擎（权重已是 fp4 packed ⇒ 直接喂给引擎自己的 NUMA 池）。"""
+    import sys
+    import numpy as np
+
+    if "/h/xtu" not in sys.path:
+        sys.path.insert(0, "/h/xtu")
+    print(f"[qfnmx engine] building layer={layer_id} shapes w13={tuple(layer.w13_weight.shape)} dtype={layer.w13_weight.dtype}", flush=True)
+    import xiaotu_moe as xm
+    print(f"[qfnmx engine] imported variant={xm.__variant__}", flush=True)
+
+    w13 = layer.w13_weight.detach().contiguous()
+    w2 = layer.w2_weight.detach().contiguous()
+    s13 = getattr(layer, "w13_weight_scale_inv", None)
+    s2 = getattr(layer, "w2_weight_scale_inv", None)
+    assert s13 is not None and s2 is not None, "engine 需要 fp4 scale"
+    E, two_i, half_h = w13.shape
+    _, H, half_i = w2.shape
+    H2, I2 = H * 2, two_i // 2
+    s13u = _scale_to_u8(w13.reshape(-1, w13.shape[-1]), s13.reshape(-1, s13.shape[-1])).reshape(E, two_i, -1)
+    s2u = _scale_to_u8(w2.reshape(-1, w2.shape[-1]), s2.reshape(-1, s2.shape[-1])).reshape(E, H, -1)
+
+    cfg = xm.MOEConfigV2()
+    cfg.num_processes = 1
+    cfg.process_id = 0
+    cfg.gpu_id = 0
+    cfg.has_gate_proj = True
+    cfg.expert_num = int(E)
+    cfg.top_k = int(layer.top_k) if hasattr(layer, "top_k") else 6
+    cfg.hidden_size = int(H2)
+    cfg.intermediate_size = int(I2)
+    cfg.max_batch_size = 8192
+    cfg.max_num_seqs = 256
+    cfg.stride = 32
+    cfg.group_min_len = 10
+    cfg.group_max_len = 4096 + 128
+    cfg.groupN = 1
+    cfg.groupK = 32
+    cfg.activation_type = 0
+    print(f"[qfnmx engine] arrays s13u={s13u.shape} s2u={s2u.shape} cfg H={cfg.hidden_size} I={cfg.intermediate_size}", flush=True)
+    eng = xm.MOE_MXFP4(
+        cfg,
+        np.ascontiguousarray(w13.view(torch.uint8).numpy()),
+        np.ascontiguousarray(w2.view(torch.uint8).numpy()),
+        np.ascontiguousarray(s13u.numpy()),
+        np.ascontiguousarray(s2u.numpy()),
+        0, 0,
+    )
+    return eng
+
+
+def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
+    import numpy as np
+
+    device = hidden_states.device
+    x = hidden_states.reshape(-1, hidden_states.shape[-1])
+    T = x.shape[0]
+    layer_id = _layer_key(layer)
+    eng = _ENGINES.get(layer_id)
+    if eng is None:
+        eng = _get_engine(layer, layer_id)
+        _ENGINES[layer_id] = eng
+    ids = topk_output.topk_ids.to("cpu", non_blocking=False).to(torch.int32).numpy()
+    wts = topk_output.topk_weights.to("cpu", non_blocking=False).to(torch.float32).numpy()
+    xb = x.to(torch.bfloat16).cpu().contiguous()
+    x_np = xb.view(torch.uint16).numpy()
+    out = np.zeros((T, x.shape[-1]), dtype=np.float32)
+    eng.cpu_prefill(int(T), int(ids.shape[1]), np.ascontiguousarray(ids),
+                    np.ascontiguousarray(wts), np.ascontiguousarray(x_np), out)
+    return torch.from_numpy(out).to(device).to(hidden_states.dtype)
+
+
 def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
     """混合解码的 CPU 专家计算：路由在 GPU 上算好，本函数把命中的专家在 CPU 上算完。"""
     _t_moe = time.perf_counter()
@@ -1058,14 +1138,27 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
         if os.environ.get("QFNMX_GPU_PREFILL_BULK", "1") == "1":
             return gpu_moe_forward_bulk(layer, hidden_states, topk_output)
         return gpu_moe_forward(layer, hidden_states, topk_output)
+    _DT = os.environ.get("QFNMX_DECODE_TIMING") == "1"
+    _t_all = time.perf_counter() if _DT else 0.0
+    layer_id = _layer_key(layer)
+    if _engine_enabled() and layer_id not in _ENGINE_FAILED:
+        try:
+            return _engine_decode(layer, hidden_states, topk_output)
+        except Exception as _e:  # 引擎失败则退化到 torch CPU 路径，避免整服务不可用
+            _ENGINE_FAILED.add(layer_id)
+            print(f"[qfnmx engine] layer={layer_id} 失败，回退 torch CPU: {_e}", flush=True)
+
     topk_ids = topk_output.topk_ids          # [T, K] int32
     topk_w = topk_output.topk_weights        # [T, K] float
 
     x = hidden_states.reshape(-1, hidden_states.shape[-1])
     T, H = x.shape
+    _t_stage = time.perf_counter() if _DT else 0.0
     ids = topk_ids.to("cpu", non_blocking=False).to(torch.long)
     wts = topk_w.to("cpu", non_blocking=False).to(torch.float32)
     xc = x.to("cpu", non_blocking=False).to(torch.bfloat16)
+    if _DT:
+        _TIMING["d2h"] = _TIMING.get("d2h", 0.0) + (time.perf_counter() - _t_stage)
 
     K = ids.shape[1]
     out = torch.zeros(T, H, dtype=torch.float32)
@@ -1079,7 +1172,14 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
             continue
         sel = (flat_ids == e).nonzero().flatten()
         tok = sel // K
+        _hit = (layer_id, e) in _CACHE
+        _t_g = time.perf_counter() if _DT else 0.0
         w13, w2 = _get_expert(layer, layer_id, e)
+        if _DT:
+            _k = "get_hit" if _hit else "get_miss"
+            _TIMING[_k] = _TIMING.get(_k, 0.0) + (time.perf_counter() - _t_g)
+            _TIMING["n_hit" if _hit else "n_miss"] = _TIMING.get("n_hit" if _hit else "n_miss", 0) + 1
+            _t_c = time.perf_counter()
         xi = xc[tok]                                  # [n, H]
         half = w13.shape[0] // 2
         g = torch.nn.functional.linear(xi, w13[:half])
@@ -1087,6 +1187,8 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
         act = torch.nn.functional.silu(g) * u         # [n, I]
         y = torch.nn.functional.linear(act, w2)       # [n, H]
         out.index_add_(0, tok, y.float() * flat_w[sel].unsqueeze(-1))
+        if _DT:
+            _TIMING["gemm"] = _TIMING.get("gemm", 0.0) + (time.perf_counter() - _t_c)
 
     if _t0:
         _TIMING["calls"] += 1
@@ -1097,4 +1199,17 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
                 f" total={_TIMING['s']:.1f}s cache={len(_CACHE)} experts",
                 flush=True,
             )
-    return out.to(device, non_blocking=False).to(hidden_states.dtype)
+    _t_h2d = time.perf_counter() if _DT else 0.0
+    _r = out.to(device, non_blocking=False).to(hidden_states.dtype)
+    if _DT:
+        _TIMING["h2d"] = _TIMING.get("h2d", 0.0) + (time.perf_counter() - _t_h2d)
+        _TIMING["tot"] = _TIMING.get("tot", 0.0) + (time.perf_counter() - _t_all)
+        _TIMING["n_tok"] = _TIMING.get("n_tok", 0) + 1
+        _n = _TIMING["n_tok"]
+        if _n % 8 == 0:
+            print(f"[dec-t] tok={_n} tot={_TIMING['tot']/_n*1000:.1f} ms/token "
+                  f"get_hit={_TIMING.get('get_hit',0)/_n*1000:.1f} get_miss={_TIMING.get('get_miss',0)/_n*1000:.1f} "
+                  f"gemm={_TIMING.get('gemm',0)/_n*1000:.1f} d2h={_TIMING.get('d2h',0)/_n*1000:.1f} "
+                  f"h2d={_TIMING.get('h2d',0)/_n*1000:.1f} "
+                  f"hit={_TIMING.get('n_hit',0)} miss={_TIMING.get('n_miss',0)}", flush=True)
+    return _r
