@@ -8101,3 +8101,29 @@ n_req=12288  trial1 e2e=88.48s => 138.9 tok/s     # 没有 illegal memory access
 
 - TP=1 跑 12288：若 TP=1 不崩 ⇒ 指向 MCCL allreduce 与 attention 的竞争；
 - 若 TP=1 也崩 ⇒ 在 attention 后端 `_forward_prefill` 的 chunk 边界埋 event，找具体 kernel。
+
+## J227（2026-11-26）>8192 崩溃是 **TP=2 特有**，且与分块无关（单 chunk 16384 也崩）
+
+### 1. 对照实验
+
+| 配置 | 12288 | 16384 | 备注 |
+|---|---|---|---|
+| TP=2，chunk 8192 | ❌ | ❌ | J225/J226 |
+| TP=2，chunk 4096 | — | ❌ | |
+| TP=2，chunk 16384（单 chunk） | — | ❌ | 本次：`chunked_prefill_size=16384` 生效，仍崩 |
+| **TP=1**，chunk 8192 | ✅ 87.52 s / 140.4 tok/s | — | 服务保持 health=200 |
+
+⇒ 崩溃条件收敛为：**TP=2 且单请求 token 数 > 8192**（8192 正常，12288/16384 崩）；
+与 chunk 大小、与 MoE（MOE_SKIP 也崩）都无关。
+
+### 2. 顺带发现：多 chunk 在 TP=1 上也慢
+
+TP=1 跑 12288（8192+4096 两个 chunk）要 87.5 s，而 8192 单 chunk 约 26 s；
+即「第二个 chunk 起」这条路径既慢（3×+）又在 TP=2 下崩。两者很可能是同一个问题的两面：
+长序列/带 prefix 的 prefill 走了未验证的分支。
+
+### 3. 下一步（只剩 1 轮）
+
+- 用 `--engram-config {"placement":"none"}` 或临时关 Engram，验证 TP=2 下是否为 Engram 的
+  `all_reduce` 在 >8192 token 时越界（这是目前最可疑的 TP-only 组件）；
+- 或在 `wo_b` 的 allreduce 前后加 event/打印，确认崩在 allreduce 还是 attention 内核。
