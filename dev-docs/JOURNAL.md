@@ -9784,3 +9784,33 @@ enabled = (get_platform().is_cuda or get_platform().is_hip) and ...
 - 若 CED 生效：计算量减半，重点转向 **MoE 的 fp8 化 + 去掉每专家 Python 循环**
   （qfn 已验证的路子：fp4→fp8 解包 552 GB/s + 厂商 `_scaled_mm`，3.16×）；
 - 若 CED 未生效：直接查 `late_layer_tail` 在 MUSA 上是否被跳过，补 `_is_cuda` 分支。
+
+## J276（2026-11-27）CED 标志静默丢失的根因：`EXTRA_OVERRIDE` 未 export 且会覆盖默认值
+
+### 现场
+
+- 启动参数里 `--enable-decoder-swa-bounded-replay` **从未进入进程**，日志始终
+  `decoder SWA bounded replay resolved to False`；进程 cmdline 只有默认的
+  `--engram-config ... --skip-server-warmup`。
+
+### 根因（两层）
+
+1. `tmp/launch_pf1.sh` 里写的是 `EXTRA_OVERRIDE="--enable-..."`（**未 export**），
+   而子脚本 `/h/launch_ds41f.sh` 是靠环境变量读它的 ⇒ 读不到，走 `else` 默认分支；
+2. `launch_ds41f.sh:53-57` 的语义是**替换**而非追加：一旦 EXTRA_OVERRIDE 非空，
+   默认的 `--engram-config {"placement":"cpu"} --skip-server-warmup` 会被**丢掉**
+   （丢掉 engram-config 可能让 Engram 默认放 GPU，189 GB 直接 OOM）。
+
+### 修复
+
+```bash
+export EXTRA_OVERRIDE='--engram-config {"placement":"cpu"} --skip-server-warmup'
+[ "${CED_REPLAY:-1}" = "1" ] && export EXTRA_OVERRIDE="${EXTRA_OVERRIDE} --enable-decoder-swa-bounded-replay"
+```
+
+验证：`tr '\0' '\n' < /proc/<pid>/cmdline | grep -E 'enable-decoder|engram-config|skip-server-warmup'`
+三个全部出现 ✓（PID 6952）。
+
+### 教训（已进 W6 自检清单）
+
+> 「启动后必须核对**进程命令行**，而不是只看脚本内容」——脚本里有 ≠ 进程收到了。

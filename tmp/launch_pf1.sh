@@ -27,10 +27,12 @@ export XTS_STEP_TIMING=1
 export XTS_PHASE_TIMING=1
 export XTS_PHASE_CLS=${PHASE_CLS:-0}
 export XTS_MOE_TIMING=1
-EXTRA_OVERRIDE=""
 # CED：prefill 应该只跑因果编码器（前 20 层）+ 解码器只在 SWA 尾部 replay；
 # 该特性默认只对 CUDA/ROCm 开启，MUSA 被漏掉 ⇒ 显式打开
-if [ "${CED_REPLAY:-1}" = "1" ]; then EXTRA_OVERRIDE="--enable-decoder-swa-bounded-replay"; fi
+# ⚠️ EXTRA_OVERRIDE 会**替换**默认值，必须把默认的 engram-config/skip-server-warmup 一起带上；
+# ⚠️ 且必须 export，否则子脚本 launch_ds41f.sh 看不到（曾导致标志静默丢失）。
+export EXTRA_OVERRIDE='--engram-config {"placement":"cpu"} --skip-server-warmup'
+if [ "${CED_REPLAY:-1}" = "1" ]; then export EXTRA_OVERRIDE="${EXTRA_OVERRIDE} --enable-decoder-swa-bounded-replay"; fi
 if [ -n "${CTX:-}" ]; then export EXTRA_OVERRIDE="--engram-config {\"placement\":\"cpu\"} --skip-server-warmup --context-length ${CTX}"; fi
 export LOG=/h/probe/ds41f_${TAG}.log
 bash /h/launch_ds41f.sh
