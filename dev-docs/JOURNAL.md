@@ -9056,3 +9056,36 @@ e2e = 135.78 s ⇒ 241.3 tok/s，服务保持 health=200，未崩溃
 2. 拿到能复现的最小 T 后，看第一个 chunk 卡在哪（GPU 侧还是调度/元数据构造）；
    怀疑与请求准入时为 128k 预分配的 per-request 结构（sparse indexer / SWA 窗口）有关；
 3. 若最终无法在 80 GB 上跑 128k，需要显式记录上限（例如 64k）并说明原因。
+
+## J255（2026-11-27）长上下文二分：**4 个 chunk 可以，5 个 chunk 就挂**（chunk 数假设）
+
+### 1. 结果汇总（chunked-prefill-size=8192）
+
+| 请求长度 | chunk 数 | 结果 |
+|---:|---:|---|
+| 8192 | 1 | OK（20.6 s） |
+| 32768 | 4 | **OK（135.8 s, 241 tok/s）** |
+| 40960 | 5 | 卡在第 1 个 chunk 之后（>10 min 无第 2 个 chunk） |
+| 65536 | 8 | 卡在第 1 个 chunk 之后（>30 min） |
+| 131072 | 16 | 同上（第 1 个 chunk 后卡死） |
+
+- 64k/128k 的第 1 个 chunk 本身要 ~115 s（冷启），之后**再也没有下一个 chunk**，
+  随后 detokenizer 心跳停止（`Server couldn't get a response from detokenizer`），
+  健康检查全红 ⇒ 不是慢，是**跨 chunk 转换处挂死**。
+
+### 2. 工具准备
+
+- 容器内已装 **py-spy 0.4.4**，但 `ptrace_scope=1` 且容器缺 `SYS_PTRACE` ⇒ 附加失败；
+- `kill -USR1` 会直接终止进程（faulthandler 未注册），不能用来取栈；
+- 下一步可取栈的办法：启动时设 `PYTHONFAULTHANDLER=1` 并在 fork 里 `faulthandler.register(SIGUSR1)`
+  （gated by env），或在容器上加 `--cap-add SYS_PTRACE` 重启容器（需用户同意）。
+
+### 3. 待验证的假设
+
+「chunk 数 > 4 就挂」——需用 `--chunked-prefill-size 16384` 跑 65536（4 个 chunk）验证；
+若成立，128k 可用 32768 的 chunk（4 个 chunk）绕过，代价是单 chunk 显存压力。
+
+### 4. 另一个坑
+
+服务在「engram 表加载完 + 有排队请求」时，有时会一直卡在启动健康检查
+（`Health check failed ... detokenizer`），需要重新拉起；本轮 16k-chunk 那一次就是这样没起来。
