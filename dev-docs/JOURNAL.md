@@ -9860,3 +9860,29 @@ export EXTRA_OVERRIDE='--engram-config {"placement":"cpu"} --skip-server-warmup'
 - 启动：`CED_REPLAY=0`（先关 CED）+ `MOE_FP8=0`，进程命令行已确认**无** `--enable-decoder...`（pid=9266）；
 - 计划：`bf16` 8192 基线 → 热切 `MOE_FP8=1` → 再测 8192（同一进程，不重启）；
 - 这是「fp8 MoE」这条独立于 CED 的提速路线的第一次真实端到端验收。
+
+## J279（2026-11-27）fp8 MoE 首次端到端：**-15% 时间（387 vs 338 tok/s）**；CED 转为正面攻坚
+
+### fp8 A/B（同一进程热切换，CED 关）
+
+| 组 | 配置 | 8192 warm 中位 |
+|---|---|---|
+| A | bf16 专家计算（`_materialize`+`F.linear`） | 338.6 tok/s |
+| B | **fp8**（LUT fp4→fp8 + fp8 bmm，`bmm mode = out`） | **387.4 tok/s** |
+| C | bf16 复核 | 331.5 tok/s |
+
+⇒ fp8 通路**可用且有效**（+15%，未触发回落，`[fp8-moe] bmm mode = out`）；
+  但它只是把 MoE 计算换快，**没有减少层数**——真正的大头在 CED。
+
+### 用户裁定（记录）
+
+> 「这个所谓的基线毫无意义，没启用CED。我说了，正面克服，没有 fallback，没有 walkaround」
+
+⇒ 不再以「关 CED 的 399 tok/s」作为基线，也不接受「先不用它」的绕过；
+  本轮起**正面修 CED bounded replay 在 MUSA 上的崩溃**。
+
+### 攻坚方案（本次启动已按此配置）
+
+- `CED_REPLAY=1` + `MUSA_LAUNCH_BLOCKING=1` + `MOE_SKIP=1`（把变量压到 attention/tail 路径）；
+- 用小 prompt（1024/2048）触发 tail，尽快拿到**精确的出错调用栈**；
+- 拿到栈后按「CUDA-only 依赖 / 索引越界 / 形状假设」三类逐条修，改完再验。
