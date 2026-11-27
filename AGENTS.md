@@ -34,6 +34,10 @@
    `text_config.model_type=deepseek_v41_text`，含 `kv_source_layer_ids/index_source_layer_ids/
    candidate_source_layer_id/engram_layer_ids/dspark_target_layer_ids`。
 
+## 0.0 纠错台账（必读）
+
+用户纠正过的错误全部记在 `dev-docs/QA_LESSONS.md`（append-only）。动手前先读，别再犯。
+
 ## 0.1 当前唯一目标（2026-11-27 起）
 
 **TP=1 单卡把 ds41f 的 prefill 提速到 qfn 同等水平（2000 tok/s 为达标线）**，

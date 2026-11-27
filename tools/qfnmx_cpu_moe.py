@@ -17,6 +17,8 @@ from collections import OrderedDict
 from typing import Optional
 
 import torch
+import triton
+import triton.language as tl
 
 # ---- J239：环境变量统一用项目前缀 XTS_（本项目 = xiaotu-sglang）--------------
 # 旧名 QFNMX_* 仅作兼容：仍可用，但会打一次告警；新代码一律用 XTS_*。
@@ -611,6 +613,101 @@ def _bmm_buffers(device, n: int, H: int, I: int):
     return st
 
 
+# ---------------------------------------------- J277: qfn 式 fp8 MoE 通路
+# 移植自本地 patches/mxfp4_fp8_moe.py（qfn 已在 MUSA 上验证：权重侧 0 误差、
+# fp8 bmm 实测 365 TFLOPS vs bf16 173）。思路：存储/传输保持 fp4，
+# 计算前用 LUT 把 fp4 直接展开成 fp8（scale 指数查表折进数值里），再走 fp8 bmm。
+_FP8_LUT = {}
+_FP8_KOFF = 16
+_FP8_NIB = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+            0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+
+
+def _fp8_lut(device):
+    key = str(device)
+    hit = _FP8_LUT.get(key)
+    if hit is not None:
+        return hit
+    nib = torch.tensor(_FP8_NIB, dtype=torch.float32)
+    rows = []
+    for ki in range(33):
+        vals = nib * (2.0 ** (ki - _FP8_KOFF))
+        f8 = vals.to(torch.float8_e4m3fn).view(torch.uint8).to(torch.int64)
+        b = torch.arange(256, dtype=torch.int64)
+        rows.append((f8[(b >> 4) & 0xF] << 8) | f8[b & 0xF])
+    lut = torch.stack(rows).to(torch.int32).to(device)
+    _FP8_LUT[key] = lut
+    return lut
+
+
+@triton.jit
+def _fp4_expand_kernel(p_ptr, s_ptr, lut_ptr, o16_ptr, K: tl.constexpr, BLOCK: tl.constexpr):
+    """[rows, K/2] packed fp4 + [rows, K/32] e8m0 -> [rows, K] fp8（每字节低半在前）。"""
+    row = tl.program_id(0)
+    kb = tl.program_id(1)
+    HB: tl.constexpr = K // 2
+    off = kb * BLOCK + tl.arange(0, BLOCK)
+    m = off < HB
+    b = tl.load(p_ptr + row * HB + off, mask=m, other=0).to(tl.int32)
+    sc = tl.load(s_ptr + row * (K // 32) + (off // 16), mask=m, other=127).to(tl.int32)
+    ki = tl.minimum(tl.maximum(sc - 127 + 16, 0), 32)
+    v = tl.load(lut_ptr + ki * 256 + b)
+    tl.store(o16_ptr + row * HB + off, v.to(tl.uint16), mask=m)
+
+
+def _expand_fp4_to_fp8(packed: torch.Tensor, scales: torch.Tensor, lut) -> torch.Tensor:
+    """[E, N, K/2] uint8 + [E, N, K/32] uint8 -> [E, N, K] float8_e4m3fn。"""
+    e, n, kh = packed.shape
+    k = kh * 2
+    out = torch.empty((e, n, k), dtype=torch.uint8, device=packed.device)
+    rows = e * n
+    block = 1024
+    _fp4_expand_kernel[(rows, triton.cdiv(k // 2, block))](
+        packed.reshape(rows, kh).contiguous(),
+        scales.reshape(rows, k // 32).contiguous(),
+        lut,
+        out.view(torch.uint16).reshape(rows, k // 2),
+        k, block, num_warps=8)
+    return out.view(torch.float8_e4m3fn)
+
+
+_BMM_FP8_MODE = {"m": None}
+
+
+def _bmm_fp8(a: torch.Tensor, b: torch.Tensor, m: int, n: int) -> torch.Tensor:
+    """fp8×fp8 → bf16 的 bmm；不同 torch/MUSA 版本支持方式不同，首次探测后缓存。"""
+    out = torch.empty((a.shape[0], m, n), dtype=torch.bfloat16, device=a.device)
+    mode = _BMM_FP8_MODE["m"]
+    if mode is None:
+        for cand in ("out", "out_dtype", "cast"):
+            try:
+                if cand == "out":
+                    torch.bmm(a, b, out=out)
+                elif cand == "out_dtype":
+                    torch.bmm(a, b, out_dtype=torch.bfloat16)
+                else:
+                    torch.bmm(a, b)
+                _BMM_FP8_MODE["m"] = cand
+                mode = cand
+                print(f"[fp8-moe] bmm mode = {cand}", flush=True)
+                break
+            except (TypeError, RuntimeError):
+                continue
+        if mode is None:
+            raise RuntimeError("fp8 bmm 在本机不可用（out/out_dtype/cast 都不支持）")
+    if mode == "out":
+        return torch.bmm(a, b, out=out)
+    if mode == "out_dtype":
+        return torch.bmm(a, b, out_dtype=torch.bfloat16)
+    return torch.bmm(a, b).to(torch.bfloat16)
+
+
+def _quant_rows(x: torch.Tensor):
+    """按行量化到 fp8（行内除以 amax/448），返回 (fp8, 行 scale)。"""
+    s = (x.abs().amax(dim=-1, keepdim=True) / 448.0).clamp_min(1e-6)
+    return (x / s).to(torch.float8_e4m3fn), s.squeeze(-1)
+
+
 def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
                        group, lo, g13, g2, s13_g, s2_g, H, I, n_max):
     """按 ≤n_max 个「专家-分段」组成一批，两次 bmm；大专家按 cap 切分避免 padding 爆炸。"""
@@ -640,17 +737,29 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
         g2s = g2.index_select(0, sel)
         s13s = s13_g.index_select(0, sel) if s13_g is not None else None
         s2s = s2_g.index_select(0, sel) if s2_g is not None else None
-        w13_flat = _materialize(g13s.reshape(gn * 2 * I, -1),
-                                s13s.reshape(gn * 2 * I, -1) if s13s is not None else None)
-        st["w13"][:gn].copy_(w13_flat.view(gn, 2 * I, H).transpose(1, 2))
-        w2_flat = _materialize(g2s.reshape(gn * H, -1),
-                               s2s.reshape(gn * H, -1) if s2s is not None else None)
-        st["w2"][:gn].copy_(w2_flat.view(gn, H, I).transpose(1, 2))
-
-        gu = torch.bmm(xg, st["w13"][:gn])
-        act = torch.nn.functional.silu(gu[..., :I]) * gu[..., I:]
-        y = torch.bmm(act, st["w2"][:gn])
-
+        if _env("MOE_FP8", "0") == "1" and s13s is not None and s2s is not None:
+            # J277：fp4→fp8（尺度折进数值），fp8 bmm，体积是 bf16 的一半
+            lut = _fp8_lut(dev)
+            w13_f8 = _expand_fp4_to_fp8(g13s, s13s, lut).transpose(1, 2)   # [gn,H,2I]
+            w2_f8 = _expand_fp4_to_fp8(g2s, s2s, lut).transpose(1, 2)      # [gn,I,H]
+            xg8, sx = _quant_rows(xg)
+            gu = _bmm_fp8(xg8, w13_f8, Mmax, 2 * I)
+            gu = gu * sx.unsqueeze(-1)
+            act = torch.nn.functional.silu(gu[..., :I]) * gu[..., I:]
+            act8, sa = _quant_rows(act)
+            y = _bmm_fp8(act8, w2_f8, Mmax, H)
+            y = y * sa.unsqueeze(-1)
+        else:
+            w13_flat = _materialize(g13s.reshape(gn * 2 * I, -1),
+                                    s13s.reshape(gn * 2 * I, -1) if s13s is not None else None)
+            st["w13"][:gn].copy_(w13_flat.view(gn, 2 * I, H).transpose(1, 2))
+            w2_flat = _materialize(g2s.reshape(gn * H, -1),
+                                   s2s.reshape(gn * H, -1) if s2s is not None else None)
+            st["w2"][:gn].copy_(w2_flat.view(gn, H, I).transpose(1, 2))
+            gu = torch.bmm(xg, st["w13"][:gn])
+            act = torch.nn.functional.silu(gu[..., :I]) * gu[..., I:]
+            y = torch.bmm(act, st["w2"][:gn])
+        
         for j, (e, o0, cj) in enumerate(batch):
             sel_tok = order[o0:o0 + cj]
             out.index_add_(0, sel_tok // K, y[j, :cj].float() * flat_w[sel_tok].unsqueeze(-1))
@@ -718,6 +827,9 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
     _dma_ev = torch.musa.Event() if _stage_fence else None
     _staged_any = False
     _bmm_n = int(_env("BMM_CHUNK", "0"))
+    if _env("MOE_FP8", "0") == "1":
+        # J277：fp8 通路只在 bmm 分组里实现，强制按 DMA 块走 bmm
+        _bmm_n = max(_bmm_n, chunk)
     if _bmm_n > 0 and _env("BMM_DECOUPLE", "0") != "1":
         chunk = min(chunk, _bmm_n)
     _pipe_on = _env("BULK_PIPE", "0") == "1"
