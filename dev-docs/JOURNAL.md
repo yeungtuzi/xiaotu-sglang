@@ -8957,3 +8957,42 @@ expert_host=171-178ms  expert_dev=98ms  total_wall=605-612ms
    目标 8192 ≈ 17 s（~480 tok/s）；
 2. 再给 1.72 ms/token 做归因（在 fork 里给 attention 与稠密层各加一个计时点，
    直接改 `deepseek_v4.py` 里的层 forward，monkeypatch 已证明不生效）。
+
+## J252（2026-11-27）prefill 289 → **398 tok/s**：DMA 双缓冲 + 64 专家分块
+
+### 1. 改动
+
+- `XTS_GPU_PREFILL_DOUBLE=1`：新增「两个 device 槽 + 独立 copy stream + dma/comp 事件」的
+  双缓冲路径（J249 留下但从未在干净服务上验证过）；pinned 权重直接从 pinned 源 DMA；
+- 分块大小扫描（每块专家数，`XTS_GPU_PREFILL_CHUNK`）：
+
+| chunk | tok/s（T=8192 warm） | 每层 total_wall |
+|---:|---:|---:|
+| 16 | 365 | 504 ms |
+| 32 | 384 | 476 ms |
+| **64** | **398** | 461 ms |
+| 96 | 392 | 455 ms |
+| 128 | 376 | 480 ms |
+
+⇒ 每条流水 64 个专家（6 块/层）最优。
+
+### 2. 结果
+
+- **398.4 tok/s**（20.56 s），比本轮起点 289 提升 **+38%**，比历史基线 313.4 提升 **+27%**；
+- 时间分解（对齐 J251 的标定）：
+  `20.56 s ≈ 计算 14.2 s（attention+dense, 1.72 ms/token）+ MoE GPU 3.8 s（expert_dev 95 ms/层）+ 其余 ~2.5 s`
+  ⇒ **276 GB 的专家 DMA 已经基本被隐藏**（否则会多出 6.9 s）。
+
+### 3. 剩下的天花板
+
+- MoE GPU：95 ms/层，按 bf16 GEMM 算约 37 TFLOPS 有效，已接近该精度上限；
+  换 **fp8 计算**（参考实现路线）可减半 ⇒ ~1.9 s；
+- 计算 1.72 ms/token：仍需归因（attention vs dense），这是 1000 tok/s 的关键；
+  已知同卡 Triton fp8 dot ≈ 74 TFLOPS，若稠密层已用 fp8，24 GFLOP/token 只需 0.3 ms/token
+  ⇒ 1.72 ms 里 attention 很可能占 1 ms+。
+
+### 4. 下一步
+
+1. 在 fork 的 `deepseek_v4.py` 层 forward 加计时点，量出 attention 与 dense 各占多少；
+2. 若 attention 为主：看 sparse MLA prefill 能否走融合/厂商算子；
+3. 若 dense 为主：确认是否走了 fp8 GEMM。
