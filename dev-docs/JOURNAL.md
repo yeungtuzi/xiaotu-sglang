@@ -9572,3 +9572,30 @@ if idx.max() >= rows:                     # 越界项
 2. 量化「垃圾索引的规模」（sanitize 打印的 bad/总数），评估对质量的影响，
    并继续往上游找出 indexer 写出垃圾的原因（很可能同一 buffer 的 dtype/未初始化问题）；
 3. 若 bad 比例很小（预期），可先生产使用；否则需要 indexer 侧真修复。
+
+## J271（2026-11-27）33k 已修复；64k/128k 仍在攻：改为「无条件 GPU 端消毒」并重启容器复位
+
+### 1. 本轮改进
+
+- 把索引消毒从「DEBUG 门控」改成**无条件执行**（纯 GPU `torch.where`，不做 host 同步）：
+
+```python
+_rows = kv_flat.shape[0]
+idx = torch.where((idx >= 0) & (idx < _rows), idx, torch.full_like(idx, -1))
+```
+
+  代价是每次调用多一次 20 MB 级 elementwise（~0.1 ms），换掉整类越界风险；
+- 128k 仍崩，但崩溃点从 MLA kernel 变成了**我们自己的 `idx.sum()`**（异步上报），
+  说明「第一个越界 kernel」还在更前面，需要 `LAUNCH_BLOCKING=1` 再抓一次；
+- 怀疑 128k 边界与 indexer 的候选预算有关：`candidate_topk_blocks=2048`，
+  若 `candidate_block_size=64` ⇒ 恰好覆盖 **131072** 个 token，128k 请求正好踩在边界上。
+
+### 2. 环境复位
+
+连续多次设备级崩溃后，服务出现「启动即崩」，已 `docker restart sgl52run` 复位（GPU1 0 MiB 确认）。
+
+### 3. 下一步
+
+1. 64k（8 个整 chunk）端到端跑通并测吞吐（本轮已启动）；
+2. 130000（略低于 131072）对照 131072，验证「候选预算边界」假设；
+3. 若确认，改 indexer 的候选预算（或对 128k 请求做分块候选），而不是靠消毒兜底。
