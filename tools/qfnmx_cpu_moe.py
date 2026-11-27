@@ -235,6 +235,25 @@ def _install_step_timing() -> None:
             return r
 
         DeepseekV4AttnBackend.forward = attn_forward
+        # J274：按层统计 attention/indexer 的真实执行次数与耗时（验证「prefill 只算前 20 层」）
+        try:
+            from sglang.srt.models.deepseek_v4 import MQALayer as _MQAL
+
+            _orig_mqal = _MQAL.forward
+
+            def _mqal_forward(self, *a, **k):
+                t0 = time.perf_counter()
+                r = _orig_mqal(self, *a, **k)
+                _lid = getattr(self, "layer_id", -1)
+                _st = _LY.setdefault(_lid, {"n": 0, "attn": 0.0, "moe": 0})
+                _st["n"] += 1
+                _st["attn"] += time.perf_counter() - t0
+                return r
+
+            _MQAL.forward = _mqal_forward
+            print("[ly] MQALayer.forward patched", flush=True)
+        except Exception as _e:
+            print(f"[ly] MQALayer patch failed: {_e}", flush=True)
         # 类名计时的白名单（decoder layer 内部的模块）
         _WATCH_KEY = ("Linear", "LayerNorm", "Layernorm", "Norm", "Engram", "Compressor",
                       "Indexer", "Attention", "MoE", "Moe", "MLP", "Head", "Router", "Gate",
@@ -638,6 +657,19 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
 
 
 def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
+    try:
+        _lid = getattr(layer, "layer_id", -1)
+        _st = _LY.setdefault(_lid, {"n": 0, "attn": 0.0, "moe": 0})
+        _st["moe"] += 1
+        if _env("DUMP_LAYERS") == "1":
+            _rows = " ".join(
+                f"L{k}:attn_n={v['n']},attn={v['attn']*1000:.0f}ms,moe_n={v['moe']}"
+                for k, v in sorted(_LY.items())
+            )
+            print(f"[layers] {_rows}", flush=True)
+            _LY.clear()
+    except Exception:
+        pass
     """GPU prefill：把**一层命中的专家按块批量**搬上卡（pinned 暂存），再在 GPU 上反量化+GEMM。
 
     与 `gpu_moe_forward` 的区别：H2D 用大块连续拷贝（而不是逐专家 18 MB），
@@ -1579,6 +1611,7 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
 
 _PROGRESS = {"n": 0}
 _TICK_PREV = {}
+_LY = {}
 
 
 def _install_stall_dump() -> None:

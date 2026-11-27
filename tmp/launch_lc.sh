@@ -1,4 +1,5 @@
 #!/bin/bash
+ulimit -c 0 2>/dev/null || true   # 禁止 core dump（apport 会写 40-70GB）
 # 长上下文测试：放宽 watchdog，固定 chunked-prefill 8192
 export TAG=${TAG:-lc} GPU=1 TP=1 MINTOK=64
 export XTS_MOE_MODE=prefill_gpu

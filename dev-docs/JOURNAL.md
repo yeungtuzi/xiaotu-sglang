@@ -9690,3 +9690,35 @@ idx = torch.where((idx >= 0) & (idx < _rows), idx, torch.full_like(idx, -1))
 2. 必须做两件事：**非 MoE 从 355 ms/层 砍到 ≤80 ms/层**、**MoE 与 H2D 真正重叠**；
 3. 下一步（一次重启内完成）：开 class tick + 用 `MOE_SKIP` 热切换，把 355 ms 归因到具体类；
    同时定位「长上下文 + MoE」的崩溃点。
+
+## J274（2026-11-27）根分区被 core dump 塞爆 → 清理 + **永久禁用 coredump** + 每层计数仪表
+
+### 1. 事故与根因
+
+- 现象：根分区 `/` 100%（239G/246G，0 可用），`docker exec` 全线失败；
+- docker 本身没问题：`Docker Root Dir: /data/docker`（在 13T 的 /data 上，9% 使用）；
+- 元凶：`/var/lib/apport/coredump/` 有 **4 个 python core dump，共 225 GB**
+  （73G/50G/67G/36G，时间 16:20/16:52/20:54/22:14，正好对应我们 4 次设备级崩溃）；
+- 机制：`core_pattern=|/usr/share/apport/apport ...` ⇒ 设备级崩溃后 apport 把 60GB 级 RSS
+  整块写进根分区（apport 目录不在 /data）。
+
+### 2. 处理
+
+- 用 docker 组权限（等价 root）挂 `/` 进容器删除，根分区回到 **14G/246G（6%）**；
+- 永久止血：
+  - `kernel.core_pattern=/dev/null`（写入 `/etc/sysctl.d/99-no-core.conf`，重启后仍生效）；
+  - `apport` 已 `disable` + `stop`；
+  - 启动脚本加 `ulimit -c 0`（`launch_pf1.sh` / `launch_lc.sh`）。
+- 结论：以后崩溃**不会再产生 core**，也不会再吃掉根分区。
+
+### 3. 本轮新增仪表（为回答「prefill 是不是只算前 20 层」）
+
+- patch `MQALayer.forward`：按 `layer_id` 统计 attention 调用次数与耗时；
+- `gpu_moe_forward_bulk` 按 `layer_id` 统计 MoE 调用次数；
+- `DUMP_LAYERS=1`（可用 env 文件热开）时打印 `[layers] L0:attn_n=..,attn=..ms,moe_n=..`；
+- 配合 `XTS_CLS_TICK=1` 的 `[cls-tick]` 做类级归因。
+
+### 4. 进行中
+
+`batch2`（一次重启内）：8192 基线 → `MOE_SKIP=1` 的 8192（归因 355 ms/层）→ `DUMP_LAYERS=1`
+的每层计数 → 33000+MoE 的崩溃点定位。

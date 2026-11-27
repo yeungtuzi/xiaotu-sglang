@@ -1,4 +1,5 @@
 #!/bin/bash
+ulimit -c 0 2>/dev/null || true   # 禁止 core dump（apport 会写 40-70GB）
 # prefill 基准配置（GPU 预填 + pinned 权重/scales + split_fast）
 export TAG=${TAG:-pf1} GPU=1 TP=1 MINTOK=64
 export XTS_MOE_MODE=prefill_gpu
