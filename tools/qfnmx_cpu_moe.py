@@ -643,7 +643,7 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
     _dma_ev = torch.musa.Event() if _stage_fence else None
     _staged_any = False
     _bmm_n = int(_env("BMM_CHUNK", "0"))
-    if _bmm_n > 0:
+    if _bmm_n > 0 and _env("BMM_DECOUPLE", "0") != "1":
         chunk = min(chunk, _bmm_n)
     _pipe_on = _env("BULK_PIPE", "0") == "1"
     _pipe_state = None
@@ -724,13 +724,21 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
                 _gpu = _db["gpus"][_slot]
                 g13 = _gpu[:b13].view(w13_host.dtype).view(w13_host.shape)
                 g2 = _gpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
+                _dd0 = torch.musa.Event(enable_timing=True) if _phase_on else None
+                _dd1 = torch.musa.Event(enable_timing=True) if _phase_on else None
                 with torch.musa.stream(_cst):
                     if _dbk >= 2:
                         # 该槽两轮前被 compute 用过；等它完成再覆盖
                         _cst.wait_event(_db["comp"][_slot])
+                    if _phase_on:
+                        _dd0.record(_cst)
                     g13.copy_(_p13[lo:hi], non_blocking=True)
                     g2.copy_(_p2[lo:hi], non_blocking=True)
+                    if _phase_on:
+                        _dd1.record(_cst)
                     _db["dma"][_slot].record(_cst)
+                if _phase_on:
+                    _phase_dev["h2d"].append((_dd0, _dd1))
                 torch.musa.current_stream().wait_event(_db["dma"][_slot])
             else:
                 _, gpu = _bulk_buffers(b13 + b2, device)   # 只要 device 缓冲；pinned 源已是权重本体
@@ -824,9 +832,39 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         if _phase_on:
             _c0.record()
         _comp_host0 = time.perf_counter() if _phase_on else 0.0
-        if _bmm_n > 0 and len(group) <= _bmm_n:
-            _bmm_compute_chunk(layer, xb, out, flat_w, K, _order, _offs_l, _counts_l,
-                               group, lo, g13, g2, s13_g, s2_g, H, I, _bmm_n)
+        if _bmm_n > 0:
+            # J268：允许计算批 <= DMA 块（BMM_DECOUPLE=1），减少 padding 浪费
+            for _b0 in range(0, len(group), _bmm_n):
+                _bmm_compute_chunk(layer, xb, out, flat_w, K, _order, _offs_l, _counts_l,
+                                   group[_b0:_b0 + _bmm_n], lo, g13, g2, s13_g, s2_g,
+                                   H, I, _bmm_n)
+        elif _env("BATCH_SCATTER", "0") == "1" and _split_fast:
+            # J268：把「每专家一次 index_select + 一次 index_add_」合并成每 chunk 各一次
+            # （384 次/层 → 6 次/层），直接砍掉 GPU 侧的小 kernel 启动数。
+            _gs = [e for e in group if _offs_l[e + 1] > _offs_l[e]]
+            if _gs:
+                _c0i = _offs_l[_gs[0]]
+                _c1i = _offs_l[_gs[-1] + 1]
+                _sel_all = _order[_c0i:_c1i]
+                _tok_all = _sel_all // K
+                _xi_all = xb.index_select(0, _tok_all)
+                _parts = []
+                for e in _gs:
+                    _a = _offs_l[e] - _c0i
+                    _b = _offs_l[e + 1] - _c0i
+                    _i = e - lo
+                    _w13 = _materialize(g13[_i].detach(),
+                                        s13_g[_i].detach() if s13_g is not None else None)
+                    _w2 = _materialize(g2[_i].detach(),
+                                       s2_g[_i].detach() if s2_g is not None else None)
+                    _xi = _xi_all[_a:_b]
+                    _half = _w13.shape[0] // 2
+                    _g = torch.nn.functional.linear(_xi, _w13[:_half])
+                    _u = torch.nn.functional.linear(_xi, _w13[_half:])
+                    _act = torch.nn.functional.silu(_g) * _u
+                    _y = torch.nn.functional.linear(_act, _w2)
+                    _parts.append(_y.float() * flat_w[_sel_all[_a:_b]].unsqueeze(-1))
+                out.index_add_(0, _tok_all, torch.cat(_parts, 0))
         else:
             for e in group:
                 if _split_fast:
@@ -1497,6 +1535,7 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
 
 
 _PROGRESS = {"n": 0}
+_TICK_PREV = {}
 
 
 def _install_stall_dump() -> None:
@@ -1518,6 +1557,14 @@ def _install_stall_dump() -> None:
                 continue
             if time.time() - last_t >= limit:
                 print(f"[stall-dump] no MoE progress for {time.time() - last_t:.0f}s, n={n}", flush=True)
+            if os.environ.get("XTS_CLS_TICK") == "1":
+                _snap = sorted(((_k, _v - _TICK_PREV.get(_k, 0.0)) for _k, _v in _CLS.items()),
+                               key=lambda kv: -kv[1])
+                _TICK_PREV.clear()
+                _TICK_PREV.update(_CLS)
+                _snap = [(k, v * 1000.0) for k, v in _snap if v > 0.003]
+                if _snap:
+                    print("[cls-tick] " + "  ".join(f"{k}={v:.0f}" for k, v in _snap[:8]), flush=True)
                 faulthandler.dump_traceback(file=_sys.stderr, all_threads=True)
                 last_t = time.time()
 

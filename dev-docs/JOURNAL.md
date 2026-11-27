@@ -9442,3 +9442,40 @@ RuntimeError: MUSA error: an illegal memory access was encountered
 1. 回到吞吐主线：prefill 398 → 目标 1000（已知瓶颈：非 MoE 计算 1.72 ms/token + MoE 的 host 循环/GPU 计算）；
 2. decode 侧继续按「减少逐层 launch + CPU MoE 编排」推进；
 3. 长上下文：把已备好的最小复现与取栈脚本留档，等 fork 侧修复或用例更明确时再攻。
+
+## J268（2026-11-27）环境排查：GPU4-7 被 `musa-stress-4` 压满；MCCL AR 实测 ≈ 线速（不是 PCIe 争用）
+
+### 1. GPU4-7 在干什么
+
+```
+容器 musa-stress-4（镜像 local/musa-pytorch:s5000-sdk5.1-py310，创建于 2026-09-10）
+  /workspace/tests/run_gpu_load.sh --devices all --size 8192 --workers-per-device 1 --seconds 31536000
+```
+
+- 4 个 `python3` worker（PID 36160-36163），一个卡一个：**99% util、668 MiB 显存、~200% CPU**；
+- **功耗 ~944 W/卡**（我们的 GPU1 同期 370 W）⇒ 4 卡合计 ~3.8 kW；
+- `size 8192` + 小显存 ⇒ **纯计算压力测试**，不是大数据搬运；已运行 1 天 4 小时，设定 1 年；
+- CPU 亲和性：stress worker 与我们的 sglang 都是 `0-238,240-255`（**没有隔离**）。
+
+### 2. MCCL all-reduce 实测（GPU2↔GPU3，同期 GPU4-7 仍压满）
+
+| 消息大小 | 时间 | 带宽 |
+|---:|---:|---:|
+| 1 MiB | 0.09 ms | 11.8 GB/s |
+| 8 MiB | 0.38 ms | 22.0 GB/s |
+| 64 MiB | 2.79 ms | 24.0 GB/s |
+| 512 MiB | 21.14 ms | **25.4 GB/s** |
+
+25.4 GB/s ≈ **PCIe 4.0 x16 线速的实际上限** ⇒ **PCIe 侧没有被 stress 明显拖累**；
+影响更可能来自「8 个核被占 + 3.8 kW 热/功耗 + 共享内存带宽」，对小消息 AR 的**延迟抖动**更明显。
+
+### 3. 顺带的环境事故
+
+`docker` 容器 `sgl52run` 中途 `Exited (0)` 退出（宿主机内存正常），已 `docker start` 拉起并重启服务；
+长上下文实验期间要注意「容器/服务双重复位」。
+
+### 4. 结论与后续
+
+- GPU4-7 是别人（或厂商验证）的 1 年压力测试容器，**不归我们控制**，不建议动它；
+- AR 带宽本身达标（25.4 GB/s），若 TP=2 表现差，应先看「小消息延迟 × 每层 2 次 AR × 40 层」的量级，
+  以及 CPU 抢占带来的抖动；需要时可用 `taskset` 给我们自己的进程留出专用核组做对照实验。
