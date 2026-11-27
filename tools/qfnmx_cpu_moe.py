@@ -23,7 +23,46 @@ import torch
 _WARNED_OLD_ENV = set()
 
 
+_RT = {"mtime": 0.0, "data": {}, "next_check": 0.0}
+
+
+def _rt_env() -> dict:
+    """J272：从 /h/probe/xts_env（key=value 文本）读取**运行时**开关。
+
+    调参不需要重启服务（一次重启 15-20 分钟）——把 `XTS_GPU_PREFILL_CHUNK=64` 之类的行
+    写进该文件即可在下一个 MoE 调用生效。0.1 s 内不重复 stat。
+    """
+    now = time.monotonic()
+    if now < _RT["next_check"]:
+        return _RT["data"]
+    _RT["next_check"] = now + 0.1
+    path = os.environ.get("XTS_ENV_FILE", "/h/probe/xts_env")
+    try:
+        st = os.stat(path)
+    except OSError:
+        _RT["data"] = {}
+        return _RT["data"]
+    if st.st_mtime != _RT["mtime"]:
+        data = {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.split("#", 1)[0].strip()
+                    if not line or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    data[k.strip()] = v.strip()
+        except OSError:
+            return _RT["data"]
+        _RT["mtime"] = st.st_mtime
+        _RT["data"] = data
+    return _RT["data"]
+
+
 def _env(name: str, default=None):
+    _rt = _rt_env()
+    if name in _rt:
+        return _rt[name]
     v = os.environ.get("XTS_" + name)
     if v is not None:
         return v
@@ -480,15 +519,19 @@ _DBUF = {"key": None, "stream": None, "gpus": None, "dma": None, "comp": None, "
 
 
 def _dbuf_state(device, nbytes: int):
-    key = (str(device), int(nbytes))
+    # J272：深度可调（默认 2）。更深的流水能让 DMA 与 compute 重叠更充分；
+    # 每层缓冲 ~1.15 GB，深度 3 = 3.5 GB 显存。
+    depth = max(2, int(_env("GPU_PREFILL_DEPTH", "2")))
+    key = (str(device), int(nbytes), depth)
     st = _DBUF
     if st["key"] != key:
         st.update(
             key=key,
+            depth=depth,
             stream=torch.musa.Stream(),
-            gpus=[torch.empty(nbytes, dtype=torch.uint8, device=device) for _ in range(2)],
-            dma=[torch.musa.Event() for _ in range(2)],
-            comp=[torch.musa.Event() for _ in range(2)],
+            gpus=[torch.empty(nbytes, dtype=torch.uint8, device=device) for _ in range(depth)],
+            dma=[torch.musa.Event() for _ in range(depth)],
+            comp=[torch.musa.Event() for _ in range(depth)],
             k=0,
         )
     return st
@@ -719,7 +762,7 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
                 _db = _dbuf_state(device, b13 + b2)
                 _dbk = _db["k"]
                 _db["k"] = _dbk + 1
-                _slot = _dbk % 2
+                _slot = _dbk % _db.get("depth", 2)
                 _cst = _db["stream"]
                 _gpu = _db["gpus"][_slot]
                 g13 = _gpu[:b13].view(w13_host.dtype).view(w13_host.shape)
@@ -727,7 +770,7 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
                 _dd0 = torch.musa.Event(enable_timing=True) if _phase_on else None
                 _dd1 = torch.musa.Event(enable_timing=True) if _phase_on else None
                 with torch.musa.stream(_cst):
-                    if _dbk >= 2:
+                    if _dbk >= _db.get("depth", 2):
                         # 该槽两轮前被 compute 用过；等它完成再覆盖
                         _cst.wait_event(_db["comp"][_slot])
                     if _phase_on:

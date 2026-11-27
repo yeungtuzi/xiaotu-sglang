@@ -177,6 +177,7 @@ def flash_mla_sparse_fwd_musa(
     # 这里**无条件**用 GPU 端 where 把越界项改成 -1（kernel 会安全跳过），不做 host 同步：
     #   idx ∈ [0, rows)  → 保留
     #   其它（负数、越界）→ 负数本来就会被跳过，越界项一律视为无效
+    T, H, D = q.shape
     _rows = kv_flat.shape[0]
     idx = torch.where((idx >= 0) & (idx < _rows), idx, torch.full_like(idx, -1))
     if __import__("os").environ.get("XTS_MLA_IDX_DEBUG") == "1":

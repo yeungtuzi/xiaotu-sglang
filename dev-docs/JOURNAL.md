@@ -9599,3 +9599,47 @@ idx = torch.where((idx >= 0) & (idx < _rows), idx, torch.full_like(idx, -1))
 1. 64k（8 个整 chunk）端到端跑通并测吞吐（本轮已启动）；
 2. 130000（略低于 131072）对照 131072，验证「候选预算边界」假设；
 3. 若确认，改 indexer 的候选预算（或对 128k 请求做分块候选），而不是靠消毒兜底。
+
+## J272（2026-11-27）把「重启」变成稀缺资源：运行时 env 文件 + 可调预取深度
+
+### 1. 背景（用户裁定）
+
+> 「把重启服务当成有代价的行为（每次 15-20 分钟），不要改一下就重启，让每次重启更有价值。」
+
+### 2. 运行时开关（本轮的基建，一次重启换来后续无数实验）
+
+`tools/qfnmx_cpu_moe.py` 新增 `_env()` 的**文件级覆盖**：
+
+```
+/h/probe/xts_env        # 每行 key=value，如 GPU_PREFILL_CHUNK=64
+```
+
+- `_rt_env()` 每 0.1 s 最多 stat 一次，mtime 变了才重读；**不做 host 同步**；
+- 优先级高于进程环境变量，调参立刻生效，**不需要重启**。
+
+### 3. 实测（同一进程内，无重启）
+
+| 配置 | 8192 prefill |
+|---|---|
+| chunk=64（基线） | **399.3 tok/s** |
+| chunk=96（改文件，10 s 内生效） | 391.8 tok/s |
+| chunk=64 + DENSE_ALL=0 | 391.0 tok/s（route 回到 301 ms 同步） |
+
+⇒ 文件级调参确认可用；chunk=64 仍是最优点。
+
+### 4. 预取深度可调（J272）
+
+`_dbuf_state()` 支持 `GPU_PREFILL_DEPTH`（默认 2，可 3/4），缓冲按深度重新分配；
+`[phase]` 分解（chunk=64）：`h2d_dev≈125 ms  scale_dev≈20 ms  expert_host≈125 ms  expert_dev≈95 ms  wall≈456 ms`
+⇒ **DMA 与 compute 的重叠不充分**（若重叠良好应 ≈240 ms），深度是关键候选。
+
+### 5. 顺带修掉一个自伤 bug
+
+`qfnmx_musa_ops.py` 里我方插入的消毒代码把 `T, H, D = q.shape` 一起删掉了 ⇒ 启动即
+`NameError: name 'T' is not defined`（服务反复「启动即崩」的真因）。已恢复，启动正常。
+
+### 6. 下一步（一次重启做多件事）
+
+用 lc 配置启动一次，然后：
+1. 先用 env 文件跑 perf 扫描（depth 2/3/4、chunk 64）；
+2. 再用 `lc_ladder.sh` 依次跑 33000 → 65536 → 131072，验证长上下文修复是否到 128k。
