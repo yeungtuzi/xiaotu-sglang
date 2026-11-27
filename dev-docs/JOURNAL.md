@@ -9886,3 +9886,29 @@ export EXTRA_OVERRIDE='--engram-config {"placement":"cpu"} --skip-server-warmup'
 - `CED_REPLAY=1` + `MUSA_LAUNCH_BLOCKING=1` + `MOE_SKIP=1`（把变量压到 attention/tail 路径）；
 - 用小 prompt（1024/2048）触发 tail，尽快拿到**精确的出错调用栈**；
 - 拿到栈后按「CUDA-only 依赖 / 索引越界 / 形状假设」三类逐条修，改完再验。
+
+## J280（2026-11-27）CED 崩溃的关键二分：**SKIP MoE 后不崩**
+
+### 实测（CED 开 + LAUNCH_BLOCKING=1）
+
+| 配置 | 1024-token prefill |
+|---|---|
+| `MOE_SKIP=1`（我们的 MoE 直接返回） | **成功，1.71 s，598.7 tok/s** |
+| `MOE_SKIP=0`（今天早些时候，8192） | **崩溃**（设备级，无 traceback）|
+
+⇒ 二分结论：**崩溃只发生在「CED tail + 我们的 MoE 实现」这一组合**，
+不是 attention/tail 元数据本身的问题（J278 的嫌疑排序要修正）。
+
+### 首要假设（形状/索引不匹配）
+
+tail 路径把 attention 的行数裁到 `SWA_WINDOW=128`，但传给 MoE 的 `topk_output` 仍可能是
+**整段 8192 行**的 id；我们的 `gpu_moe_forward_bulk` 用 `order // K` 去 `index_select`
+`hidden_states`（此时只有 128 行）⇒ **索引越界 ⇒ 设备级 illegal access**（与"无 traceback"吻合）。
+
+### 下一步（写完代码自查后再启动）
+
+1. 在 `cpu_moe_forward` 入口加断言/日志（env 门控）：打印
+   `hidden_states.shape[0]`、`topk_output` 的行数/最大值、`num_token_non_padded`；
+2. 按上游语义对齐：tail 路径下应当只处理 `hidden_states.shape[0]` 行，
+   并且 `flat_ids` 的 token 维度必须与之一致（越界项改写成哨兵/丢弃）；
+3. 修好后先用 1024-token 验证通过，再跑 8192 取吞吐。
