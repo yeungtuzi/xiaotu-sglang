@@ -9180,3 +9180,38 @@ _counts = torch.bincount(_fids, minlength=_n_experts + 1)[:_n_experts]
 
 惰性 pin 276 GB + 默认 `watchdog_timeout=300` 会让首个长请求被 watchdog 杀掉；
 长上下文测试必须 `--watchdog-timeout 1800` 并先跑一次 8192 预热。
+
+## J259（2026-11-27）拿到挂死现场：主线程卡在 `torch.bincount`（设备队列已停），并修掉「垃圾 id」
+
+### 1. 取栈手段（自建，绕开 ptrace 限制）
+
+新增 `XTS_STALL_DUMP=<秒>`：daemon 线程每 5 s 检查 `_PROGRESS["n"]`（MoE 入口自增），
+若超过阈值没推进就 `faulthandler.dump_traceback(all_threads=True)`。
+在容器 `ptrace_scope=1`、py-spy 无法附加的情况下，这是唯一可用的取栈方式（已生效）。
+
+### 2. 现场（33000，n=149 处停住）
+
+主线程栈：
+
+```
+qfnmx_cpu_moe.py:673 in gpu_moe_forward_bulk   -> torch.bincount(...)
+qfnmx_cpu_moe.py:1420 in _cpu_moe_forward_inner
+qfnmx_cpu_moe.py:1394 in cpu_moe_forward
+...deepseek_v2.py:1475 forward_normal -> deepseek_v4_platform_stage.py:351 _run_moe_ffn_dp_sync...
+```
+
+- 主线程卡在 `bincount`，意味着**之前的异步 kernel 根本没结束**（设备队列停住），
+  而不是 bincount 自己慢；停点每次不同（n=149/243/248/196）⇒ 竞态或越界访问把设备挂住。
+
+### 3. 本轮修复
+
+- `flat_ids` 里除了 `-1` 还可能有**任意垃圾值**（padding/未初始化行）；`bincount` 按 `max(id)+1`
+  分配输出，垃圾大值会撑爆或挂死。改为「一切不在 `[0, n_experts)` 的 id 归入哨兵桶」，
+  并把非 DENSE_ALL 路径的 `unique()` 结果同样按范围过滤。
+- 该修复是必要的（否则垃圾 id 一定会炸），但**并未消除挂死**（n=149 仍出现）⇒ 还有第二个原因。
+
+### 4. 下一步（已启动）
+
+**A/B：`XTS_MOE_SKIP=1`（MoE 直接返回 0，完全没有我们的 GPU 工作）跑同一 33000 请求**：
+- 若通过 ⇒ 挂死点在我们的 MoE 路径（再逐个关 DOUBLE/PIN_SCALES/SPLIT_FAST 定位）；
+- 若仍挂 ⇒ 在 fork 的 attention / real_rows 侧。

@@ -634,7 +634,7 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         experts = list(range(_n_experts))
     else:
         experts = torch.unique(flat_ids)
-        experts = experts[experts >= 0].tolist()
+        experts = experts[(experts >= 0) & (experts < _n_experts)].tolist()
     if _phase_on:
         _phase_host["route"] = time.perf_counter() - _route0
     chunk = int(_env("GPU_PREFILL_CHUNK", "32"))
@@ -662,8 +662,12 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         # J257：padding 行会带 -1 的专家 id，bincount/argsort 遇到负数在 MUSA 上直接
         # illegal memory access（J256 里 5 个 chunk 崩溃的根因）。把负数改写成哨兵
         # id=_n_experts：它排在所有合法 id 之后，因此不影响各专家的 offset 切片。
+        # J259：padding 行不仅可能有 -1，还可能有**任意垃圾值**（未初始化）。bincount 会按
+        # max(id)+1 分配输出，垃圾大值会直接撑爆/挂死设备。这里把一切不在 [0, n_experts)
+        # 的 id 都归到哨兵桶 _n_experts。
+        _valid = (flat_ids >= 0) & (flat_ids < _n_experts)
         _fids = torch.where(
-            flat_ids < 0, torch.full_like(flat_ids, _n_experts), flat_ids
+            _valid, flat_ids, torch.full_like(flat_ids, _n_experts)
         )
         _order = torch.argsort(_fids, stable=True)
         _counts = torch.bincount(_fids, minlength=_n_experts + 1)[:_n_experts]
@@ -1371,6 +1375,7 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
 
 
 def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
+    _PROGRESS["n"] += 1
     if _env("PHASE_CLS", "0") == "1":
         _cls = sorted(((_k, _v - _CLS_PREV.get(_k, 0.0)) for _k, _v in _CLS.items()),
                       key=lambda kv: -kv[1])
@@ -1491,6 +1496,36 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
     return _r
 
 
+_PROGRESS = {"n": 0}
+
+
+def _install_stall_dump() -> None:
+    """XTS_STALL_DUMP=<秒>：主循环若在指定秒数内没有推进，就打印全线程栈（定位挂死）。"""
+    limit = float(os.environ.get("XTS_STALL_DUMP", "0") or 0)
+    if limit <= 0:
+        return
+    import faulthandler
+    import sys as _sys
+    import threading
+
+    def _watch():
+        last_n, last_t = -1, time.time()
+        while True:
+            time.sleep(5.0)
+            n = _PROGRESS["n"]
+            if n != last_n:
+                last_n, last_t = n, time.time()
+                continue
+            if time.time() - last_t >= limit:
+                print(f"[stall-dump] no MoE progress for {time.time() - last_t:.0f}s, n={n}", flush=True)
+                faulthandler.dump_traceback(file=_sys.stderr, all_threads=True)
+                last_t = time.time()
+
+    threading.Thread(target=_watch, daemon=True).start()
+    print(f"[stall-dump] armed ({limit:.0f}s)", flush=True)
+
+
+
 def _install_faulthandler() -> None:
     """XTS_FAULTHANDLER=1：注册 SIGUSR1 触发全线程栈（挂死时用 kill -USR1 取栈）。"""
     if os.environ.get("XTS_FAULTHANDLER") != "1":
@@ -1533,5 +1568,6 @@ def _install_alloc_debug() -> None:
 
 _install_alloc_debug()
 _install_faulthandler()
+_install_stall_dump()
 
 _install_step_timing()
