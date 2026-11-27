@@ -10,6 +10,25 @@
   - 每层允许耗时 = `8.192 s / 20 = 410 ms`（1000 tok/s）、`4.1 s / 20 = 205 ms`（2000 tok/s）。
 - 看到「40 层」的算账出现在 prefill 语境里 ⇒ 直接判定为错误，重算。
 
+
+## 0.2 上游移植纪律（2026-11-27 用户定）
+
+1. 本机是 **MUSA GPU**（torch_musa，Triton-MUSA）：**GPU 加速，但不是 CUDA、也不是 CPU**。
+   - 移植上游代码时必须逐个检查：`is_cuda()` / `torch.cuda.*` / `cudaStream*` / sm90+ 专用 kernel /
+     `flashinfer`、`cutlass`、`deep_gemm` 等 CUDA-only 依赖；
+   - 正确做法：走 Triton-MUSA 或 `torch.musa` 等价实现，**绝不**退化成 CPU 路径（那会慢 1-2 个数量级）；
+   - 平台判定要用 `get_platform()`，不要用 `torch.version.cuda` 之类。
+2. 任何“上游已经支持/已经优化”的结论，必须给出**上游出处**（PR / release / commit），并核对
+   **本 fork 的基线版本是否包含它**；不包含就自己补，不要把上游 shi p 的行为当成既有事实。
+3. ds41f 的上游事实（2026-11-27 核对）：
+   - SGLang **Day-0 支持 DeepSeek-V4.1**（2026-09-08），集成 PR #38798，正式随 **v0.5.21**（2026-10-02）发布；
+   - V4.1 的代码位于 `srt/models/deepseek_v4.py` + `deepseek_v4_dspark.py`；
+   - **v0.5.23**（2026-11-01）才加入「decoder replay tail layers 走 CUDA 图」，8K prefill +33%（GB300 TP4）——
+     该优化是 CUDA 图路径，MUSA 拿不到，只能拿非图版 bounded replay。
+4. 模型卡事实：`model_type=deepseek_v41`、`architectures=[DeepseekV41ForCausalLM]`、
+   `text_config.model_type=deepseek_v41_text`，含 `kv_source_layer_ids/index_source_layer_ids/
+   candidate_source_layer_id/engram_layer_ids/dspark_target_layer_ids`。
+
 ## 0.1 当前唯一目标（2026-11-27 起）
 
 **TP=1 单卡把 ds41f 的 prefill 提速到 qfn 同等水平（2000 tok/s 为达标线）**，
