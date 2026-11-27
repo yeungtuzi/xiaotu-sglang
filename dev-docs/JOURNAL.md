@@ -10298,3 +10298,41 @@ done          h=200                                  ← 三个请求全程存�
    = 目标：只要把 MoE 压到 ~250 ms/层以下，2000 tok/s 可达
 ```
 ⇒ 优先级重排：**先修 MoE 的 tail 越界（拿回稳定性）→ 再优化 MoE 成本（fp8/grouped/图捕获）**。
+
+## ⭐ J297（2026-11-28）崩溃根因确认：**MUSA OOM**（不是内存破坏！）+ 修复已实现
+
+### 决定性证据
+
+```
+[moe-shape] L=18 T=8192 ids=(8192, 6)
+[moe-shape] L=19 T=8192 ids=(8192, 6)
+[moe-shape] L=20 T=128  ids=(128, 6)     ← tail 层确实进入我们的 MoE
+torch.OutOfMemoryError: MUSA out of memory. Tried to allocate 2.23 GiB.
+```
+
+⇒ **崩溃 = OOM**（进程被 OOM 打死，所以没有 Python traceback，看起来像"设备级崩溃"）。
+之前五个假设之所以都被否决，是因为它们都在找"内存破坏"，而真实原因是**分配失败**。
+
+### 机制
+
+- CED 打开后，KV/compressed/tail 缓存把显存占满（`MEMFRAC=0.55` 也不够，因为瓶颈在**权重缓冲**不在 KV）；
+- tail 层只有 **128 行**，但我们的 bmm 分组路径会**一次性申请 GB 级权重缓冲**（2.23 GiB）；
+- 编码器 20 层已把大缓冲用满，到 L=20 第一次 tail MoE 时分配失败 ⇒ 进程死亡。
+
+### 修复（已实现并部署）
+
+```python
+if T < int(_env("SMALL_T_LOOP", "256")):
+    _bmm_n = 0     # 小 T 一律退回逐专家循环，缓冲极小（T=128 时开销可忽略）
+```
+
+- 语义：T ≥ 256 时行为不变（编码器 8192 仍走 bmm 分组）；
+- T < 256（tail 层）走逐专家循环，避免 GB 级申请；
+- 已部署 `/h/sglang-sqa/.../qfnmx_cpu_moe.py`（sha256 ok）。
+
+### 预期
+
+CED 打开后应当**不再崩**；下一步读数：
+- `CED=1 + MoE on + bf16` 的 8192 吞吐（此前 169.3 且必崩）；
+- 对比 SKIP 的天花板 **1114.8 tok/s**，看我们 MoE 的真实代价；
+- 然后再上 fp8 与图捕获。

@@ -899,6 +899,11 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
     _dma_ev = torch.musa.Event() if _stage_fence else None
     _staged_any = False
     _bmm_n = int(_env("BMM_CHUNK", "0"))
+    # J297：CED 下 tail 层是 T=128 的小批量，此刻整机显存已被 KV/tail 占满；
+    # bmm 分组会一次性申请 GB 级权重缓冲 ⇒ MUSA OOM（实测 "Tried to allocate 2.23 GiB"
+    # 正好发生在 L=20 T=128 的第一次 tail MoE）。小 T 一律退回逐专家循环（缓冲极小）。
+    if T < int(_env("SMALL_T_LOOP", "256")):
+        _bmm_n = 0
     if _env("MOE_FP8", "0") == "1":
         # J277：fp8 通路只在 bmm 分组里实现，强制按 DMA 块走 bmm
         _bmm_n = max(_bmm_n, chunk)
