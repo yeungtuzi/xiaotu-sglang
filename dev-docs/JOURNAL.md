@@ -9153,3 +9153,30 @@ _counts = torch.bincount(_fids, minlength=_n_experts + 1)[:_n_experts]
 1. 用 **65536（8 个整 chunk，无尾巴）** 验证「整倍数就能跑」；
 2. 若成立，128k（16 个整 chunk）应可直接跑通；
 3. 再单独修「尾 chunk 挂死」（怀疑在 fork 的 real_rows / 稀疏 indexer 对 partial chunk 的处理）。
+
+## J258（2026-11-27）尾 chunk 挂死的定位尝试：非确定性、停在尾 chunk 末尾
+
+### 1. 干净复现（33000 = 4 整 chunk + 232 token 尾 chunk，先 8192 预热触发 pinning）
+
+- 预热后 8192 只需 62 s（说明 pinning 生效，正常 20 s 的差距来自首次 pin）；
+- 33000 请求：wall 打印推进到 **n=196**（每层一次，共 40×5=200 次），
+  即跑到**尾 chunk 的第 36 层**后停住；`health=000`，detokenizer 心跳停止；
+- 而 36864 那次停在 **n=162（尾 chunk 第 2 层）** ⇒ **停点不固定 = 竞态/死锁**，不是数据错误。
+
+### 2. faulthandler 取栈失败
+
+- 已加 `XTS_FAULTHANDLER=1` → 在 import 我们模块的进程里 `faulthandler.register(SIGUSR1, all_threads=True)`；
+- 对 `sglang.launch_server` 主进程发 SIGUSR1 **没有产生任何栈输出**，进程也没死
+  ⇒ 我们模块只在 scheduler 子进程里被 import，主进程另有 SIGUSR1 处理者。
+  下一步应对**所有** sglang 进程都发一次，或用 `PYTHONFAULTHANDLER=1` 让所有进程都启用。
+
+### 3. 下一条实验（已启动）
+
+**A/B：`DOUBLE=0`（关掉我们新加的双缓冲）跑同一 33000 请求**。
+若通过 ⇒ 嫌疑落在我们的 copy-stream/event 双缓冲与 chunk 切换的交互上；
+若不通过 ⇒ fork 自身的尾 chunk 处理问题（real_rows / 稀疏 indexer）。
+
+### 4. 已知的"假崩溃"
+
+惰性 pin 276 GB + 默认 `watchdog_timeout=300` 会让首个长请求被 watchdog 杀掉；
+长上下文测试必须 `--watchdog-timeout 1800` 并先跑一次 8192 预热。
