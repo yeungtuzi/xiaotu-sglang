@@ -9841,3 +9841,22 @@ export EXTRA_OVERRIDE='--engram-config {"placement":"cpu"} --skip-server-warmup'
 2. 若确认有 CUDA-only 依赖：写 MUSA 等价实现（Triton-MUSA），或用 `LAUNCH_BLOCKING=1 + SKIP=1` 精确定位；
 3. 在修好之前，**不启用**该标志（回退到 399 tok/s 的稳定基线），prefill 提速转向
    「fp8 MoE + 去掉每专家 Python 调用」这条同样能把 20 层预算压下来的路。
+
+## J278（2026-11-27）CED tail 路径静态排查第一轮 + 启动 fp8 A/B（CED 关）
+
+### 静态排查（按 J277 计划，先读代码再跑）
+
+| 文件 | CUDA-only 依赖 | 结论 |
+|---|---|---|
+| `models/deepseek_v4_replay_tail.py` | 只有 `is_cuda()`（第 163 行 `maybe_create` 的门）| **不是崩溃点** |
+| `layers/attention/deepseek_v4_backend.py` | tail 逻辑集中在 `_tail_rows`(1057)、`_late_layer_whole_extend`(1066)、`late_layer_whole_extend`(1084)、`late_layer_num_tokens`(1101)、`write_tail_source_kv`、`enter/exit_late_layer_tail`(1399-1401)、`_prefill_graph_fits_late_tail`(1894) | **下一步重点**：这些函数里 `late_layer_tail_layout/lens` 的索引/scatter 是首要嫌疑 |
+
+⇒ 结论：崩溃不在 replay_tail 模块，而在 **attention backend 的 tail 元数据/写入路径**；
+定位方法：在 `write_tail_source_kv` 前后加 `torch.musa.synchronize()`（或 `LAUNCH_BLOCKING=1`），
+逐段缩小到具体 kernel。
+
+### 本轮实测（进行中）
+
+- 启动：`CED_REPLAY=0`（先关 CED）+ `MOE_FP8=0`，进程命令行已确认**无** `--enable-decoder...`（pid=9266）；
+- 计划：`bf16` 8192 基线 → 热切 `MOE_FP8=1` → 再测 8192（同一进程，不重启）；
+- 这是「fp8 MoE」这条独立于 CED 的提速路线的第一次真实端到端验收。
