@@ -18,5 +18,7 @@ export XTS_KSTORE_FUSED=0
 export XTS_QFUSED=0
 export XTS_PHASE_TIMING=${PHASE:-0}
 export LOG=/h/probe/ds41f_${TAG}.log
-export EXTRA_OVERRIDE="--engram-config {\"placement\":\"cpu\"} --skip-server-warmup --watchdog-timeout 1800 --chunked-prefill-size ${CHUNK:-8192}"
+EXTRA_SWA=""
+if [ "${SWA_OFF:-0}" = "1" ]; then EXTRA_SWA="--disable-hybrid-swa-memory"; fi
+export EXTRA_OVERRIDE="--engram-config {\"placement\":\"cpu\"} --skip-server-warmup --watchdog-timeout 1800 --chunked-prefill-size ${CHUNK:-8192} $EXTRA_SWA"
 bash /h/launch_ds41f.sh

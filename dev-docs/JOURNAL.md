@@ -9240,3 +9240,42 @@ qfnmx_cpu_moe.py:1394 in cpu_moe_forward
 1. **`XTS_MOE_SKIP=1`**（已启动）：完全没有我们的 GPU 工作。通过 ⇒ 问题在我们的 MoE 路径；
 2. `DOUBLE=0`：上次唯一跑完 prefill 的配置，重点复核；
 3. `PIN_SCALES=0` / `SPLIT_FAST=0`：逐个排除。
+
+## J261（2026-11-27）重大转向：**长上下文非法访存出在 fork 的 KV 写入链路，不在我们的 MoE**
+
+### 1. 决定性 A/B
+
+`XTS_MOE_SKIP=1`（MoE 直接返回 0，完全没有我们的 GPU 工作）跑 33000：
+
+```
+RuntimeError: MUSA error: an illegal memory access was encountered
+  File "deepseek_v4.py", line 1893, in _compute_kv_to_cache
+  File "deepseek_v4_memory_pool.py", line 2412, in set_swa_key_buffer_radix_fused_n
+  File "kernels/ops/attention/dsv4/norm_rope.py", line 338, in fused_k_norm_rope_flashmla
+  File "kernels/ops/attention/dsv4/qfnmx_musa_ops.py", line 145, in fused_k_norm_rope_store_musa
+  File "kernels/ops/kvcache/qfnmx_store_v4.py", line 62, in store_v4
+```
+
+⇒ **把 MoE 整个关掉，33000 依然炸**，且炸在 **SWA key cache 的写入链路**。
+所以「≥5 个 chunk 崩溃」有两个独立原因：
+1. 我们 MoE 里 `bincount` 的负/垃圾 id（J257/J259 已修）；
+2. **fork 自身**：长序列下 `set_swa_key_buffer_radix_fused_n` → `fused_k_norm_rope_store_musa`
+   → `store_v4` 这条链发生非法访存。
+
+### 2. 已知线索
+
+- `store_v4` 内部**有** Python 侧的越界检查（会 raise RuntimeError），
+  所以非法访存不是它自己的索引算错，而是**之前某个异步 kernel 已经踩坏**，到它这里才被报出来；
+- 出问题的函数名里带 **swa**（`[window_128] total=213248, available=196864`），
+  说明是 128-window 的 SWA KV 池：
+  长序列（>32k）下窗口槽位的映射/写入值得怀疑（例如窗口环复用与 chunk 边界）；
+- 试过 `--disable-hybrid-swa-memory` 绕过：**启动即失败**（child sigquit），该开关在本 fork 不可用。
+
+### 3. 下一步（按可执行性）
+
+1. 读 `deepseek_v4_memory_pool.py:2412 set_swa_key_buffer_radix_fused_n` 与
+   `qfnmx_musa_ops.py:145 fused_k_norm_rope_store_musa`，核对长序列下 `indices` 的取值范围
+   是否可能超过窗口池容量（窗口环 vs 全量池混用）；
+2. 在 `store_v4` 前置一次 `torch.musa.synchronize()`（仅调试用 env 门控），
+   把「真正踩坏的那一步」暴露出来（现在被异步掩盖）；
+3. 定位后再决定：修 fork，或改用「先写全量池、再由 SWA 读」的保守路径。
