@@ -10460,3 +10460,38 @@ J300 里我写「h2d 27.9 GB/s，只有线速一半」——**算错了**：
 
 1. 先量 attention 在 T=8192 的分解（flash-mla / indexer / compress 各多少）；
 2. 做「层间重叠」：第 k 层 attention 时启动第 k+1 层的权重 DMA（双缓冲跨层）。
+
+## J302（2026-11-28）负结果：`BULK_PIPE=1` 更慢（329.4 vs ~590）
+
+```
+== BULK_PIPE=1  → 24.87 s → 329.4 tok/s   （h=200）
+== phase: h2d_dev=0.0ms, expert_host=140.8ms   ← 拷贝被挪到 host 侧，反而串行更久
+```
+
+⇒ 现有的「pipe」实现只是把 device 侧拷贝换成 host 侧 memcpy，**不是**真正的跨层重叠，否决。
+
+### 要拿回那 124 ms/层的正确做法（跨层预取）
+
+关键事实：**编码器层 `DENSE_ALL=1` ⇒ 每层要搬的专家集合是已知的（全部 384）**，
+因此可以在第 k 层的 attention 期间就把第 k+1 层的权重复制到另一组缓冲：
+
+```python
+# 在第 k 层 MoE 入口（此时 attention 已算完，stream1 空闲）
+if PREFETCH_NEXT and next_layer_is_dense:
+    with torch.musa.stream(s2):
+        s2.wait_stream(s1)                  # 依赖 k 层当前写入
+        copy_layer_weights(k+1, buf_next)   # 异步
+        ev = torch.musa.Event(); ev.record(s2)
+# 第 k+1 层 MoE 直接用 buf_next
+ev.synchronize() / s1.wait_event(ev)        # 只在用时才等
+```
+
+- 收益上限：把 124 ms/层 完全藏进 277 ms 的 attention 里 ⇒ 20 层省 **2.47 s**；
+- 需要：两套权重缓冲（6.9 GB × 2 = 13.8 GB）——当前显存吃紧（MEMFRAC 已降到 0.50），
+  正解是配合 fp8（缓冲减半）或复用 `_dbuf` 的分块缓冲做滚动预取（一次只预取一个 chunk）。
+
+### 结论与下一步
+
+- 短期：保持 `BULK_PIPE=0 / fp8=1 / bmm_n=64 / chunk=64` = **590 tok/s（当前最好，稳定）**；
+- 中期：实现「按 chunk 的滚动预取」（预取下一个 chunk 而不是整层），显存压力可控，
+  且能与 attention 重叠 ⇒ 目标把 20 层从 13.9 s 压到 ~8 s（≈1000 tok/s），再叠加 attention 优化。
