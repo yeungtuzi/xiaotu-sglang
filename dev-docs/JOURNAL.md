@@ -9357,3 +9357,36 @@ RuntimeError: MUSA error: an illegal memory access was encountered
 3. **过渡期的稳定性措施**：给 `tmp/launch_pf1.sh` 加了 `CTX=<n>` 选项，
    可临时用 `--context-length 32768` 让超长请求被**拒绝**而不是把服务拖挂；
    等 fork 修好后再放开到 128k。
+
+## J265（2026-11-27）把嫌疑从「算子」排除：sparse MLA 与 KV 写入在 128k 尺寸下都正常
+
+### 1. 新建的最小复现（脱离服务，单次 < 1 分钟）
+
+- `tmp/probe_sparse_mla_long.py`：直接调用 fork 的 `flash_mla_sparse_fwd_musa`
+  （vLLM 可移植 Triton 稀疏 MLA），构造 N 个 KV、topk=512；
+- `tmp/probe_store_long.py`：直接调用 `store_v4`，用 V4 block 布局的分页 cache 与随机槽位。
+
+### 2. 结果（全部与服务状态无关，均通过）
+
+| 用例 | 结果 |
+|---|---|
+| MLA T=8192, N=40960, topk=512 | ok，输出 finite |
+| MLA T=8192, **N=131072** | **ok** |
+| MLA T=1, N=131072（decode） | ok |
+| store_v4 T=8192 / T=40960，slots=213248 | ok，抽样回读 8/8 |
+| store_v4 slots=2,000,000（1.1 GB cache） | ok |
+
+⇒ **算子本身在 128k 规模下没有越界**；问题在**编排层**（block table / SWA radix 池 / 调度），
+而不是 MLA 或写入 kernel。
+
+### 3. 复现脚本沉淀（可复用）
+
+- `tmp/probe_mla_sweep.sh`、`tmp/probe_store_sweep.sh`：一键跑上述扫描；
+- 注意：跑之前必须停服务（否则 60 GB 显存被占，探针会 OOM）。
+
+### 4. 下一步
+
+1. 直接探 `deepseek_v4_memory_pool.set_swa_key_buffer_radix_fused_n`：
+   用合成的 pool 对象 + `swa_loc`（含长序列的窗口环索引）跑一次写入，
+   确认 `swa_loc` 的取值范围是否会超出窗口池；
+2. 若编排层确认无误，则回到服务内做「每层前后同步」的慢速但精确的定位。
