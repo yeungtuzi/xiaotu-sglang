@@ -9978,3 +9978,30 @@ tail 路径把 attention 的行数裁到 `SWA_WINDOW=128`，但传给 MoE 的 `t
 1. 用 `MOE_DBG_SHAPE` 之外再加「**层号**」打印（`layer.layer_id`），确认崩溃前最后跑完的是第几层；
 2. 若停在 19→20 边界，则问题在 `write_tail_source_kv` 之后的**第一个 tail 层之前**的某些缓冲（如 `extra_k_cache`/compressed workspace 释放）；
 3. 另一条并行验证：CED=1 下跑**纯 decode 单 token**请求（T=1），看是否也崩 ⇒ 区分「prefill 段」与「输出/收尾段」。
+
+## J284（2026-11-27）层号定位：崩溃发生在 **L17 之后**（L18 入口前），且此时仍是 ratio-2 编码层
+
+### 证据（CED=1，MoE 开，1024 token）
+
+```
+[moe-shape] L=12 T=1024 ... L=17 T=1024   ← 最后一条
+→ RemoteDisconnected
+```
+
+- 崩溃点落在 **L17 的 MoE 计算（异步）或 L18 的 attention**；
+- 配置核对（`text_config`）：
+  - `compress_ratios = [0,0, 2×18(layers 2..19), 1×(layers 20..39)]`
+  - `engram_layer_ids = [1, 14]`
+  ⇒ L17/L18 都是 **ratio=2 的压缩编码层**，L20 才是 `candidate_source_layer_id`/`write_tail_source_kv` 的源层。
+
+### 与 SKIP=1 的对照仍然成立
+
+`MOE_SKIP=1` 同尺寸通过 ⇒ 触发量仍是「我们的 MoE 真的干活」；
+但 MoE 在 L0..L17 都正常 ⇒ 崩溃更可能在 **L17 MoE 与 L18 attention 的交界**（异步错误上报点），
+而不是某层 MoE 本身有逻辑错。
+
+### 下一步（两个一次能做完的对照）
+
+1. `MOE_SKIP=1` + 层号打印（把 `[moe-shape]` 换成 attention 侧入口打印）⇒ 确认 L18/L19 的 attention 在 CED 下是否能过；
+2. 若 attention 能过，则把 **MoE 分块缓冲**（`g13/g2` 双缓冲）从"跨层复用"改成"每层重新绑定/加 `record_stream`"，
+   验证是否为跨层缓冲与 compressed-KV workspace 的别名冲突。
