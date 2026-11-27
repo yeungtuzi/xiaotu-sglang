@@ -9940,3 +9940,12 @@ tail 路径把 attention 的行数裁到 `SWA_WINDOW=128`，但传给 MoE 的 `t
 2. 对照两种配置的 `torch.musa.memory_allocated/reserved`（CED 开/关各一次），确认是否发生回收；
 3. 若确认是分配交互：把 MoE 的分块缓冲改成**进程内常驻（一次分配、循环复用）**，并给 tail 的缓存加 `record_stream`/保持引用；
 4. 修完先 1024 验证，再 8192 取吞吐。
+
+## J282（2026-11-27）加 tail 生命周期追踪（`TAIL_TRACE=1`），准备一次拿到崩点前后全部证据
+
+- 在 `qfnmx_cpu_moe` 的 backend 补丁块里，对
+  `write_tail_source_kv / enter_late_layer_tail / exit_late_layer_tail / prefill_graph_enter_late_layer_tail`
+  加进入/退出打印（附带 `memory_allocated`；该 API 读的是 host 计数器，**不同步**，不影响捕获）；
+- 与 `MOE_DBG_SHAPE=1` 同时开启 ⇒ 可判断崩溃发生在：
+  ① tail 写入之前（编码器段）② tail 写入中 ③ tail 进入后首次 MoE；
+- 启动：`CED_REPLAY=1` + `MOE_SKIP=0`，先跑 1024，再看 8192。

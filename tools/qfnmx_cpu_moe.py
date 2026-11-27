@@ -253,6 +253,25 @@ def _install_step_timing() -> None:
                 return r
 
             _MQAL.forward = _mqal_forward
+            # J282：tail 生命周期追踪（env 门控），用于定位 CED+MoE 的设备级崩溃点
+            if _env("TAIL_TRACE") == "1":
+                _B = DeepseekV4AttnBackend
+                for _name in ("write_tail_source_kv", "enter_late_layer_tail",
+                              "exit_late_layer_tail", "prefill_graph_enter_late_layer_tail"):
+                    _f = getattr(_B, _name, None)
+                    if _f is None:
+                        continue
+                    def _mk(fn, nm):
+                        def _w(self, *a, **k):
+                            _m0 = torch.musa.memory_allocated() / 2**30 if torch.musa.is_available() else 0
+                            print(f"[tail] {nm} in  alloc={_m0:.2f}GiB", flush=True)
+                            r = fn(self, *a, **k)
+                            _m1 = torch.musa.memory_allocated() / 2**30 if torch.musa.is_available() else 0
+                            print(f"[tail] {nm} out alloc={_m1:.2f}GiB", flush=True)
+                            return r
+                        return _w
+                    setattr(_B, _name, _mk(_f, _name))
+                print("[tail] trace armed", flush=True)
             print("[ly] MQALayer.forward patched", flush=True)
         except Exception as _e:
             print(f"[ly] MQALayer patch failed: {_e}", flush=True)
