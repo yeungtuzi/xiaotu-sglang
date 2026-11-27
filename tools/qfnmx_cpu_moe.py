@@ -672,6 +672,7 @@ def _expand_fp4_to_fp8(packed: torch.Tensor, scales: torch.Tensor, lut) -> torch
 
 
 _BMM_FP8_MODE = {"m": None}
+_FP8_OK = {"v": True}
 
 
 def _bmm_fp8(a: torch.Tensor, b: torch.Tensor, m: int, n: int) -> torch.Tensor:
@@ -737,28 +738,40 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
         g2s = g2.index_select(0, sel)
         s13s = s13_g.index_select(0, sel) if s13_g is not None else None
         s2s = s2_g.index_select(0, sel) if s2_g is not None else None
-        if _env("MOE_FP8", "0") == "1" and s13s is not None and s2s is not None:
-            # J277：fp4→fp8（尺度折进数值），fp8 bmm，体积是 bf16 的一半
-            lut = _fp8_lut(dev)
-            w13_f8 = _expand_fp4_to_fp8(g13s, s13s, lut).transpose(1, 2)   # [gn,H,2I]
-            w2_f8 = _expand_fp4_to_fp8(g2s, s2s, lut).transpose(1, 2)      # [gn,I,H]
-            xg8, sx = _quant_rows(xg)
-            gu = _bmm_fp8(xg8, w13_f8, Mmax, 2 * I)
-            gu = gu * sx.unsqueeze(-1)
-            act = torch.nn.functional.silu(gu[..., :I]) * gu[..., I:]
-            act8, sa = _quant_rows(act)
-            y = _bmm_fp8(act8, w2_f8, Mmax, H)
-            y = y * sa.unsqueeze(-1)
-        else:
+        def _compute_bf16():
             w13_flat = _materialize(g13s.reshape(gn * 2 * I, -1),
                                     s13s.reshape(gn * 2 * I, -1) if s13s is not None else None)
             st["w13"][:gn].copy_(w13_flat.view(gn, 2 * I, H).transpose(1, 2))
             w2_flat = _materialize(g2s.reshape(gn * H, -1),
                                    s2s.reshape(gn * H, -1) if s2s is not None else None)
             st["w2"][:gn].copy_(w2_flat.view(gn, H, I).transpose(1, 2))
-            gu = torch.bmm(xg, st["w13"][:gn])
-            act = torch.nn.functional.silu(gu[..., :I]) * gu[..., I:]
-            y = torch.bmm(act, st["w2"][:gn])
+            _gu = torch.bmm(xg, st["w13"][:gn])
+            _act = torch.nn.functional.silu(_gu[..., :I]) * _gu[..., I:]
+            return torch.bmm(_act, st["w2"][:gn])
+
+        def _compute_fp8():
+            # J277：fp4→fp8（尺度折进数值），fp8 bmm，权重体积是 bf16 的一半
+            lut = _fp8_lut(dev)
+            w13_f8 = _expand_fp4_to_fp8(g13s, s13s, lut).transpose(1, 2)   # [gn,H,2I]
+            w2_f8 = _expand_fp4_to_fp8(g2s, s2s, lut).transpose(1, 2)      # [gn,I,H]
+            xg8, sx = _quant_rows(xg)
+            _gu = _bmm_fp8(xg8, w13_f8, Mmax, 2 * I)
+            _gu = _gu * sx.unsqueeze(-1)
+            _act = torch.nn.functional.silu(_gu[..., :I]) * _gu[..., I:]
+            act8, sa = _quant_rows(_act)
+            _y = _bmm_fp8(act8, w2_f8, Mmax, H)
+            return _y * sa.unsqueeze(-1)
+
+        if (_env("MOE_FP8", "0") == "1" and s13s is not None and s2s is not None
+                and _FP8_OK["v"]):
+            try:
+                y = _compute_fp8()
+            except Exception as _e:      # 首次失败即永久回落到 bf16，避免整场实验崩掉
+                _FP8_OK["v"] = False
+                print(f"[fp8-moe] disabled after error: {type(_e).__name__}: {_e}", flush=True)
+                y = _compute_bf16()
+        else:
+            y = _compute_bf16()
         
         for j, (e, o0, cj) in enumerate(batch):
             sel_tok = order[o0:o0 + cj]
