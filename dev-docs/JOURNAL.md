@@ -9814,3 +9814,30 @@ export EXTRA_OVERRIDE='--engram-config {"placement":"cpu"} --skip-server-warmup'
 ### 教训（已进 W6 自检清单）
 
 > 「启动后必须核对**进程命令行**，而不是只看脚本内容」——脚本里有 ≠ 进程收到了。
+
+## J277（2026-11-27）CED bounded replay 在 MUSA 上**崩溃**（首个小请求即设备级故障）
+
+### 事实
+
+- 启动参数已在**进程命令行**核实：`--engram-config / --skip-server-warmup / --enable-decoder-swa-bounded-replay` 三条齐全（PID 6952）；
+- 但 `batch3` 的 A 组（8192 bf16）跑到中途服务**直接消失**（无 Python traceback，只有 py-spy 权限失败日志），
+  随后所有 bench 都是 `Connection refused`；
+- 崩溃前 `[wall] T=8192 moe≈534 ms`、`[phase] h2d_dev=121.7 ms scale_dev=8.0 ms`（与 CED 关闭时量级接近）。
+
+### 对照
+
+| 配置 | 8192 prefill |
+|---|---|
+| CED 关（今日多次） | **399 tok/s**，稳定 |
+| CED 开（本轮） | **崩溃**（设备级，无 traceback）|
+
+⇒ 上游那条 bounded replay 路径**在 MUSA 上跑不通**（`DecoderReplayTail.maybe_create` 已因 `is_cuda()` 返回 None，
+说明它依赖的 CUDA 侧配套在 MUSA 缺失；tail 的 KV 写入/scatter 很可能用了 CUDA-only 假设）。
+
+### 下一步（按纪律：先查代码再跑）
+
+1. 静态排查 `deepseek_v4_replay_tail.py` / `write_tail_source_kv` / `LateLayerTail` 路径里的 `is_cuda()` /
+   `torch.cuda.*` / sm90 专用 kernel；
+2. 若确认有 CUDA-only 依赖：写 MUSA 等价实现（Triton-MUSA），或用 `LAUNCH_BLOCKING=1 + SKIP=1` 精确定位；
+3. 在修好之前，**不启用**该标志（回退到 399 tok/s 的稳定基线），prefill 提速转向
+   「fp8 MoE + 去掉每专家 Python 调用」这条同样能把 20 层预算压下来的路。
