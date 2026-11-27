@@ -9949,3 +9949,32 @@ tail 路径把 attention 的行数裁到 `SWA_WINDOW=128`，但传给 MoE 的 `t
 - 与 `MOE_DBG_SHAPE=1` 同时开启 ⇒ 可判断崩溃发生在：
   ① tail 写入之前（编码器段）② tail 写入中 ③ tail 进入后首次 MoE；
 - 启动：`CED_REPLAY=1` + `MOE_SKIP=0`，先跑 1024，再看 8192。
+
+## J283（2026-11-27）tail 生命周期跑完才崩；崩溃在 tail 之后，且 tail 层从未进入我们的 MoE
+
+### 证据（CED=1，MOE_SKIP=0，1024 token，`TAIL_TRACE=1` + `MOE_DBG_SHAPE=1`）
+
+```
+[tail] write_tail_source_kv in  alloc=57.07GiB
+[tail] write_tail_source_kv out alloc=57.07GiB
+[tail] enter_late_layer_tail in/out alloc=57.07GiB
+[tail] exit_late_layer_tail   in/out alloc=57.07GiB
+[moe-shape] T=1024 ids=(1024,6) ×3
+→ RemoteDisconnected（服务消失）
+```
+
+- **tail 三步全部完成**（写入源 KV → 进入 → 退出）；
+- `alloc` 全程恒定 57.07 GiB ⇒ **没有分配器回收/抖动**（J281 的 use-after-free 假设也被削弱）；
+- **从未出现 `T=128`** ⇒ decoder tail 层**根本没有调用我们的 MoE**；
+- 崩溃点因此落在：**tail 退出之后**（输出/采样/收尾），或**下一层/下一 chunk 的 encoder MoE**。
+
+### 与 SKIP=1 的对照（矛盾点）
+
+早前 `MOE_SKIP=1` 同一尺寸**通过**（1.71 s，598.7 tok/s）⇒ 「我们的 MoE 真的干活」是触发条件之一；
+但 tail 层没进我们的 MoE ⇒ 说明触发点在 **encoder 段的某次 MoE**，而不是 tail 段。
+
+### 下一步（明确、可执行）
+
+1. 用 `MOE_DBG_SHAPE` 之外再加「**层号**」打印（`layer.layer_id`），确认崩溃前最后跑完的是第几层；
+2. 若停在 19→20 边界，则问题在 `write_tail_source_kv` 之后的**第一个 tail 层之前**的某些缓冲（如 `extra_k_cache`/compressed workspace 释放）；
+3. 另一条并行验证：CED=1 下跑**纯 decode 单 token**请求（T=1），看是否也崩 ⇒ 区分「prefill 段」与「输出/收尾段」。
