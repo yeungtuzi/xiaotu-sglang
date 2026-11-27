@@ -10393,3 +10393,42 @@ R3 8192 → 20.65 s =>  396.6 tok/s  after R3 health=000（一时性）→ 最�
 1. **重启时把 `GPU_PREFILL_CHUNK` 从 16 提到 48/64**（fp8 下显存够），DMA 次数直接减 3–4×；
 2. 再扫 `bmm_n` 与 `BATCH_SCATTER`；
 3. 若仍不够，上 grouped 融合 kernel（qfn 路线）。
+
+## ⭐ J300（2026-11-28）590 tok/s 的分解：encoder 层 503 ms（MoE 226 + 其它 277），tail 层 64 ms
+
+### 实测分解（CED+fp8，`bmm_n=64`，`chunk=64`）
+
+**编码器层（T=8192，20 层）**
+```
+total_wall=503.5 ms
+  h2d_dev    = 123.7 ms   ← 权重 DMA（fp4 3.45 GB/层 ⇒ 27.9 GB/s，只有线速的一半！）
+  scale_dev  =  27.8 ms
+  expert_host=  44.9 ms
+  expert_dev =  30.1 ms
+  ⇒ MoE 合计 226 ms；其余 277 ms = attention/dense
+```
+
+**tail 层（T=128，20 层）**
+```
+total_wall=64 ms（我们 MoE 仅 14 ms，其余 ~50 ms 是 attention tail）
+```
+
+### 算账（20 层口径）
+
+| 组成 | 时间 |
+|---|---|
+| encoder 20 × 503 ms | 10.1 s |
+| tail 20 × 64 ms | 1.28 s |
+| 合计 ≈ | 11.4 s（实测 13.9 s，含编排开销） |
+
+目标 2000 tok/s = 4.1 s ⇒ 需要：
+- encoder 每层 **≤150 ms**（当前 503）——其中 MoE 226、其它 277；
+- tail 每层 ≤70 ms（当前 64，**已达标**）。
+
+### 三条可执行的优化（按收益）
+
+1. **h2d_dev 123.7 ms → ~63 ms**：fp4 权重 3.45 GB/层，当前只有 27.9 GB/s（线速 55.8）
+   ⇒ 说明**同一层的数据被搬了两遍（双缓冲）或未对齐**，修掉即省 60 ms/层 = **1.2 s**；
+2. **其它 277 ms（attention/dense）**：CED 无 MoE 时 20 层共 7.35 s = 367 ms/层，
+   说明 attention 本身就是大头；需要看 `[phase]` 之外的 profile（可考虑与 MoE 重叠）；
+3. **expert_dev 30 + expert_host 45 ms**：fp8 bmm 已经不错，进一步要靠 grouped 融合。
