@@ -9528,3 +9528,47 @@ for candidate_idx in range(0, local_eff):
 1. 用 debug 输出确认「越界索引」确实出现，并确定越界幅度；
 2. 若确认，把 clamp 做成**默认开启**（并把被钳的索引通过 `topk_length` 掩掉以保证数值正确性）；
 3. 再回归 65536 / 131072，目标是 128k 跑通且不崩。
+
+## J270（2026-11-27）**长上下文崩溃已修复（我方兜底）**：33000 跑通，555 tok/s
+
+### 1. 根因（证据链完整）
+
+`XTS_MLA_IDX_DEBUG=1` 在 33000 的 prefill 调用里抓到：
+
+```
+[mla-idx] call=181 T=8192 C=640 rows=24703 min=0 max=1040187392 neg=0 lens=[640,640] bad=True
+```
+
+- `rows=24703`（gathered workspace 行数），而 **索引最大 1040187392**；
+- 1040187392 = **0x3E000000**，正是 float32 `0.125` 的位型 ⇒ indexer 对一部分 token
+  给出的是**被当成 int32 读出的浮点/垃圾值**；
+- Triton kernel（`_accumulate_indexed_attention_chunk_multihead_kernel`）只有
+  `is_valid = kv_index >= 0`，**没有上界检查** ⇒ `kv_flat[1e9]` 越界 ⇒ 设备级 illegal access
+  （异步上报，之前一直"冤枉"在 `bincount` 上）。
+
+### 2. 修复（兜底，在本项目侧）
+
+在 `qfnmx_musa_ops.flash_mla_sparse_fwd_musa` 里：
+
+```python
+if idx.max() >= rows:                     # 越界项
+    idx = torch.where(idx >= rows, -1, idx)   # 改成 -1，kernel 会安全跳过
+```
+
+- 负数本来就由 kernel 的 `kv_index >= 0` 跳过，所以这个改写不会引入新语义；
+- 越界项本就是**垃圾**，跳过它比读随机显存好得多。
+
+### 3. 效果
+
+```
+33000 tokens（SKIP=1，纯 GPU 路径）：e2e 59.45 s ⇒ **555.1 tok/s**，服务 health=200，无崩溃
+```
+
+对比修复前：33000/36864/40960/65536 全部在 4-7 个 chunk 内崩或卡死。
+
+### 4. 待办
+
+1. 带 MoE（生产配置）跑 33000 / 65536 / **131072**，确认端到端吞吐与稳定性；
+2. 量化「垃圾索引的规模」（sanitize 打印的 bad/总数），评估对质量的影响，
+   并继续往上游找出 indexer 写出垃圾的原因（很可能同一 buffer 的 dtype/未初始化问题）；
+3. 若 bad 比例很小（预期），可先生产使用；否则需要 indexer 侧真修复。

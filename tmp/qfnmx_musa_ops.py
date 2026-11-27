@@ -179,13 +179,28 @@ def flash_mla_sparse_fwd_musa(
         _n = kv_flat.shape[0]
         _debug_seen = getattr(flash_mla_sparse_fwd_musa, "_seen", 0) + 1
         flash_mla_sparse_fwd_musa._seen = _debug_seen
-        if _debug_seen <= 40 or _debug_seen % 200 == 0:
-            _neg = int((idx < 0).sum())
-            print(f"[mla-idx] call={_debug_seen} T={idx.shape[0]} C={idx.shape[1]} "
-                  f"rows={_n} min={int(idx.min())} max={int(idx.max())} neg={_neg}",
+        _T = int(idx.shape[0])
+        _neg = int((idx < 0).sum())
+        _mx = int(idx.max())
+        _mn = int(idx.min())
+        _lens = topk_length if topk_length is not None else None
+        _lmin = int(_lens.min()) if _lens is not None else -1
+        _lmax = int(_lens.max()) if _lens is not None else -1
+        _bad = (_mx >= _n) or (_mn < -1)
+        if _bad or (_T > 1 and _debug_seen <= 60) or _debug_seen % 200 == 0:
+            print(f"[mla-idx] call={_debug_seen} T={_T} C={idx.shape[1]} rows={_n} "
+                  f"min={_mn} max={_mx} neg={_neg} lens=[{_lmin},{_lmax}] bad={_bad}",
                   flush=True)
-        if bool((idx >= _n).any()) and _os.environ.get("XTS_MLA_IDX_CLAMP", "0") == "1":
-            idx = idx.clamp_(0, _n - 1)
+        if _mx >= _n:
+            # J269：indexer 会给出**越界垃圾索引**（实测 max=1040187392 = 0x3E000000，
+            # 显然是 fp32 位型被当成 int32 读出）。Triton kernel 只有 `kv_index >= 0`
+            # 的判据、没有上界检查 ⇒ 直接越界访存。
+            # 这里把越界项改成 -1（kernel 会安全跳过），既不崩、也不会读到错误行；
+            # 真正的修复要在 indexer 侧，本处是兜底。
+            _nbad = int((idx >= _n).sum())
+            print(f"[mla-idx] sanitize call={_debug_seen} bad={_nbad}/{idx.numel()} "
+                  f"rows={_n} max={_mx}", flush=True)
+            idx = torch.where(idx >= _n, torch.full_like(idx, -1), idx)
     T, H, D = q.shape
     assert kv_flat.shape[-1] == D, f"kv dim {kv_flat.shape[-1]} != q dim {D}"
 
