@@ -1,3 +1,9 @@
+# 0. ⭐ 通用纪律在 workspace 级
+
+- QA 错题本：`/root/lvllm/USER_QA_LEDGER.md`（原 xiaotu-llm 台账已迁入，append-only）
+- 铁律：`/root/lvllm/IRON_RULES.md`（含 W1 CED 20 层口径 / W2 重启纪律 / W3 禁 coredump / W4 MUSA 平台 / W5 记录纪律）
+- ⛔ 不许在项目里另建 QA 账本或铁律副本；项目 AGENTS.md 只写项目特有内容。
+
 
 ## 0. ⛔ 铁律：ds41f 是 causal encoder-decoder，**prefill 只用前 20 层**
 
@@ -36,8 +42,9 @@
 
 ## 0.0 纠错台账（必读）
 
-用户纠正过的条目统一记在**兄弟仓库的既有台账**：`repos/xiaotu-llm/dev-docs/USER_QA_LEDGER.md`
-（append-only，格式 `## #NNN 用户<动作>：<主题>（日期）` + 用户原话/我当时在做什么/这句话改变了什么/我当时错在哪/证据/泛化判据）。
+用户纠正过的条目统一记在**workspace 级台账**：`/root/lvllm/USER_QA_LEDGER.md`（原 xiaotu-llm 台账已迁入，append-only）
+（格式 `## #NNN 用户<动作>：<主题>（日期）` + 用户原话/我当时在做什么/这句话改变了什么/我当时错在哪/证据/泛化判据）。
+铁律见 `/root/lvllm/IRON_RULES.md`（W1–W5）。
 ⛔ **不许在本仓库另建 QA 账本**（2026-11-27 已被用户纠正一次）。动手前先读该台账最近条目。
 
 ## 0.1 当前唯一目标（2026-11-27 起）
