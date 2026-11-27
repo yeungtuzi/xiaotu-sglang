@@ -9479,3 +9479,52 @@ RuntimeError: MUSA error: an illegal memory access was encountered
 - GPU4-7 是别人（或厂商验证）的 1 年压力测试容器，**不归我们控制**，不建议动它；
 - AR 带宽本身达标（25.4 GB/s），若 TP=2 表现差，应先看「小消息延迟 × 每层 2 次 AR × 40 层」的量级，
   以及 CPU 抢占带来的抖动；需要时可用 `taskset` 给我们自己的进程留出专用核组做对照实验。
+
+## J269（2026-11-27）**长上下文根因定位到 sparse MLA 的 Triton kernel**：索引越界
+
+### 1. 决定性证据（`MUSA_LAUNCH_BLOCKING=1` + SKIP=1 跑 33000）
+
+强制同步后，错误被归到真正的调用点：
+
+```
+deepseek_v4_backend.py:4491  _forward_attention
+deepseek_v4_backend.py:4760  _forward_prefill_sparse
+flash_mla_interface.py:170   flash_mla_sparse_fwd
+qfnmx_musa_ops.py:182        flash_mla_sparse_fwd_musa
+/h/shim/vllm/.../sparse_mla_kernels.py:1203  accumulate_indexed_sparse_mla_attention_chunk
+RuntimeError: Triton Error [MUSA]: an illegal memory access was encountered
+```
+
+### 2. 读 kernel 后的机制
+
+`_accumulate_indexed_attention_chunk_multihead_kernel`（shim 第 995 行起）：
+
+```python
+valid_len = tl.load(lens_ptr + token_idx)
+local_eff = min(num_candidates, max(valid_len - candidate_offset, 0))
+for candidate_idx in range(0, local_eff):
+    kv_index = tl.load(indices_ptr + ...)
+    is_valid = kv_index >= 0          # ← 只挡负数，**没有上界检查**
+    if is_valid:
+        kv = tl.load(kv_flat_ptr + kv_index * stride_kv_t + ...)
+```
+
+⇒ 只要 indexer 给出的某个索引 **≥ kv_flat 的行数**（长上下文下压缩段/窗口段拼接的 workspace 与
+索引基准不一致时很可能发生），就会越界读显存 ⇒ 设备级 illegal access（异步上报，之前都"冤"到 bincount 上）。
+
+对比：同文件里 Q8KV8 的变体（`_forward_prefill_sparse` 的 q8 分支）**专门**把负索引映射到 sentinel 行、
+并给 workspace 多留 1 行，说明作者知道索引可能非法；但 MUSA 走的
+`flash_mla_sparse_fwd` 路径**没有做这层保护**。
+
+### 3. 本轮改动（可回退）
+
+- `qfnmx_musa_ops.py`（仓库 `tmp/qfnmx_musa_ops.py`）加：
+  - `XTS_MLA_IDX_DEBUG=1`：打印每次调用的 `rows/min/max/neg`，确认是否真的越界；
+  - `XTS_MLA_IDX_CLAMP=1`：把 `idx` 钳到 `[0, rows-1]`（负索引交给 kernel 自己的 `>=0` 判断跳过）。
+- 已部署，正在跑 33000（SKIP=1）验证：先看 debug 输出的 max 是否 > rows。
+
+### 4. 下一步
+
+1. 用 debug 输出确认「越界索引」确实出现，并确定越界幅度；
+2. 若确认，把 clamp 做成**默认开启**（并把被钳的索引通过 `topk_length` 掩掉以保证数值正确性）；
+3. 再回归 65536 / 131072，目标是 128k 跑通且不崩。
