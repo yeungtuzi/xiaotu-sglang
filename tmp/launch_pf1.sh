@@ -21,5 +21,6 @@ export XTS_STEP_TIMING=1
 export XTS_PHASE_TIMING=1
 export XTS_PHASE_CLS=${PHASE_CLS:-0}
 export XTS_MOE_TIMING=1
+if [ -n "${CTX:-}" ]; then export EXTRA_OVERRIDE="--engram-config {\"placement\":\"cpu\"} --skip-server-warmup --context-length ${CTX}"; fi
 export LOG=/h/probe/ds41f_${TAG}.log
 bash /h/launch_ds41f.sh

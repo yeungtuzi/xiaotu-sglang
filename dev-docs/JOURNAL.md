@@ -9323,3 +9323,37 @@ RuntimeError: MUSA error: an illegal memory access was encountered
    - 通过 ⇒ 边界确实是 32768，下一步在 fork 里找 2^15 相关的索引/缓冲；
    - 不通过 ⇒ 之前的"通过"是偶发，需要按 chunk 数继续二分（8192×N）；
 2. 若是位宽问题，优先检查 decode 的 KV 索引（block_table / seq_len / topk indices）的 dtype。
+
+## J264（2026-11-27）基线复核 + 长上下文现状（诚实状态）
+
+### 1. 基线复核（恢复 pf1，health=200）
+
+```
+8192 warm: 20.57 / 20.62 s ⇒ **397.8 tok/s**（cold 69.05 s）
+```
+
+与 J252 的 398 一致 ⇒ 本轮的 id 范围修复（J259/J257）**不影响性能**，可以保留在生产代码里。
+
+### 2. 长上下文现状（未解决，已定位到 fork 侧）
+
+- ≤32768（4 个 chunk）多次通过（最好一次 135.8 s / 241 tok/s）；
+- >32768：**两种失败**——跨 chunk 的"设备队列挂死"（主线程卡在 `bincount` 等队列）
+  或设备级 `illegal memory access`（traceback 落在 `_compute_kv_to_cache → set_swa_key_buffer_radix_fused_n
+  → fused_k_norm_rope_store_musa → store_v4`）；
+- **把我们的 MoE 整个关掉（SKIP=1）依然会炸** ⇒ 至少有一半原因在 fork 自身；
+- 已排除的假设：MoE 的负/垃圾 id（已修）、`store_v4` 自身越界检查、pinned 内存耗尽
+  （`Unevictable` 仅 39 MB）、watchdog（已放到 1800 s）、`--disable-hybrid-swa-memory`（启动即失败）。
+
+### 3. 服务启动偶发失败（记录）
+
+近期多次出现"加载完成后 child sigquit / coredump 触发"导致启动失败，
+同一配置重试即可启动 ⇒ 运行环境也有一点不稳定，做长上下文实验要留重试。
+
+### 4. 下一步
+
+1. **做一个脱离服务的最小复现**（脚本只跑 attention + KV 写入，40k token 一次），
+   这样单次迭代 < 1 分钟，比每次重启服务（9 分钟）快一个数量级；
+2. 用最小复现二分到具体 kernel（重点：sparse MLA decode 与 SWA 写入的 index 范围）；
+3. **过渡期的稳定性措施**：给 `tmp/launch_pf1.sh` 加了 `CTX=<n>` 选项，
+   可临时用 `--context-length 32768` 让超长请求被**拒绝**而不是把服务拖挂；
+   等 fork 修好后再放开到 128k。
