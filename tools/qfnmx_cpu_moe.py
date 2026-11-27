@@ -254,6 +254,24 @@ def _install_step_timing() -> None:
 
             _MQAL.forward = _mqal_forward
             # J282：tail 生命周期追踪（env 门控），用于定位 CED+MoE 的设备级崩溃点
+            # J294：CED 收尾崩溃的候选修复 —— exit_late_layer_tail 之后显式同步，
+            # 避免 tail 元数据在设备 kernel 仍在飞行时被 GC 析构（backend 里没有任何显式释放）。
+            # TAIL_SYNC=1 只加同步（安全，代价毫秒级）；TAIL_DROP=1 额外断开引用（更强，但可能影响后续路径）。
+            if _env("TAIL_SYNC") == "1":
+                _orig_exit = getattr(DeepseekV4AttnBackend, "exit_late_layer_tail", None)
+                if _orig_exit is not None:
+                    def _exit_sync(self, saved, forward_batch, *a, **k):
+                        _r = _orig_exit(self, saved, forward_batch, *a, **k)
+                        try:
+                            torch.musa.synchronize()
+                            if (_env("TAIL_DROP") == "1"
+                                    and getattr(forward_batch, "late_layer_tail", None) is not None):
+                                forward_batch.late_layer_tail = None
+                        except Exception as _e:
+                            print(f"[tail-sync] warn: {_e}", flush=True)
+                        return _r
+                    DeepseekV4AttnBackend.exit_late_layer_tail = _exit_sync
+                    print(f"[tail-sync] armed sync=1 drop={_env('TAIL_DROP','0')}", flush=True)
             if _env("TAIL_TRACE") == "1":
                 _B = DeepseekV4AttnBackend
                 for _name in ("write_tail_source_kv", "enter_late_layer_tail",

@@ -10215,3 +10215,34 @@ after R1 health=000                    ← 请求刚返回，服务就没了
    batch.late_layer_tail = None  # 断开引用，避免后续 GC 悬空
    ```
 2. 若 1 有效，再考虑用 `record_stream()` 替代全同步以省时间（同步本身在 2000 tok/s 预算内可接受，先求稳定）。
+
+## J294（2026-11-28）实现 CED 收尾修复钩子（`TAIL_SYNC` / `TAIL_DROP`），待下一次启动验证
+
+### 依据（J292/J293）
+
+- 崩溃稳定发生在**请求响应之后**；
+- `deepseek_v4_backend.py` 里**没有任何显式释放 tail 元数据**的代码（`late_layer_tail = None` /
+  `close_late_layer` / `free_late` 全无命中）⇒ 靠 GC 析构；
+- `exit_late_layer_tail(self, saved, forward_batch)` **拿得到 batch** ⇒ 可在其后做确定性收尾。
+
+### 实现（`tools/qfnmx_cpu_moe.py`，env 门控）
+
+```python
+if TAIL_SYNC == "1":
+    # 包住 DeepseekV4AttnBackend.exit_late_layer_tail
+    r = orig(self, saved, forward_batch)
+    torch.musa.synchronize()                       # 等 tail kernel 落地
+    if TAIL_DROP == "1" and forward_batch.late_layer_tail is not None:
+        forward_batch.late_layer_tail = None       # 断开引用，杜绝 GC 悬空
+```
+
+- `TAIL_SYNC=1`：只同步（安全，毫秒级）；
+- `TAIL_DROP=1`：额外断引用（更强，需观察是否影响后续路径）。
+
+已部署 `/h/sglang-sqa/.../qfnmx_cpu_moe.py`（sha256 ok）。
+
+### 下次启动的验证序列（一次启动三组）
+
+1. `CED=1, bf16, TAIL_SYNC=1` → 3×8192，要求全程 `health=200`；
+2. 若 1 通过，加 `TAIL_DROP=1` 复测（判断是否需要断引用）；
+3. 两者都过 → 开 `MOE_FP8=1` 复测吞吐。
