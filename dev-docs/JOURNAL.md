@@ -10535,3 +10535,12 @@ SPLIT_FAST=0
 1. 抽 `_dump_layers()` 并在所有入口调用 → 得到 `attn=` 与 `moe=` 的每层对照；
 2. 据此判断 attention（277 ms/层）里 indexer 与 flash-mla 各占多少；
 3. 再决定是「跨层预取」优先，还是「attention kernel 优化」优先。
+
+## J305（2026-11-28）`_dump_layers()` 已抽成公共辅助函数并挂到**全部 4 个 MoE 入口**
+
+- 新增 `_dump_layers(tag)`（`DUMP_LAYERS=1` 时打印 `[layers] L<id>:attn_n=..,attn=..ms,moe_n=..`）；
+- 在 4 处 `[moe-shape]` 打印块之后各调用一次 ⇒ 无论 prefill 走哪条前进路径都会输出；
+- 已在本地通过 `ast.parse` 并部署到 `/h/sglang-qsa/.../qfnmx_cpu_moe.py`（sha256 ok）。
+
+⚠️ **改动需重启才生效**（模块已 import）。下次启动即可拿到逐层 attention/MoE 对照，
+用于判断 277 ms/层 的 attention 里 indexer vs flash-mla 各占多少。

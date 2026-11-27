@@ -548,6 +548,7 @@ def gpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
         except Exception:
             _lid = -1
         print(f"[moe-shape] L={_lid} T={hidden_states.shape[0]} ids={tuple(ids.shape)}", flush=True)
+        _dump_layers(f"L={_lid}")
     if _env("MOE_DBG_SHAPE") == "1":
         # J281：CED tail 下 attention 行数被裁到 SWA_WINDOW，而 topk ids 可能是整段行数；
         # 这里只做**一次性**诊断打印（不 .item()/不 max()，避免额外同步）。
@@ -862,6 +863,7 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         except Exception:
             _lid = -1
         print(f"[moe-shape] L={_lid} T={hidden_states.shape[0]} ids={tuple(ids.shape)}", flush=True)
+        _dump_layers(f"L={_lid}")
     K = ids.shape[1]
     flat_ids = ids.reshape(-1)
     flat_w = wts.reshape(-1)
@@ -1257,6 +1259,7 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
         except Exception:
             _lid = -1
         print(f"[moe-shape] L={_lid} T={hidden_states.shape[0]} ids={tuple(ids.shape)}", flush=True)
+        _dump_layers(f"L={_lid}")
     E = int(layer.w13_weight.shape[0])
     I = int(layer.w2_weight.shape[-1]) * 2
 
@@ -1449,6 +1452,7 @@ def gpu_moe_forward_pipelined(layer, hidden_states: torch.Tensor, topk_output):
         except Exception:
             _lid = -1
         print(f"[moe-shape] L={_lid} T={hidden_states.shape[0]} ids={tuple(ids.shape)}", flush=True)
+        _dump_layers(f"L={_lid}")
     K = ids.shape[1]
     flat_ids = ids.reshape(-1)
     flat_w = wts.reshape(-1)
@@ -1815,6 +1819,19 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
 _PROGRESS = {"n": 0}
 _TICK_PREV = {}
 _LY = {}
+
+def _dump_layers(tag=""):
+    """J305：把逐层 attn/moe 统计打到日志（env DUMP_LAYERS=1）。挂在**所有** MoE 入口，避免只在某条路径生效。"""
+    if _env("DUMP_LAYERS") != "1":
+        return
+    try:
+        rows = " ".join(
+            f"L{k}:attn_n={v['n']},attn={v['attn']*1000:.0f}ms,moe_n={v['moe']}"
+            for k, v in sorted(_LY.items())
+        )
+        print(f"[layers] {tag} {rows}", flush=True)
+    except Exception:
+        pass
 
 
 def _install_stall_dump() -> None:
