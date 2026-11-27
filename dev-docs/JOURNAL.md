@@ -10520,3 +10520,18 @@ SPLIT_FAST=0
 1. 读代码确认 `DUMP_LAYERS` 的触发条件，拿到 attention 分解（indexer / flash-mla / compress）；
 2. 实现按 chunk 的**跨层滚动预取**（流 2 + event），把 124 ms/层的 DMA 藏进 attention；
 3. 目标：13.9 s → ~8 s（≈1000 tok/s），再冲 2000。
+
+## J304（2026-11-28）为什么 `DUMP_LAYERS` 没输出：它被放在了**不在热路径**的函数里
+
+- `DUMP_LAYERS` 的打印块位于 `gpu_moe_forward_bulk()` 的**入口**（`qfnmx_cpu_moe.py:838`），
+  且每次打印后 `_LY.clear()`；
+- 但实际 prefill 走的是另一个入口（`[moe-shape]`/`[phase]` 都出现在 4 处，说明有 4 个前进函数，
+  bulk 只是其中之一），所以该打印从未触发；
+- ⇒ 修法：把 DUMP 块抽成 `_dump_layers(tag)` 辅助函数，在**4 个入口**都调用（或在 `MQALayer.forward`
+  的补丁里统一在每层结束时调用），而不是只挂在 bulk 上。
+
+### 下一步（一次启动可拿全数据）
+
+1. 抽 `_dump_layers()` 并在所有入口调用 → 得到 `attn=` 与 `moe=` 的每层对照；
+2. 据此判断 attention（277 ms/层）里 indexer 与 flash-mla 各占多少；
+3. 再决定是「跨层预取」优先，还是「attention kernel 优化」优先。
