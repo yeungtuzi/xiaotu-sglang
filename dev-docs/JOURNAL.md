@@ -10432,3 +10432,31 @@ total_wall=64 ms（我们 MoE 仅 14 ms，其余 ~50 ms 是 attention tail）
 2. **其它 277 ms（attention/dense）**：CED 无 MoE 时 20 层共 7.35 s = 367 ms/层，
    说明 attention 本身就是大头；需要看 `[phase]` 之外的 profile（可考虑与 MoE 重叠）；
 3. **expert_dev 30 + expert_host 45 ms**：fp8 bmm 已经不错，进一步要靠 grouped 融合。
+
+## J301（2026-11-28）更正 J300 的一个错误判断：h2d **已经在线速**，真正的瓶颈是 attention
+
+### 更正
+
+J300 里我写「h2d 27.9 GB/s，只有线速一半」——**算错了**：
+- 每层 fp4 专家权重 = **6.9 GB**（不是 3.45 GB）；
+- `h2d_dev = 123.7 ms` ⇒ 6.9 GB / 0.1237 s = **55.8 GB/s = PCIe 线速**；
+- ⇒ **DMA 已经是硬件极限，没有优化空间**（20 层 × 123.7 ms = 2.47 s，正好对上 2.5 s 理论下限）。
+
+### 真正的瓶颈（重新排序，20 层口径）
+
+| 项 | 每层 | 20 层合计 | 说明 |
+|---|---|---|---|
+| MoE DMA | 124 ms | 2.47 s | **硬件极限，不可再降** |
+| attention + dense（encoder） | **277 ms** | **5.54 s** | ★ 最大可优化项 |
+| tail 层（attention+MoE） | 64 ms | 1.28 s | 已接近 |
+| MoE 其它（scale/host/dev） | 102 ms | 2.03 s | 次优 |
+
+⇒ 即使把 MoE 其它项压到 0，只要 attention 仍是 277 ms/层，8192 也只能到
+`(124+277)×20 = 8.0 s ≈ 1020 tok/s`；要达到 2000 tok/s（4.1 s），**必须同时**：
+1. 让 attention 与 DMA **重叠**（两者互不依赖，当前是串行）；
+2. 把 attention 本身从 367 ms/层（无 MoE 时的实测）压下来。
+
+### 下一步
+
+1. 先量 attention 在 T=8192 的分解（flash-mla / indexer / compress 各多少）；
+2. 做「层间重叠」：第 k 层 attention 时启动第 k+1 层的权重 DMA（双缓冲跨层）。
