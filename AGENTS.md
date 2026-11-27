@@ -23,8 +23,13 @@
 3. ds41f 的上游事实（2026-11-27 核对）：
    - SGLang **Day-0 支持 DeepSeek-V4.1**（2026-09-08），集成 PR #38798，正式随 **v0.5.21**（2026-10-02）发布；
    - V4.1 的代码位于 `srt/models/deepseek_v4.py` + `deepseek_v4_dspark.py`；
-   - **v0.5.23**（2026-11-01）才加入「decoder replay tail layers 走 CUDA 图」，8K prefill +33%（GB300 TP4）——
-     该优化是 CUDA 图路径，MUSA 拿不到，只能拿非图版 bounded replay。
+   - **v0.5.23**（2026-11-01）才加入「decoder replay tail layers 走 CUDA 图」，8K prefill +33%（GB300 TP4）。
+     ⚠️ **不要以为 MUSA 拿不到图**：本项目（qfn 阶段）已经在 MUSA 上实现了**零分配图捕获**——
+     `patches/musa_graph_arena.py`（1063 行，arena 分配器）+ `patches/musa_graph_alloc/`（arena_alloc.c /
+     install_arena_alloc.py / sitecustomize.py）+ `probe/gcap_poc.py`（48 层小算子链 4.36→1.50 ms，2.90×），
+     且 qfn 生产用 `--cuda-graph-backend-decode full` 跑通、并修好了「捕获期流必须解析」的问  题。
+     ⇒ ds41f 的 prefill（含 CED tail replay）同样**应该走图捕获**，只是需要用 arena 分配器 +
+     捕获期流解析那套已经验证过的做法，而不是以「MUSA 无图」为由放弃。
 4. 模型卡事实：`model_type=deepseek_v41`、`architectures=[DeepseekV41ForCausalLM]`、
    `text_config.model_type=deepseek_v41_text`，含 `kv_source_layer_ids/index_source_layer_ids/
    candidate_source_layer_id/engram_layer_ids/dspark_target_layer_ids`。
