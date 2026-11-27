@@ -10147,3 +10147,32 @@ MOE_FP8=1
 
 ⇒ 下一步必须先解决 **CED 路径的崩溃**（tail 收尾/第二次请求），否则吞吐数字没有意义；
    稳定性修好后，再叠图捕获把 20 层 tail 的开销压下去。
+
+## J291（2026-11-28）CED 稳定性二分结果：**崩在第一个 8192 请求内**（不是收尾、也不是第二请求）
+
+### 实测（`ced_stability.sh`，CED=1 + fp8）
+
+```
+startup health=200
+== R1 8192   → RemoteDisconnected
+after R1 health=000        ← 第一个请求就崩
+== R2 1024   → Connection refused
+== R3 8192   → Connection refused
+```
+
+### 与 CED+bf16 的差别（J286）
+
+| 配置 | R1 8192 |
+|---|---|
+| CED + **bf16** | 出数 147.7 tok/s，随后崩（J290） |
+| CED + **fp8** | **R1 请求内就崩**（本轮） |
+
+⇒ 崩溃点在 **tail 层（T=128）走我们 MoE 的那段**，且 fp8 让它更早暴露；
+  「收尾崩 / 第二请求崩」两个假设**都被排除**。
+
+### 下一步（聚焦 tail 层 T=128 的 MoE）
+
+1. tail 层 T=128 走的是 hit-set 路径（`DENSE_MIN_T=4096` 门控），**不是** dense 路径；
+2. 用 `MOE_DBG_SHAPE=1` 复跑可知 tail 层是否进入 MoE；若进入即崩 ⇒ 直接在该路径加
+   `torch.musa.synchronize()` 分段定位（捕获区外，合法）；
+3. fp8 与 bf16 的差别说明：**先修 bf16 下的 tail MoE**（它至少能跑完一次），再上 fp8。
