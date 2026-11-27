@@ -9912,3 +9912,31 @@ tail 路径把 attention 的行数裁到 `SWA_WINDOW=128`，但传给 MoE 的 `t
 2. 按上游语义对齐：tail 路径下应当只处理 `hidden_states.shape[0]` 行，
    并且 `flat_ids` 的 token 维度必须与之一致（越界项改写成哨兵/丢弃）；
 3. 修好后先用 1024-token 验证通过，再跑 8192 取吞吐。
+
+## J281（2026-11-27）形状假设被证伪：`T==ids` 一致，但 CED+MoE 仍在 1024 token 崩
+
+### 诊断输出（`MOE_DBG_SHAPE=1`，CED 开）
+
+```
+[moe-shape] T=1024 ids=(1024, 6) wts=(1024, 6)   ×4 次
+```
+
+- **hidden_states 行数与 topk ids 行数完全一致** ⇒ J280 的「tail 行数 vs topk 行数错配」假设**不成立**；
+- 请求仍然 `RemoteDisconnected`（服务消失），且**没有任何 `T=128` 的 moe-shape 行** ⇒ 崩在 tail 层真正进入 MoE 之前，
+  或在 tail 第一次调用 MoE 的那一瞬间；
+- 没有 `Triton Error / illegal` 文本 ⇒ 仍是**无 traceback 的设备级崩溃**（SIGSEGV/abort 类）。
+
+### 结合 SKIP=1 能过 ⇒ 崩溃由「我们的 MoE 真正干活」触发
+
+新增首要嫌疑：**显存分配与 tail 缓存的交互**
+- 我们的 MoE 每个专家块会申请/释放 1.15 GB 级设备缓冲（`g13/g2` 双缓冲 + fp8/bf16 物化）；
+- CED tail 路径额外持有 `LateLayerTail` 的缓存张量（`tail.rows`、compressed/swa workspace）；
+- 若分配器在我们的分配后回收了仍被 tail 引用的块（或反之），就是典型的 **use-after-free ⇒ 设备级崩溃**，
+  正好符合「无 traceback、SKIP 时消失」。
+
+### 下一步（按顺序，不再猜）
+
+1. env 门控打印 tail 生命周期：`write_tail_source_kv` 进入/退出、`enter/exit_late_layer_tail`、每层 tail 行数；
+2. 对照两种配置的 `torch.musa.memory_allocated/reserved`（CED 开/关各一次），确认是否发生回收；
+3. 若确认是分配交互：把 MoE 的分块缓冲改成**进程内常驻（一次分配、循环复用）**，并给 tail 的缓存加 `record_stream`/保持引用；
+4. 修完先 1024 验证，再 8192 取吞吐。

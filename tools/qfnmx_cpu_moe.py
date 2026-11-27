@@ -504,6 +504,17 @@ def gpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
     I = int(layer.w2_weight.shape[-1]) * 2
     ids = topk_output.topk_ids.to(torch.long)
     wts = topk_output.topk_weights.to(torch.float32)
+    if _env("MOE_DBG_SHAPE") == "1":
+        # J281：CED tail 行数 vs topk 行数（只打印，不做 .item()/max()，避免同步）
+        print(f"[moe-shape] T={hidden_states.shape[0]} ids={tuple(ids.shape)} wts={tuple(wts.shape)}", flush=True)
+    if _env("MOE_DBG_SHAPE") == "1":
+        # J281：CED tail 下 attention 行数被裁到 SWA_WINDOW，而 topk ids 可能是整段行数；
+        # 这里只做**一次性**诊断打印（不 .item()/不 max()，避免额外同步）。
+        try:
+            print(f"[moe-shape] hidden_T={hidden_states.shape[0]} ids={tuple(ids.shape)} "
+                  f"wts={tuple(wts.shape)}", flush=True)
+        except Exception:
+            pass
     K = ids.shape[1]
     flat_ids = ids.reshape(-1)
     flat_w = wts.reshape(-1)
@@ -803,6 +814,9 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
     I = int(layer.w2_weight.shape[-1]) * 2
     ids = topk_output.topk_ids.to(torch.long)
     wts = topk_output.topk_weights.to(torch.float32)
+    if _env("MOE_DBG_SHAPE") == "1":
+        # J281：CED tail 行数 vs topk 行数（只打印，不做 .item()/max()，避免同步）
+        print(f"[moe-shape] T={hidden_states.shape[0]} ids={tuple(ids.shape)} wts={tuple(wts.shape)}", flush=True)
     K = ids.shape[1]
     flat_ids = ids.reshape(-1)
     flat_w = wts.reshape(-1)
@@ -1186,6 +1200,9 @@ def gpu_moe_forward_fused(layer, hidden_states: torch.Tensor, topk_output):
     T, H = x.shape
     ids = topk_output.topk_ids.to(torch.long)
     wts = topk_output.topk_weights.to(torch.float32)
+    if _env("MOE_DBG_SHAPE") == "1":
+        # J281：CED tail 行数 vs topk 行数（只打印，不做 .item()/max()，避免同步）
+        print(f"[moe-shape] T={hidden_states.shape[0]} ids={tuple(ids.shape)} wts={tuple(wts.shape)}", flush=True)
     E = int(layer.w13_weight.shape[0])
     I = int(layer.w2_weight.shape[-1]) * 2
 
@@ -1371,6 +1388,9 @@ def gpu_moe_forward_pipelined(layer, hidden_states: torch.Tensor, topk_output):
     T, H = x.shape
     ids = topk_output.topk_ids.to(torch.long)
     wts = topk_output.topk_weights.to(torch.float32)
+    if _env("MOE_DBG_SHAPE") == "1":
+        # J281：CED tail 行数 vs topk 行数（只打印，不做 .item()/max()，避免同步）
+        print(f"[moe-shape] T={hidden_states.shape[0]} ids={tuple(ids.shape)} wts={tuple(wts.shape)}", flush=True)
     K = ids.shape[1]
     flat_ids = ids.reshape(-1)
     flat_w = wts.reshape(-1)
