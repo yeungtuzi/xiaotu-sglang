@@ -8996,3 +8996,35 @@ expert_host=171-178ms  expert_dev=98ms  total_wall=605-612ms
 1. 在 fork 的 `deepseek_v4.py` 层 forward 加计时点，量出 attention 与 dense 各占多少；
 2. 若 attention 为主：看 sparse MLA prefill 能否走融合/厂商算子；
 3. 若 dense 为主：确认是否走了 fp8 GEMM。
+
+## J253（2026-11-27）归因尝试：attention 只占 10%；fused / bmm 两条备选路都更差
+
+### 1. 归因（`XTS_PHASE_CLS=1` + 新增监听 `MQALayer`）
+
+在最优配置（DENSE_ALL=1 / DOUBLE=1 / chunk=64，T=8192，397.5 tok/s）下，每个 MoE 入口打印增量：
+
+```
+[cls-pre] DeepseekV2MoE=475.2  FusedMoE=474.1  MQALayer=51.6  DeepseekV2MLP=0.5
+```
+
+- **MQALayer（整个 attention 块，含 q/kv 投影）= 51.6 ms/层**，40 层 ≈ 2.1 s；
+- 每层 e2e ≈ 515 ms，其中 MoE 段 475 ms ⇒ **MoE 占 92%，attention+dense 只占 10%**；
+- 与早先「MoE 跳过 = 14.2 s（355 ms/层）」的结果**不一致**（若 attention 只有 52 ms，跳过后不应还要 355 ms）。
+  这个矛盾说明：跳过后仍有 ~300 ms/层的**未被任何钩子覆盖的路径**（fork 的 hc_boundary / residual /
+  量化 glue 等，按 token 线性增长 ⇒ 是计算而非纯 Python 固定开销）。**留作下一轮专项**。
+
+### 2. 两条备选实现（干净服务实测，均更差）
+
+| 配置 | tok/s | 备注 |
+|---|---:|---|
+| bulk + DOUBLE + chunk64（最优） | **397–398** | expert_host 135 / expert_dev 95 ms/层 |
+| `MOE_KERNEL=fused`（J191 融合内核） | 219 | `fused gpu: last_device=574.7 ms`，该内核在此 T 下反而慢 |
+| `BMM_CHUNK=64`（分组 bmm） | 337 | padding 浪费，expert_dev 173 ms |
+
+### 3. 结论与下一步
+
+- prefill 保持 **398 tok/s**（+27% vs 历史基线）；
+- 下一步优先级改为：
+  1. **128k 上下文跑通性**（硬指标，目前完全没验证过，风险最高）；
+  2. 归因那「跳过后仍有 300 ms/层」的隐藏路径（若找到，可能同时改善 decode）；
+  3. MoE 的 fp8 计算（可再省 ~2 s）。

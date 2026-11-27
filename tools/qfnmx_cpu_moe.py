@@ -198,7 +198,8 @@ def _install_step_timing() -> None:
         DeepseekV4AttnBackend.forward = attn_forward
         # 类名计时的白名单（decoder layer 内部的模块）
         _WATCH_KEY = ("Linear", "LayerNorm", "Layernorm", "Norm", "Engram", "Compressor",
-                      "Indexer", "Attention", "MoE", "Moe", "MLP", "Head", "Router", "Gate")
+                      "Indexer", "Attention", "MoE", "Moe", "MLP", "Head", "Router", "Gate",
+                      "MQALayer", "Mqa", "Compressor", "Linear")
         _orig_call = torch.nn.Module.__call__
 
         def _timed_call(self, *a, **k):
