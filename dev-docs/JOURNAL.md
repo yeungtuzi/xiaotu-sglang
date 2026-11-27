@@ -9089,3 +9089,25 @@ e2e = 135.78 s ⇒ 241.3 tok/s，服务保持 health=200，未崩溃
 
 服务在「engram 表加载完 + 有排队请求」时，有时会一直卡在启动健康检查
 （`Health check failed ... detokenizer`），需要重新拉起；本轮 16k-chunk 那一次就是这样没起来。
+
+## J256（2026-11-27）长上下文边界确认：>4 个 chunk 会**设备级故障**；16k chunk 启动即死锁
+
+### 1. 本轮新增事实
+
+| 动作 | 结果 |
+|---|---|
+| `--chunked-prefill-size 16384` 启动（两次） | **启动阶段死锁**：进程 1.6% CPU 空转，日志停在 W8A8 配置行，健康检查持续报 `detokenizer` 无响应；GPU 已占 59 GB |
+| 36864（默认 chunk 8192 ⇒ 5 个 chunk） | 请求发出后服务**崩溃**：`CUDA user-triggered coredump ... Waiting 60 seconds for CUDA coredumps before exiting`，随后 `kill_process_tree` |
+| 恢复 pf1（默认 chunk） | 正常启动，health=200 |
+
+- 与 J255 合并看：**32768（4 chunk）稳定通过；≥5 chunk（40960/65536/131072 或 36864）必然失败**
+  （表现有两种：跨 chunk 卡死 或 设备级 coredump）；
+- `--chunked-prefill-size 16384` 在本 fork 上**不可用**（启动死锁），所以不能用「加大 chunk」绕过。
+
+### 2. 下一步（明确）
+
+1. 在 fork 里找与「4 个 chunk / 32768 token」相关的硬编码或缓冲尺寸
+   （grep `32768`、`chunked_prefill`、`max_num_tokens`），特别是 sparse indexer 的 candidate block 预算
+   （config 里 `candidate_topk_blocks=2048`、`index_topk=512`）；
+2. 若确是索引/元数据尺寸问题，尝试通过参数放大缓冲（而不是改 chunk 大小）；
+3. 届时再跑 65536 与 131072 验证 128k 目标。
