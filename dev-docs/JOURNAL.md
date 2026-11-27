@@ -9279,3 +9279,24 @@ RuntimeError: MUSA error: an illegal memory access was encountered
 2. 在 `store_v4` 前置一次 `torch.musa.synchronize()`（仅调试用 env 门控），
    把「真正踩坏的那一步」暴露出来（现在被异步掩盖）；
 3. 定位后再决定：修 fork，或改用「先写全量池、再由 SWA 读」的保守路径。
+
+## J262（2026-11-27）挂死点复核：即使 store 前置同步，主线程仍卡在 `bincount`（设备队列有 kernel 不结束）
+
+### 1. 本轮实验
+
+| 实验 | 结果 |
+|---|---|
+| `QFNMX_STORE_UPSTREAM=1`（改用 upstream Triton store）33000 | **启动/早期就 illegal memory access**，不可用 |
+| `XTS_KV_SYNC=1`（store_v4 入口强制同步）33000 | 仍在 n=185 停住，且**没有** illegal access ⇒ 这次是"挂死"而非"踩坏" |
+| 挂死时的栈（`XTS_STALL_DUMP=180` 取得） | 主线程仍在 `qfnmx_cpu_moe.py:673 torch.bincount`，即**等设备队列**；KV store 已同步过 ⇒ 卡住的 kernel 在更前面（attention 侧） |
+
+### 2. 现状判断
+
+- 长上下文有两个症状：**挂死**（设备端某个 kernel 不返回）与**非法访存**；两者都出现在 ~4 个 chunk 之后；
+- 已排除：MoE 的 id 越界（已修）、KV store（同步后仍挂）、upstream store（更差）。
+
+### 3. 下一步（干净的最小复现）
+
+用 **32769**（= 32768 + 1 token ⇒ 5 个 chunk，矩阵尺寸几乎不变）对比 32768：
+- 若 32769 挂而 32768 不挂 ⇒ 问题在**chunk 切换处**（调度/KV 池状态），与矩阵尺寸无关；
+- 若 32769 也不挂 ⇒ 阈值在更后面，需要继续二分（40960/49152…）。
