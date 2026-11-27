@@ -9757,3 +9757,30 @@ enabled = (get_platform().is_cuda or get_platform().is_hip) and ...
 - `tmp/launch_pf1.sh` 增加 `--enable-decoder-swa-bounded-replay`（`CED_REPLAY=1` 默认开）；
 - 正在重启验证：若生效，8192 prefill 的计算/搬运量约减半，预期从 399 tok/s 显著上升；
 - 同时用 `DUMP_LAYERS=1` 打印每层实际调用次数，确认「前 20 层跑全量、后 19 层只跑 128 token」。
+
+## J276（2026-11-27）CED 链路的自查结论 + 本次唯一一次实测的设计
+
+### 1. 自查（启动前逐条核对，不靠猜）
+
+| 检查项 | 结论 |
+|---|---|
+| CLI 标志存在 | `--enable-decoder-swa-bounded-replay`（`arg_groups/fields/exec_.py:225`，`Optional[bool]`） |
+| 自动开启条件 | `deepseek_v4_hook.py:494-518`：`(is_cuda or is_hip) and ...` ⇒ **MUSA 被漏掉**，所以必须显式传 |
+| 与其它特性冲突 | 仅 `enable_prefill_cp / attn_cp_size!=1 / dcp_size!=1 / attn_dp / return_hidden_states`；我们 TP=1 无 CP/DP，不冲突 |
+| `late_layer_start` | `max(kv_source_layer_ids)=20` ⇒ 层 20..39 是 decoder，prefill 只在其 **SWA 窗口**上跑 |
+| decoder 图优化 | `DecoderReplayTail.maybe_create` 需 `is_cuda()` ⇒ MUSA 返回 None，**只是少了图优化，不影响 bounded replay 本身** |
+| 数值口径 | 官方注明「Not numerically equivalent to full prefill」；本阶段只测 **prefill 吞吐**，输出质量另立闸门 |
+
+### 2. 本次实测（唯一一次，跑完才动代码）
+
+- 启动参数：`--enable-decoder-swa-bounded-replay`；
+- 观测点：
+  1. `[layers]`（`DUMP_LAYERS=1`）——确认前 20/21 层按 8192 token 跑、后 19 层只按 128 token 跑；
+  2. 8192 prefill 端到端 tok/s（唯一验收口径）；
+  3. `[phase]` 的 h2d/host/dev 分解，作为下一步（fp8 / 融合算子）的基线。
+
+### 3. 下一步（拿到基线后写代码，不再空跑）
+
+- 若 CED 生效：计算量减半，重点转向 **MoE 的 fp8 化 + 去掉每专家 Python 循环**
+  （qfn 已验证的路子：fp4→fp8 解包 552 GB/s + 厂商 `_scaled_mm`，3.16×）；
+- 若 CED 未生效：直接查 `late_layer_tail` 在 MUSA 上是否被跳过，补 `_is_cuda` 分支。
