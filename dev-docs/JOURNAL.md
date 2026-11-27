@@ -9028,3 +9028,31 @@ expert_host=171-178ms  expert_dev=98ms  total_wall=605-612ms
   1. **128k 上下文跑通性**（硬指标，目前完全没验证过，风险最高）；
   2. 归因那「跳过后仍有 300 ms/层」的隐藏路径（若找到，可能同时改善 decode）；
   3. MoE 的 fp8 计算（可再省 ~2 s）。
+
+## J254（2026-11-27）长上下文：**32k 跑通（241 tok/s）**；128k 在第一个 chunk 就挂住
+
+### 1. 32k 结果（T=32768，4 个 8192 chunk）
+
+```
+e2e = 135.78 s ⇒ 241.3 tok/s，服务保持 health=200，未崩溃
+```
+
+### 2. 128k 结果（T=131072）
+
+- 客户端在 900 s 超时（`TimeoutError`），服务端 `health=000`（单线程忙）；
+- 服务端日志最后一个 `Prefill batch` 停在 **10:01:22, #new-token: 8192（第一个 chunk）**，
+  到 10:30 仍无第二个 chunk ⇒ **卡死在第一个 chunk 内部（>30 min）**，不是慢，是挂住。
+
+### 3. 顺带确认的一个坑
+
+`EXTRA_OVERRIDE` 里如果**漏掉 `--skip-server-warmup`**，服务启动阶段会直接退出
+（日志末尾只有 `kill_process_tree`），看起来像「长上下文崩溃」，其实是启动 warmup。
+`tmp/launch_lc.sh` 已固定包含 `--skip-server-warmup`、`--watchdog-timeout 1800`、
+`--chunked-prefill-size 8192`。
+
+### 4. 下一步
+
+1. **找阈值**：用 65536 / 98304 二分，确认是「>32k 就挂」还是「某个具体阈值」；
+2. 拿到能复现的最小 T 后，看第一个 chunk 卡在哪（GPU 侧还是调度/元数据构造）；
+   怀疑与请求准入时为 128k 预分配的 per-request 结构（sparse indexer / SWA 窗口）有关；
+3. 若最终无法在 80 GB 上跑 128k，需要显式记录上限（例如 64k）并说明原因。
