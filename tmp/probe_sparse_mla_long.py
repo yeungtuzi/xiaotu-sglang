@@ -23,9 +23,11 @@ idx = torch.randint(0, N, (T, 1, TOPK), dtype=torch.int32, device=dev)
 tl = torch.full((T,), TOPK, dtype=torch.int32, device=dev)
 
 try:
+    t0 = time.perf_counter()
     out, _, _ = flash_mla_sparse_fwd_musa(q, kv, idx, sm_scale=0.04, d_v=D, topk_length=tl)
     torch.musa.synchronize()
-    print(f"T={T} N={N} topk={TOPK}: ok out={tuple(out.shape)} "
+    dt = (time.perf_counter() - t0) * 1000
+    print(f"T={T} N={N} topk={TOPK}: ok {dt:.0f}ms out={tuple(out.shape)} "
           f"finite={bool(torch.isfinite(out).all())} absmax={float(out.abs().max()):.4f}", flush=True)
 except Exception as e:  # noqa: BLE001
     print(f"T={T} N={N} topk={TOPK}: FAILED {type(e).__name__}: {e}", flush=True)
