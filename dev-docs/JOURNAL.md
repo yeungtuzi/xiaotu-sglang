@@ -10176,3 +10176,25 @@ after R1 health=000        ← 第一个请求就崩
 2. 用 `MOE_DBG_SHAPE=1` 复跑可知 tail 层是否进入 MoE；若进入即崩 ⇒ 直接在该路径加
    `torch.musa.synchronize()` 分段定位（捕获区外，合法）；
 3. fp8 与 bf16 的差别说明：**先修 bf16 下的 tail MoE**（它至少能跑完一次），再上 fp8。
+
+## J292（2026-11-28）`SPLIT_FAST=0` 对照：R1 跑完（169.0 tok/s）后立刻崩 ⇒ 崩点在**请求收尾**
+
+### 实测（CED=1 + bf16 + `SPLIT_FAST=0`）
+
+```
+== R1 8192 → 48.48 s => 169.0 tok/s   （出数成功）
+after R1 health=000                    ← 请求刚返回，服务就没了
+== R2/R3 → Connection refused
+```
+
+### 结论
+
+1. `SPLIT_FAST` 快/慢路径**都能跑完 R1** ⇒ 「`_order/_offs_l` 缓存跨 T 复用越界」假设**不成立**（否决）；
+2. 崩溃稳定发生在 **R1 响应返回之后、R2 之前** ⇒ 崩点在**请求收尾**：
+   `release_kv_cache` / `dec_ref` / `LateLayerTail` 元数据释放 / radix 插入这几处；
+3. 顺带：`SPLIT_FAST=0` 比 `=1` 更快（169.0 vs 147.7）——慢路径的隐式同步反而少了，值得后续单独 AB。
+
+### 下一步（收尾路径）
+
+- 在 `exit_late_layer_tail` 之后、请求结束时的清理函数里加 `torch.musa.synchronize()` 分段；
+- 重点看 tail 缓存（`tail.rows`、compressed/swsa workspace）是否被 `dec_ref` 提前释放。
