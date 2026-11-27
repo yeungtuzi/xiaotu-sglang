@@ -1,3 +1,21 @@
+
+## 0. ⛔ 铁律：ds41f 是 causal encoder-decoder，**prefill 只用前 20 层**
+
+> 用户 2026-11-27 明确纠正（并被反复遗忘，禁止再犯）。
+
+- ds41f 的 prompt 处理（prefill）**只走前 20 层**；后 20 层只在 decode 阶段参与。
+- ⇒ 所有 prefill 的算账、瓶颈分析、优化目标**一律按 20 层口径**：
+  - H2D 只需 `20 × 6.9 GB = 138 GB`（不是 276 GB）；
+  - 计算量只有 20 层（不是 40 层）；
+  - 每层允许耗时 = `8.192 s / 20 = 410 ms`（1000 tok/s）、`4.1 s / 20 = 205 ms`（2000 tok/s）。
+- 看到「40 层」的算账出现在 prefill 语境里 ⇒ 直接判定为错误，重算。
+
+## 0.1 当前唯一目标（2026-11-27 起）
+
+**TP=1 单卡把 ds41f 的 prefill 提速到 qfn 同等水平（2000 tok/s 为达标线）**，
+做法照 qfn：具体 Python 代码、启动/融合算子、排除 torch 兜底、Triton 性能排查，必要时 TileLang 融合算子。
+唯一验收口径：真实服务端到端 T=8192 prefill。不做长上下文/decode/TP=2 的横向工作。
+
 # AGENTS.md —— xiaotu-sglang（独立项目）
 
 > **本项目与 `repos/xiaotu-llm` 是两条独立的线，互不约束。**
