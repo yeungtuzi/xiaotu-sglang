@@ -659,8 +659,14 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
     _offs_l = _counts_l = None
     _split_fast = _env("SPLIT_FAST", "0") == "1"
     if _bmm_n > 0 or _split_fast:
-        _order = torch.argsort(flat_ids, stable=True)
-        _counts = torch.bincount(flat_ids, minlength=_n_experts)
+        # J257：padding 行会带 -1 的专家 id，bincount/argsort 遇到负数在 MUSA 上直接
+        # illegal memory access（J256 里 5 个 chunk 崩溃的根因）。把负数改写成哨兵
+        # id=_n_experts：它排在所有合法 id 之后，因此不影响各专家的 offset 切片。
+        _fids = torch.where(
+            flat_ids < 0, torch.full_like(flat_ids, _n_experts), flat_ids
+        )
+        _order = torch.argsort(_fids, stable=True)
+        _counts = torch.bincount(_fids, minlength=_n_experts + 1)[:_n_experts]
         _offs = torch.cat([_counts.new_zeros(1), _counts.cumsum(0)])
         _counts_l = _counts.tolist()
         _offs_l = _offs.tolist()
@@ -1485,6 +1491,22 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
     return _r
 
 
+def _install_faulthandler() -> None:
+    """XTS_FAULTHANDLER=1：注册 SIGUSR1 触发全线程栈（挂死时用 kill -USR1 取栈）。"""
+    if os.environ.get("XTS_FAULTHANDLER") != "1":
+        return
+    try:
+        import faulthandler
+        import signal as _sig
+
+        faulthandler.enable()
+        faulthandler.register(_sig.SIGUSR1, all_threads=True, chain=False)
+        print("[faulthandler] SIGUSR1 registered (all threads)", flush=True)
+    except Exception as _e:  # noqa: BLE001
+        print(f"[faulthandler] install failed: {_e}", flush=True)
+
+
+
 def _install_alloc_debug() -> None:
     """XTS_DEBUG_ALLOC=1：按层打印 MUSA 显存增量，用于定位层构造里的大分配。"""
     if os.environ.get("XTS_DEBUG_ALLOC") != "1":
@@ -1510,5 +1532,6 @@ def _install_alloc_debug() -> None:
 
 
 _install_alloc_debug()
+_install_faulthandler()
 
 _install_step_timing()

@@ -9111,3 +9111,45 @@ e2e = 135.78 s ⇒ 241.3 tok/s，服务保持 health=200，未崩溃
    （config 里 `candidate_topk_blocks=2048`、`index_topk=512`）；
 2. 若确是索引/元数据尺寸问题，尝试通过参数放大缓冲（而不是改 chunk 大小）；
 3. 届时再跑 65536 与 131072 验证 128k 目标。
+
+## J257（2026-11-27）找到 5-chunk 崩溃根因之一：**padding 行的 -1 专家 id**
+
+### 1. 根因（日志实锤）
+
+36864（5 个 chunk）崩溃时，最后的 Python 帧是：
+
+```
+File ".../qfnmx_cpu_moe.py", line 663, in gpu_moe_forward_bulk
+    _counts = torch.bincount(flat_ids, minlength=_n_experts)
+RuntimeError: MUSA error: an illegal memory access was encountered
+```
+
+- `flat_ids` 里会出现 **-1**（padding / 无效 token 的专家 id）；
+- MUSA 上 `torch.bincount` / `argsort` 遇到负数直接 **illegal memory access**（设备级故障，后续所有调用都报同一错误）；
+- 这解释了「≥5 个 chunk 崩」，也解释了为什么只有部分 batch 触发。
+
+### 2. 修复
+
+把负数改写成哨兵 id=`_n_experts`（它排在所有合法 id 之后，不影响各专家 offset 切片）：
+
+```python
+_fids = torch.where(flat_ids < 0, torch.full_like(flat_ids, _n_experts), flat_ids)
+_order  = torch.argsort(_fids, stable=True)
+_counts = torch.bincount(_fids, minlength=_n_experts + 1)[:_n_experts]
+```
+
+修复后 36864 **不再有 illegal memory access**，能推进到第 4 个 chunk 结束（wall cum≈92 s，n=162）。
+
+### 3. 新发现的第二个问题：**尾部（非整倍数）chunk 会挂死**
+
+- 32768 = 4 个整 chunk ⇒ 稳定通过；
+- 36864 = 4 个整 chunk + 1 个 **4096 token 的尾 chunk** ⇒ 在尾 chunk（被 pad 成 8192）**第 2-3 层后挂死**；
+- 另外确认：**首个请求会让权重惰性 pin（276 GB），实测首请求 8192 要 64 s（正常 20 s）**，
+  在默认 `watchdog_timeout=300` 下长请求很容易被 watchdog 杀掉，看起来像"崩"。
+  ⇒ 长上下文测试必须用 `--watchdog-timeout 1800` 并且**先跑一个 8192 预热**触发 pinning。
+
+### 4. 下一步
+
+1. 用 **65536（8 个整 chunk，无尾巴）** 验证「整倍数就能跑」；
+2. 若成立，128k（16 个整 chunk）应可直接跑通；
+3. 再单独修「尾 chunk 挂死」（怀疑在 fork 的 real_rows / 稀疏 indexer 对 partial chunk 的处理）。
