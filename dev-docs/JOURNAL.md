@@ -10495,3 +10495,28 @@ ev.synchronize() / s1.wait_event(ev)        # 只在用时才等
 - 短期：保持 `BULK_PIPE=0 / fp8=1 / bmm_n=64 / chunk=64` = **590 tok/s（当前最好，稳定）**；
 - 中期：实现「按 chunk 的滚动预取」（预取下一个 chunk 而不是整层），显存压力可控，
   且能与 attention 重叠 ⇒ 目标把 20 层从 13.9 s 压到 ~8 s（≈1000 tok/s），再叠加 attention 优化。
+
+## J303（2026-11-28）`DUMP_LAYERS=1` 没有输出（待查），当前最好配置已固化
+
+- 设置 `DUMP_LAYERS=1` 跑 8192 后，日志里**没有 `[layers]` 行** ⇒ 该 dump 路径可能只在
+  特定条件（如 decode / 每 N 层 / 请求结束）触发，或 `_LY` 计数未在 prefill 路径累加；下次需先读代码确认。
+- 已有可用的替代观测：`[phase] T=8192`（MoE 四段分解）与 `[wall]`（层间实际耗时）。
+
+### 当前最好配置（固化，供随时复现）
+
+```
+CED_REPLAY=1                 # 必须显式，MUSA 不在自动开启白名单
+GPU_PREFILL_CHUNK=64
+MOE_FP8=1
+BMM_CHUNK=64
+MEMFRAC=0.50
+BULK_PIPE=0
+SPLIT_FAST=0
+```
+⇒ **8192 = 590.1 tok/s，连续多轮 health=200 稳定**（起点 399，提升 1.48×）。
+
+### 下一轮起点
+
+1. 读代码确认 `DUMP_LAYERS` 的触发条件，拿到 attention 分解（indexer / flash-mla / compress）；
+2. 实现按 chunk 的**跨层滚动预取**（流 2 + event），把 124 ms/层的 DMA 藏进 attention；
+3. 目标：13.9 s → ~8 s（≈1000 tok/s），再冲 2000。
