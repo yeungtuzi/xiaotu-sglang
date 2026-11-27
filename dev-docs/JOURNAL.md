@@ -10544,3 +10544,38 @@ SPLIT_FAST=0
 
 ⚠️ **改动需重启才生效**（模块已 import）。下次启动即可拿到逐层 attention/MoE 对照，
 用于判断 277 ms/层 的 attention 里 indexer vs flash-mla 各占多少。
+
+## ⭐ J306（2026-11-28）逐层数据推翻 J301 的排序：**attention 只有 52 ms/层**，剩下 ~225 ms 是 shared-expert/dense
+
+### 实测（`DUMP_LAYERS=1`，CED+fp8，chunk=64，bmm_n=64）
+
+```
+L16..L19: attn=52 ms, moe_n=1        ← 编码器层 attention 只要 52 ms
+L20:      attn=26 ms
+L24..L27: attn= 4–8 ms               ← tail 层 attention 几乎免费
+L0: 230 ms（首层含预热） L2: 1068 ms（异常，含首次分配）
+```
+
+### 重新分解「编码器层 503 ms」
+
+| 组成 | 每层 |
+|---|---|
+| attention | **52 ms** |
+| 路由专家 MoE（我们实现的） | 226 ms（h2d 124 + scale 28 + host 45 + dev 30） |
+| **其它（shared experts / dense MLP / engram / 编排）** | **≈225 ms** ★ 新的最大项 |
+
+⇒ J301 说「attention 277 ms 是最大项」**错了**——277 是 `total_wall − MoE`，其中 attention 只占 52 ms，
+大头是 **shared-expert/dense 路径 ~225 ms**。
+
+### 这条 ~225 ms 有多不合理（算账）
+
+shared expert 每 token FLOPs ≈ 2×(5120×4608) + 2×(4608×5120) ≈ 94 MFLOP；
+8192 token ⇒ 774 GFLOP/层；实测 225 ms ⇒ **3.4 TFLOPS**，
+而本机 bf16 实测峰值 ~390 TFLOPS ⇒ **只有 0.9% 利用率**。
+⇒ 这段几乎肯定在走低效路径（未融合 / 逐 token 循环 / CPU 回退），是当前**最大的单点机会**。
+
+### 下一步
+
+1. 读 `deepseek_v4.py` 的 shared-expert 实现，确认它在 MUSA 上走的是哪条分支（是否 CPU / 逐 token）；
+2. 若确认低效：改成一次 GEMM（8192×5120 @ 5120×4608），预期 **225 ms → 5–10 ms/层** ⇒ 20 层省 **4.3 s**；
+3. 之后再回头做 DMA 跨层预取（124 ms/层）。
