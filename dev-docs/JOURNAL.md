@@ -9722,3 +9722,38 @@ idx = torch.where((idx >= 0) & (idx < _rows), idx, torch.full_like(idx, -1))
 
 `batch2`（一次重启内）：8192 基线 → `MOE_SKIP=1` 的 8192（归因 355 ms/层）→ `DUMP_LAYERS=1`
 的每层计数 → 33000+MoE 的崩溃点定位。
+
+## J275（2026-11-27）**找到 prefill 慢 2× 的架构级原因**：CED 的 decoder bounded replay 在 MUSA 上被漏开
+
+### 1. 先把 CED 搞清楚（查模型卡/技术解读，非猜测）
+
+DeepSeek-V4.1-Flash 是 **Causal Encoder-Decoder（CED）**：
+
+- 40 层 = **20 层 causal encoder + 20 层 decoder**；
+- **prefill 只跑 encoder**（每 token 激活约 8B 参数），decode 才跑全栈（约 16B）；
+- decoder 的 global KV 由 **encoder 末层隐状态投影得到**，不在 prefill 里逐层重算；
+- 来源：[DigitalOcean 技术解读](https://www.digitalocean.com/community/tutorials/deepseek-v41-flash-ced-article)、
+  [HuggingFace 模型卡引用](https://huggingface.co/OpensourceWTF/DeepSeek-V4.1-Flash-MTPLX-streaming-q2/commit/171587006f304502561619d3e7bda82805edd464)。
+
+### 2. fork 里对应实现：`enable_decoder_swa_bounded_replay`
+
+`deepseek_v4.py:4048-4076`：
+
+- `late_layer_start = max(kv_source_layer_ids) = 20`；
+- 「layers from late_layer_start on run over each request's last SWA_WINDOW extend tokens only」
+  ⇒ 解码器 19 层在 prefill 里只处理 **SWA 窗口（128 token）**，而不是整个 8192 token 的 chunk。
+
+但该特性在 `arg_groups/deepseek_v4_hook.py:494-518` 的自动开启条件是：
+
+```python
+enabled = (get_platform().is_cuda or get_platform().is_hip) and ...
+```
+
+**MUSA 既不是 cuda 也不是 hip ⇒ 自动解析为 False ⇒ 我们的 prefill 把 40 层全部按 8192 token 跑了一遍，
+计算与专家权重搬运都翻倍。** 这就是「prefill 只该用前 20 层」在代码里的落点。
+
+### 3. 本轮动作
+
+- `tmp/launch_pf1.sh` 增加 `--enable-decoder-swa-bounded-replay`（`CED_REPLAY=1` 默认开）；
+- 正在重启验证：若生效，8192 prefill 的计算/搬运量约减半，预期从 399 tok/s 显著上升；
+- 同时用 `DUMP_LAYERS=1` 打印每层实际调用次数，确认「前 20 层跑全量、后 19 层只跑 128 token」。
