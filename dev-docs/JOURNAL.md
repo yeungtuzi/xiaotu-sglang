@@ -10198,3 +10198,20 @@ after R1 health=000                    ← 请求刚返回，服务就没了
 
 - 在 `exit_late_layer_tail` 之后、请求结束时的清理函数里加 `torch.musa.synchronize()` 分段；
 - 重点看 tail 缓存（`tail.rows`、compressed/swsa workspace）是否被 `dec_ref` 提前释放。
+
+## J293（2026-11-28）收尾路径静态观察：**没有任何显式释放/清空 tail 元数据的代码**
+
+- 在 `deepseek_v4_backend.py` 里 grep `late_layer_tail = None` / `close_late_layer` / `free_late` /
+  `def ...release` 均**无命中** ⇒ tail 元数据（`LateLayerTail`）只随 `ForwardBatch`/metadata 对象
+  **靠 Python GC 析构**；
+- 而 GC 时机与设备队列异步 ⇒ 若析构发生在 tail 相关 kernel 仍在飞行时，就是「请求返回后立刻崩」
+  的典型形态（与我们观测到的 `after R1 health=000` 完全吻合）。
+
+### 修法候选（下一步实施，先自查再跑）
+
+1. 在请求结束（`exit_late_layer_tail` 之后 / `ForwardBatch` 释放前）**显式**：
+   ```python
+   torch.musa.synchronize()      # 仅 prefill 收尾，不在捕获区
+   batch.late_layer_tail = None  # 断开引用，避免后续 GC 悬空
+   ```
+2. 若 1 有效，再考虑用 `record_stream()` 替代全同步以省时间（同步本身在 2000 tok/s 预算内可接受，先求稳定）。
