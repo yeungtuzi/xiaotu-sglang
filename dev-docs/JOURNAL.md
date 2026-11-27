@@ -10579,3 +10579,30 @@ shared expert 每 token FLOPs ≈ 2×(5120×4608) + 2×(4608×5120) ≈ 94 MFLOP
 1. 读 `deepseek_v4.py` 的 shared-expert 实现，确认它在 MUSA 上走的是哪条分支（是否 CPU / 逐 token）；
 2. 若确认低效：改成一次 GEMM（8192×5120 @ 5120×4608），预期 **225 ms → 5–10 ms/层** ⇒ 20 层省 **4.3 s**；
 3. 之后再回头做 DMA 跨层预取（124 ms/层）。
+
+## ⭐ J307（2026-11-28）225 ms/层的直接原因找到了：**shared expert 融合被禁用**
+
+### 证据（服务日志原文）
+
+```
+Config does not support fused shared expert(s). Shared experts fusion optimization is disabled.
+```
+
+- 上游有「把 shared expert 当成第 385 个专家并入路由 MoE」的优化（`shared_experts_fusion`）；
+- 本配置下该优化**被关闭** ⇒ shared expert 走**独立 dense MLP 路径**；
+- 实测该路径 ≈**225 ms/层**，算下来只有 **3.4 TFLOPS（峰值 0.9%）**，明显是低效实现
+  （很可能逐 token / 未融合 / 走通用量化 linear 的慢分支）。
+
+### 我们的天然优势
+
+我们的 `qfnmx_cpu_moe` 本来就是「按专家分组 + fp8 bmm」：
+**把 shared expert 作为第 385 个"必选"专家加进分组**即可，
+与路由专家共用同一条快路径（fp4→fp8 LUT + fp8 bmm），不需要上游那套 CUDA 专用 fusion。
+
+### 实施计划（下一步）
+
+1. 在我们的 MoE 入口，若 `layer` 带 `shared_experts`，取其权重（w1/w3/w2 + scales）；
+2. 把 shared expert 作为一个 group 追加到 `_bmm` 的批次里，权重系数固定 1.0；
+3. 若 shared expert 是 fp8 权重（非 fp4），则用 `_quant_rows` + `_bmm_fp8` 直接算，不经过 LUT；
+4. 预期：225 ms → 与其它专家同量级（**5–15 ms/层**）⇒ 20 层省 **≈4.2 s**
+   （13.9 s → ~9.7 s ≈ **845 tok/s**），且这只是第一刀。
