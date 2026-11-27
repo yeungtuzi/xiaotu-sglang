@@ -9215,3 +9215,28 @@ qfnmx_cpu_moe.py:1394 in cpu_moe_forward
 **A/B：`XTS_MOE_SKIP=1`（MoE 直接返回 0，完全没有我们的 GPU 工作）跑同一 33000 请求**：
 - 若通过 ⇒ 挂死点在我们的 MoE 路径（再逐个关 DOUBLE/PIN_SCALES/SPLIT_FAST 定位）；
 - 若仍挂 ⇒ 在 fork 的 attention / real_rows 侧。
+
+## J260（2026-11-27）稳定复现：**第 4 个 chunk 的中段**停住（n≈180），与 id 范围修复无关
+
+### 1. 干净环境下的复现（一键脚本 `tmp/lc_all.sh`：清场→启动→等健康→8192 预热→目标）
+
+- 8192 预热 63.86 s（pinning 生效）；
+- 33000 请求推进到 **n=180**（40 预热 + 140，即第 4 个 chunk 的第 20 层）后停住，`health=000`；
+- 此前同一请求停在 n=149 / 196 / 243 / 248（DOUBLE=0 那次唯一一次跑完 prefill）⇒ **停点随机**。
+
+### 2. 已确认不是的原因
+
+- 不是 id 越界（已把一切不在 `[0, n_experts)` 的 id 归入哨兵桶，本轮复现依旧）；
+- 不是 watchdog（本轮 `--watchdog-timeout 1800`，且停住时进程仍活着，health 只是忙）；
+- 不是显存不足（停住时 `[full] available≈2489 万 token`）。
+
+### 3. 取栈工具已就绪
+
+`XTS_STALL_DUMP=120` 会在停住 120 s 后打印全线程栈到服务日志；上一轮已用它抓到
+「主线程卡在 `torch.bincount`，说明设备队列早已停住」。
+
+### 4. 下一步（A/B 顺序，最小改动优先）
+
+1. **`XTS_MOE_SKIP=1`**（已启动）：完全没有我们的 GPU 工作。通过 ⇒ 问题在我们的 MoE 路径；
+2. `DOUBLE=0`：上次唯一跑完 prefill 的配置，重点复核；
+3. `PIN_SCALES=0` / `SPLIT_FAST=0`：逐个排除。
