@@ -186,7 +186,25 @@ def _install_step_timing() -> None:
 
     def model_forward(self, *a, **k):
         t0 = time.perf_counter()
+        # J355：给整个 forward 夹一对 device event（**不额外同步**）：
+        # 上一次 forward 的 event 到现在必然已完成，elapsed_time 可直接算。
+        # 目的：一劳永逸回答"请求的墙是 host 还是 device"——
+        # 前面连续 5 个 host 侧假设都被 A/B 证伪，就是因为没有这个数。
+        _ev0 = torch.musa.Event(enable_timing=True)
+        _ev0.record()
         r = orig_model(self, *a, **k)
+        _ev1 = torch.musa.Event(enable_timing=True)
+        _ev1.record()
+        _pv = _STEP.get("prev_ev")
+        if _pv is not None:
+            try:
+                _d = _pv[0].elapsed_time(_pv[1])
+            except Exception:
+                _d = -1.0
+            print(f"[fwd] prev dev_forward={_d:.1f}ms  prev host_forward={_STEP.get('prev_host', -1):.1f}ms",
+                  flush=True)
+        _STEP["prev_ev"] = (_ev0, _ev1)
+        _STEP["prev_host"] = (time.perf_counter() - t0) * 1000.0
         dt = (time.perf_counter() - t0) * 1000.0
         now = time.perf_counter()
         prev = _STEP.get("t_end")

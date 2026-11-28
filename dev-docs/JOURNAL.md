@@ -11839,3 +11839,43 @@ line 1247 = `_order = torch.argsort(_fids, stable=True)`；`_unique_impl` 来自
 
 **采样器的占比只说明"线程停在哪"，不说明"时间花在哪"。** 判定瓶颈必须靠
 (a) 覆盖完整链路的 device event，(b) **删掉嫌疑点后的 A/B**。本轮 (b) 已经连续 5 次打脸 (a)。
+
+## ⭐⭐⭐ J355（2026-11-28 23:25）**一锤定音：请求是 100% device-bound，前面 5 个 host 假设全部作废**
+
+在 `model_forward` 上夹了一对 device event（不额外同步，上一次 forward 的 event 早已完成）：
+
+```
+[fwd] prev dev_forward=10848.6ms  prev host_forward=10844.2ms
+[fwd] prev dev_forward=10811.2ms  prev host_forward=10806.6ms
+```
+
+**device 时间 = host 墙 = 10.81–10.85 s。** 两者相等只有一种解释：
+
+> host 并没有比 device 慢——host 一直在**等 device**。
+> 所以"host bound 2.7×（483 ms/层 vs 181 ms/层）"这个结论是错的：
+> `[dev-t]` 里的 `host=` 是**MoE 调用内部的 host 墙**，其中大部分就是等 device 的时间；
+> 而 `dev=` 只覆盖 chunk 的 compute（不含 attention/indexer/engram/store 等）。
+
+### 这条推翻了什么
+
+| 假设 | A/B 结果 | 现在怎么解释 |
+|---|---|---|
+| pageable H2D (`torch.tensor(rows,device=)`) | 0% | host 本来就不是墙 |
+| `neg.any()` 每层同步 | 0% | 同上 |
+| 每层 `_counts.tolist()` 排空 | 0% | 同上（host 一直在等，删掉也不提速） |
+| 分配器 churn（常驻 expand 缓冲） | 0% | 同上 |
+| argsort/unique 慢 | 实测微秒级 | 同上 |
+
+采样器 52–74% 停在这些点，全都因为**host 就在那里等 device**。
+
+### 现在的账（按 20 层编码器口径）
+
+```
+device 每请求                10.81 s
+  ├─ MoE compute（我的 event）  3.6 s   (181 ms/层 × 20)
+  ├─ attention（hook 实测）     0.12 s  (120 ms / 199 次调用)
+  └─ 其余（indexer/engram/store/tail/其它） ≈ 7 s   ← 新的唯一目标
+```
+
+⇒ 下一步必须是**设备侧的 kernel 级分解**（`torch.profiler` 的 MUSA 活动，或厂商 profiler），
+而不是继续在 host 侧找。已记入 `MUSA_PERF_PITFALLS.md` 的判据（先确认 host/device 谁是墙）。
