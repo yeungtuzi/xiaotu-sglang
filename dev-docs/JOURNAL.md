@@ -11115,3 +11115,41 @@ torch.musa.current_stream().wait_event(_gsel_ev())
    - 若不崩 ⇒ 问题一定在 copy 流/双缓冲这套跨流机制里，范围缩到 `_dbuf_state` 的 4 个调用点；
    - 若仍崩 ⇒ 与跨流无关，转查 `_bmm_fp8` 的 `out=` 复用与 `_expand` 输出缓冲。
 """
+
+## ⭐ J327（2026-11-28 18:35）定性：**不是显存/跨流错误，是 scheduler watchdog 超时（一次 step > 300 s）**
+
+`GPU_PREFILL_DOUBLE=0`（完全不走 copy 流/双缓冲）连跑 10 个 8192 请求：
+
+```
+trial1(cold) 62.16 s  131.8 tok/s
+trial2       15.77 s  519.4
+trial3       12.59 s  650.9
+trial4       ——挂住——
+```
+
+日志里**没有** `Scheduler hit an exception`、没有 illegal memory access，只有：
+
+```
+Scheduler watchdog timeout (self.watchdog_timeout=300, self.soft=False)
+SIGQUIT received. signum=None ... It usually means one child failed.
+kill_process_tree called: parent_pid=55301
+```
+
+⇒ 前面几次「MUSA illegal access」和这次「watchdog 超时」**不是同一个故障**，
+但都发生在第 3–4 个 8192 请求之后。跨流机制被排除（DOUBLE=0 一样挂）。
+
+### 已排除 / 仍怀疑
+
+- ✅ 排除：`_dbuf_state` 跨流释放（J322 已修）、双缓冲 copy 流（DOUBLE=0 仍挂）；
+- 🔎 仍怀疑（按顺序）：
+  1. **1-token 健康探测**落进 torch CPU 专家路径（5–7 s/次）；bench 期间我每几分钟 curl 一次
+     `/health`，会不断往队列塞 1-token 请求；若它与 8192 请求在 scheduler 里互相等待，
+     完全可能把某个 batch 拖过 300 s；
+  2. `_engine_enabled()` 那条 CPU 引擎路径（`xiaotu_moe`）；
+  3. `_pinned_weight` 在尾部层首次 pin（6.8 GB/层）叠加 host 内存压力。
+
+### 下轮第一步（很便宜）
+
+**bench 期间一次都不许 curl `/health`**，并把 `PREFILL_GPU_MIN_TOKENS` 调到 1
+（让 1-token 请求也走 GPU 路径，避免 5–7 s 的 CPU 路径），再连跑 10 个请求。
+如果这样就能活 10 个请求，那"崩溃"其实一直是**健康探测自己造成的**。
