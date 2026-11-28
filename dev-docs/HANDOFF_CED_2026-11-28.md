@@ -46,12 +46,26 @@ TP=1 单卡，真实服务端到端 **T=8192 prefill tok/s**，达标线 **2000 
 ## 运行手册
 
 ```bash
-# 启动（宿主侧）
-docker exec -d sgl52run env CED_REPLAY=1 bash /h/launch_pf1.sh
-# 运行时热调参（per-call 读取，无需重启）
-docker exec sgl52run bash -c 'printf "GPU_PREFILL_CHUNK=64\nMOE_FP8=1\n" > /h/probe/xts_env'
-# 稳定性/吞吐
-docker exec -d sgl52run bash /h/ced_stability.sh
+# ── 启动（宿主侧，本会话唯一验证过的命令；TAG 只是日志名）────────────────
+docker exec -d sgl52run env CED_REPLAY=1 TAG=jNNN PINW=600 MEMFRAC=0.50 bash /h/launch_pf1.sh
+
+# ⚠️ "ready to roll" 之后还要 **5–8 分钟** /health 才变 200（容器重启后尤甚），
+#    期间 scheduler 烧 300–430% CPU、GPU 空转是正常现象。
+docker exec sgl52run bash -c 'curl -s -m 40 -o /dev/null -w "%{http_code}\n" http://127.0.0.1:31010/health'
+
+# ── 停止（必须按**核对过的 PID**，禁止 pkill -f）────────────────────────
+docker exec sgl52run bash -c 'ps -eo pid,args|grep -E "[s]glang.launch|[s]glang::"'
+
+# ── 当前最优热配置（per-call 读取，改完不用重启）──────────────────────
+docker exec sgl52run bash -c 'printf "GPU_PREFILL_CHUNK=64\nBMM_CHUNK=64\nMOE_FP8=1\nGPU_PREFILL_DOUBLE=1\nDENSE_ALL=1\nPHASE_TIMING=0\nMOE_FUSE=0\nMOE_GSEL_STREAM=0\nPREFILL_GPU_MIN_TOKENS=64\nMLA_HEAD_BLOCK=4\n" > /h/probe/xts_env'
+# MLA 调参（warps stages dsplit nobranch），默认 "4 2 0 0"
+docker exec sgl52run bash -c 'printf "4 2 0 0\n" > /h/probe/mla_tune'
+
+# ── 吞吐（⛔ timeout 必须 > repeat × 单请求耗时 × 2，否则会掐死服务，见 §21）──
+docker exec -d sgl52run bash -c 'cd /h && PYTHONPATH=/opt/py52 timeout 600 python3.10 -u bench_prefill.py \
+    --ids /h/ids_20k.json --len 8192 --port 31010 --repeat 5 > /h/probe/bench.log 2>&1'
+
+# ⛔ 不要用 /generate 做校验：任何进入 decode 的请求都可能挂死服务（§20）
 ```
 
 诊断开关：`MOE_DBG_SHAPE=1`（层号/形状）、`TAIL_TRACE=1`（tail 生命周期 + alloc）、`DUMP_LAYERS=1`。
