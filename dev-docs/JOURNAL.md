@@ -11533,3 +11533,25 @@ export XTS_MOE_TIMING=1      # 每次 MoE 调用做一次 d2h 同步
 - `kv_ptr` 侧：`tl.load(kv_ptr + off*D + gg, mask=gg<NOPE)` 当 D=512、gg 达 511 时越界但被掩掉；
 - 最省事的验证：在 GPU2 上用 `probe/` 造一个 T=8192、slots 充足的 cache 直接调
   `k_norm_rope_store`，和 `store_v4` 逐字节对比（JOURNAL 9402 行做过同类对比，可复用脚本）。
+
+## ⚠️ J341（2026-11-28 21:50）自我更正：J335 的因果归错了
+
+J335 写的是「`store_v4` 的**逐 token Python 循环**占 86%，换成向量化后降到 12%」。
+**这个因果是错的**，本轮核对启动脚本后确认：
+
+```
+/h/launch_ds41f.sh:19   VECTOR=${VECTOR:-1}
+/h/launch_ds41f.sh:35   export QFNMX_STORE_V4_VECTOR="$VECTOR"
+```
+
+⇒ **`QFNMX_STORE_V4_VECTOR` 一直都是 1**，即 `TAG=j334` 那次采样（`store_v4=86%`）跑的就是
+**向量化路径**。J335 里"把默认值改成 1"其实是个 **no-op**（launcher 早就设了）。
+
+那 86% → 11% 是**哪一步**带来的？同批改动里真正起作用的是 **J338 把 4 个边界检查门控掉**：
+那 4 个 `int(tensor.max()/min())` 每层把异步流水线排空 4 次，后面还跟着
+`neg.any()` / `idx.numel()` 等同步点。**去掉同步点**才是收益来源。
+
+⇒ 结论要改成：**这个 KV 写入的瓶颈是「每层的 device→host 同步点」，不是「kernel 数量」**。
+所以"做成融合算子"本身对这一步的收益有限（融合只省 launch），真正要做的是
+**让写入全程无同步**（偏移在 device 上算、不做任何 `.item()/int()/any()` 回读）——
+`qfnmx_kstore_fused.py` 的设计正好满足这一点，但它有个越界 bug（J340）。
