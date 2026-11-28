@@ -10715,3 +10715,32 @@ tail 层 T=128：loop total=85ms  comp=4.6ms  other=80ms  experts=6
 用最小对照逐项拆：①只做 `copy_`（无 stream 无 event）②加 stream ③加 event record ④加 wait。
 每项打印 host 用时，直接指出是哪一个原语吃掉了 70 ms；然后把 DMA 块改成「不为每个 chunk
 建/记 event」的形式（例如整层一个 event，或复用 fixed event 池）。
+
+## ⭐ J318（2026-11-28）微基准定性：MUSA 的 copy/stream/event 原语**全部满速**，70 ms 是设备队列背压
+
+### 微基准（`probe/dma_primitives.py`，135 MB pinned 源，GPU2 空载）
+
+| 变体 | 用时 | 带宽 |
+|---|---|---|
+| A 纯 `copy_` | 2.50 ms | 52.7 GB/s |
+| B + `with torch.musa.stream(s2)` | 2.50 ms | 52.8 |
+| C + `Event.record` | 2.50 ms | 52.8 |
+| D + `current_stream().wait_event` | 2.49 ms | 52.9 |
+| E 每轮新建 Event | 2.49 ms | 53.0 |
+
+⇒ **全部 2.5 ms / 52.7 GB/s（= PCIe 线速）**：`stream` 切换、`Event` 创建/记录/等待在 MUSA 上
+**都不慢**。J317 里"可能是 MUSA 原语贵"的猜测**被推翻**。
+
+### 由此得到的新解释（与所有观测一致）
+
+真实 tail 层的 `dma` 段 70–79 ms ≈ **host 在等设备把之前排队的计算跑完**
+（`current_stream().wait_event(dma_ev)` 会阻塞 host，而 copy 与 compute 共用同一张卡），
+不是拷贝本身慢。也就是说：**tail 段只是"账单送达处"**，真正的成本是前面 encoder 层排队的计算。
+
+### 行动含义
+
+1. 优化目标应锁定 **encoder 层单层 500 ms 里的设备侧计算**（fp8 bmm + LUT 展开 + 散播），
+   而不是继续拆 DMA；
+2. 要区分"设备忙"与"host 忙"，应使用 `torch.musa.Event` 的**设备时间**（但必须只在最终统计时
+   同步一次，不能每层同步——J315 已证明每层同步会把 588.9 拖到 416）；
+3. 下一步：给每层只记 2 个 event（层首/层尾），请求结束统一算差值，得到干净的设备时间分布。
