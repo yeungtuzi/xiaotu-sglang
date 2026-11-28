@@ -11986,3 +11986,64 @@ T=8192 的稀疏 MLA，若每 token 读 k 个 KV（V4 布局 576 B/token）：
 `set_swa_key_buffer_radix_fused_norm_rope`（类 `DeepSeekV4TokenToKVPool`）与
 `forward_low_ratio_sources`（类 `DeepseekV4AttnBackend`）都是**类方法**，
 第一次打成模块级函数所以 not found。J359 已改成打类属性，重启后再取数。
+
+## ⭐ J359（2026-11-28 23:50）三段分解齐了 + 用 config 算出稀疏 MLA 的理论下界（差 10–50×）
+
+`TAG=j359` 的 `[op-t]`（一次 warm 请求，20 个编码器层）：
+
+```
+[op-t] dev_total=4066.4ms  sparse_mla=3967.6/7.8(n=20)   indexer=94.9/691.5(n=9)   kstore=3.8/13.8(n=40)
+```
+
+| 项 | device | 说明 |
+|---|---:|---|
+| `flash_mla_sparse_fwd_musa` | **3967.6 ms** | 198 ms/层，host 只 0.4 ms/次 |
+| indexer（`forward_low_ratio_sources`） | 94.9 ms | 但 **host 691 ms**（逐 chunk Python 循环） |
+| kstore（`set_swa_key_buffer_radix_fused_norm_rope`） | **3.8 ms** | 融合后已经可以忽略 ✅ |
+
+### 用模型 config 算下界（这才是"不对劲"的证据）
+
+`/data/models/deepseek-ai/DeepSeek-V4.1-Flash-1017/config.json`：
+
+```
+num_attention_heads = 64      head_dim = 512      qk_rope_head_dim = 64   ⇒ D = 576
+index_topk = 512              （每个 token 只看 top-512 个 KV）
+candidate_topk_blocks = 2048
+```
+
+T=8192、20 层的稀疏 MLA：
+
+| 口径 | 计算 | 下界 |
+|---|---|---:|
+| 算力 | 2·T·H·k·D·20 = 2·8192·64·512·576·20 = **6.2 TFLOP** | bf16 300 TFLOPS ⇒ **20 ms**（Triton 74 TFLOPS ⇒ 84 ms） |
+| KV 访存 | T·k·576 B·20 = **48 GB** | 1.3 TB/s ⇒ 37 ms（非合并最差 10× ⇒ 370 ms） |
+| fp32 累加器 `acc=[T,H,D]` | 1.21 GB/层，zero+读写+divide ≈ 10 GB/层 × 20 = 200 GB | 1.3 TB/s ⇒ 154 ms |
+| **实测** | | **3967 ms** |
+
+⇒ **比最保守的访存下界还慢 10 倍，比算力下界慢 50 倍。**
+和 `tl.dot` fp8（BUG_Triton_MUSA 那篇）是同一性质：不是硬件不行，是这条 kernel 的实现/lowering 有问题。
+
+### 这条 kernel 长什么样（关键线索）
+
+`qfnmx_musa_ops.flash_mla_sparse_fwd_musa` 是**自己写的 torch 编排 + 一条 vLLM 派生的 Triton kernel**：
+
+```python
+max_score = torch.full((T, H), -inf, fp32)      # [8192,64]
+denom     = torch.zeros((T, H), fp32)
+acc       = torch.zeros((T, H, D), fp32)        # [8192,64,576] = 1.21 GB/层！
+accumulate_indexed_sparse_mla_attention_chunk(q, kv_flat, idx, topk_length,
+                                              sm_scale, max_score, denom, acc, 0)   # 只调一次
+res = acc / denom.unsqueeze(-1)                  # 再单独一趟
+out.copy_(res[..., :d_v].to(q.dtype))
+```
+
+这是**非 flash 结构**：把 `[T,H,D]` 的 fp32 累加器整块物化到显存，kernel 写完再单独做一次除法+拷贝。
+标准做法（flash 风格）应该按 T 分块、softmax 状态留在寄存器/smem 里，从不物化 `[T,H,D]`。
+
+### 下一轮
+
+1. 读 `accumulate_indexed_sparse_mla_attention_chunk` 的源码（在 `/h/shim/vllm`），确认它的 grid
+   与 KV 循环结构（极可能是按 **decode**（T 很小）设计的，T=8192 时并行度/占用率崩掉）；
+2. 按用户原则：若确认结构问题 ⇒ **用 TileLang 写 flash 风格的稀疏 MLA**（top-512 gather +
+   在线 softmax + 不物化 `[T,H,D]`），并与现实现做数值+性能 A/B；
+3. 这条修好后，单项就能省掉约 3.5 s ⇒ 端到端 ~7.3 s ⇒ **1120 tok/s**，再叠加 MoE 优化才有机会上 2000。
