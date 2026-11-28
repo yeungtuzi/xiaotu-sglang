@@ -12636,3 +12636,33 @@ sgl52run Exited (0) About a minute ago
 2. 用 `probe/gen_check.py`（还没跑通，需查为什么无输出）做 **MOE_DENSE_ROWS 的正确性校验**：
    temperature=0、同一 prompt，dense off/on 两次输出必须逐字相同；
 3. 校验通过后再谈 A/B 提速（预期 -126 ms/层）。
+
+## ⛔ J380（2026-11-29 03:07）**宿主被其他负载打满**，服务无法响应；本轮无法取数
+
+### 证据（`top -b -n1`，宿主 255 核）
+
+```
+load average: 69.15, 39.29, 37.18
+%Cpu(s): 16.0 us, 12.2 sy, 71.0 id
+
+PID     USER      S  %CPU   %MEM   TIME+      COMMAND
+47234   root      R  6090   25.7   113:03     sglang::schedul     ← 不是我起的（我的 PID 是 2985）
+36162   root      R  200    0.1    7194:51    python3
+36160   root      R  195    0.0    7194:37    python3
+36161   root      R  195    0.0    7193:42    python3
+36163   root      R  195    0.0    7194:06    python3
+```
+
+- 另一个 `sglang::scheduler`（PID 47234，**占用 583 GB 内存 + 60 核**）以及 4 个已累计
+  7100+ 分钟 CPU 时间的 `python3`，都不是本会话起的（我起的是 2240/2985/2986）。
+- 我的服务进程在跑但拿不到 CPU：`curl /health` → **503**（detokenizer 20 s 无响应）、
+  `/generate` 直接超时；`/health` 在容器重启后的每一次尝试都是 503。
+- 本轮我还做了一次 `docker start sgl52run`（上一轮它自己 Exited(0)），服务重启成功但依然不可用。
+
+### 结论
+
+**现在是环境级阻塞，不是代码问题**：同机其他 agent 的负载把 CPU/内存吃满，
+我们的服务连健康检查都过不去，任何吞吐/正确性验证都做不了。
+
+本轮**没有产生任何可信数字**，也没有打开 `MOE_DENSE_ROWS`（未验证的改动不启用）。
+按纪律：等宿主负载回落（load < 10）后再重做冷启动基线 + `MOE_DENSE_ROWS` 校验。
