@@ -253,3 +253,43 @@ docker exec -d sgl52run env CED_REPLAY=1 TAG=xxx PINW=600 MEMFRAC=0.50 bash /h/l
 
 1. **性能数字必须和 `[cnt]` 一起看**：`hit` 应随 T 增长到接近 E；`hit=6 max≈T` = 路由塌缩。
 2. **跨流分配的张量必须同源**：A 流写、B 流读 ⇒ 在 B 流分配，或 `record_stream`，或用常驻池。
+
+
+---
+
+# 状态（2026-11-28 20:15，本轮自主推进后）
+
+## 可信数字（这是当前唯一该引用的口径）
+
+| 项 | 值 | 证据 |
+|---|---|---|
+| **稳态 best** | **748–752 tok/s（10.9 s）** | `TAG=j329/j330/j332` 多轮复现 |
+| 稳态中位 | ~650 tok/s（慢请求 557） | 同一轮内 bimodal |
+| 路由 | ✅ 正常（`hit=256–305 max=3656–6166 p50=10–24`） | `[cnt]`，TAG=j329 |
+| 相对交接 590.1 | **+27%（best）/ +10%（中位）** | |
+| 稳定性 | ❌ 每 8–10 个 8192 请求，GPU 队列整条卡死 | J331 栈 |
+
+## 最佳配置（已固化在 `/h/probe/xts_env` 与 JOURNAL）
+
+```
+GPU_PREFILL_CHUNK=64      BMM_CHUNK=64        MOE_FP8=1
+GPU_PREFILL_DOUBLE=1      DENSE_ALL=1         PHASE_TIMING=0
+MOE_FUSE=0                MOE_GSEL_STREAM=0   PREFILL_GPU_MIN_TOKENS=1
+```
+启动：`docker exec -d sgl52run env CED_REPLAY=1 TAG=xxx PINW=600 MEMFRAC=0.50 bash /h/launch_pf1.sh`
+（`PINW=600` 必须；默认 200 GB 会 LRU 抖动，实测差 3.6×）
+
+⛔ 当前服务**已停**（挂死后被 watchdog 杀掉），GPU1 = 0 MiB、无残留进程。
+
+## 本轮排除掉的方向（别再重复）
+
+1. **缩小 chunk 减 padding**：chunk=32/16 更慢（gn 变小，bmm 效率损失 > padding 收益）；
+2. **`wait_event`/pinned copy 阻塞 host**：微测证明纯入队 0.04 ms/次，完全异步；
+3. **lazy pin 卡住**：栈显示卡在 `_counts.tolist()`（device→host 同步），是**设备队列不动**，
+   不是 `pin_memory`；
+4. **`MOE_FUSE=1`（整批合并散播）**：服务里更慢（705 vs 741）。
+
+## 下一轮第一件事
+
+`MOE_SKIP=1` 连跑 12 个请求（二分病灶是否在 MoE 内），再 `MOE_FP8=0` 对照 bf16 路径。
+挂死在 J331 已有栈可依（`_counts.tolist()` 处，设备队列 wedged）。
