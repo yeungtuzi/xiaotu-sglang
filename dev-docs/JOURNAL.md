@@ -12266,3 +12266,23 @@ def hc_pre_torch_impl(x, hc_fn):
 1. 找 `hc_pre` 的 TileLang 路径开关（grep `hc_pre` 的调用点与 gate），在 MUSA 上试开；
 2. 若开不了，至少把 `hc_pre_torch_impl` 的 fp32 改成"bf16 GEMM + fp32 归约"，并把
    `o_proj/q_b_proj` 的输入 dtype 打出来确认是否为 fp32。
+
+### J365 附：`hc_pre` 的快路径为什么没走 —— 它依赖 DeepGEMM（CUDA-only）
+
+`deepseek_v4.py:3596` 的 dispatch：
+
+```python
+if <fast path available>:
+    from sglang.srt.layers.deep_gemm_wrapper.entrypoint import tf32_hc_prenorm_gemm
+    x_flat = x.flatten(1).bfloat16()
+    d_out = torch.empty((m, mix_hc), dtype=torch.float, ...)
+    tf32_hc_prenorm_gemm(x_flat, hc_fn.float().contiguous(), d_out, s_out, num_splits=None)
+    ...
+else:
+    x_flat, mixes = hc_pre_torch_impl(x, hc_fn)     # ← 我们走这里
+```
+
+快路径是 **DeepGEMM**（CUDA-only，MUSA 没有）⇒ 按平台纪律不能移植，只能走 torch 兜底。
+**但注意上游快路径用的是 TF32**，说明这条 GEMM 本来就不需要 fp32 精度。
+⇒ 本地安全的替代：把 `hc_pre_torch_impl` 里的 `F.linear(x_flat_fp32, hc_fn_fp32)` 改成
+**bf16 GEMM + fp32 后处理**（与上游 tf32 同量级精度），预计能显著加速这一段。
