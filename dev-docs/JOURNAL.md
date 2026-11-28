@@ -11787,3 +11787,55 @@ deepseek_v4.py:2604  attn_backend.forward_low_ratio_sources
    ⇒ 这是继 `store_v4`、`kstore_fused` 之后**第三个"torch 兜底 Python 循环"**，也是 TileLang/融合 kernel 的候选。
 2. 崩溃落点再次变化（这次在 indexer 的 `.tolist()`）印证了"MUSA 异步报错，栈只是下一个同步点"，
    所以**不能靠栈定位真凶**，只能靠"删掉某条路径后是否还崩"的 A/B。
+
+## J352（2026-11-28 23:05）采样器升级成"整条调用链"；但**占比不能当瓶颈用**（第 4/5 次打脸）
+
+采样器改成记内→外最多 8 帧的完整链，输出形如：
+
+```
+[samp] n=534  qfnmx_cpu_moe.py:1247 _gpu_moe_forward_bulk_impl
+       || _gpu_moe_forward_bulk_impl < gpu_moe_forward_bulk < _cpu_moe_forward_inner
+          < cpu_moe_forward < forward < _call_impl < _wrapped_call_impl < forward_normal = 52%
+       functional.py:967 _unique_impl || _unique_impl < _return_output < fn < fn < ... = 7%
+```
+
+line 1247 = `_order = torch.argsort(_fids, stable=True)`；`_unique_impl` 来自
+`MoeRowTransport.return_output`。
+
+### 但这两个"热点"经实测都不是瓶颈
+
+`probe/sort_cost.py`（空队列）与 `probe/sort_sync_check.py`（塞满队列后测 host 端耗时）：
+
+| 算子 | 空队列 host | 满队列 host |
+|---|---:|---:|
+| `argsort(stable=True)` | 0.107 ms | 0.062 ms |
+| `argsort()` | 0.160 ms | 0.157 ms |
+| `bincount` | 0.297 ms | 0.699 ms |
+| `cumsum(385)` | 0.300 ms | 0.711 ms |
+| `tolist()` | 0.454 ms | 0.865 ms |
+| `unique()` | 0.522 ms | 0.887 ms |
+
+⇒ **这些算子全部异步、微秒级，没有一个会排空流水线**。
+所以"52-57% 的采样停在 argsort"只能说明线程停在那，**不能说明时间花在它身上**。
+
+### 第 5 个被证伪的假设：分配器 churn
+
+`_exp_bufs()`：把 fp4→fp8 展开的输出（[64,2I,H] 1.5 GB + [64,H,I] 0.75 GB）改成
+**按 (dev,I,H) 常驻、只增长**，消掉每层 12 次、每请求 240 次 1.5 GB 级分配。
+
+```
+改前 10.81 s / 758 tok/s     改后 10.86 s / 754 tok/s   ⇒ 零收益
+```
+
+### ⚠️ 一个未解释的异常（下轮必须先查）
+
+同一份 `MOE_DEV_TIMING` 口径下，**tail 层（L20–L39）的 dev 时间从 7 ms/层 跳到 98–133 ms/层**
+（j348: `L20:dev=7/host=15`；j353: `L20:dev=98/host=36`、`L21:dev=133/host=119`），
+但端到端没变。两轮之间只多了 `_exp_bufs`（tail 的 gn=8 < 64 不会触发扩容）和链式采样器。
+⇒ 要么 tail 的 event 计时被什么串扰了，要么 j348 的 7 ms 本身就不是真值。**没搞清之前，
+"tail 层已经很便宜"这个结论不能用。**
+
+### 纪律（补进 MUSA_PERF_PITFALLS 的判据）
+
+**采样器的占比只说明"线程停在哪"，不说明"时间花在哪"。** 判定瓶颈必须靠
+(a) 覆盖完整链路的 device event，(b) **删掉嫌疑点后的 A/B**。本轮 (b) 已经连续 5 次打脸 (a)。

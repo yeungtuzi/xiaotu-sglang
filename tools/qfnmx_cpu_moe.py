@@ -763,11 +763,37 @@ def _fp4_expand_kernel(p_ptr, s_ptr, lut_ptr, o16_ptr, K: tl.constexpr, BLOCK: t
     tl.store(o16_ptr + row * HB + off, v.to(tl.uint16), mask=m)
 
 
-def _expand_fp4_to_fp8(packed: torch.Tensor, scales: torch.Tensor, lut) -> torch.Tensor:
+_EXP = {"key": None, "w13": None, "w2": None, "gn": 0}
+
+
+def _exp_bufs(dev, gn, I, H):
+    """J353：fp4→fp8 展开的**常驻**输出缓冲（只增长、永不释放）。
+
+    原来每个 chunk 都 `torch.empty` 两个大张量：[64, 2I, H] 与 [64, H, I]，
+    fp8 下分别是 **1.5 GB + 0.75 GB**；每层 6 个 chunk ⇒ 每层 12 次、每请求 240 次 1.5 GB 级分配。
+    缓存分配器的反复 free/alloc 会在**别的算子内部**触发 `cudaFree + synchronize`
+    （J352 采样看到主线程 52% 卡在 `torch.argsort` 这一句上，而单独测 argsort 只有 0.18 ms
+    且完全异步 ⇒ 说明它是在等分配器）。改成常驻缓冲，彻底去掉这段 churn。
+    """
+    st = _EXP
+    key = (str(dev), int(I), int(H))
+    if st["key"] != key:
+        st.update(key=key, w13=None, w2=None, gn=0)
+    if gn > st["gn"]:
+        torch.musa.synchronize()          # 只在扩容时
+        st["w13"] = torch.empty(gn, 2 * I, H, dtype=torch.uint8, device=dev)
+        st["w2"] = torch.empty(gn, H, I, dtype=torch.uint8, device=dev)
+        st["gn"] = gn
+    return st
+
+
+def _expand_fp4_to_fp8(packed: torch.Tensor, scales: torch.Tensor, lut,
+                       out: torch.Tensor = None) -> torch.Tensor:
     """[E, N, K/2] uint8 + [E, N, K/32] uint8 -> [E, N, K] float8_e4m3fn。"""
     e, n, kh = packed.shape
     k = kh * 2
-    out = torch.empty((e, n, k), dtype=torch.uint8, device=packed.device)
+    if out is None:
+        out = torch.empty((e, n, k), dtype=torch.uint8, device=packed.device)
     rows = e * n
     block = 1024
     _fp4_expand_kernel[(rows, triton.cdiv(k // 2, block))](
@@ -1067,8 +1093,11 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
                 w2_f8 = _expand_fp4_to_fp8_v2(g2s, s2s, lut2).transpose(1, 2)
             else:
                 lut = _fp8_lut(dev)
-                w13_f8 = _expand_fp4_to_fp8(g13s, s13s, lut).transpose(1, 2)   # [gn,H,2I]
-                w2_f8 = _expand_fp4_to_fp8(g2s, s2s, lut).transpose(1, 2)      # [gn,I,H]
+                _eb = _exp_bufs(dev, gn, I, H)
+                w13_f8 = _expand_fp4_to_fp8(g13s, s13s, lut,
+                                            out=_eb["w13"][:gn]).transpose(1, 2)   # [gn,H,2I]
+                w2_f8 = _expand_fp4_to_fp8(g2s, s2s, lut,
+                                           out=_eb["w2"][:gn]).transpose(1, 2)     # [gn,I,H]
             xg8, sx = _quant_rows(xg)
             _gu = _bmm_fp8(xg8, w13_f8, Mmax, 2 * I)
             _gu = _gu * sx.unsqueeze(-1)
@@ -2251,13 +2280,19 @@ def _install_sampler() -> None:
                 fr = _sys._current_frames().get(main_id)
                 if fr is None:
                     continue
-                # J347：记两帧（自身 + 调用者），否则 `wrapped_fn=34%` 这种
-                # 「所有 torch.empty 共用一个包装器」的热点无法归因到具体调用点
-                _cf = fr.f_back
-                key = "%s:%d %s" % (fr.f_code.co_filename.rsplit("/", 1)[-1],
-                                    fr.f_lineno, fr.f_code.co_name)
-                if _cf is not None:
-                    key += " <- %s:%d" % (_cf.f_code.co_name, _cf.f_lineno)
+                # J352：记**整条调用链**（内→外，最多 8 帧），而不是只看最内帧。
+                # 理由：J350 证明"最内帧停在同步点"只说明线程在等，不能说明是谁的责任；
+                # 只有看整条链才能回答"这 546 ms/层 到底属于 attention / MoE / indexer / store"。
+                _names = []
+                _f = fr
+                _leaf = "%s:%d %s" % (fr.f_code.co_filename.rsplit("/", 1)[-1],
+                                      fr.f_lineno, fr.f_code.co_name)
+                while _f is not None and len(_names) < 8:
+                    _fn = _f.f_code.co_name
+                    if _fn not in ("<module>", "_bootstrap", "_bootstrap_inner", "run"):
+                        _names.append(_fn)
+                    _f = _f.f_back
+                key = _leaf + " || " + " < ".join(_names)
                 _SAMP["hits"][key] = _SAMP["hits"].get(key, 0) + 1
             except Exception:
                 pass

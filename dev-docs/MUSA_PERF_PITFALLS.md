@@ -132,3 +132,22 @@ ds41f 编码器层 MoE（384 专家、topk=6、T=8192、真实长尾 max≈8000 
 - `is_cuda` 断言在 MUSA 张量上恒为 False，判平台请用 `device.type != "cpu"` / `get_platform()`。
 - Triton-MUSA 的 `TruncFOp` 只接受 f32 源（f32→bf16 截断要在 torch 侧做）。
 - 捕获期**不支持分配**（连 `torch.empty(4)` 都失败）⇒ 图捕获必须配 arena 分配器。
+
+## 11. 采样剖析的"占比"不等于瓶颈（方法论坑）
+
+- **现象**：自写采样器（每 25 ms 抓主线程栈）显示主线程 52–57% 停在
+  `_order = torch.argsort(...)` 这一行、7% 停在 `torch.unique`。但单独实测（空队列/满队列）：
+
+  | 算子 | 空队列 host | 满队列 host |
+  |---|---:|---:|
+  | `argsort(stable=True)` | 0.107 ms | 0.062 ms |
+  | `bincount` | 0.297 ms | 0.699 ms |
+  | `tolist()` | 0.454 ms | 0.865 ms |
+  | `unique()` | 0.522 ms | 0.887 ms |
+
+  ⇒ 这些算子**全部异步、微秒级**，没有一个会排空流水线。
+- **判据**：采样占比只能回答"线程停在哪"；要回答"时间花在哪"必须
+  ① 用 device event 覆盖**完整链路**（含 DMA/copy 流），② 做"删掉嫌疑点"的 A/B。
+  本机连续 5 次出现"删掉采样第一名 ⇒ 端到端 0 收益"（pageable H2D、`neg.any()`、
+  每层 `tolist()`、分配器 churn、argsort）。
+- **正确做法**：先 A/B 再归因；采样只用来**发现候选**，不用来定量。
