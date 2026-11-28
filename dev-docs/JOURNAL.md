@@ -12519,3 +12519,51 @@ RuntimeError: MUSA error: an illegal memory access was encountered
 相对交接 590.1 是 **+28% ~ +39%**。之前只报 818 是偏乐观的。
 
 方差来源未定（GPU 与 GPU0 上的其他 agent 共享整卡电源/散热、每次启动的 KV/权重显存布局不同）。
+
+## ⭐⭐⭐ J377（2026-11-29 02:35）两个反转：**DMA 早就藏好了**；MoE 的真凶是 **route gather（~126 ms/层）**
+
+### 反转 1：预取"零收益"的真正原因 —— DMA 本来就已经藏进 compute 了
+
+J374 修好键之后预取能命中（hit=249），但 `moe` 纹丝不动（3638 → 3786 ms）。
+如果 DMA 还在关键路径上，去掉它应该少 20×124 ms = 2.5 s。**没少 ⇒ DMA 早就被 compute 盖住了。**
+（`GPU_PREFILL_DOUBLE=1` 的双缓冲 + copy stream 一直在起作用。）
+
+⇒ 目标里的第 (3) 步"把 DMA 藏进计算"**其实已经完成**，我前面几轮一直在一个不存在的问题上花时间。
+这也解释了为什么 `moe=3638 ms / 40 次调用 ≈ 91 ms`，而编码器层 ~172 ms/层：**172 ms 全是 compute**。
+
+### 反转 2：MoE 的 compute 不是 GEMM，是 **route gather**
+
+先排除 GEMM：`probe/moe_gemm_eff.py` 实测 MoE 的**真实形状**（fp8, batch=64, M=128, K=5120, N=4608）：
+
+| 形状 | fp8 | bf16 |
+|---|---:|---:|
+| bmm batch=64 M=128 K=5120 N=4608 | **339.7 TFLOPS** | 165.7 |
+| bmm batch=64 M=256 | 562.0 | 264.5 |
+| bmm batch=64 M=512 | 750.1 | 394.7 |
+| mm M=8192 K=5120 N=4608 | 693.8 | 382.5 |
+
+⇒ GEMM 原语在 MoE 的形状下**能跑 340 TFLOPS**，而整层 MoE 只有 ~20 TFLOPS ⇒ **瓶颈不在 GEMM**。
+按 340 TFLOPS 算，每层 GEMM 只需 ~10 ms。
+
+于是把 `_bmm_compute_chunk` 的各段摊开（`MOE_STEP_TIMING` 的 `[step]` 输出）：
+
+| 段 | 每 chunk | 每层（6 chunk） |
+|---|---:|---:|
+| **gsel（route gather / index_select）** | **21 ms** | **126 ms** |
+| expand（fp4→fp8 展开 2.26 GB） | ~3.5 ms | 21 ms |
+| gemm（2×bmm） | ~2 ms | 12 ms |
+| scatter | ~3 ms | 18 ms |
+
+⇒ **MoE 每层 172 ms 里有 126 ms 是 route gather**，占全局 10.06 s 的 **25%**。
+而且它明显不合理：每 chunk 只需搬 ~8192 行 × 5120 × 2 B = 84 MB，理论 0.13 ms，
+实测 21 ms —— **慢了 160 倍**。
+
+### 下一轮的唯一主线：把 route gather 修好（潜在 -2.5 s）
+
+要查的三件事：
+1. `_bmm_compute_chunk` 里 gather 的具体形式（是否 `index_select` on strided `xb`、
+   是否每 chunk 重复量化、是否 `MOE_GSEL_STREAM` 关闭后走了低效路径）；
+2. 用 `probe/` 单独标定 `index_select([49152,5120] bf16)` 的真实耗时与替代方案
+   （advanced indexing / gather kernel / 先 gather 再量化）；
+3. 若 torch 的 gather 在这形状上就是慢（很可能，属 MUSA 的"正确但不优化"），
+   就写一个 Triton 行搬 kernel（纯拷贝，无 dot，不会踩 `tl.dot` 的坑）。
