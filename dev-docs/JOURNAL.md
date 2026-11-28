@@ -11293,3 +11293,56 @@ line 1179 就是 **`_counts_l = _counts.tolist()`**（路由 counts 的 device�
 `MOE_SKIP=1`（MoE 直接返回 0，已知在代码里）连跑 12 个请求：
 - 不挂 ⇒ 病灶在 MoE 内核/缓冲（上面前两条），可直接二分 `MOE_FP8=0`（走 bf16 物化路径）对照；
 - 还挂 ⇒ 病灶在 MoE 之外（attention/engram/其他内核），MoE 这条线可以先放。
+
+## ⭐⭐ J332（2026-11-28 20:25）**口径级发现：MoE 只占 request 的 1/3，7.28 s 在 MoE 之外**
+
+### 实验：`MOE_SKIP=1`（MoE 直接返回全零，只用于归因）
+
+```
+trial1..trial14 全部完成，无一挂住，e2e = 7.33~7.35 s  ⇒ 1117 tok/s
+```
+
+两个结论一次拿到：
+
+1. **挂死发生在 MoE 路径里**——跳过 MoE 后连跑 14 个 8192 请求一个都没挂
+   （而独立 stress `probe/stress3.py` 在 GPU2 上跑 300 对（600 次 MoE 调用）也不挂
+   ⇒ 是「MoE + 真实服务编排」的交互，不是 MoE 单独的问题）。
+2. **即使 MoE 完全免费，上限也只有 1117 tok/s** ⇒ 想上 2000 必须先砍 MoE 之外的时间。
+
+### `[step-t]` 直接给出分解
+
+```
+[step-t] step=7334.6ms model=7307.7ms layers=0.0(n=0) attn=25.2(n=40) idx=0.0 moe=0.0 rest=7282.5 logits=0.3
+```
+
+- `attn=25 ms`（40 层合计，0.63 ms/层）；
+- `moe=0`（本次跳过）；
+- **`rest=7282 ms`** ⇒ 7.28 s / 20 层编码器 = **364 ms/层** 既不是 attention 也不是 MoE。
+
+### `[cls-pre]`（`PHASE_CLS=1`，热生效）进一步缩范围
+
+```
+[cls-pre] MQALayer=16.6  DeepseekV2MoE=1.0  DeepseekV2MLP=0.5
+```
+
+nn.Module 层面每层只解释 **18 ms**，而实际每层 367 ms ⇒ **约 349 ms/层落在「模块之间的
+Python 编排」里**：`_forward_layers_hc_pre_from_prev` → `forward_hc_pre_from_prev` →
+`run_ffn_hc` → `_run_moe_ffn_dp_sync`（含 `MoeRowTransport`），以及 engram（不是 nn.Module，
+所以 `[cls-pre]` 看不见）。
+
+### 这条发现推翻了之前的所有归因优先级
+
+| 项 | 之前以为 | 现在实测 |
+|---|---|---|
+| MoE | 88% 的 request 时间 | 增量只有 ~3.5 s（10.9 − 7.33） |
+| attention | 52–65 ms/层 | **0.63 ms/层** |
+| 其它（engram/hc 编排/dp_sync） | ~225 ms/层（J… 早前只当"其它"） | **364 ms/层，是第一大项** |
+
+⚠️ engram 不能挪 GPU：`--engram-config {"placement":"gpu"}` 会尝试分配 **91.55 GiB** ⇒ OOM
+（JOURNAL 第 8507 行记录过），所以必须在 CPU 侧想办法（重叠/预取/缩小查表）。
+
+### 下一招：自己写采样剖析器
+
+py-spy 在这台机器 ptrace 被拒（`Permission denied`），所以加了 `_install_sampler()`
+（`tools/qfnmx_cpu_moe.py`，`SAMPLER_MS=<ms>` **热生效** + `SAMPLER_PRINT=1` 输出：
+每 N ms 抓主线程栈，按 `文件:行 函数` 计数打 top12）。用它把那 349 ms/层定位到具体行。

@@ -828,10 +828,19 @@ _FP8_OK = {"v": True}
 _GSEL_EV = [None]
 
 
+_GSEL_SEL_EV = [None]
+
+
 def _gsel_ev():
     if _GSEL_EV[0] is None:
         _GSEL_EV[0] = torch.musa.Event()
     return _GSEL_EV[0]
+
+
+def _gsel_sel_ev():
+    if _GSEL_SEL_EV[0] is None:
+        _GSEL_SEL_EV[0] = torch.musa.Event()
+    return _GSEL_SEL_EV[0]
 
 
 def _bmm_fp8(a: torch.Tensor, b: torch.Tensor, m: int, n: int) -> torch.Tensor:
@@ -981,24 +990,25 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
             # 而 g13 刚被 DMA 写完 ⇒ host 会在这里阻塞到拷贝完成（服务内实测 43–94 ms/批，
             # 5–6 批/层 ⇒ 一到两百毫秒/层白白串行掉）。
             # 放到 copy 流后 host 只负责入队，计算流用 event 等它，DMA 与计算才真正重叠。
-            # ⚠️ 默认关（J325）：copy 流上重排还有一个未修干净的跨流依赖
-            # （`sel` 索引张量在计算流上创建、被 copy 流直接读，没有事件）；
-            # 实测会写出错误权重 ⇒ 路由塌缩成 6 个专家（hit=6, max=8192），
-            # 而 tok/s 反而"变好"到 740。修干净之前不要打开。
+            # copy 流上重排（J333 修干净版）：
+            #   * sel 在**计算流**上建好后 record 一个 event，copy 流 wait 它再读；
+            #   * 输出缓冲在**计算流**上分配（J325 的教训：在 copy 流里 torch.empty 会被
+            #     登记给 copy 流，之后计算流复用时 no record_stream ⇒ 权重被写坏、路由塌缩）；
+            #   * copy 流写完 record event，计算流 wait 它；两个缓冲再 record_stream(copy)。
             _cst = _DBUF.get("stream") if (_DBUF.get("key") is not None
                                           and _env("MOE_GSEL_STREAM", "0") == "1") else None
             if _cst is not None:
-                # ⚠️ J325 血泪：输出缓冲**必须在计算流上分配**。放在 `with stream(copy)` 里
-                # 用 `index_select` 新建，Pytorch 会把块登记给 copy 流；随后计算流复用它时
-                # 没有 record_stream ⇒ 拷贝流还在写下一块就已经被读，权重被写坏。
-                # 症状：路由从 370 个专家退化成 12 个固定专家（每层 max=8187），吞吐反而"变好"。
                 g13s = torch.empty((gn,) + tuple(g13.shape[1:]), dtype=g13.dtype, device=dev)
                 g2s = torch.empty((gn,) + tuple(g2.shape[1:]), dtype=g2.dtype, device=dev)
+                _gsel_sel_ev().record()                      # 计算流：sel 已就绪
                 with torch.musa.stream(_cst):
+                    _cst.wait_event(_gsel_sel_ev())
                     torch.index_select(g13, 0, sel, out=g13s)
                     torch.index_select(g2, 0, sel, out=g2s)
                     _gsel_ev().record(_cst)
                 torch.musa.current_stream().wait_event(_gsel_ev())
+                g13s.record_stream(_cst)
+                g2s.record_stream(_cst)
             else:
                 g13s = g13.index_select(0, sel)
                 g2s = g2.index_select(0, sel)
@@ -1982,6 +1992,8 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
 
 def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
     _PROGRESS["n"] += 1
+    if _env("SAMPLER_PRINT", "0") == "1" and _PROGRESS["n"] % 40 == 0:
+        _samp_report()
     if _env("PHASE_CLS", "0") == "1":
         _cls = sorted(((_k, _v - _CLS_PREV.get(_k, 0.0)) for _k, _v in _CLS.items()),
                       key=lambda kv: -kv[1])
@@ -2165,6 +2177,56 @@ def _install_stall_dump() -> None:
 
 
 
+_SAMP: dict = {"hits": {}}
+
+
+def _install_sampler() -> None:
+    """J334：穷人的采样剖析器。SAMPLER_MS=<毫秒> 打开（**热生效**，每轮重读）。
+
+    为什么需要它：`MOE_SKIP=1` 时 20 层编码器的 request 仍要 7.35 s，而 instrumented 的
+    nn.Module 只占 `MQALayer 16 ms + MoE 1 ms`，剩下 ~350 ms/层 落在**模块之间的 Python 编排**里
+    （engram / hc 舞台 / dp_sync 都在那）。py-spy 在这台机器上 ptrace 被拒，
+    所以自己按固定间隔抓主线程栈，按 `文件:行 函数` 计数，得到热点直方图。
+    """
+    import threading as _th
+    import time as _t
+    import sys as _sys
+
+    main_id = _th.main_thread().ident
+
+    def _loop():
+        while True:
+            try:
+                ms = float(_env("SAMPLER_MS", "0") or 0)
+            except Exception:
+                ms = 0.0
+            if ms <= 0:
+                _t.sleep(1.0)
+                continue
+            _t.sleep(ms / 1000.0)
+            try:
+                fr = _sys._current_frames().get(main_id)
+                if fr is None:
+                    continue
+                key = "%s:%d %s" % (fr.f_code.co_filename.rsplit("/", 1)[-1],
+                                    fr.f_lineno, fr.f_code.co_name)
+                _SAMP["hits"][key] = _SAMP["hits"].get(key, 0) + 1
+            except Exception:
+                pass
+
+    _th.Thread(target=_loop, daemon=True).start()
+    print("[sampler] installed（SAMPLER_MS 热生效）", flush=True)
+
+
+def _samp_report() -> None:
+    """打印采样直方图 top12 并清零（由 SAMPLER_PRINT=1 触发）。"""
+    tot = sum(_SAMP["hits"].values()) or 1
+    top = sorted(_SAMP["hits"].items(), key=lambda kv: -kv[1])[:12]
+    print("[samp] n=%d  " % tot
+          + "  ".join("%s=%.0f%%" % (k, v * 100.0 / tot) for k, v in top), flush=True)
+    _SAMP["hits"].clear()
+
+
 def _install_faulthandler() -> None:
     """XTS_FAULTHANDLER=1：注册 SIGUSR1 触发全线程栈（挂死时用 kill -USR1 取栈）。"""
     if _env("FAULTHANDLER", "0") != "1":
@@ -2208,5 +2270,6 @@ def _install_alloc_debug() -> None:
 _install_alloc_debug()
 _install_faulthandler()
 _install_stall_dump()
+_install_sampler()
 
 _install_step_timing()
