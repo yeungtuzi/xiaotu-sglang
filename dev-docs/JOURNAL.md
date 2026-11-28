@@ -12321,3 +12321,33 @@ bf16 GEMM + fp32 后处理，返回的 `x_flat` 也改成 bf16（与上游快路
 
 `_wrap` 里一次性打印用了 `a[0]`，但被包装的是**类方法**，`a[0]` 是 `self`（module，无 dtype）
 ⇒ `hasattr(x,'dtype')` 为假，什么也没打印。若还要查 dtype，应取 `a[1]`。
+
+## ⭐ J367（2026-11-29 01:05）重要更正：**"服务 wedged" 是我自己误诊** —— 1-token 请求要 5 s
+
+本轮结束时我照例 `curl -m 4 /health` 得到 000 + GPU 98% 利用率，正准备判"wedged"。
+翻了日志才发现真相：
+
+```
+[op-t] dev_forward=4799.8ms  measured_sum=4081.1ms  residual=718.6ms |
+       moe=3936.8/3155.1(n=40)  fwd_prepare=...
+[2026-11-29 01:03:06] Prefill batch, #new-seq: 1, #new-token: 1, #cached-token: 0
+```
+
+**一个 1 token 的健康检查请求，device 要 4.8 s，其中 MoE 3.9 s** ——因为
+`PREFILL_GPU_MIN_TOKENS=1` 强制小 batch 也走 GPU MoE，而 GPU MoE 每层都要
+DMA 6.8 GB（384 个专家全传），20 层 2.5 s 起，跟 token 数无关。
+
+我用的 `curl -m 4` 超时 < 请求本身耗时 ⇒ 永远返回 000，再叠加几个排队的健康检查
+就表现为"98% 利用率 + 不响应"。**前面几轮我据此杀掉的服务，很可能都是健康的。**
+
+### 处置
+
+1. `/h/probe/xts_env` 里 `PREFILL_GPU_MIN_TOKENS=1` → **64**（1-token 请求走 CPU 路径）；
+2. 复测：`health=200 time=2.0 s`，GPU 0%，服务健康。
+
+### 纪律（补 PITFALLS）
+
+- **`health=000` + 高利用率 ≠ 卡死**：先看日志里最后一条 `Prefill batch #new-token` 是几，
+  再看 `[op-t] dev_forward` 是不是那种几百毫秒～几秒的 1-token 请求。
+- 健康检查必须给足超时（≥20 s），或者干脆把 `PREFILL_GPU_MIN_TOKENS` 抬到 64 以上。
+- 杀服务前必须满足：日志无进展 **且** 队列已排空 **且** GPU 利用率持续 100% 超过 60 s。

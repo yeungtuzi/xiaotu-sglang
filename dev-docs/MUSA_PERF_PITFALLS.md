@@ -184,3 +184,13 @@ ds41f 编码器层 MoE（384 专家、topk=6、T=8192、真实长尾 max≈8000 
   想提速只能：① 显式缩小 `BLOCK_D`（不要把 576 补到 1024）；② 换 TileLang/厂家 kernel；
   ③ 改算法（减少 topk、分层近似）。**不要**默认"分块 + tl.dot 一定更快"。
 - 复现：`probe/sparse_mla_flash.py`（含 `--head-block/--block-n/--stages/--warps`）。
+
+## 14. `health=000` + GPU 100% ≠ 服务卡死（1-token 请求也要跑满 MoE DMA）
+
+- **现象**：`curl -m 4 /health` 返回 000、`mthreads-gmi` 显示 98% 利用率，看起来像 wedged。
+- **真相**：日志里 `Prefill batch #new-token: 1` 的**健康检查请求本身**要 4.8 s（device），
+  其中 MoE 3.9 s —— 因为 GPU MoE 每层都要 DMA 6.8 GB（384 个专家全传），**与 token 数无关**。
+  4 s 超时 < 请求耗时 ⇒ 必然 000；连发几次就排队，表现为"卡住"。
+- **判据**：先看日志最后一条 `Prefill batch #new-token`；再看 `[op-t] dev_forward` 的量级。
+- **做法**：`PREFILL_GPU_MIN_TOKENS` 抬到 64（小请求走 CPU 路径）；健康检查超时 ≥20 s。
+  杀服务必须"日志无进展 + 队列排空 + 100% 利用率持续 >60 s"三条同时成立。
