@@ -187,3 +187,41 @@ DMA 124 ms（6.8 GB @ 55 GB/s，PCIe 线速，不可降）
 整批合并散播、kernel 建 idx、两字节 LUT、两个诊断开关。
 脱离服务在 GPU2 上：211.7 → 141.1 ms/层，输出与旧模块一致（mean|Δ|=1.2e-5）。
 部署副本：`/h/probe/qfnmx_cpu_moe_j320.py`。**等基线构建恢复后再叠这一层。**
+
+
+---
+
+# 更新（2026-11-28 17:40）：已回到可交付状态 —— 稳态 734–750 tok/s，4 个请求不崩
+
+## 现在磁盘上的模块就是最好的（`tools/qfnmx_cpu_moe.py`，已部署）
+
+相对交接版的三处改动：
+
+1. `_dbuf_state` **只增长不重建**（key 只含 device，扩容前先释放再申请）——崩溃根因；
+2. **超过 cap(512) 的专家单独成批**——真实路由 max=4463、p50=11、18 个专家 >512；
+3. **权重重排放到 copy 流**（`MOE_GSEL_STREAM=1`）——原来它在计算流上阻塞 host 43–94 ms/批。
+
+## 服务怎么起（和以前一样，只有 PINW 变了）
+
+```bash
+docker exec -d sgl52run env CED_REPLAY=1 TAG=xxx PINW=600 MEMFRAC=0.50 bash /h/launch_pf1.sh
+```
+`PINW=600` 是必须的：40 层 × 6.8 GB = 272 GB，默认 200 GB 会 LRU 抖动。
+
+## 判活 ⛔ 不要用 curl /health
+
+`/health` 会触发 1-token generate，落到 **torch CPU 专家路径**（5–7 s/次），
+于是健康检查超时返回 000、日志里 `step=114074ms`，看起来像挂死，其实服务是好的。
+判活请用 `bench_prefill.py --len 256 --repeat 1`。
+
+## 考核口径（重要）
+
+`_pinned_weight` 是懒 pin + 源权重 mmap 自 safetensors：
+第 1 个 8192 请求要 71.7 s（边读盘边 pin 272 GB），第 2/3/4 个才分别是 14.7/12.2/11.2 s。
+**报数必须取第 3–4 个请求的稳态**，否则会把 pin 成本算成"吞吐下降"。
+
+## 还没做（按性价比排序）
+
+1. 编码器层 host 369 ms vs dev 181 ms —— 还有 188 ms/层 的 host 空转，需 `MOE_STEP_TIMING=1` 稳态细分；
+2. **跨 chunk 预取**：dev 181 ≈ DMA 124 + 计算 57，几乎没重叠；做到位 floor=124 ms/层 ⇒ ~1300 tok/s；
+3. 冷启动 pin 272 GB 的 71.7 s（可只 pin 编码器 20 层）。

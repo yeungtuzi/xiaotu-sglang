@@ -11004,3 +11004,39 @@ warm                 11.06 s  741.0 tok/s
 `st.update()` 之前执行 ⇒ 峰值 = 旧 buffer + 新 buffer（3→4 时多 3.4 GB），
 显存只剩 2 GB 时直接 OOM 打死进程。已修（J324：扩容前先置 None + `empty_cache()`），
 但仍然建议**改深度必须重启**。
+
+### J324 最终复核（干净重启，`TAG=j324`，配置 = chunk64/depth2/FUSE0/PHASE0/PINW600）
+
+```
+trial1(cold，含 pin 272 GB)  71.72 s  114.2 tok/s
+trial2                       14.72 s  556.7
+trial3                       12.15 s  674.2
+trial4                       11.15 s  734.6   ← 稳态
+```
+
+**4 个请求全程存活**（此前第 3.5 个必崩）⇒ J322 的跨流释放修复有效。
+
+请求一个比一个快的原因：`_pinned_weight` 是**懒 pin**、按层进行，且源权重来自 mmap 的
+safetensors ⇒ 第一个请求边从盘上读边 pin（272 GB），第 2 个请求才把尾部层 pin 完。
+⇒ **考核稳态必须跑到第 3–4 个请求**，否则会把 pin 成本算进吞吐（第一次 71.7 s 就是这个）。
+
+## 本会话净结果
+
+| 指标 | 交接 | 现在 |
+|---|---:|---:|
+| 8192 prefill 稳态 | 590.1 tok/s | **734–750 tok/s（+25%）** |
+| 编码器层 MoE | 225 ms（host 口径不可比） | dev 181 / host 369 |
+| tail 层 MoE | 152 ms | dev 7 / host 10–17 |
+| 连续跑 4 个 8192 请求 | 崩 | 存活 |
+
+## 下一步（按性价比）
+
+1. **编码器层 host 369 vs dev 181**：还有 188 ms/层是 host 在等或空转。
+   嫌疑：每批的 `torch.tensor(_rows, device=...)`（pageable H2D 是同步的）、
+   384 次/层的 `index_add_`（FUSE 更慢说明不是它）、`_flat_scale` 的 H2D。
+   做法：开 `MOE_STEP_TIMING=1` 拿稳态的一层细分（这次拿到的是冷态）。
+2. **dev 181 = DMA 124 + 计算 ~57，几乎没有重叠**：`GPU_PREFILL_DOUBLE` 只是同块内重叠；
+   真正的跨 chunk 预取（copy(k+1) 在 compute(k) 之前发出）还没做——PF_PIPE 补丁有雏形。
+   做到位的话 floor = 124 ms/层 ⇒ 单这一项就能到 ~1300 tok/s。
+3. 冷启动 71.7 s（pin 272 GB）是体验问题：可考虑只 pin 编码器 20 层（136 GB），
+   尾部层走 staging。
