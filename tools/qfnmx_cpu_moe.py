@@ -596,22 +596,16 @@ def _dbuf_state(device, nbytes: int):
     # J272：深度可调（默认 2）。更深的流水能让 DMA 与 compute 重叠更充分；
     # 每层缓冲 ~1.15 GB，深度 3 = 3.5 GB 显存。
     depth = max(2, int(_env("GPU_PREFILL_DEPTH", "2")))
+    key = (str(device), int(nbytes), depth)
     st = _DBUF
-    # J314：**只增不减**地复用缓冲。旧实现按 (nbytes) 做 key，encoder 层（span=64）与
-    # tail 层（span=6）来回切换会反复 free/malloc 上 GB 的缓冲 —— 实测 tail 层 6 个专家
-    # 却花了 75 ms（comp 仅 4.6 ms），主因就是这种 churn。
-    _need = int(nbytes)
-    _cap = int(st.get("cap", 0))
-    if st["gpus"] is None or st.get("key") != str(device) or depth != st.get("depth") or _cap < _need:
-        _new_cap = max(_need, _cap)
+    if st["key"] != key:
         st.update(
-            key=str(device),
+            key=key,
             depth=depth,
-            cap=_new_cap,
-            stream=st.get("stream") or torch.musa.Stream(),
-            gpus=[torch.empty(_new_cap, dtype=torch.uint8, device=device) for _ in range(depth)],
-            dma=st.get("dma") or [torch.musa.Event() for _ in range(depth)],
-            comp=st.get("comp") or [torch.musa.Event() for _ in range(depth)],
+            stream=torch.musa.Stream(),
+            gpus=[torch.empty(nbytes, dtype=torch.uint8, device=device) for _ in range(depth)],
+            dma=[torch.musa.Event() for _ in range(depth)],
+            comp=[torch.musa.Event() for _ in range(depth)],
             k=0,
         )
     return st
@@ -946,16 +940,11 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         _offs = torch.cat([_counts.new_zeros(1), _counts.cumsum(0)])
         _counts_l = _counts.tolist()
         _offs_l = _offs.tolist()
-    _lt_on = _env("LOOP_TIMING", "0") == "1"
-    _lt = {"iter": 0.0, "dma": 0.0, "scale": 0.0, "comp": 0.0, "other": 0.0, "span": 0}
-    _lt_t0 = time.perf_counter() if _lt_on else 0.0
     e0 = 0
     while e0 < len(experts):
         e1 = min(e0 + chunk, len(experts))
         group = experts[e0:e1]
         lo, hi = min(group), max(group) + 1
-        if _lt_on and hi - lo > _lt["span"]:
-            _lt["span"] = hi - lo
 
         w13_host = layer.w13_weight[lo:hi]
         w2_host = layer.w2_weight[lo:hi]
@@ -1111,13 +1100,10 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         _comp_host0 = time.perf_counter() if _phase_on else 0.0
         if _bmm_n > 0:
             # J268：允许计算批 <= DMA 块（BMM_DECOUPLE=1），减少 padding 浪费
-            _lc0 = time.perf_counter() if _lt_on else 0.0
             for _b0 in range(0, len(group), _bmm_n):
                 _bmm_compute_chunk(layer, xb, out, flat_w, K, _order, _offs_l, _counts_l,
                                    group[_b0:_b0 + _bmm_n], lo, g13, g2, s13_g, s2_g,
                                    H, I, _bmm_n)
-            if _lt_on:
-                _lt["comp"] += time.perf_counter() - _lc0
         elif _env("BATCH_SCATTER", "0") == "1" and _split_fast:
             # J268：把「每专家一次 index_select + 一次 index_add_」合并成每 chunk 各一次
             # （384 次/层 → 6 次/层），直接砍掉 GPU 侧的小 kernel 启动数。
@@ -1187,11 +1173,6 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         _e1.record()
         # 只在这一层结束时同步一次，避免每个专家引入同步扰动。
         torch.musa.synchronize()
-        if _lt_on:
-            _tot = time.perf_counter() - _lt_t0
-            print(f"[loop] T={T} total={_tot*1000:.1f}ms comp={_lt['comp']*1000:.1f}ms "
-                  f"other={(_tot - _lt['comp'])*1000:.1f}ms experts={len(experts)} span={_lt['span']} chunk={chunk} bmm_n={_bmm_n}",
-                  flush=True)
         def _sum_ev(name):
             return sum(a.elapsed_time(b) for a, b in _phase_dev[name])
         _wall_ms = (time.perf_counter() - _phase_t0) * 1000.0
@@ -1837,40 +1818,6 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
 
 _PROGRESS = {"n": 0}
 _TICK_PREV = {}
-
-# ── J313：shared expert 计时（只诊断；SHARED_TIMING=1 时生效）─────────────────
-_SH_TIMING = {"ms": 0.0, "n": 0}
-
-
-def _install_shared_timing():
-    try:
-        from sglang.srt.models.deepseek_v2 import DeepseekV2MoE as _D2MoE
-    except Exception:
-        return
-    _orig = getattr(_D2MoE, "_forward_shared_experts", None)
-    if _orig is None or getattr(_orig, "_xts_wrapped", False):
-        return
-
-    def _wrapped(self, *a, **k):
-        if _env("SHARED_TIMING") != "1":
-            return _orig(self, *a, **k)
-        _e0 = torch.musa.Event(enable_timing=True)
-        _e1 = torch.musa.Event(enable_timing=True)
-        _e0.record()
-        _r = _orig(self, *a, **k)
-        _e1.record()
-        _e1.synchronize()
-        _ms = _e0.elapsed_time(_e1)
-        _SH_TIMING["ms"] += _ms
-        _SH_TIMING["n"] += 1
-        print(f"[shared] L={getattr(self, 'layer_id', -1)} {_ms:.1f}ms "
-              f"cum={_SH_TIMING['ms']:.0f}ms n={_SH_TIMING['n']}", flush=True)
-        return _r
-
-    _wrapped._xts_wrapped = True
-    _D2MoE._forward_shared_experts = _wrapped
-    print("[shared] timing armed", flush=True)
-
 _LY = {}
 
 def _dump_layers(tag=""):
@@ -1967,8 +1914,3 @@ _install_faulthandler()
 _install_stall_dump()
 
 _install_step_timing()
-
-try:
-    _install_shared_timing()
-except Exception as _e:  # noqa: BLE001
-    print(f"[shared] timing install failed: {_e}", flush=True)

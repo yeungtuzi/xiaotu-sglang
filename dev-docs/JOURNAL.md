@@ -10688,3 +10688,30 @@ tail 层 T=128：loop total=85ms  comp=4.6ms  other=80ms  experts=6
 1. `_pinned_scale_u8` / `_flat_scale` 是否每层都重建整层 384 专家的 uint8 scale（283 M 整数 ≈1 GB host 工作）；
 2. `_bmm_compute_chunk` 内的 `torch.tensor([...])`（每次 batch 建一个 Python list→tensor）与 `.detach()/index_select` 的 host 成本；
 3. `torch.musa.Event()` 在 `_dbuf` 路径上每 chunk 的创建/记录开销（MUSA 上 event 可能很贵）。
+
+## J317（2026-11-28）tail 层 70–79 ms 全在 DMA 块，且与「槽位等待」无关
+
+### 证据链（同一进程内，纯 host 计时）
+
+```
+[loop] T=128 experts=6 span=8 total=74–84ms  comp=4.0–4.1ms  dma=69–79ms  scale=0.1ms  other=0.6ms
+[dma]  L=20..23 T=128 span=8 bytes=135.0MB pinned13=True pinned2=True
+```
+
+- 源**确实已 pinned**（`pinned13/2=True`）；
+- 只有 135 MB，按 55 GB/s 应 ≈2.4 ms，实测 **70–79 ms**（≈1.8 GB/s）；
+- 加 `NO_SLOT_WAIT=1`（跳过对 `comp[slot]` 的等待）**毫无变化** ⇒ 不是跨层事件等待；
+- 关双缓冲（走朴素路径）更差（236 ms）⇒ 不是 stream 切换。
+
+### 结论
+
+`dma` 计时区间 = 切片 + `with torch.musa.stream(copy_stream)` + `copy_` ×2 + `event.record` +
+`current_stream().wait_event`。在 pinned 源、135 MB 的条件下仍要 70 ms，
+说明**瓶颈在这几个 MUSA 原语之一**（最可疑：`torch.musa.stream()` 上下文切换、
+`Event.record/wait_event` 在 MUSA 上可能触发全流同步）。
+
+### 下一步（一次启动可分辨）
+
+用最小对照逐项拆：①只做 `copy_`（无 stream 无 event）②加 stream ③加 event record ④加 wait。
+每项打印 host 用时，直接指出是哪一个原语吃掉了 70 ms；然后把 DMA 块改成「不为每个 chunk
+建/记 event」的形式（例如整层一个 event，或复用 fixed event 池）。
