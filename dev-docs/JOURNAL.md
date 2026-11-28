@@ -11672,3 +11672,44 @@ trial10 14.72 556.4
 `wrapped_fn` 是 torchada 给 `torch.empty/zeros/...` 套的 Python 包装（`_wrap_factory_function`），
 **占 34%** ⇒ 下一步应该**减少每层的分配次数**，尤其是 `_expand_fp4_to_fp8` 每 chunk 都
 `torch.empty([64,4608,512] bf16 ≈ 300 MB)` 这种。做法与 `_dbuf` 相同：按 slot 常驻、只增长。
+
+## ⭐ J347（2026-11-28 22:20）采样器升级成「两帧归因」，一下指出 23% 的元凶：**pageable H2D**
+
+原来只记 (文件:行 函数)，而 `torch.empty` 这一类**所有工厂函数共用一个包装器**
+（`torchada/_patch.py:1135 wrapped_fn`），所以上一轮的 "34%" 无法归到具体调用点。
+改成同时记调用者（`X <- caller:line`）后立刻清楚：
+
+```
+[samp] _gpu_moe_forward_bulk_impl <- gpu_moe_forward_bulk:1495 = 46–51%
+       _patch.py:1135 wrapped_fn   <- _bmm_compute_chunk:988    = 23%   ★
+       k_norm_rope_store           <- fused_k_norm_rope_store_musa:130 = 10–31%
+       _bmm_compute_chunk          <- _gpu_moe_forward_bulk_impl:1365 = 3%
+```
+
+`_bmm_compute_chunk:988` 就是
+
+```python
+sel = torch.tensor(_rows, dtype=torch.long, device=dev)
+```
+
+**pageable H2D**：语义上是同步的，而这个时刻同层正有一个 6.8 GB 的 DMA 在飞
+⇒ host 要等拷贝引擎空出来。6 批/层 × ~20 ms ≈ 120 ms/层 ≈ **23% 的 request 时间**。
+与 J320/J323 踩的是同一类坑（小张量的同步 H2D / index_select 把 host 串回 DMA）。
+
+### 两个修法（已落地）
+
+1. **`_row_index()`**：常驻 pinned 源 + 常驻 device 目标，host 先做小 memcpy，
+   再用 `copy_(non_blocking=True)` 做**真正异步**的 pinned→device。
+   替换了 `_bmm_compute_chunk` 里 3 处 `torch.tensor(_rows, device=dev)`：
+   - `pre is not None` 分支（4 处 index_select 的行号）；
+   - `else` 分支的 `sel`。
+   缓冲只有一份、gather 与其后的使用都在同一计算流上，顺序由流保证。
+
+2. **`k_norm_rope_store` 的 `bool(neg.any())`** 也是一次 d2h 同步（每层排空一次流水线）。
+   服务里 `[who] store idx: neg=0` 一直是 0 ⇒ 默认跳过，
+   需要时用 `QFNMX_STORE_NEG_CHECK=1` 打开。
+
+## J348（22:25）下一步
+
+`TAG=j348` 已带这两个修复起服务，测 8 个请求：预期 request 时间从 10.96 s 明显下降
+（若 23% 真的是这处 H2D，理论上应掉到 ~8.5 s ⇒ ~960 tok/s）。

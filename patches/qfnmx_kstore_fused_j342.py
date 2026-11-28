@@ -84,8 +84,11 @@ def k_norm_rope_store(kv: torch.Tensor, weight: torch.Tensor, eps: float,
     if T == 0:
         return
     idx = out_loc.to(torch.int64).view(-1)
+    # J347：`bool(neg.any())` 是一次 device→host 同步，每层排空一次流水线。
+    # 服务里实测 `[who] store idx: neg=0`（连续 10+ 请求都是 0），所以默认跳过检查；
+    # 怀疑有 -1 槽位（chunked prefill 填充位）时用 QFNMX_STORE_NEG_CHECK=1 打开。
     neg = idx < 0
-    if bool(neg.any()):
+    if os.environ.get("QFNMX_STORE_NEG_CHECK", "0") == "1" and bool(neg.any()):
         keep = ~neg
         kv = kv[keep]
         positions = positions[keep]

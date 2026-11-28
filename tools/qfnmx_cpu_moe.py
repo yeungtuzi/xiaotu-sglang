@@ -372,6 +372,33 @@ def _engine_enabled() -> bool:
         return False
 
 
+_ROWIDX = {"src": None, "dev": None, "n": 0, "key": None}
+
+
+def _row_index(rows, dev):
+    """J347：把行号列表搬到 device 的**异步**版本。
+
+    原来每个 chunk 都 `torch.tensor(_rows, dtype=..., device=dev)`：这是 **pageable H2D**，
+    语义上是同步的，会等前面的拷贝（同层还有一个 6.8 GB 的 DMA 在飞）⇒ host 白等。
+    采样实测这一句占主线程 **23%**（`_patch.py:1135 wrapped_fn <- _bmm_compute_chunk:988`）。
+
+    改成：常驻 pinned 源 + 常驻 device 目标，host 先做一次小 memcpy，再 `copy_(non_blocking=True)`
+    （pinned→device 才是真正的异步）。缓冲只有一份、且 gather 与后续使用都在同一个计算流上，
+    顺序由流保证。
+    """
+    n = len(rows)
+    st = _ROWIDX
+    if st["key"] != str(dev):
+        st.update(src=None, dev=None, n=0, key=str(dev))
+    if n > st["n"]:
+        st["src"] = torch.empty(n, dtype=torch.long, pin_memory=True)
+        st["dev"] = torch.empty(n, dtype=torch.long, device=dev)
+        st["n"] = n
+    st["src"][:n].copy_(torch.tensor(rows, dtype=torch.long))
+    st["dev"][:n].copy_(st["src"][:n], non_blocking=True)
+    return st["dev"][:n]
+
+
 def _layer_key(layer) -> int:
     """稳定的层标识：优先 layer_id，否则用模块实例 id（每层一个 FusedMoE 实例）。"""
     lid = getattr(layer, "layer_id", None)
@@ -964,12 +991,13 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
             g13s, g2s = pre[1], pre[2]
             s13s, s2s = pre[3], pre[4]
             if _rows != list(range(_rows[0], _rows[0] + gn)):
-                g13s = g13s.index_select(0, torch.tensor(_rows, dtype=torch.long, device=dev))
-                g2s = g2s.index_select(0, torch.tensor(_rows, dtype=torch.long, device=dev))
+                _sel_rows = _row_index(_rows, dev)
+                g13s = g13s.index_select(0, _sel_rows)
+                g2s = g2s.index_select(0, _sel_rows)
                 if s13s is not None:
-                    s13s = s13s.index_select(0, torch.tensor(_rows, dtype=torch.long, device=dev))
+                    s13s = s13s.index_select(0, _sel_rows)
                 if s2s is not None:
-                    s2s = s2s.index_select(0, torch.tensor(_rows, dtype=torch.long, device=dev))
+                    s2s = s2s.index_select(0, _sel_rows)
             elif _rows[0] != 0:
                 g13s = g13s[_rows[0]:_rows[-1] + 1]
                 g2s = g2s[_rows[0]:_rows[-1] + 1]
@@ -985,7 +1013,7 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
             s13s = s13_g[_r0:_r0 + gn] if s13_g is not None else None
             s2s = s2_g[_r0:_r0 + gn] if s2_g is not None else None
         else:
-            sel = torch.tensor(_rows, dtype=torch.long, device=dev)
+            sel = _row_index(_rows, dev)
             # J323：**把权重重排放到 copy 流上**。原来这个 index_select 在计算流上执行，
             # 而 g13 刚被 DMA 写完 ⇒ host 会在这里阻塞到拷贝完成（服务内实测 43–94 ms/批，
             # 5–6 批/层 ⇒ 一到两百毫秒/层白白串行掉）。
@@ -2208,8 +2236,13 @@ def _install_sampler() -> None:
                 fr = _sys._current_frames().get(main_id)
                 if fr is None:
                     continue
+                # J347：记两帧（自身 + 调用者），否则 `wrapped_fn=34%` 这种
+                # 「所有 torch.empty 共用一个包装器」的热点无法归因到具体调用点
+                _cf = fr.f_back
                 key = "%s:%d %s" % (fr.f_code.co_filename.rsplit("/", 1)[-1],
                                     fr.f_lineno, fr.f_code.co_name)
+                if _cf is not None:
+                    key += " <- %s:%d" % (_cf.f_code.co_name, _cf.f_lineno)
                 _SAMP["hits"][key] = _SAMP["hits"].get(key, 0) + 1
             except Exception:
                 pass
