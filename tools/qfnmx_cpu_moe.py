@@ -947,13 +947,15 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         _counts_l = _counts.tolist()
         _offs_l = _offs.tolist()
     _lt_on = _env("LOOP_TIMING", "0") == "1"
-    _lt = {"iter": 0.0, "dma": 0.0, "scale": 0.0, "comp": 0.0, "other": 0.0}
+    _lt = {"iter": 0.0, "dma": 0.0, "scale": 0.0, "comp": 0.0, "other": 0.0, "span": 0}
     _lt_t0 = time.perf_counter() if _lt_on else 0.0
     e0 = 0
     while e0 < len(experts):
         e1 = min(e0 + chunk, len(experts))
         group = experts[e0:e1]
         lo, hi = min(group), max(group) + 1
+        if _lt_on and hi - lo > _lt["span"]:
+            _lt["span"] = hi - lo
 
         w13_host = layer.w13_weight[lo:hi]
         w2_host = layer.w2_weight[lo:hi]
@@ -1188,7 +1190,7 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
         if _lt_on:
             _tot = time.perf_counter() - _lt_t0
             print(f"[loop] T={T} total={_tot*1000:.1f}ms comp={_lt['comp']*1000:.1f}ms "
-                  f"other={(_tot - _lt['comp'])*1000:.1f}ms experts={len(experts)} chunk={chunk} bmm_n={_bmm_n}",
+                  f"other={(_tot - _lt['comp'])*1000:.1f}ms experts={len(experts)} span={_lt['span']} chunk={chunk} bmm_n={_bmm_n}",
                   flush=True)
         def _sum_ev(name):
             return sum(a.elapsed_time(b) for a, b in _phase_dev[name])

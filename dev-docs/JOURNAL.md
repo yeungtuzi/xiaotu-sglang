@@ -10676,3 +10676,15 @@ tail 层 T=128：loop total=85ms  comp=4.6ms  other=80ms  experts=6
    相对 `PIN_WEIGHTS_GB` 上限是否被淘汰；必要时按 encoder/tail 分组固定驻留；
 3. 然后写**融合算子**（qfn 路线）：一个 Triton kernel 完成 fp4→fp8 展开 + 分组 GEMM，
    替掉 `_bmm_compute_chunk` 的逐专家 Python 循环。
+
+## J316（2026-11-28）tail 层 72 ms 不是 span 拷贝，也不是 stream 切换
+
+- 实测 `[loop] T=128 experts=6 span=8 chunk=64 total=75.8ms comp=4.1ms other=71.7ms`
+  ⇒ 只拷 8 个专家（141 MB），但仍耗 72 ms ⇒ **排除「按 span 拷贝浪费」假设**；
+- 关掉双缓冲（`GPU_PREFILL_DOUBLE=0`，走无 stream 切换的朴素路径）：
+  `total=236ms other=232ms`、吞吐 403.5 tok/s（更差）⇒ **排除「stream 切换导致同步」假设**。
+
+⇒ 剩下的可疑点（下一轮按序验证，全部用纯 host 计时，不开 event）：
+1. `_pinned_scale_u8` / `_flat_scale` 是否每层都重建整层 384 专家的 uint8 scale（283 M 整数 ≈1 GB host 工作）；
+2. `_bmm_compute_chunk` 内的 `torch.tensor([...])`（每次 batch 建一个 Python list→tensor）与 `.detach()/index_select` 的 host 成本；
+3. `torch.musa.Event()` 在 `_dbuf` 路径上每 chunk 的创建/记录开销（MUSA 上 event 可能很贵）。
