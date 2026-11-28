@@ -645,6 +645,101 @@ _BULK = {
 _DBUF = {"key": None, "stream": None, "gpus": None, "dma": None, "comp": None, "k": 0}
 
 
+# ---- J368：整层权重预取（把 124 ms/层的 DMA 藏进**上一层/本层的 attention**）------
+# 现状：MoE 每层进函数才开始 DMA 6.8 GB，124 ms 与 compute 只能部分重叠，
+# 实测 MoE 181 ms/层 = DMA 124 + 未重叠的 compute。
+# 而 attention 每层有 ~355 ms **完全不碰 MoE 权重**的空档 ⇒ 可以在那里把下一层搬完。
+#
+# 做法：层 L 的 MoE 结束时，立刻在 copy stream 上把 **L+1 整层** 的 w13/w2
+# 拷进一个整层缓冲（2 个槽轮转，共 13.6 GB）；层 L+1 的 MoE 进来时直接切片用，
+# **一次 copy 都不发**，只 wait 一个 event。
+_PF = {
+    "on": None,          # None=未探测；True/False
+    "dev": None,
+    "b13": [None, None], "b2": [None, None],   # 两个槽的整层 device 缓冲
+    "ev": [None, None],                        # 该槽预取完成事件
+    "layer": [None, None],                     # 该槽里装的是哪一层的 id
+    "layers": {},                              # layer_id -> layer 对象（第一遍收集）
+    "n": 0,
+}
+
+
+def _pf_for_layer(device, layer_id):
+    """若整层预取命中，返回 (g13, g2, ev)；否则 (None, None, None)。"""
+    if not _PF.get("on"):
+        return None, None, None
+    key = id(device)
+    if _PF["dev"] != key:
+        return None, None, None
+    for slot in (0, 1):
+        if _PF["layer"][slot] == layer_id:
+            return _PF["b13"][slot], _PF["b2"][slot], _PF["ev"][slot]
+    return None, None, None
+
+
+def _pf_kick(device, layer_id):
+    """为 layer_id 启动整层预取（若已见过该层且空间够）。失败一律静默降级。"""
+    if _PF.get("on") is None:
+        # J369：整层预取实测**更慢**（10.08 → 12.17 s）且内存压力大导致进程死亡，
+        # 因此默认关闭；保留 MOE_LAYER_PREFETCH=1 作为后续实验开关。
+        if _env("MOE_LAYER_PREFETCH", "0") != "1":
+            _PF["on"] = False
+            return
+        try:
+            free, _total = torch.musa.mem_get_info(device)
+            _PF["on"] = free > 16 * 1024 ** 3
+            print(f"[pf] enabled={_PF['on']} free={free / 2**30:.1f}GiB", flush=True)
+        except Exception:
+            _PF["on"] = False
+            return
+    if not _PF["on"]:
+        return
+    layer = _PF["layers"].get(layer_id)
+    if layer is None:
+        return
+    try:
+        p13 = _pinned_weight(layer, "w13")
+        p2 = _pinned_weight(layer, "w2")
+        if p13 is None or p2 is None:
+            return
+        key = id(device)
+        slot = int(layer_id) % 2
+        if _PF["dev"] != key:
+            _PF["dev"] = key
+            _PF["b13"] = [None, None]
+            _PF["b2"] = [None, None]
+            _PF["ev"] = [None, None]
+            _PF["layer"] = [None, None]
+        if _PF["b13"][slot] is None or _PF["b13"][slot].shape != p13.shape:
+            _PF["b13"][slot] = torch.empty_like(p13, device=device)
+            _PF["b2"][slot] = torch.empty_like(p2, device=device)
+            _PF["ev"][slot] = torch.musa.Event()
+            _PF["layer"][slot] = None
+        # 该槽两轮前被 compute 读过 ⇒ 先等"当前 MoE 已入队的工作"完成（同一 compute 流，
+        # 因此这一个 wait 覆盖了那个槽的全部历史读）。之后拷贝在 **copy stream** 上进行，
+        # 与紧接着的 attention（~355 ms）重叠。
+        _PF["layer"][slot] = None
+        _cst = _DBUF.get("stream")          # J368：与逐 chunk DMA 共用的 copy stream
+        _ev_here = torch.musa.current_stream().record_event()
+        if _cst is None:
+            _PF["b13"][slot].copy_(p13, non_blocking=True)
+            _PF["b2"][slot].copy_(p2, non_blocking=True)
+            _PF["ev"][slot].record()
+        else:
+            with torch.musa.stream(_cst):
+                _cst.wait_event(_ev_here)
+                _PF["b13"][slot].copy_(p13, non_blocking=True)
+                _PF["b2"][slot].copy_(p2, non_blocking=True)
+                _PF["ev"][slot].record(_cst)
+        _PF["layer"][slot] = layer_id
+        _PF["n"] += 1
+        if _PF["n"] <= 3 or _PF["n"] % 40 == 0:
+            print(f"[pf] prefetch layer={layer_id} slot={slot} n={_PF['n']}", flush=True)
+    except Exception as _e:
+        print(f"[pf] kick failed: {type(_e).__name__}: {_e}", flush=True)
+        _PF["on"] = False
+
+
 def _dbuf_state(device, nbytes: int):
     # J272：深度可调（默认 2）。更深的流水能让 DMA 与 compute 重叠更充分；
     # 每层缓冲 ~1.15 GB，深度 3 = 3.5 GB 显存。
@@ -1321,9 +1416,17 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
         stage = gpu = None
         _p13 = _pinned_weight(layer, "w13")
         _p2 = _pinned_weight(layer, "w2")
+        _lk = _layer_key(layer)
+        _PF["layers"][_lk] = layer          # J368：为整层预取留句柄
         if _p13 is not None and _p2 is not None:
             # J202：源权重已 pinned ⇒ 直接 DMA，省掉每层 6.7 GiB 的 host→pinned memcpy。
-            if _pipe_on:
+            _pf_g13, _pf_g2, _pf_ev = _pf_for_layer(device, _lk)
+            if _pf_g13 is not None:
+                # J368：整层预取命中 ⇒ 这里一次 copy 都不发，直接切片 + wait event
+                g13 = _pf_g13[lo:hi]
+                g2 = _pf_g2[lo:hi]
+                torch.musa.current_stream().wait_event(_pf_ev)
+            elif _pipe_on:
                 # J206：pinned 源 + 专用 copy stream + 双设备槽 ⇒ DMA 与 compute 重叠。
                 _pipe_k += 1
                 _slot = _pipe_k % 2
@@ -1526,6 +1629,10 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
             if _db2["comp"] is not None:
                 _db2["comp"][(_db2["k"] - 1) % 2].record()
         e0 = e1
+
+    # J368：本层所有 chunk 都已入队 ⇒ 立刻把**下一层整层**搬进来，
+    # 让 124 ms 的 DMA 与下一层的 attention（~355 ms，完全不碰 MoE 权重）重叠。
+    _pf_kick(device, _lk + 1)
 
     if _phase_on:
         _e1.record()
