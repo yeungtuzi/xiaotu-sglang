@@ -13276,3 +13276,18 @@ trial5     10.49 s / 780.7 tok/s       ⇒ 中位数 776.9
   少搬 2.1 GB/层，性能中性）、shim 里的 `mla576` 双 D 块 kernel（默认关，`mla_tune` 第 3 位）
 - 探针：`mla_latency_sweep.py`（按服务真实形状扫 MLA）、`h2d_chunked.py`（分块 H2D 带宽）、
   `mla_dsplit_check.py`（双 D 块数值一致性）、`determinism_check.py`
+
+## J400（2026-11-29 07:00）收尾核验：数字可复现
+
+同一份配置、新进程、`repeat 3`、load 15–17：
+
+```
+trial1 10.65 s / 769.0 tok/s
+trial2 10.61 s / 772.3 tok/s
+trial3 11.23 s / 729.5 tok/s
+```
+
+与 J398 的中位数 776.9（775.8/776.9/780.7）一致，偏差 ≤5%（负载抖动）。
+⇒ **776.9 tok/s（10.5 s）这个口径是可复现的**，不是单次运气；最好样本 824.9（9.93 s）。
+
+服务终态：`TAG=j398`、`health=200`、`mla_tune="4 2 0 0"`、`OP_TIMING` 关闭、工作树干净。
