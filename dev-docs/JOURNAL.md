@@ -11040,3 +11040,44 @@ safetensors ⇒ 第一个请求边从盘上读边 pin（272 GB），第 2 个请
    做到位的话 floor = 124 ms/层 ⇒ 单这一项就能到 ~1300 tok/s。
 3. 冷启动 71.7 s（pin 272 GB）是体验问题：可考虑只 pin 编码器 20 层（136 GB），
    尾部层走 staging。
+
+## ⚠️ J325（2026-11-28）差点把「错误结果」当成「性能提升」：copy 流上的 gather 把权重写坏了
+
+### 现象
+
+J323 把权重重排搬到 copy 流后，服务端 warm 11.06 s（741 tok/s，比 590 好），
+但 `[cnt]` 显示**路由塌缩**：
+
+```
+[cnt] L=12 T=8192 hit=12 slots=49152 max=8187 p50=5 ...   ← 每层只有 12 个专家，6 个各吃 8192 槽
+```
+
+正常应该是 `hit≈370 max≈3000 p50≈30`。也就是说：**每一层所有 token 的路由都退化到 6 个固定专家**，
+隐藏状态被算坏，吞吐反而"变好"（因为只算 6 个专家）。这是典型的「快因为算错了」。
+
+### 根因
+
+`g13s = g13.index_select(...)` 是在 `with torch.musa.stream(copy_stream):` **里面**新建张量，
+PyTorch 缓存分配器会把这个块登记给 **copy 流**；随后**计算流**读它、释放它、再复用它，
+而全程没有 `record_stream` ⇒ 拷贝流下一次写入时，块已经被计算流拿去当别的张量了
+⇒ 权重被写坏 ⇒ 路由塌缩。（与 J322 的 `_dbuf_state` 崩溃是同一类错误：跨流复用一个块。）
+
+### 修法（J325，已落地）
+
+输出缓冲**在计算流上分配**，拷贝流只负责用 `out=` 填充：
+
+```python
+g13s = torch.empty((gn,) + tuple(g13.shape[1:]), dtype=g13.dtype, device=dev)
+with torch.musa.stream(_cst):
+    torch.index_select(g13, 0, sel, out=g13s)
+    _gsel_ev().record(_cst)
+torch.musa.current_stream().wait_event(_gsel_ev())
+```
+
+### 教训（写进纪律）
+
+1. **跨流分配必须同源**：任何会在 A 流上写、B 流上读的张量，要么在 B 流上分配，
+   要么 `record_stream`，要么用常驻池（永不释放）。
+2. **性能变好时必须先验数值/路由分布**：`[cnt]` 这种"一行统计"是最便宜的哨兵。
+   本次如果只看 tok/s，就会把「路由塌缩」当成「优化成功」写进交接。
+3. 判据：`hit`（命中专家数）应随 T 上升到接近 E；若远小于 E 且 `max ≈ T`，就是路由塌缩。

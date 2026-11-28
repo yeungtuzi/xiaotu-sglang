@@ -984,9 +984,15 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
             _cst = _DBUF.get("stream") if (_DBUF.get("key") is not None
                                           and _env("MOE_GSEL_STREAM", "1") == "1") else None
             if _cst is not None:
+                # ⚠️ J325 血泪：输出缓冲**必须在计算流上分配**。放在 `with stream(copy)` 里
+                # 用 `index_select` 新建，Pytorch 会把块登记给 copy 流；随后计算流复用它时
+                # 没有 record_stream ⇒ 拷贝流还在写下一块就已经被读，权重被写坏。
+                # 症状：路由从 370 个专家退化成 12 个固定专家（每层 max=8187），吞吐反而"变好"。
+                g13s = torch.empty((gn,) + tuple(g13.shape[1:]), dtype=g13.dtype, device=dev)
+                g2s = torch.empty((gn,) + tuple(g2.shape[1:]), dtype=g2.dtype, device=dev)
                 with torch.musa.stream(_cst):
-                    g13s = g13.index_select(0, sel)
-                    g2s = g2.index_select(0, sel)
+                    torch.index_select(g13, 0, sel, out=g13s)
+                    torch.index_select(g2, 0, sel, out=g2s)
                     _gsel_ev().record(_cst)
                 torch.musa.current_stream().wait_event(_gsel_ev())
             else:
