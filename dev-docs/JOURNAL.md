@@ -11950,3 +11950,39 @@ MoE 最多只能贡献 3.57 s 的改善空间；即使 MoE 全免费，也只能
 3. `flash_mla_sparse_fwd_musa`（真正的稀疏 MLA）
 
 拆法同 J355：在这三个边界各夹一对 device event。
+
+## ⭐⭐⭐ J358（2026-11-28 23:40）**`flash_mla_sparse_fwd_musa` 一个 kernel 就吃掉 3.97 s**
+
+在 MQALayer 的三个边界夹具 device event（`OP_TIMING=1`，event 不当场算、
+整个 forward 结束后统一 `elapsed_time` 并打印）：
+
+```
+[op-t] dev_total=3965.8ms  sparse_mla=3965.8/7.8(n=20)
+```
+
+读法：**`flash_mla_sparse_fwd_musa` 20 次调用（=20 个编码器层）合计 3965.8 ms
+= 198 ms/层**，而它的 **host 时间只有 7.8 ms（0.4 ms/次）** ——
+host 0.4 ms 就把活发完了，设备要 198 ms。这是一个**纯设备侧、单 kernel 的瓶颈**。
+
+对照全局账（单请求 10.81 s）：
+
+| 项 | 时间 | 占比 |
+|---|---:|---:|
+| **`flash_mla_sparse_fwd_musa`（稀疏 MLA 主 kernel）** | **3.97 s** | **37%** |
+| MoE（含 DMA） | 3.57 s | 33% |
+| MQALayer 内其余（indexer topk / kstore / qkv+rope） | ≈3.1 s | 29% |
+| engram / MLP / 其它 | ~0.15 s | 1% |
+
+### 为什么说它不正常（要算个下界）
+
+T=8192 的稀疏 MLA，若每 token 读 k 个 KV（V4 布局 576 B/token）：
+`8192 × k × 576 B`。即便 k=4096，也只有 `8192×4096×576 = 19 GB/层`，
+按设备带宽 1.3 TB/s ≈ **15 ms/层**，而实测 **198 ms/层**，差 **13 倍**。
+⇒ 和 `tl.dot` fp8 那件事同类：**不是硬件不行，是这条 kernel 的 lowering/实现有问题**。
+按用户定下的原则（"认为不对就自己写 TileLang"），这是当前**最值得写 TileLang 的一块**。
+
+### 另两个 patch 打空了（方法在类上）
+
+`set_swa_key_buffer_radix_fused_norm_rope`（类 `DeepSeekV4TokenToKVPool`）与
+`forward_low_ratio_sources`（类 `DeepseekV4AttnBackend`）都是**类方法**，
+第一次打成模块级函数所以 not found。J359 已改成打类属性，重启后再取数。

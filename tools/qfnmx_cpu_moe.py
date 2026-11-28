@@ -203,6 +203,8 @@ def _install_step_timing() -> None:
                 _d = -1.0
             print(f"[fwd] prev dev_forward={_d:.1f}ms  prev host_forward={_STEP.get('prev_host', -1):.1f}ms",
                   flush=True)
+        if _OPT["items"]:
+            _op_report()
         _STEP["prev_ev"] = (_ev0, _ev1)
         _STEP["prev_host"] = (time.perf_counter() - t0) * 1000.0
         dt = (time.perf_counter() - t0) * 1000.0
@@ -2328,6 +2330,97 @@ def _samp_report() -> None:
     _SAMP["hits"].clear()
 
 
+_OPT = {"items": [], "on": None}
+
+
+def _install_op_timing() -> None:
+    """J358：把 MQALayer（7.09 s）内部三段拆开的**设备侧**计时。
+
+    采样/`[cls-t]` 只能告诉我们"MQA 用了 7.09 s"，回答不了"里面哪一段"。
+    这里在三个边界各夹一对 device event（`OP_TIMING=1` 打开）：
+
+      * `set_swa_key_buffer_radix_fused_norm_rope` —— KV 写入（kstore）
+      * `forward_low_ratio_sources` / `_low_ratio_index_topk` —— v41 稀疏 indexer
+        （内部是 `full_topk._torch_prefill` 的逐 chunk Python 循环）
+      * `flash_mla_sparse_fwd_musa` —— 真正的稀疏 MLA
+
+    event 的 `elapsed_time` **不当场算**（那会同步、把流水线排空），
+    而是攒到整个 forward 结束时、先 `synchronize()` 一次再统一算并打印。
+    因此本轮数据只用于归因，不代表最终性能。
+    """
+    if _env("OP_TIMING", "0") != "1":
+        return
+    import importlib as _il
+
+    def _wrap(mod_name, attr, label, cls=None):
+        try:
+            _m = _il.import_module(mod_name)
+        except Exception as _e:
+            print(f"[op-t] import {mod_name} failed: {_e}", flush=True)
+            return
+        _holder = _m if cls is None else getattr(_m, cls, None)
+        if _holder is None:
+            print(f"[op-t] {mod_name}.{cls} not found", flush=True)
+            return
+        _target = getattr(_holder, attr, None)
+        if _target is None:
+            print(f"[op-t] {mod_name}.{attr} not found", flush=True)
+            return
+        if getattr(_target, "_op_timed", False):
+            return
+        import functools
+
+        @functools.wraps(_target)
+        def _fn(*a, **k):
+            _e0 = torch.musa.Event(enable_timing=True)
+            _e0.record()
+            _t0 = time.perf_counter()
+            try:
+                return _target(*a, **k)
+            finally:
+                _e1 = torch.musa.Event(enable_timing=True)
+                _e1.record()
+                _OPT["items"].append((label, _e0, _e1, (time.perf_counter() - _t0) * 1e3))
+
+        _fn._op_timed = True
+        setattr(_holder, attr, _fn)
+        print(f"[op-t] patched {mod_name}.{attr} as {label}", flush=True)
+
+    # 这两个是**类方法**，要打在类上（`_wrap_cls` 与 `_wrap` 同义，只是取类的属性）
+    _wrap("sglang.srt.mem_cache.deepseek_v4_memory_pool",
+          "set_swa_key_buffer_radix_fused_norm_rope", "kstore",
+          cls="DeepSeekV4TokenToKVPool")
+    _wrap("sglang.srt.layers.attention.deepseek_v4_backend",
+          "forward_low_ratio_sources", "indexer", cls="DeepseekV4AttnBackend")
+    _wrap("sglang.kernels.ops.attention.dsv4.qfnmx_musa_ops",
+          "flash_mla_sparse_fwd_musa", "sparse_mla")
+    _wrap("sglang.kernels.ops.attention.dsv4.norm_rope",
+          "fused_k_norm_rope_flashmla", "kstore_public")
+    _OPT["on"] = True
+
+
+def _op_report() -> None:
+    if not _OPT["items"]:
+        return
+    torch.musa.synchronize()
+    _agg = {}
+    for _label, _a, _b, _hm in _OPT["items"]:
+        try:
+            _d = _a.elapsed_time(_b)
+        except Exception:
+            _d = -1.0
+        _cur = _agg.setdefault(_label, [0.0, 0.0, 0])
+        _cur[0] += _d
+        _cur[1] += _hm
+        _cur[2] += 1
+    _tot = sum(v[0] for v in _agg.values())
+    print("[op-t] dev_total=%.1fms  " % _tot
+          + "  ".join("%s=%.1f/%.1f(n=%d)" % (k, v[0], v[1], v[2])
+                      for k, v in sorted(_agg.items(), key=lambda kv: -kv[1][0])),
+          flush=True)
+    _OPT["items"].clear()
+
+
 def _install_faulthandler() -> None:
     """XTS_FAULTHANDLER=1：注册 SIGUSR1 触发全线程栈（挂死时用 kill -USR1 取栈）。"""
     if _env("FAULTHANDLER", "0") != "1":
@@ -2372,5 +2465,6 @@ _install_alloc_debug()
 _install_faulthandler()
 _install_stall_dump()
 _install_sampler()
+_install_op_timing()
 
 _install_step_timing()
