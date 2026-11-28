@@ -344,3 +344,45 @@ py-spy 在这台机器 ptrace 被拒，这是唯一可用的剖析手段。
 1. 门控掉 `store_v4` 的 4 个边界检查，再和"循环版"做一次 **每档 4+ 请求** 的 A/B；
 2. 查 `_patch.py:1135 wrapped_fn`（20%）；
 3. 挂死：用 `SAMPLER_MS`/`STALL_DUMP` 在挂住时看栈（现在两个都能热开）。
+
+
+---
+
+# ⭐ 状态（2026-11-28 22:10）：**10/10 不崩，中位 747.5 tok/s**
+
+## 当前最佳配置（已固化在 `/h/launch_pf1.sh` + `/h/probe/xts_env`）
+
+```
+launch_pf1.sh:  XTS_KSTORE_FUSED=1   XTS_STEP_TIMING=0  XTS_PHASE_TIMING=0  XTS_MOE_TIMING=0
+xts_env:        GPU_PREFILL_CHUNK=64 BMM_CHUNK=64 MOE_FP8=1 GPU_PREFILL_DOUBLE=1
+                DENSE_ALL=1 MOE_FUSE=0 MOE_GSEL_STREAM=0 PREFILL_GPU_MIN_TOKENS=1
+启动：docker exec -d sgl52run env CED_REPLAY=1 TAG=xxx PINW=600 MEMFRAC=0.50 bash /h/launch_pf1.sh
+```
+
+## 实测（`TAG=j344`，9 个 warm 样本）
+
+```
+中位 10.96 s = 747.5 tok/s      8/9 在 744–754      最差 14.72 s(556)      cold 66.72 s
+服务全程存活，illegal access / watchdog = 0
+```
+
+## 本轮两个根因（都已修）
+
+1. **融合 kstore 的 illegal access** = 内核用 `kv_ptr + off*D + d` 扁平寻址，**隐含假设 kv 连续**；
+   服务里传的是 strided 视图 ⇒ 读出分配区外。已补 `kv.contiguous()`（`patches/qfnmx_kstore_fused_j342.py`），
+   探针验证 strided == contig 逐字节一致。
+2. **"每 N 个请求挂一次"** = `XTS_MOE_TIMING=1` 每次 MoE 调用做一次 d2h 同步（`_counts.tolist()`）。
+   关掉三个计时开关后 10/10 不挂。**纪律：任何每层做 d2h 同步的计时开关绝不能在正式配置里开。**
+
+## 现在的热点（决定下一轮）
+
+```
+_gpu_moe_forward_bulk_impl=38%   torchada factory wrapper(torch.empty)=34%
+k_norm_rope_store=10%            _bmm_compute_chunk=4%
+```
+
+⇒ 下一轮：把 `_expand_fp4_to_fp8` 的输出缓冲（每 chunk `torch.empty(300 MB)`）改成**按 slot 常驻**，
+并合并/减少每层的 `torch.*` 小张量分配。目标是砍掉那 34%。
+
+距 2000 还差 2.68×；按上面的分解，必须同时把 encoder MoE 的 host 段（现在整请求 10.96 s
+里约 7 s）压到 4 s 以内。
