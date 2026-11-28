@@ -13064,3 +13064,29 @@ tune=8 4 1 0   split D hb=8 stages=4       44.5 ms
 3. `max_score` 只在有 sink 时才需要，无 sink 时可只保留 `denom`。
 
 预计 `165 → ~55 ms/层` ⇒ 稀疏 MLA **3.3 s → ~1.2 s** ⇒ 端到端 **~8.3 s ≈ 950–990 tok/s**。
+
+## J391（2026-11-29 05:49）融合 epilogue + 去掉 1.07 GB 零填充：**性能中性**（3254 vs 3293 ms）
+
+改动（`qfnmx_musa_ops.py`，`XTS_MLA_FUSED_EPI=1` 默认开）：
+1. `acc = torch.zeros(...)` → `torch.empty(...)`（kernel 写满 acc，首轮权重为 0，安全）；
+2. 新增 `_mla_epilogue_kernel`：`out[t,h,d] = acc[t,h,d] / max(denom,1e-30)`，bf16 直接写出，
+   一次读 acc、一次写 out；替掉 `acc/denom` + `.to()` + 跨步 `copy_`（原来要 1.07 GB res 分配+写+跨步读）。
+
+实测：
+
+```
+sparse_mla = 3253.9 ms   （改前 3293.1）     e2e 10.37–10.43 s / 785–790 tok/s
+```
+
+⇒ **性能中性**。所以 J390 里"114 ms/层是 torch 开销"的推断**是错的** —— 那 111 ms 不在这些 torch 算子上了。
+
+### 新的怀疑：服务的 `kv_flat` 是**跨步视图**
+
+我的探针用 `torch.randn(213504, 512)` 连续张量；服务里 `kv_flat = kv.reshape(-1, kv.shape[-1])`，
+其中 `kv` 是 **paged KV cache 的视图**（每槽 576 字节布局，含 fp8 数据 + bf16 rope + e8m0 尺度），
+`kv_flat.stride(0)` 很可能不是 512。kernel 里每行 load 就会变成**跨步读**——
+这正是本项目记过的坑（`MUSA_PERF_PITFALLS` §5：Triton kernel 隐含假设连续）。
+
+**下一轮验证**：在探针里把 kv 造成 `[rows, 520]` 再切 `[:, :512]`（stride=520），看 kernel 是否从 51 ms 涨到 ~160 ms。
+如果证实，那 MLA 的 111 ms 就是"跨步行读取"，修法是**改 KV cache 的行布局/让 idx 指向的行连续**
+（或让 kernel 用 `stride_kv_d` 正确跨步 + 更宽的 block 载入）。
