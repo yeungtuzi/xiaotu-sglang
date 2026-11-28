@@ -12047,3 +12047,35 @@ out.copy_(res[..., :d_v].to(q.dtype))
 2. 按用户原则：若确认结构问题 ⇒ **用 TileLang 写 flash 风格的稀疏 MLA**（top-512 gather +
    在线 softmax + 不物化 `[T,H,D]`），并与现实现做数值+性能 A/B；
 3. 这条修好后，单项就能省掉约 3.5 s ⇒ 端到端 ~7.3 s ⇒ **1120 tok/s**，再叠加 MoE 优化才有机会上 2000。
+
+## ⭐ J360（2026-11-29 00:05）稀疏 MLA 的 head block：8 → 4 让这一项 -17%
+
+`/h/shim/vllm/v1/attention/backends/mla/sparse_mla_kernels.py`：
+
+```python
+_PREFILL_INDEXED_HEAD_BLOCK = 8           # 每个 Triton 程序处理 8 个 head
+BLOCK_D = min(1024, next_power_of_2(head_dim))   # head_dim=576 ⇒ **1024**（浪费 44%）
+running_acc = tl.zeros((HEAD_BLOCK, BLOCK_D), tl.float32)   # 8×1024 fp32 = 32 KB/程序
+```
+
+32 KB 的累加器对寄存器/共享内存都过大 ⇒ 必然 spill。该常量是**模块级全局**，
+我在自己的模块里加了一个 `pre` 钩子，**每次调用前**从运行时 env 读 `MLA_HEAD_BLOCK` 覆盖它
+⇒ 可以热切换做 A/B（`[mla-tune] head_block -> N`）。
+
+| MLA_HEAD_BLOCK | sparse_mla（20 层合计） | 说明 |
+|---:|---:|---|
+| 8（默认） | 3967 ms | 基线 |
+| **4** | **3302 ms** | **-17%** ✅ |
+| 2 | 未测完 | — |
+| 1 | **卡死/极慢** | 每个程序只 1 个 head ⇒ KV 行被重复读 64 次，KV 访存 ×64 |
+
+⇒ 这个参数是"寄存器压力 vs KV 复用"的折中，最优点在 4 附近。
+
+⚠️ 但端到端只从 10.77 → 10.72 s（几乎没动）。原因待查：
+要么 -0.66 s 被别的项吸收（重叠），要么 e2e 里 sparse_mla 的实际占比比我算的低。
+**下次必须先把 `[op-t]` 与 `[fwd] dev_forward` 对齐**（同一请求内），否则单项优化和端到端对不上账。
+
+### 环境状态
+
+`TAG=j360` 在 hb=1 那一轮之后 wedged（health=000、请求不返回），已按精确 PID 清掉，
+GPU1 = 0 MiB。下次启动用 `MLA_HEAD_BLOCK=4`（写在 `/h/probe/xts_env` 里）。

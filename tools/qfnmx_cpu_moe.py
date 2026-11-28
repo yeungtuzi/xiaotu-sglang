@@ -2352,7 +2352,7 @@ def _install_op_timing() -> None:
         return
     import importlib as _il
 
-    def _wrap(mod_name, attr, label, cls=None):
+    def _wrap(mod_name, attr, label, cls=None, pre=None):
         try:
             _m = _il.import_module(mod_name)
         except Exception as _e:
@@ -2372,6 +2372,8 @@ def _install_op_timing() -> None:
 
         @functools.wraps(_target)
         def _fn(*a, **k):
+            if pre is not None:
+                pre()
             _e0 = torch.musa.Event(enable_timing=True)
             _e0.record()
             _t0 = time.perf_counter()
@@ -2392,8 +2394,23 @@ def _install_op_timing() -> None:
           cls="DeepSeekV4TokenToKVPool")
     _wrap("sglang.srt.layers.attention.deepseek_v4_backend",
           "forward_low_ratio_sources", "indexer", cls="DeepseekV4AttnBackend")
+    # J360：稀疏 MLA 的 head block 是**模块级常量**（默认 8），而 kernel 里
+    # `running_acc = tl.zeros((HEAD_BLOCK, BLOCK_D))`，BLOCK_D = next_pow2(576) = 1024
+    # ⇒ 8×1024 fp32 = **32 KB/程序**，寄存器根本放不下（必然 spill / 大量 smem 往返）。
+    # 这里在**每次调用前**从运行时 env 读 `MLA_HEAD_BLOCK` 覆盖它，从而可以热切换做 A/B。
+    def _mla_tune():
+        try:
+            import sglang.kernels.ops.attention.dsv4.qfnmx_musa_ops as _ops  # noqa: F401
+            from vllm.v1.attention.backends.mla import sparse_mla_kernels as _sk
+            _hb = int(_env("MLA_HEAD_BLOCK", "8") or 8)
+            if _sk._PREFILL_INDEXED_HEAD_BLOCK != _hb:
+                _sk._PREFILL_INDEXED_HEAD_BLOCK = _hb
+                print(f"[mla-tune] head_block -> {_hb}", flush=True)
+        except Exception as _e:
+            print(f"[mla-tune] skip: {type(_e).__name__}: {_e}", flush=True)
+
     _wrap("sglang.kernels.ops.attention.dsv4.qfnmx_musa_ops",
-          "flash_mla_sparse_fwd_musa", "sparse_mla")
+          "flash_mla_sparse_fwd_musa", "sparse_mla", pre=_mla_tune)
     _wrap("sglang.kernels.ops.attention.dsv4.norm_rope",
           "fused_k_norm_rope_flashmla", "kstore_public")
     _OPT["on"] = True
