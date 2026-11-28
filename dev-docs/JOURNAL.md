@@ -11081,3 +11081,37 @@ torch.musa.current_stream().wait_event(_gsel_ev())
 2. **性能变好时必须先验数值/路由分布**：`[cnt]` 这种"一行统计"是最便宜的哨兵。
    本次如果只看 tok/s，就会把「路由塌缩」当成「优化成功」写进交接。
 3. 判据：`hit`（命中专家数）应随 T 上升到接近 E；若远小于 E 且 `max ≈ T`，就是路由塌缩。
+
+## ⚠️ J326（2026-11-28 18:10）诚实收口：**741 那组数字作废**，仍是 MUSA illegal access
+
+### 事实核对
+
+| 配置 | 路由分布 | 稳态 8192 | 可信？ |
+|---|---|---|---:|---|
+| J322（`MOE_GSEL_STREAM=0`，安全路径） | hit≈355 max≈4456 p50≈11 ✅ 正常 | **554.6 tok/s** | ✅ 可信 |
+| J323–J325（copy 流重排） | hit=6~13 max=8187 ❌ 塌缩 | 732–750 | ❌ **作废**（只算 6 个专家） |
+
+⇒ 本会话真正可信的稳态是 **554.6 tok/s**，比交接的 590.1 **还低**。
+「+25%」是我把「路由塌缩后的快」当成了优化收益，已在 J325 记录成因。
+
+### 崩塌之后仍未解决：illegal memory access 还在
+
+`MOE_GSEL_STREAM=0`（回到原路径）+ J322 的缓冲不重建修复下，
+第 4 个 8192 请求后仍然报 `MUSA error: an illegal memory access`（`[Scheduler hit an exception]` 1 次），
+进程随后被 kill_process_tree 带走。GPU1 已回到 0 MiB、无残留进程。
+
+### 剩下的跨流嫌疑（下轮按顺序验，每条都能用 `probe/stress2.py` 在 GPU2 复现）
+
+1. `_bmm_compute_chunk` 里 `torch.tensor(_rows, device=dev)` —— pageable H2D，**同步**拷贝，
+   但它和 copy 流上的 DMA 共用拷贝引擎；怀疑在 `non_blocking=True` 的拷贝流工作未完成时，
+   同步 H2D 会插入一次隐式同步甚至在 MUSA ��破坏队列语义（J318 只测了 event/stream，没测这个）；
+2. `_pinned_scale_u8(...).to(device, non_blocking=True)`：pinned→device 的异步拷贝在**计算流**上，
+   而它读的 pinned 缓冲下一层会被 host 重写（`_pinned_scale_u8` 是常驻缓存，理论上不会）
+3. `torch.musa.Event()` 的复用：`_gsel_ev()` 是全局单例，跨 chunk 复用同一个 event
+   （J325 已默认关闭该路径，但 event 复用本身在别处也存在）
+4. `_expand_fp4_to_fp8` 的输出分配 + `transpose(1,2)` 视图喂给 `torch.bmm(out=...)`
+
+**建议下轮先做的实验**：把 `GPU_PREFILL_DOUBLE=0`（朴素路径，无 copy 流）连跑 10 个 8192 请求，
+   - 若不崩 ⇒ 问题一定在 copy 流/双缓冲这套跨流机制里，范围缩到 `_dbuf_state` 的 4 个调用点；
+   - 若仍崩 ⇒ 与跨流无关，转查 `_bmm_fp8` 的 `out=` 复用与 `_expand` 输出缓冲。
+"""

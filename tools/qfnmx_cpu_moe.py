@@ -981,8 +981,12 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
             # 而 g13 刚被 DMA 写完 ⇒ host 会在这里阻塞到拷贝完成（服务内实测 43–94 ms/批，
             # 5–6 批/层 ⇒ 一到两百毫秒/层白白串行掉）。
             # 放到 copy 流后 host 只负责入队，计算流用 event 等它，DMA 与计算才真正重叠。
+            # ⚠️ 默认关（J325）：copy 流上重排还有一个未修干净的跨流依赖
+            # （`sel` 索引张量在计算流上创建、被 copy 流直接读，没有事件）；
+            # 实测会写出错误权重 ⇒ 路由塌缩成 6 个专家（hit=6, max=8192），
+            # 而 tok/s 反而"变好"到 740。修干净之前不要打开。
             _cst = _DBUF.get("stream") if (_DBUF.get("key") is not None
-                                          and _env("MOE_GSEL_STREAM", "1") == "1") else None
+                                          and _env("MOE_GSEL_STREAM", "0") == "1") else None
             if _cst is not None:
                 # ⚠️ J325 血泪：输出缓冲**必须在计算流上分配**。放在 `with stream(copy)` 里
                 # 用 `index_select` 新建，Pytorch 会把块登记给 copy 流；随后计算流复用它时

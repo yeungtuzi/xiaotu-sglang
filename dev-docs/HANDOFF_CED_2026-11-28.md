@@ -225,3 +225,31 @@ docker exec -d sgl52run env CED_REPLAY=1 TAG=xxx PINW=600 MEMFRAC=0.50 bash /h/l
 1. 编码器层 host 369 ms vs dev 181 ms —— 还有 188 ms/层 的 host 空转，需 `MOE_STEP_TIMING=1` 稳态细分；
 2. **跨 chunk 预取**：dev 181 ≈ DMA 124 + 计算 57，几乎没重叠；做到位 floor=124 ms/层 ⇒ ~1300 tok/s；
 3. 冷启动 pin 272 GB 的 71.7 s（可只 pin 编码器 20 层）。
+
+
+---
+
+# ⚠️ 更正（2026-11-28 18:12）：上面「734–750 tok/s」作废
+
+那组数字是在**路由塌缩**状态下测的（每层只有 6 个专家命中，等价于少算了 60× 的专家）：
+`[cnt] hit=6 max=8192`。正常应该是 `hit≈355 max≈4456`。成因见 JOURNAL J325
+（copy 流上新建 gather 缓冲 → 跨流复用）。
+
+## 可信的当前状态
+
+| 项 | 值 |
+|---|---|
+| 稳态 8192（路由正常，`MOE_GSEL_STREAM=0`） | **554.6 tok/s**（交接 590.1 ⇒ 还差 6%） |
+| 崩溃 | **仍未解决**：第 4 个请求后 MUSA illegal access，进程被 kill |
+| 相对交接版的确定改进 | tail 层 MoE 152 → 10–17 ms；编码器 dev 225 → 181 ms |
+| GPU1 | 0 MiB，无残留进程 |
+
+## 下轮第一步（15 分钟内能定性）
+
+`GPU_PREFILL_DOUBLE=0` 连跑 10 个 8192 请求：
+崩 ⇒ 跨流双缓冲机制是根因；不崩 ⇒ 转查 `_bmm_fp8(out=)`/`_expand` 的缓冲复用。
+
+## 纪律（本会话两次踩到）
+
+1. **性能数字必须和 `[cnt]` 一起看**：`hit` 应随 T 增长到接近 E；`hit=6 max≈T` = 路由塌缩。
+2. **跨流分配的张量必须同源**：A 流写、B 流读 ⇒ 在 B 流分配，或 `record_stream`，或用常驻池。
