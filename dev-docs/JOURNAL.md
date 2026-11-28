@@ -10641,3 +10641,38 @@ Config does not support fused shared expert(s). Shared experts fusion optimizati
 
 - PF 实现已存为补丁：`patches/pf_pipe_wip_2026-11-28.patch`（111 行）；
 - 模块已回退到 `680085d` 版本（稳定基线）。
+
+## J315（2026-11-28）**推翻 J307**：shared expert 只有 0.3 ms/次；且发现 `PHASE_TIMING` 自身在污染测量
+
+### 实测（`SHARED_TIMING=1`，8192 请求）
+
+```
+[shared] L=34..39  0.3ms 每次；cum=950ms / n=119 次
+```
+⇒ 每个 shared expert 调用 **0.3 ms**，整个请求累计 950 ms（约 8 ms/层，20 层）。
+**J307 说「shared expert 225 ms/层」是错的**——那 225 ms 是「层内其它工作」的残余项，被我错误归因。
+
+### 另一个测量坑（必须修）
+
+`PHASE_TIMING=1` 时 `_sum_ev()` 会对大量 event 调 `elapsed_time()` ⇒ **每层末尾强制同步**，
+把流水时间算进 host wall：
+- 无插桩：8192 = 13.9–14.2 s（588.9 tok/s）
+- 有 `PHASE_TIMING`：8192 = 19.7 s（416 tok/s）—— **插桩本身慢 30%**
+
+⇒ 今后测吞吐**不开** `PHASE_TIMING/PHASE_CLS`；诊断只开 `LOOP_TIMING`（纯 host 计时，不同步）。
+
+### 干净的分解（`LOOP_TIMING=1`，无 event）
+
+```
+tail 层 T=128：loop total=85ms  comp=4.6ms  other=80ms  experts=6
+```
+6 个专家（108 MB）搬运 + host 编排花了 80 ms ⇒ 折算 ~1.4 GB/s，
+说明 **tail 层权重实际是 pageable（未 pinned）在走**，不是 pinned 直拷（应为 ~2 ms）。
+
+### 下一轮（明确的硬骨头，不绕）
+
+1. 用纯 host 计时把「层内 691 − 232 = 459 ms」拆开（不开 event）；
+2. 查清 tail 层为何落到 pageable：`_pinned_weight` 的 LRU 在 40 层 × 6.9 GB = 276 GB 下
+   相对 `PIN_WEIGHTS_GB` 上限是否被淘汰；必要时按 encoder/tail 分组固定驻留；
+3. 然后写**融合算子**（qfn 路线）：一个 Triton kernel 完成 fp4→fp8 展开 + 分组 GEMM，
+   替掉 `_bmm_compute_chunk` 的逐专家 Python 循环。
