@@ -11713,3 +11713,33 @@ sel = torch.tensor(_rows, dtype=torch.long, device=dev)
 
 `TAG=j348` 已带这两个修复起服务，测 8 个请求：预期 request 时间从 10.96 s 明显下降
 （若 23% 真的是这处 H2D，理论上应掉到 ~8.5 s ⇒ ~960 tok/s）。
+
+## ⭐ J349（2026-11-28 22:30）结论：现在是 **host bound 2.7×**，且"减少算子数量"才是主线
+
+`TAG=j348`（带 J347 的两个同步修复）：
+
+```
+trial1 10.90 s 751.3   trial2 10.93 s 749.6   … 8/8 全部完成，748–753 稳定
+```
+
+但**两个同步修复没有带来提速**（10.93 s vs 10.95 s）。原因看 `MOE_DEV_TIMING`（2 event/层）：
+
+```
+编码器层 20 层合计：dev_sum = 3.63 s (181 ms/层)   host_sum = 9.66 s (483 ms/层)
+L0:dev=168/host=296  L1:186/386  L3:181/523  L4:181/521  …
+```
+
+⇒ request 的墙是 **host 9.66 s**，设备只有 3.63 s，**host 是设备的 2.7 倍**。
+
+### 这说明什么
+
+1. 不是"某个 torch 算子慢"——刚才修掉的两处（pageable H2D 占 23%、`neg.any()` 每层同步）
+   都是"慢点"，但删掉后墙没变 ⇒ 它们原本被别的 host 工作掩盖着。
+2. 真正的问题是**每层 enqueue 的算子数量太多**：6 批/层 × (expand + 2×quant_rows + 2×bmm
+   + 384 次 `index_add_` 散射) ≈ 每层数千个 kernel launch，全在 Python 里串行发号。
+   host 483 ms/层就是这些 launch + 张量簿记的固定成本。
+3. ⇒ 优化的主线从"换更快的 torch 实现"变成"**把每层的算子数量砍一个数量级**"：
+   - 散射：384 次 `index_add_` → 1 个融合 scatter kernel（`MOE_FUSE=1` 的合并版 standalone 实测
+     4.47 → 0.99 ms/批，之前因服务里不稳没敢用；现在挂死根因已排除，值得重测）；
+   - `_quant_rows` + `_expand_fp4_to_fp8` + 首个 bmm 的输入准备，合到一个 kernel；
+   - DMA：6 批 → 更少批次（每批更大），因为批次数量直接乘上 host 固定成本。
