@@ -13011,3 +13011,56 @@ dsplit=1, HB=16: sparse_mla = 6045.9 ms      ← 更差
 
 这也一次性解释了 MLA 上所有"调参无效"的观察：`head_block`（8/16 更差，因为随机访问下 KV 复用不了）、
 Triton 分块 + `tl.dot`（破坏了单行连续载入）、warps/stages、以及这次的 D 拆分。
+
+## ⭐⭐⭐ J390（2026-11-29 05:30）真相大白：服务里的 MLA 是 **D=512 / C=128**，而 **69% 的时间是 kernel 之外的 torch 开销**
+
+### 先纠正我自己的两个错误前提
+
+加了 dispatch 打印后，服务里第一次调用是：
+
+```
+[mla-dispatch] head_dim=512 dsplit=True nobranch=False head_block=8 T=1 C=128
+```
+
+⇒ **服务里 head_dim 是 512，不是 576**；而 `BLOCK_D = next_pow2(512) = 512`，
+**根本没有 J387 说的 1024 浪费**。所以 J388 的"新 kernel 零收益"完全解释得通：
+`head_dim == 576` 这个分发条件在服务里永远不成立，新 kernel 从没跑过。
+（J387 的 3.02× 对照本身没错，只是它对应的是一个服务里不存在的形状。）
+
+另外 **C=128**（不是 `index_topk=512`）⇒ 每个 token 只处理 128 个候选，
+这也解释了为什么服务里 165 ms/层远小于我早期按 512 估的数字。
+
+### 真正的发现：**kernel 只占 31%**
+
+按服务的真实形状（T=8192, D=512, C=128, KV 208 MiB）单独跑 kernel：
+
+```
+[mla-dispatch] head_dim=512 ... T=8192 C=128
+tune=4 2 0 0   旧 kernel BLOCK_D=1024      51.0 ms
+tune=8 4 1 0   split D hb=8 stages=4       44.5 ms
+```
+
+而服务里 `flash_mla_sparse_fwd_musa` 是 **165 ms/层**。
+
+⇒ **165 − 51 = 114 ms/层（69%）是 kernel 之外的 torch 开销**，每层包括：
+
+| 操作 | 字节量 |
+|---|---:|
+| `acc = torch.zeros((T,H,512) fp32)` | 1.07 GB **零填充** |
+| kernel 写 acc | 1.07 GB |
+| `res = acc / denom.unsqueeze(-1)` | 读 1.07 + **新分配并写 1.07 GB** |
+| `out.copy_(res[..., :d_v].to(q.dtype))` | **跨步读** 1.07 + 写 0.5 GB |
+
+合计约 5.9 GB/层。按 1.3 TB/s 应该只要 4.5 ms —— 实际却吃掉 114 ms（25×），
+典型的"torch 链式算子 + 跨步视图 + `.to()`"在 MUSA 上的开销（正是本项目的主题）。
+
+### 修法（下轮，预期 -2 s 以上）
+
+1. `acc = torch.zeros(...)` → **`torch.empty(...)`**：kernel 会写满整个 acc（`dim_mask` 对 D=512 全真），
+   且首轮 `previous_weight = exp(-inf - s) = 0` 会把读入的垃圾乘掉 ⇒ 不需要零填充。
+2. 用一个**融合 epilogue kernel** 取代 `acc / denom` + `.to()` + `copy_`：
+   直接 `out[t,h,d] = acc[t,h,d] / denom[t,h]`，输出 bf16，一趟写完
+   （省掉 1.07 GB 的 res 分配+写、以及整个跨步拷贝）。
+3. `max_score` 只在有 sink 时才需要，无 sink 时可只保留 `denom`。
+
+预计 `165 → ~55 ms/层` ⇒ 稀疏 MLA **3.3 s → ~1.2 s** ⇒ 端到端 **~8.3 s ≈ 950–990 tok/s**。

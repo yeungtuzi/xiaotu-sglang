@@ -1367,6 +1367,11 @@ def accumulate_indexed_sparse_mla_attention_chunk(
     block_d = min(1024, next_power_of_2(head_dim))
     head_block = _PREFILL_INDEXED_HEAD_BLOCK
 
+    if not globals().get("_DSPLIT_LOGGED"):
+        globals()["_DSPLIT_LOGGED"] = True
+        print(f"[mla-dispatch] head_dim={head_dim} dsplit={_mla_dsplit()} "
+              f"nobranch={_mla_nobranch()} head_block={head_block} T={num_tokens} "
+              f"C={num_candidates}", flush=True)
     if head_dim == 576 and _mla_dsplit():
         # J388：nope(512) + rope(64) 两块，避开 BLOCK_D=1024 的空转（实测 3.02×）
         _grid = (num_tokens, triton.cdiv(num_heads, head_block))
