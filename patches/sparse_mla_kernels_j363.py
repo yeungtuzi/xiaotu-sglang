@@ -1042,14 +1042,29 @@ def _accumulate_indexed_attention_chunk_kernel(
 _PREFILL_INDEXED_HEAD_BLOCK = 8
 
 
-def _mla_dsplit() -> bool:
-    """J388：/h/probe/mla_tune 第 3 个数 = 1 时启用"nope/rope 双 D 块"kernel。"""
+def _mla_flag(idx: int, default: int = 0) -> int:
     try:
         with open("/h/probe/mla_tune") as f:
             parts = f.read().split()
-        return len(parts) > 2 and int(parts[2]) == 1
+        return int(parts[idx]) if len(parts) > idx else default
     except Exception:
-        return False
+        return default
+
+
+def _mla_dsplit() -> bool:
+    """J388：/h/probe/mla_tune 第 3 个数 = 1 时启用"nope/rope 双 D 块"kernel。"""
+    return _mla_flag(2) == 1
+
+
+def _mla_nobranch() -> bool:
+    """J389：第 4 个数 = 1 时启用**无分支**版（去掉 `if kv_index >= 0`）。
+
+    动机：kernel 里那个 `if` 会让 Triton 无法对候选循环做软件流水，
+    每轮必须等上一轮的 load 回来 —— 而生产里每 token 的 512 个候选是**随机行**，
+    load 延迟就是全部成本。去掉分支（无效索引用 row 0 占位 + 权重置 0）
+    可以让多轮 load 同时在飞。
+    """
+    return _mla_flag(3) == 1
 
 
 def _mla_tune(idx: int, default: int) -> int:
@@ -1250,6 +1265,71 @@ def _accumulate_indexed_attention_chunk_mla576_kernel(
     tl.store(acc_base + d2[None, :] * stride_acc_d, a2, mask=head_mask[:, None])
 
 
+@triton.jit
+def _accumulate_indexed_attention_chunk_mla576_nobranch_kernel(
+    q_ptr, kv_flat_ptr, indices_ptr, lens_ptr,
+    max_score_ptr, denom_ptr, acc_ptr,
+    stride_q_t: tl.constexpr, stride_q_h: tl.constexpr, stride_q_d: tl.constexpr,
+    stride_kv_t, stride_kv_d: tl.constexpr,
+    stride_indices_t: tl.constexpr, stride_indices_c: tl.constexpr,
+    stride_state_t: tl.constexpr, stride_state_h: tl.constexpr,
+    stride_acc_t: tl.constexpr, stride_acc_h: tl.constexpr, stride_acc_d: tl.constexpr,
+    num_heads, num_candidates, candidate_offset, scale: tl.constexpr,
+    HEAD_BLOCK: tl.constexpr, BLOCK_D1: tl.constexpr, BLOCK_D2: tl.constexpr,
+):
+    """J389：与 mla576 版相同的 D 拆分，但**候选循环里没有分支**。
+
+    原版是 `if kv_index >= 0: load + softmax 更新`；这个分支会阻止 Triton 对循环做
+    软件流水（每轮都等上一轮的 load），而生产里 512 个候选是随机行 ⇒ 延迟就是成本。
+    这里改成：无效索引一律读 row 0（安全），把该候选的权重置 0 —— 结果等价、但没有分支。
+    """
+    token_idx = tl.program_id(0)
+    head_block_idx = tl.program_id(1)
+    head_offsets = head_block_idx * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)
+    head_mask = head_offsets < num_heads
+    d1 = tl.arange(0, BLOCK_D1)
+    d2 = tl.arange(0, BLOCK_D2) + BLOCK_D1
+
+    q_base = q_ptr + token_idx * stride_q_t + head_offsets[:, None] * stride_q_h
+    q1 = tl.load(q_base + d1[None, :] * stride_q_d, mask=head_mask[:, None], other=0.0).to(tl.float32)
+    q2 = tl.load(q_base + d2[None, :] * stride_q_d, mask=head_mask[:, None], other=0.0).to(tl.float32)
+
+    state_base = token_idx * stride_state_t
+    running_max = tl.load(max_score_ptr + state_base + head_offsets * stride_state_h,
+                          mask=head_mask, other=float("-inf"))
+    running_denom = tl.load(denom_ptr + state_base + head_offsets * stride_state_h,
+                            mask=head_mask, other=0.0)
+    acc_base = acc_ptr + token_idx * stride_acc_t + head_offsets[:, None] * stride_acc_h
+    a1 = tl.load(acc_base + d1[None, :] * stride_acc_d, mask=head_mask[:, None], other=0.0).to(tl.float32)
+    a2 = tl.load(acc_base + d2[None, :] * stride_acc_d, mask=head_mask[:, None], other=0.0).to(tl.float32)
+
+    valid_len = tl.load(lens_ptr + token_idx)
+    local_eff = tl.minimum(num_candidates, tl.maximum(valid_len - candidate_offset, 0))
+
+    for candidate_idx in range(0, local_eff):
+        kv_index = tl.load(indices_ptr + token_idx * stride_indices_t
+                           + candidate_idx * stride_indices_c)
+        valid = kv_index >= 0
+        row = tl.where(valid, kv_index, 0).to(tl.int64)
+        base = kv_flat_ptr + row * stride_kv_t
+        k1 = tl.load(base + d1 * stride_kv_d).to(tl.float32)
+        k2 = tl.load(base + d2 * stride_kv_d).to(tl.float32)
+        raw = (tl.sum(q1 * k1[None, :], axis=1) + tl.sum(q2 * k2[None, :], axis=1)) * scale
+        scores = tl.where(valid, raw, -1.0e30)
+        next_max = tl.maximum(running_max, scores)
+        previous_weight = tl.exp(running_max - next_max)
+        candidate_weight = tl.where(valid, tl.exp(scores - next_max), 0.0)
+        a1 = a1 * previous_weight[:, None] + k1[None, :] * candidate_weight[:, None]
+        a2 = a2 * previous_weight[:, None] + k2[None, :] * candidate_weight[:, None]
+        running_denom = running_denom * previous_weight + candidate_weight
+        running_max = next_max
+
+    tl.store(max_score_ptr + state_base + head_offsets * stride_state_h, running_max, mask=head_mask)
+    tl.store(denom_ptr + state_base + head_offsets * stride_state_h, running_denom, mask=head_mask)
+    tl.store(acc_base + d1[None, :] * stride_acc_d, a1, mask=head_mask[:, None])
+    tl.store(acc_base + d2[None, :] * stride_acc_d, a2, mask=head_mask[:, None])
+
+
 def accumulate_indexed_sparse_mla_attention_chunk(
     q: torch.Tensor,
     kv_flat: torch.Tensor,
@@ -1290,7 +1370,9 @@ def accumulate_indexed_sparse_mla_attention_chunk(
     if head_dim == 576 and _mla_dsplit():
         # J388：nope(512) + rope(64) 两块，避开 BLOCK_D=1024 的空转（实测 3.02×）
         _grid = (num_tokens, triton.cdiv(num_heads, head_block))
-        _accumulate_indexed_attention_chunk_mla576_kernel[_grid](
+        _kern = (_accumulate_indexed_attention_chunk_mla576_nobranch_kernel
+                 if _mla_nobranch() else _accumulate_indexed_attention_chunk_mla576_kernel)
+        _kern[_grid](
             q, kv_flat, indices, lens, max_score, denom, acc,
             q.stride(0), q.stride(1), q.stride(2),
             kv_flat.stride(0), kv_flat.stride(1),
