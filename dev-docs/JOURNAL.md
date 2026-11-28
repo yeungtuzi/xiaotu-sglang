@@ -11879,3 +11879,33 @@ device 每请求                10.81 s
 
 ⇒ 下一步必须是**设备侧的 kernel 级分解**（`torch.profiler` 的 MUSA 活动，或厂商 profiler），
 而不是继续在 host 侧找。已记入 `MUSA_PERF_PITFALLS.md` 的判据（先确认 host/device 谁是墙）。
+
+## ⭐⭐⭐ J356（2026-11-28 23:30）设备侧两段分解：**MoE 只占 3.57 s，另外 7.24 s 在别处**
+
+用 J355 的 forward 级 device event（`[fwd] dev_forward=`）做消融，`MOE_SKIP=1`（MoE 返回全零）：
+
+```
+完整请求： dev_forward = 10.81–10.85 s   (= host 墙，device-bound)
+跳过 MoE： dev_forward =  7.24 s         (bench e2e 7.25 s / 1128 tok/s)
+⇒ MoE 贡献 3.57 s（33%）   非 MoE 占 7.24 s（67%）
+```
+
+而 attention 的 hook 只量到 **120 ms**（199 次调用），`_CLS` 里 `MQALayer=16.6 ms/层、
+DeepseekV2MoE=1.0、DeepseekV2MLP=0.5` ⇒ 20 层合计约 0.36 s。
+
+**⇒ 7.24 s 里有 6.9 s 既不在 MoE、也不在任何被 `_timed_call` 包住的 nn.Module 里。**
+
+### 最可疑的位置
+
+`deepseek_v4_platform_stage.py` 里每层是 `run_ffn_hc(run_attn_hc(state))`，
+其中 `hc_pre` / `hc_post` / `MoeRowTransport` 都是**绑定方法/普通函数，不是 nn.Module**，
+所以 `_timed_call` 完全没覆盖到它们。`mhc`（hyper-connection）那套如果按
+`[T, n_hc·H] × [n_hc·H, H]` 做 fp32 矩阵乘，量级正好可能吃掉百毫秒/层。
+
+### 下一步（明确、可执行）
+
+把 J355 的 event 技巧从 `model_forward` 推广到这几层边界（都在我的模块里 monkey-patch，
+不动 sglang 源码，env 门控）：
+`run_attn_hc` / `run_ffn_hc` / `hc_pre` / `hc_post` / `MoeRowTransport.__init__`+`return_output`，
+各记一对 device event，下一次调用时算 `elapsed_time`（无需额外同步）。
+拿到这四段之后，7.24 s 就能切成确定的几块——这比继续猜有用。
