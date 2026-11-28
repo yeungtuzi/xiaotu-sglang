@@ -1518,7 +1518,16 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
                     _db["dma"][_slot].record(_cst)
                 if _phase_on:
                     _phase_dev["h2d"].append((_dd0, _dd1))
+                # J385：统计真实搬运量 vs 区间跨度 —— 验证"范围外白搬 28%"这个推断
+                _XFER["bytes"] += int(b13) + int(b2)
+                _XFER["hits"] += len(group)
+                _XFER["range"] += int(hi - lo)
+                _XFER["calls"] += 1
+                _w0 = _opt_ev()
+                if _w0 is not None:
+                    _w0.record()
                 torch.musa.current_stream().wait_event(_db["dma"][_slot])
+                _opt_mark("moe_dmawait", _w0, _opt_ev())
             else:
                 _, gpu = _bulk_buffers(b13 + b2, device)   # 只要 device 缓冲；pinned 源已是权重本体
                 g13 = gpu[:b13].view(w13_host.dtype).view(w13_host.shape)
@@ -1682,6 +1691,13 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
                 _db2["comp"][(_db2["k"] - 1) % 2].record()
         e0 = e1
 
+    if _XFER["calls"] and _XFER["calls"] % 120 == 0:
+        _gb = _XFER["bytes"] / 2 ** 30
+        print(f"[xfer] calls={_XFER['calls']} bytes={_gb:.2f}GiB "
+              f"hits={_XFER['hits']} range={_XFER['range']} "
+              f"overshoot={(_XFER['range'] / max(_XFER['hits'], 1)):.3f}x "
+              f"GiB/层={_gb / (_XFER['calls'] / 6):.2f}", flush=True)
+        _XFER.update(bytes=0, hits=0, range=0)
     # J368：本层所有 chunk 都已入队 ⇒ 立刻把**下一层整层**搬进来，
     # 让 128 ms 的 DMA 与下一层的 attention（~320 ms，完全不碰 MoE 权重）重叠。
     if _PF.get("on"):
@@ -2510,6 +2526,9 @@ def _samp_report() -> None:
     print("[samp] n=%d  " % tot
           + "  ".join("%s=%.0f%%" % (k, v * 100.0 / tot) for k, v in top), flush=True)
     _SAMP["hits"].clear()
+
+
+_XFER = {"bytes": 0, "hits": 0, "range": 0, "calls": 0}
 
 
 _OPT = {"items": [], "on": None}
