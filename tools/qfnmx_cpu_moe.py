@@ -595,18 +595,40 @@ _DBUF = {"key": None, "stream": None, "gpus": None, "dma": None, "comp": None, "
 def _dbuf_state(device, nbytes: int):
     # J272：深度可调（默认 2）。更深的流水能让 DMA 与 compute 重叠更充分；
     # 每层缓冲 ~1.15 GB，深度 3 = 3.5 GB 显存。
+    #
+    # ⭐ J322（2026-11-28）：**只增长、绝不重建**。
+    # 旧实现把 nbytes 也放进 key，而编码器块（64 专家 1.13 GB）与 tail 块（8 专家 0.14 GB）
+    # 每个请求都会交替 ⇒ 每请求 free+alloc 两次 2×1.13 GB。这些 buffer 在 compute 流上分配、
+    # 却由 copy 流读写（从未 record_stream），释放后缓存分配器会立刻把块交给下一次分配
+    # ⇒ 拷贝流还在写的时候内存已被复用 ⇒ **MUSA illegal memory access**。
+    # 崩溃栈正好落在 `_dbuf_state` 的 `torch.empty(nbytes)`（与 J312 记的位置相同）。
+    # 现在 key 只含 device，容量取历史最大值，池子永不释放。
     depth = max(2, int(_env("GPU_PREFILL_DEPTH", "2")))
-    key = (str(device), int(nbytes), depth)
+    key = str(device)
+    need = int(nbytes)
     st = _DBUF
-    if st["key"] != key:
+    if (st["key"] != key or st.get("depth") != depth
+            or int(st.get("cap", 0)) < need or st["gpus"] is None):
+        same_dev = st["key"] == key
+        cap = max(need, int(st.get("cap", 0)) if same_dev else 0)
+        if same_dev:
+            # 只在扩容时排空一次：旧 buffer 可能仍被 copy 流排队使用
+            torch.musa.synchronize()
+            # J324：**先释放再申请**。列表推导在 st.update 之前执行，旧 buffer 仍被引用
+            # ⇒ 峰值 = 旧+新（深度 3→4 时 +3.4 GB，显存只剩 2 GB 时直接 OOM 打死进程）。
+            st["gpus"] = None
+            st["dma"] = None
+            st["comp"] = None
+            torch.musa.empty_cache()
         st.update(
             key=key,
             depth=depth,
-            stream=torch.musa.Stream(),
-            gpus=[torch.empty(nbytes, dtype=torch.uint8, device=device) for _ in range(depth)],
+            cap=cap,
+            stream=st["stream"] if st["stream"] is not None else torch.musa.Stream(),
+            gpus=[torch.empty(cap, dtype=torch.uint8, device=device) for _ in range(depth)],
             dma=[torch.musa.Event() for _ in range(depth)],
             comp=[torch.musa.Event() for _ in range(depth)],
-            k=0,
+            k=int(st.get("k", 0)),
         )
     return st
 
@@ -639,6 +661,8 @@ def _bulk_pipe_state(nbytes: int, device):
 def _bulk_buffers(nbytes: int, device):
     stage = _BULK["stage"]
     if stage is None or stage.numel() < nbytes:
+        if stage is not None:
+            torch.musa.synchronize()      # J322：扩容前排空，避免 copy 流写已释放的块
         try:
             stage = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
         except Exception:
@@ -657,6 +681,9 @@ def _bmm_buffers(device, n: int, H: int, I: int):
     st = _BMM
     key = (str(device), n, H, I)
     if st["key"] != key:
+        if st["key"] is not None:
+            # J322：重建前排空——旧缓冲可能仍被 copy 流/计算流排队使用
+            torch.musa.synchronize()
         st.update(
             key=key, n=n,
             w13=torch.empty((n, H, 2 * I), dtype=torch.bfloat16, device=device),
@@ -798,6 +825,13 @@ def _idx_fill_kernel(o0_ptr, cj_ptr, order_ptr, idx_ptr, Mmax, stride, K, BLOCK:
 
 _BMM_FP8_MODE = {"m": None}
 _FP8_OK = {"v": True}
+_GSEL_EV = [None]
+
+
+def _gsel_ev():
+    if _GSEL_EV[0] is None:
+        _GSEL_EV[0] = torch.musa.Event()
+    return _GSEL_EV[0]
 
 
 def _bmm_fp8(a: torch.Tensor, b: torch.Tensor, m: int, n: int) -> torch.Tensor:
@@ -856,28 +890,39 @@ def _scatter_batch_merged(out, y, batch, order, flat_w, K):
 
 
 def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
-                       group, lo, g13, g2, s13_g, s2_g, H, I, n_max):
-    """按 ≤n_max 个「专家-分段」组成一批，两次 bmm；大专家按 cap 切分避免 padding 爆炸。"""
+                       group, lo, g13, g2, s13_g, s2_g, H, I, n_max, pre=None):
+    """按 ≤n_max 个「专家-分段」组成一批，两次 bmm；大专家按 cap 切分避免 padding 爆炸。
+
+    `pre` = (pos, g13s, g2s, s13s, s2s)：调用方已经在 **copy 流**上把本 group 的权重
+    按 `pos[e]` 重排好了（J323），这里直接用，不再在计算流上 index_select（那会阻塞 host）。
+    """
     dev = xb.device
     st = _bmm_buffers(dev, n_max, H, I)
     cap = st["cap"]
-    tasks = []
+    # J322：超过 cap 的专家（真实路由有倾斜，8192 时确实有）**单独成批**。
+    # 否则它会被切成两段塞进同一个 64 专家的批里，把整批 padding 抬到 Mmax，
+    # 同时让下面的「连续视图」快路径失效（实测 gsel 从 ~0 涨到 58 ms/批）。
+    tasks, big = [], []
     for e in group:
         c, o0 = counts_l[e], offs_l[e]
-        while c > 0:
-            n = min(c, cap)
-            tasks.append((e, o0, n))
-            o0 += n
-            c -= n
+        if c > cap:
+            while c > 0:
+                n = min(c, cap)
+                big.append((e, o0, n))
+                o0 += n
+                c -= n
+        elif c > 0:
+            tasks.append((e, o0, c))
+    batches = [tasks[b0:b0 + n_max] for b0 in range(0, len(tasks), n_max)]
+    batches.extend([t] for t in big)
     _fuse = _env("MOE_FUSE", "0") == "1"
     _idxk = _fuse and _env("MOE_IDXK", "1") == "1"
     _step_t = _env("MOE_STEP_TIMING", "0") == "1"
     _acc = dict(idx=0.0, gather=0.0, gsel=0.0, exp=0.0, gemm=0.0, scat=0.0) if _step_t else None
     _tk = [0.0]
-    for b0 in range(0, len(tasks), n_max):
+    for batch in batches:
         if _acc is not None:
             _tk[0] = time.perf_counter()
-        batch = tasks[b0:b0 + n_max]
         gn = len(batch)
         Mmax = max(t[2] for t in batch)
         idx = st["idx"][:gn, :Mmax]
@@ -901,18 +946,53 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
             _acc["gather"] += time.perf_counter() - _tk[0]
         if _acc is not None:
             _tk[0] = time.perf_counter()
-        if (_env("MOE_GSEL_FAST", "1") == "1"
-                and all(e - lo == j for j, (e, _, _) in enumerate(batch))):
-            # J320：块内专家连续（DENSE_ALL / 命中率 100% 时的常态）⇒ 直接用 DMA 缓冲的视图，
-            # 省掉 1.5 GB/批 的 index_select（实测这个拷贝在 MUSA 上会阻塞 host 28.6 ms/批）。
-            g13s = g13[:gn]
-            g2s = g2[:gn]
-            s13s = s13_g[:gn] if s13_g is not None else None
-            s2s = s2_g[:gn] if s2_g is not None else None
+        _pos = pre[0] if pre is not None else None
+        _rows = [(_pos[e] if _pos is not None else (e - lo)) for e, _, _ in batch]
+        _fast = (_env("MOE_GSEL_FAST", "1") == "1"
+                 and _rows == list(range(_rows[0], _rows[0] + gn)))
+        if pre is not None:
+            # copy 流上已经重排成 [len(group), ...]，batch 的行号就是 _rows
+            g13s, g2s = pre[1], pre[2]
+            s13s, s2s = pre[3], pre[4]
+            if _rows != list(range(_rows[0], _rows[0] + gn)):
+                g13s = g13s.index_select(0, torch.tensor(_rows, dtype=torch.long, device=dev))
+                g2s = g2s.index_select(0, torch.tensor(_rows, dtype=torch.long, device=dev))
+                if s13s is not None:
+                    s13s = s13s.index_select(0, torch.tensor(_rows, dtype=torch.long, device=dev))
+                if s2s is not None:
+                    s2s = s2s.index_select(0, torch.tensor(_rows, dtype=torch.long, device=dev))
+            elif _rows[0] != 0:
+                g13s = g13s[_rows[0]:_rows[-1] + 1]
+                g2s = g2s[_rows[0]:_rows[-1] + 1]
+                s13s = s13s[_rows[0]:_rows[-1] + 1] if s13s is not None else None
+                s2s = s2s[_rows[0]:_rows[-1] + 1] if s2s is not None else None
+        elif _fast:
+            # J320/J322：批内行号连续（DENSE_ALL / 100% 命中 / 大专家单批都是这种情形）
+            # ⇒ 直接取 DMA 缓冲的**视图**，省掉 1.5 GB/批 的 index_select。
+            # 实测这个拷贝在 MUSA 上会阻塞 host 28.6–58 ms/批（等于把 DMA 又串回 host）。
+            _r0 = _rows[0]
+            g13s = g13[_r0:_r0 + gn]
+            g2s = g2[_r0:_r0 + gn]
+            s13s = s13_g[_r0:_r0 + gn] if s13_g is not None else None
+            s2s = s2_g[_r0:_r0 + gn] if s2_g is not None else None
         else:
-            sel = torch.tensor([e - lo for e, _, _ in batch], dtype=torch.long, device=dev)
-            g13s = g13.index_select(0, sel)
-            g2s = g2.index_select(0, sel)
+            sel = torch.tensor(_rows, dtype=torch.long, device=dev)
+            # J323：**把权重重排放到 copy 流上**。原来这个 index_select 在计算流上执行，
+            # 而 g13 刚被 DMA 写完 ⇒ host 会在这里阻塞到拷贝完成（服务内实测 43–94 ms/批，
+            # 5–6 批/层 ⇒ 一到两百毫秒/层白白串行掉）。
+            # 放到 copy 流后 host 只负责入队，计算流用 event 等它，DMA 与计算才真正重叠。
+            _cst = _DBUF.get("stream") if (_DBUF.get("key") is not None
+                                          and _env("MOE_GSEL_STREAM", "1") == "1") else None
+            if _cst is not None:
+                with torch.musa.stream(_cst):
+                    g13s = g13.index_select(0, sel)
+                    g2s = g2.index_select(0, sel)
+                    _gsel_ev().record(_cst)
+                torch.musa.current_stream().wait_event(_gsel_ev())
+            else:
+                g13s = g13.index_select(0, sel)
+                g2s = g2.index_select(0, sel)
+            # 尺度很小（~1 MB），留在计算流上，避免与 `_flat_scale` 的 H2D 跨流竞争
             s13s = s13_g.index_select(0, sel) if s13_g is not None else None
             s2s = s2_g.index_select(0, sel) if s2_g is not None else None
         if _acc is not None:
@@ -975,7 +1055,8 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
                 out.index_add_(0, sel_tok // K, y[j, :cj].float() * flat_w[sel_tok].unsqueeze(-1))
         if _acc is not None:
             _acc["scat"] += time.perf_counter() - _tk[0]
-            print(f"[step] idx={_acc['idx']*1e3:.1f} gather={_acc['gather']*1e3:.1f} "
+            print(f"[step] gn={gn} Mmax={Mmax} fast={int(_fast)} "
+                  f"idx={_acc['idx']*1e3:.1f} gather={_acc['gather']*1e3:.1f} "
                   f"gsel={_acc['gsel']*1e3:.1f} expand={_acc['exp']*1e3:.1f} "
                   f"gemm={_acc['gemm']*1e3:.1f} scatter={_acc['scat']*1e3:.1f}ms", flush=True)
 
@@ -1089,6 +1170,17 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
         _offs = torch.cat([_counts.new_zeros(1), _counts.cumsum(0)])
         _counts_l = _counts.tolist()
         _offs_l = _offs.tolist()
+        if _env("MOE_STEP_TIMING", "0") == "1":
+            # J322：真实路由分布统计（决定分批策略：padding 与 bmm 批量都取决于它）
+            _cc = sorted((c for c in _counts_l if c > 0), reverse=True)
+            _n = len(_cc)
+            _tot = sum(_cc)
+            def _q(p):
+                return _cc[min(_n - 1, int(_n * p))] if _n else 0
+            print(f"[cnt] L={_layer_key(layer)} T={T} hit={_n} slots={_tot} "
+                  f"max={_cc[0] if _n else 0} p50={_q(0.5)} p90={_q(0.1)} "
+                  f"gt512={sum(1 for c in _cc if c > 512)} gt1024={sum(1 for c in _cc if c > 1024)} "
+                  f"lt64={sum(1 for c in _cc if c < 64)}", flush=True)
     e0 = 0
     while e0 < len(experts):
         e1 = min(e0 + chunk, len(experts))

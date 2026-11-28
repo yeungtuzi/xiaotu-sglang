@@ -10907,3 +10907,100 @@ tail 层 T=128：loop total=85ms  comp=4.6ms  other=80ms  experts=6
   内存压力。13:15 那版在 PINW=200 下是 225 ms/层，三者关系还没拆开。
 - 可复验探针：`probe/moe_layer_breakdown2.py`、`probe/moe_fused_ab.py`、`probe/bench_mod.py`、
   `probe/tail_test.py`、`probe/stress.py`（全部 GPU2 直跑，不依赖服务）。
+
+## ⭐ J322（2026-11-28）崩溃根因：`_dbuf_state` 每请求重建缓冲 + 跨流释放；同时挖出真实路由分布
+
+### 1. 崩溃根因（与 J312 记的 OOM 位置同一个）
+
+三次崩溃的栈都落在 `qfnmx_cpu_moe.py` 的 `_dbuf_state` 里那句
+`gpus=[torch.empty(nbytes, ...)]`（异步报错，实际故障在之前）。机理：
+
+- `_dbuf_state` 把 `nbytes` 也放进 key ⇒ 编码器块（64 专家 1.13 GB）与 tail 块（8 专家 0.14 GB）
+  **每个请求交替两次**，也就是每请求 free+alloc 两次 2×1.13 GB；
+- 这些 buffer 在 compute 流上分配，却由 **copy 流**读写，且从未 `record_stream`
+  ⇒ 释放后缓存分配器立刻把块交给下一次分配，拷贝流还在写就已经被复用 ⇒ **illegal memory access**。
+
+修法（已落地）：`_dbuf_state` 改为 **key 只含 device、容量取历史最大值、永不释放**，
+只在扩容时 `torch.musa.synchronize()` 一次；`_bmm_buffers` / `_bulk_buffers` 同样加了扩容前排空。
+
+### 2. 真实路由分布（这次终于有数了，`MOE_STEP_TIMING=1` 打 `[cnt]`）
+
+```
+[cnt] L=19 T=8192 hit=354 slots=49152 max=4456 p50=11 p90=120 gt512=18 gt1024=13 lt64=305
+[cnt] L=35 T=128  hit=95  slots=768   max=58   p50=1  p90=29  gt512=0  gt1024=0  lt64=95
+```
+
+**编码器层是极端长尾**：最大的专家吃 4456 个槽（9%），p50 只有 11，300 个专家不到 64 个 token。
+⇒ 任何「64 专家一批、按批内 Mmax 补零」的批处理都会被这个 4456 拖成 512 行的块；
+而且它会把「连续视图」快路径打掉（`tasks` 里出现重复专家）。
+修法：**超过 cap(512) 的专家单独成批**（gn=1，零 padding），其余专家保持连续视图。
+
+### 3. 这一轮的服务实测（修完崩溃 + 快路径后）
+
+| 项 | 值 |
+|---|---|
+| warm 请求 8192 | **14.73–14.78 s ⇒ 554–556 tok/s** |
+| cold 请求（含 pin 272 GB） | 67–68 s |
+| 编码器 MoE | host 499 ms/层，device 225 ms/层 |
+| tail MoE（T=128） | host 152 ms/层，device 144 ms/层 |
+
+⇒ MoE 占整个请求 13.1 s / 14.8 s ≈ **88%**（之前按 590 tok/s 反推的「435 ms 不在 MoE」是错的）。
+⇒ 编码器层 host 比 device 多 **274 ms**，其中 `gsel`（权重重排）43–94 ms/批 × 5–6 批 ≈ **126–200 ms**。
+
+### 4. 负结果：`MOE_FUSE=1`（整批合并散播）在服务里把服务搞挂
+
+打开后第一个请求显存冲到 77 GB/81.9 GB、scheduler 卡死（health 一直 000，GPU 0%），
+只能 KILL 掉。脱离服务单测它是好的（4.5× 快）。**结论：合并散播暂不可用**，原因待查
+（嫌疑：`torch.cat` 的 8200×5120 fp32 临时块 + 每批 6 次的分配/释放，在服务里只剩 ~23 GB 余量时碎片化）。
+
+## ⭐ J323（2026-11-28）把「权重重排」搬到 copy 流：host 不再阻塞在 index_select 上
+
+`g13.index_select(0, sel)` 是在计算流上执行的，而 g13 刚被 DMA 写完 ⇒ host 阻塞等拷贝完成
+（服务内 43–94 ms/批）。现在改成：在 **copy 流**上紧跟 DMA 之后执行重排，记录 event，
+计算流 `wait_event` 等它（`MOE_GSEL_STREAM=1`，默认开）。
+尺度只有 ~1 MB，仍留在计算流，避免与 `_flat_scale` 的 H2D 跨流竞争。
+
+- 数值：与旧路径同一算子，同 sum，mean|Δ|=1.1e-4（fp32 `index_add_` 结合律噪声）；
+- 脱离服务（真实 Zipf 分布 max=4746 / gt512=13）：163.8 vs 164.1 ms/层，**无差别**
+  ⇒ 这个改动只在「服务内有其它排队工作」时才有收益，必须在服务里验。
+
+### J323 服务实测结果（⭐ 本会话最好）
+
+```
+cold(已 warm 过 pin) 10.92 s  750.3 tok/s
+warm                 11.06 s  741.0 tok/s
+```
+
+对比交接的 590.1 tok/s ⇒ **+26%**。每层拆分（`MOE_DEV_TIMING`，2 event/层）：
+
+| | dev | host | 之前 |
+|---|---:|---:|---:|
+| 编码器层 | **177–181 ms** | **364–373 ms** | 225 / 500 |
+| tail 层（T=128） | **7 ms** | **10–17 ms** | 144 / 152 |
+
+⇒ tail 层从 152 ms/层掉到 10–17 ms/层（**10×**），主因是「大专家单独成批 + 重排搬到 copy 流」
+把 tail 的 host 阻塞彻底去掉了；编码器层 host 500 → 369。
+
+### ⚠️ 一个差点被误判成「崩了」的坑
+
+`curl /health` 在这套服务上会**触发一次 1-token 的 generate**（SGLang 自带的存活探测），
+而 `T=1 < PREFILL_GPU_MIN_TOKENS=64` ⇒ 走 **torch CPU 专家路径**，每次要 **5–7 s**。
+于是：健康检查超时返回 000、`[step-t] step=114074ms`、日志里出现 `Prefill batch #new-token: 1`
+——看起来像 hang，其实服务是好的（用真实 8192 请求一测就出数）。
+
+⇒ **判活不要用 `curl /health`**；用一个小 prefill（如 `--len 256 --repeat 1`）或直接看 bench 是否出数。
+本会话前面几次「health=000 = 挂了」的判断里，至少 j322c/j323 两次是误判。
+
+### J323 配置扫描（全部热切换，同一进程内）
+
+| 配置 | warm 8192 | 显存峰值 | 结论 |
+|---|---:|---:|---|
+| chunk=64 depth=2 FUSE=0 | **741.0 tok/s** | 75.8 GB | ✅ 安全基线 |
+| chunk=64 depth=2 FUSE=1 | 705.5 | 75.8 | ❌ 合并散播更慢（与单测相反，服务内 host 不是散播瓶颈） |
+| chunk=64 depth=3 FUSE=0 | 749.8 | **79.7 GB（仅剩 2.2 GB）** | 只 +1.2%，但 OOM 风险高 ⇒ 不用 |
+| chunk=32 depth=2/4 | — | — | depth=4 时进程被 OOM 打死（见下） |
+
+⚠️ **`GPU_PREFILL_DEPTH` 不能热改**：改深度会触发 `_dbuf_state` 重建，而列表推导在
+`st.update()` 之前执行 ⇒ 峰值 = 旧 buffer + 新 buffer（3→4 时多 3.4 GB），
+显存只剩 2 GB 时直接 OOM 打死进程。已修（J324：扩容前先置 None + `empty_cache()`），
+但仍然建议**改深度必须重启**。
