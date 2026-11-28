@@ -12286,3 +12286,38 @@ else:
 **但注意上游快路径用的是 TF32**，说明这条 GEMM 本来就不需要 fp32 精度。
 ⇒ 本地安全的替代：把 `hc_pre_torch_impl` 里的 `F.linear(x_flat_fp32, hc_fn_fp32)` 改成
 **bf16 GEMM + fp32 后处理**（与上游 tf32 同量级精度），预计能显著加速这一段。
+
+## J366（2026-11-29 01:03）`hc_pre` 去 fp32：**零收益，已回滚**；并修正对"稠密投影 44 TFLOPS"的判断
+
+### 改动
+
+`deepseek_v4.py::MQALayer.hc_pre` 的 torch 兜底里，`F.linear(x_flat_fp32, hc_fn_fp32)` 改成
+bf16 GEMM + fp32 后处理，返回的 `x_flat` 也改成 bf16（与上游快路径 `x.flatten(1).bfloat16()` 一致）。
+依据：上游快路径 `tf32_hc_prenorm_gemm` 本身就是 TF32，精度同级。
+
+### 结果（新进程 j367）
+
+```
+改前 10.08 s / 812.3-812.9 tok/s     改后 10.08-10.09 s / 811.7-813.1 tok/s   ⇒ 零收益
+```
+
+⇒ **`hc_pre` 那条 GEMM 根本不重要**（它落在 590 ms 的 residual 里，占比很小）。
+已 `cp -a deepseek_v4.py.bak_j366` **回滚**，不背这个精度风险。
+
+### 顺带修正一个我算错的结论
+
+上一轮我写"稠密投影只有 44 TFLOPS、有 1.6 s 可拿"——**这个判断过于乐观**。按调用数拆开：
+
+| 算子 | 合计 | 每层 | 单次 FLOP | 有效算力 |
+|---|---:|---:|---:|---:|
+| `o_proj`（36864→5120） | ~374 ms | 19 ms | 3.1 TFLOP | **≈165 TFLOPS** |
+| `q_b_proj`（1536→36864） | ~370 ms | 18 ms | 0.93 TFLOP | ≈50 TFLOPS |
+
+`o_proj` 的 K=36864 是个大 K，跑到 165 TFLOPS（峰值 374 的 44%）属正常范围；
+`q_b_proj` 的 N=36864 也算合理。**⇒ 这 1.81 s 是真实工作量（约 80 TFLOP），不是"算子坏了"。**
+我之前拿 80 TFLOP / 1.81 s 直接得出 44 TFLOPS 是把不同形状的 GEMM 混在一起平均了。
+
+### dtype 探针没打出来（小 bug，记录）
+
+`_wrap` 里一次性打印用了 `a[0]`，但被包装的是**类方法**，`a[0]` 是 `self`（module，无 dtype）
+⇒ `hasattr(x,'dtype')` 为假，什么也没打印。若还要查 dtype，应取 `a[1]`。

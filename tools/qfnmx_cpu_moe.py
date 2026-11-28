@@ -2388,10 +2388,23 @@ def _install_op_timing() -> None:
             return
         import functools
 
+        _dtype_done = [False]
+
         @functools.wraps(_target)
         def _fn(*a, **k):
             if pre is not None:
                 pre()
+            if not _dtype_done[0]:
+                # J366：一次性打出该算子的输入 dtype/形状 —— 用来确认
+                # "稠密投影只有 44 TFLOPS" 是否因为输入是 fp32（fp32 GEMM 在 MUSA 很慢）。
+                _dtype_done[0] = True
+                try:
+                    _x = a[0] if a else None
+                    if hasattr(_x, "dtype"):
+                        print(f"[dtype] {label}: in={_x.dtype} shape={tuple(_x.shape)}",
+                              flush=True)
+                except Exception:
+                    pass
             _e0 = torch.musa.Event(enable_timing=True)
             _e0.record()
             _t0 = time.perf_counter()
