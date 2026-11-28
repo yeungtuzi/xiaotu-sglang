@@ -441,3 +441,70 @@ docker exec -d sgl52run env CED_REPLAY=1 TAG=xxx PINW=600 MEMFRAC=0.50 bash /h/l
 2. **MoE 3.65 s**：DMA 2.48 s 是硬线速，只能"少传字节"（DENSE_ALL 下 384 个专家全传，
    实际命中 ~300 ⇒ 理论上可省 22%）或让 compute 完全藏进 DMA（现在 181 ms/层 vs DMA 124 ms）。
 3. **residual 3.05 s**：把 tail 层注意力（走 `flash_mla_with_kvcache_musa`）与 qkv 投影打上 event。
+
+
+---
+
+# ⭐⭐⭐ 阶段性交接（2026-11-29 02:25，第 18 轮结束）
+
+## 1. 成绩
+
+| 口径 | 数值 |
+|---|---|
+| 交接基线 | 590.1 tok/s |
+| **当前（新进程 warm）** | **757 – 818 tok/s，典型 ~790** |
+| 提升 | **+28% ~ +39%** |
+| 目标 | 2000 tok/s（**未达成**） |
+
+⚠️ 同一配置不同进程会差 ±4%（757↔818），且**同一进程连续测会越测越慢**
+（10.0 → 11.2 → 14.0 s）。报数一律"新进程 + 第 2 个请求"，并给区间。
+
+## 2. 起服务（当前最优）
+
+```bash
+cat /h/probe/xts_env      # 应为下面 10 行
+GPU_PREFILL_CHUNK=64
+BMM_CHUNK=64
+MOE_FP8=1
+GPU_PREFILL_DOUBLE=1
+DENSE_ALL=1
+PHASE_TIMING=0
+MOE_FUSE=0
+MOE_GSEL_STREAM=0
+PREFILL_GPU_MIN_TOKENS=64
+MLA_HEAD_BLOCK=4          # ⚠️ 必设：默认 8 慢 17%
+
+docker exec -d sgl52run env CED_REPLAY=1 TAG=xx PINW=600 MEMFRAC=0.50 bash /h/launch_pf1.sh
+# 健康检查给足超时（1-token 请求也可能要几秒）：curl -m 20 /health
+```
+
+`launch_pf1.sh` 必须保持：`XTS_KSTORE_FUSED=1`、`XTS_STEP_TIMING=0`、
+`XTS_PHASE_TIMING=0`、`XTS_MOE_TIMING=0`（后三个是计时仪器，开着会把服务搞挂）。
+
+## 3. 设备侧预算（单请求 ~10.1 s，94% 已归属）
+
+| 项 | ms | 占比 | 可动性 |
+|---|---:|---:|---|
+| MoE（其中 PCIe 2.56 s = 20×128 ms） | 3638 | 36% | PCIe 是 **53 GiB/s 硬线速**，只能靠时间重叠 |
+| 稀疏 MLA | 3271 | 33% | kernel 只跑 1.9 TFLOPS；Triton 重写实测慢 2× |
+| 稠密投影（o_proj 等） | 1810 | 18% | 已 ~165 TFLOPS（44% 峰值），真实工作量 |
+| `_forward_prepare` | 658 | 6.5% | |
+| residual | 580 | 5.8% | |
+
+**诚实天花板**：即使 PCIe 完全隐藏 + 其它不变 ⇒ **5.75 s ≈ 1420 tok/s**。
+要到 2000（4.1 s）必须再把稀疏 MLA 从 3.27 s 压到 ~1.2 s。
+
+## 4. 已排除（都做过 A/B，别再试）
+
+每层 `tolist()`、pageable H2D、`neg.any()`、分配器常驻化、argsort/unique 优化、
+MLA `head_block` 非 4、MLA `num_warps/num_stages` 非 4/2、Triton 重写稀疏 MLA（慢 2–5×）、
+`hc_pre` 去 fp32（0 收益）、整层权重预取（0 收益，机制已修好但只挪时间不减字节）、
+双 copy stream（PCIe 共享不提速）、chunk 大小非 64。
+
+## 5. 下一步仅剩三条
+
+1. **降 `index_topk` 512 → 256**（模型质量参数，**需用户批准**）：MLA 直接减半 ≈ -1.6 s ⇒ ~1100 tok/s；
+2. **TileLang 自写稀疏 MLA**（Triton 已证否）：不物化 `[T,H,D]` fp32 累加器、`BLOCK_D` 不用 1024、
+   按 T 分块；预期最好情况 3.27 → 0.5 s；风险高、需 A/B；
+3. **chunk 级预取 + 提前 ≥2 层**（把 128 ms 的等待粒度降到 21 ms）：
+   代码骨架已在 `_pf_*`（含命中计数），需把"整层"改成"按 chunk"。
