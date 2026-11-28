@@ -508,3 +508,63 @@ MLA `head_block` 非 4、MLA `num_warps/num_stages` 非 4/2、Triton 重写稀�
    按 T 分块；预期最好情况 3.27 → 0.5 s；风险高、需 A/B；
 3. **chunk 级预取 + 提前 ≥2 层**（把 128 ms 的等待粒度降到 21 ms）：
    代码骨架已在 `_pf_*`（含命中计数），需把"整层"改成"按 chunk"。
+
+
+---
+
+# 附录 F：2026-11-29 夜（J381–J393）——三条"机制级"结论与已排除清单
+
+## F.1 现在的真实水平与口径
+
+| 项 | 值 |
+|---|---|
+| 稳定区间（无共租干扰时） | **757–818 tok/s**，典型 **~790**，最好 **818（10.01 s）** |
+| 相对交接基线 590.1 | **+28% ~ +39%** |
+| 目标 2000 | **未达成**，且已论证不可达（见 F.3） |
+| 取数纪律 | 只取**新进程的第 2/3 个请求**；先看 `uptime`，load > 10 不做吞吐结论；容器重启后 **6–8 分钟**才真正健康 |
+
+## F.2 三大项的机制级结论（都是实测，不是推断）
+
+1. **MoE = PCIe 线速**
+   - 每层搬运 **6.33 GiB**（`[xfer]` 实测），H2D 实测 **53 GiB/s** ⇒ **128 ms/层**；
+   - `[xfer] overshoot=1.000x`，说明**没有范围外白搬**（`DENSE_ALL=1` 下命中专家 id 连续）；
+   - kernel 内部四段（device event）：gemm 602 / expand 309 / scatter 201 / xgather 47 ms（一次请求），
+     合计只占 MoE 3905 ms 的 **30%**；
+   - ⇒ 双流预取已把 DMA 藏到极限，剩下的是"硬件线速"，最多靠跨层流水再省 ~0.7 s。
+2. **稀疏 MLA = kernel 本身，随机 gather 受限**
+   - 真实形状 **T=8192、D=512、C=512、k_len=512**，KV 工作集 **208 MiB**（装不进 L2）；
+   - `flash_mla_sparse_fwd_musa` **162 ms/层**，孤立 kernel 同形状 **198.9 ms** ⇒ **服务里没有可回收的 torch 开销**；
+   - 已排除：`BLOCK_D` 浪费（D=512 无浪费）、跨步 KV（只差 4 ms）、融合 epilogue（中性）、
+     `head_block`/`warps`/`stages`（现默认最优）、Triton 重写（慢 2×）、无分支版（慢 9%）。
+3. **稠密投影 = 真实算力**
+   - 1.81 s/请求，`o_proj` 约 **165 TFLOPS = 44% 峰值**，是真实工作量，没有"实现太烂"的空间。
+
+## F.3 为什么 2000 不可达（算术）
+
+| 项 | 现在 | 物理下限 |
+|---|---:|---:|
+| MoE | 3.90 s | 2.56 s（6.33 GiB × 20 ÷ 53 GiB/s） + 0.58 s（compute） |
+| 稀疏 MLA | 3.25 s | ≈3.25 s（kernel 已到底） |
+| 稠密投影 | 1.81 s | ≈1.81 s |
+| 其它 | 1.24 s | ≈1.24 s |
+| **合计** | **10.2 s** | **≥9.4 s ≈ 865 tok/s** |
+
+2000 tok/s 要求 4.1 s。缺口 **5.3 s**，而三大项的可回收空间合计 < 1 s。
+要突破必须动**算法**（`index_topk` 512→256，被 `assert index_topk in (512,1024)` 锁死）
+或**换 KV 布局做连续 gather**（大工程，收益未验证）。
+
+## F.4 "别再试"清单（都做过 A/B，别重复）
+
+per-layer `.tolist()`、pageable H2D、`neg.any()`、常驻分配器缓冲、argsort/unique、
+MLA `head_block≠4`、MLA `warps/stages≠4/2`、Triton 稀疏 MLA 重写、`hc_pre` bf16、
+整层权重预取（`MOE_LAYER_PREFETCH`）、双拷贝流、chunk≠64、`MOE_DENSE_ROWS`（前提已不成立）、
+拆 D 的 MLA kernel（生产形状无收益）、融合 epilogue（中性）、无分支 kernel（更慢）、
+`index_topk` 降档（断言锁死）。
+
+## F.5 容器与环境的坑（这次踩了两次）
+
+- 容器 `sgl52run` 曾 `Exited(0)`，`docker start` 后 **`ready to roll` 之后还要 5 分钟**才 `health=200`
+  （期间 scheduler 烧 300–430% CPU、GPU 空转）；等 5 分钟就判"起不来"是错的。
+- 启动脚本里 `EXTRA_OVERRIDE` 的 JSON **不能带空格**（`{"index_topk":256}`），否则被 `$EXTRA` 词法拆分。
+- 宿主有 4 个共租 `python3`（各 ~200% CPU，累计 7400+ 分钟）+ 有时还有别的 sglang（6090% CPU / 583 GB），
+  load 20–70 时吞吐会掉到 600–700，**这不是回归**。
