@@ -280,3 +280,20 @@ out.copy_(res[..., :d_v].to(q.dtype))       # 跨步读 1.07 + 写 0.5
 
 **判据**：只有当 stride 破坏**行内连续性**（元素级跨步）时才会灾难性变慢；
 行级 stride 先用这个表估代价（≤10%），别急着改布局。
+
+---
+
+## §20 这套 ds41f MUSA 构建上：**任何进入 decode 的请求都可能把服务挂住**，验证只用 prefill 路径
+
+**实测（2026-11-29，两次）**：
+- `max_new_tokens=24` + 小 prompt ⇒ 服务卡在 GPU 99%、后续全部 503；
+- `max_new_tokens=1` + ~240 token prompt ⇒ 日志进入 `Decode batch, #running-req: 1` 后不再推进，
+  显存从 42.6 GB 涨到 **64.0 GB**，请求端 180 s 超时。
+
+⇒ **不要用 `/generate` 做"轻量校验"**。要验证服务活着/数值没坏，用 `bench_prefill.py`
+（纯 prefill、`--len 8192`，它不进入 decode），或直接看 `[op-t]`/`[xfer]` 分段日志。
+
+**恢复方式**：按**已核对的 PID** kill 掉 `sglang.launch` + `sglang::scheduler` + `sglang::detokenizer`，
+等 6 s 再启动（`ready to roll` 之后还要 ~5 分钟才 `health=200`，见 §F.5）。
+
+**判据**：看到 `Decode batch` 出现在日志里而吞吐不推进 ⇒ 立刻停，不要等它自己好。
