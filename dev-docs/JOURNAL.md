@@ -11766,3 +11766,24 @@ L0:dev=168/host=296  L1:186/386  L3:181/523  L4:181/521  …
 采样器的"占比"只能说明**线程停在哪**，不能直接推出"那是瓶颈"。要判定 host-bound 还是 device-bound，
 必须**同时**有：(a) 覆盖完整链路的 device event 计时（含 DMA）；(b) 删掉嫌疑点后的 A/B。
 本轮三次都是 (b) 打脸 (a)。
+
+## J351（2026-11-28 22:45）新发现的另一个 torch 兜底热点 + 一次崩溃落点变化
+
+`TAG=j350` 在跑 `MOE_SKIP=1` 时崩了，这次的栈落在**完全不同的地方**：
+
+```
+deepseek_v4.py:2604  attn_backend.forward_low_ratio_sources
+ → deepseek_v4_backend.py:4120 _low_ratio_index_topk
+ → dsv4/v41_indexer/full_topk.py:71 topk_prefill → :144 _torch_prefill
+ → dsv4/v41_indexer/scoring.py:435 prefill_requests
+      inputs.req_pool_indices.tolist()
+```
+
+两个信息：
+
+1. **又一处纯 Python 兜底**：`_torch_prefill` 里 `for request, chunks in requests:` 逐请求/逐 chunk
+   处理，并且每个 chunk 都 `.tolist()` 一次（`req_pool_indices`）。采样器在同一轮的 j347 里
+   已经记到 `scoring.py:435 prefill_requests <- _torch_prefill:144 = 5%`（单请求口径；多请求会更糟）。
+   ⇒ 这是继 `store_v4`、`kstore_fused` 之后**第三个"torch 兜底 Python 循环"**，也是 TileLang/融合 kernel 的候选。
+2. 崩溃落点再次变化（这次在 indexer 的 `.tolist()`）印证了"MUSA 异步报错，栈只是下一个同步点"，
+   所以**不能靠栈定位真凶**，只能靠"删掉某条路径后是否还崩"的 A/B。
