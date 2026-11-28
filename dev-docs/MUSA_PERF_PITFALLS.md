@@ -1,0 +1,134 @@
+# MUSA / torch_musa / Triton-MUSA 性能与正确性坑清单（append-only）
+
+> **用途**：MUSA 平台不成熟，很多"看起来正常"的写法在这里会慢 1–2 个数量级、静默算错、
+> 或把设备队列搞死。这份文档只收录**本机实测过**的条目，每条都给：
+> **现象 → 实测证据 → 判据 → 正确写法**。
+>
+> 相关文档：
+> - `dev-docs/BUG_Triton_MUSA_fp8_MMA_2026-11-20.md`（Triton fp8 `tl.dot` 后端 bug，专文）
+> - `dev-docs/KERNEL_AB_TILELANG.md`（Triton vs TileLang 内核 A/B）
+>
+> **总原则**（2026-11-28 用户定）：**如果怀疑厂家算子/torch 实现"不对劲"，就自己写 TileLang 实现**，
+> 并把发现补进这份文档。
+
+环境基准：MTT S5000 80 GB / MUSA 4.x / torch_musa 2.9 / Triton 3.2 / python 3.10。
+
+---
+
+## 0. 速查：这类活该用什么写
+
+| 任务形态 | 推荐 | 禁止 / 慎用 | 依据 |
+|---|---|---|---|
+| 大张量稠密 GEMM / bmm | `torch.bmm` / 厂商 `_scaled_mm` | 自己写 Triton `tl.dot`（尤其 fp8） | §1 |
+| fp8 矩阵乘（Triton） | **不要用**，改 TileLang 或厂商库 | `tl.dot` fp8 | §1 |
+| 量化 / 反量化 / LUT 展开 | Triton（简单 elementwise，注意 stride） | torch 逐 token 循环 | §2, §4 |
+| 索引/散射/布局重排 | 一个融合 kernel（Triton 或 TileLang） | `for t in range(T): flat[a:b]=x[t]` | §2 |
+| 任何"需要看结果数字"的决策 | 提前算好，或整个搬到 device 侧 | 每层 `.item()/.tolist()/int()/bool()` | §3 |
+| 跨流缓冲 | 在**消费流**上分配 或 `record_stream` | 一处分、一处用 | §8 |
+
+---
+
+## 1. Triton `tl.dot` 的 fp8 是"正确但慢 100–500 倍"
+
+- **现象**：fp8 e4m3 matmul 数值完全正确（rel_err 3.4e-6），吞吐只有 **0.5–3.4 TFLOPS**；
+  同机同形状 TileLang 可达 **256–305 TFLOPS**。bf16 `tl.dot` 也只有 90–95 TFLOPS（厂商 374–397）。
+- **判据**：Triton 里出现 `tl.dot` 且 dtype 是 fp8 ⇒ 直接判定不可用。
+- **正确写法**：fp8 GEMM 走厂商 `torch.bmm`/`_scaled_mm`（实测 ~365 TFLOPS），或写 TileLang。
+- **出处**：`dev-docs/BUG_Triton_MUSA_fp8_MMA_2026-11-20.md`；另记 `Triton fp8 + num_stages≥3` 会非法访存。
+
+## 2. "逐 token Python 循环"是灾难：每层 1.6 万次同步
+
+- **现象**：`store_v4` 原实现 `for t in range(T): flat[b:b+448]=q[t]`，T=8192 时
+  **每层 300+ ms**，采样显示占主线程 **86%**。
+- **证据**：`/h/probe` 采样 `[samp] store_v4=86%`；向量化后（`store_fused` 单 kernel + torch 量化）
+  降到 11%（剩余部分见 §3）。
+- **判据**：热路径里出现 `for` 遍历 token/专家，且循环体里有 `.item()`/切片赋值 ⇒ 必须换融合 kernel。
+- **正确写法**：一个 Triton kernel（grid=(T,)，每程序处理一个 token）或 TileLang；
+  已有实现见 `kernels/ops/kvcache/qfnmx_store_fused.py`、`qfnmx_kstore_fused.py`。
+
+## 3. ⭐ 每层一次 `.tolist()/.item()` = 把整条流水线排空（最大的隐形杀手）
+
+- **现象**：`_counts.tolist()`（384 个 int 从设备读回）每层一次，采样显示
+  **74% 的主线程采样点都停在这一行**；`[dev-t]` 显示编码器层 **host 483 ms vs dev 181 ms（2.7×）**。
+- **机制**：host 读回 = `cudaStreamSynchronize` 语义，要等**此前所有已入队工作**完成；
+  于是 host 无法"跑在前面"，DMA/计算/下一层的入队全部串行化。
+- **同类**：`int(t.max())`、`int(t.min())`、`bool(t.any())`、`torch.unique`、`nonzero().shape`、
+  `.cpu()`、pageable `.to(device)`。
+- **判据**：算子/层级别的热路径出现上述任一调用 ⇒ 记一笔，能搬就搬、能省就省。
+- **实测收益**：`store_v4` 里 4 个边界检查 `int(data_base.max())` 门控掉后，采样占比 **86% → 11%**。
+- **正确写法**：
+  1. 需要"数字"的决策（分批/是否为空/边界检查）→ 改成固定形状、或整批搬到 device 侧判断；
+  2. 必须读回时，**每层最多一次**，并尽量早发、用别的 host 工作掩盖；
+  3. 调试/计时用的读回（如每次 MoE 调用读一次 counts）**绝不能进生产配置**（见 §6）。
+
+## 4. pageable H2D：`torch.tensor(list, device=dev)` 是同步拷贝
+
+- **现象**：每 chunk 一次 `torch.tensor(_rows, dtype=torch.long, device=dev)`，
+  采样占主线程 **23%**（`wrapped_fn <- _bmm_compute_chunk:988`）。
+  同一时刻同层还有 6.8 GB 的 DMA 在飞 ⇒ host 要等拷贝引擎。
+- **判据**：`torch.tensor(python_list, device=...)` / `torch.as_tensor(...).to(dev)` 出现在热路径。
+- **正确写法**：常驻 **pinned** 源 + 常驻 device 目标：
+  ```python
+  st["src"][:n].copy_(torch.tensor(rows, dtype=torch.long))       # host memcpy，微秒级
+  st["dev"][:n].copy_(st["src"][:n], non_blocking=True)          # pinned→device 才真异步
+  ```
+  实现见 `tools/qfnmx_cpu_moe.py::_row_index()`。
+
+## 5. Triton kernel 隐含假设"输入连续"⇒ 静默算错 / 非法访存
+
+- **现象**：`qfnmx_kstore_fused._k_store` 用 `kv_ptr + off*D + d` 扁平寻址。服务里 `kv` 是
+  fused qkv 的 **strided 视图** ⇒ ① 结果静默写错（探针：strided vs 连续副本差 **4.59 MB** 字节）；
+  ② 视图底层分配正好在末尾结束时 → **illegal memory access**（异步报在下一个同步点）。
+- **判据**：自写 kernel 里出现 `off*D + d` 这类扁平寻址，且入参可能来自 `x[:, :D]` / `qkv[...]` 切片。
+- **正确写法**：入口 `x = x.contiguous()`（8 MB/层可忽略），或把 stride 显式传进 kernel。
+  探针：`probe/kstore_fused_check.py`、`probe/kstore_strided_check.py`（修后 strided==contig 逐字节一致）。
+
+## 6. 会同步的"计时/诊断仪器"会把服务搞挂
+
+- **现象**：`XTS_MOE_TIMING=1` 让**每次 MoE 调用**做一次 `_counts.tolist()`；
+  服务出现"每 2–10 个请求挂一次"，挂死栈停在 `_counts.tolist()`，300 s 后 watchdog 杀进程。
+  关掉 `STEP/PHASE/MOE_TIMING` 后，**连续 10 个 8192 请求 0 次挂死**。
+- **判据**：任何"每个算子/每层"级别的计时开关，只要内含 d2h 读回 ⇒ 禁止出现在正式启动脚本里。
+- **正确写法**：计时用 device event（2 个 event/层，`MOE_DEV_TIMING`），只在**刷新时**
+  调一次 `elapsed_time`；或者在专门的诊断构建里跑。
+
+## 7. 批次大小在 MUSA 上有个明确的最优点（不是越大越好）
+
+ds41f 编码器层 MoE（384 专家、topk=6、T=8192、真实长尾 max≈8000 / p50≈10）：
+
+| 每批专家数 | warm 8192 | 说明 |
+|---:|---:|---|
+| 32 | 553 tok/s | 批太小，launch/host 固定成本翻倍 |
+| **64** | **748–753 tok/s** | ✅ 最优点 |
+| 128 | 377 tok/s | padding 爆炸（Mmax 由最长的专家决定） |
+
+- **判据**：改批次大小时，host 固定成本 ∝ 批次数，padding ∝ 批内最长的专家；两者反向，
+  必须实测找点，不要凭"批越大越好"。
+
+## 8. 跨流分配的缓冲会静默写坏数据 / 非法访存
+
+- **现象 A**：在 `with torch.musa.stream(copy_stream):` 里 `torch.empty(...)` 新建的缓冲，
+  分配器把它登记给 copy 流；计算流复用时没有 `record_stream` ⇒ 数据被写坏。
+  症状：**路由塌缩**（`[cnt] hit=6 max=8192`，每层只有 6 个专家），而 tok/s 反而"变好"到 740。
+- **现象 B**：跨流 free（buffer 按 `nbytes` 键在两种大小间反复重建）⇒ 释放后立刻被复用 ⇒
+  `MUSA error: an illegal memory access`，崩溃栈落在 `torch.empty(nbytes)`。
+- **判据**：任何"在 A 流分配、在 B 流读写"的张量；任何按大小做键的 buffer 缓存。
+- **正确写法**：在**消费流**上分配 + `record_stream(producer)`；buffer 缓存**只增长、永不释放**
+  （见 `_dbuf_state`、`_row_index`）。
+
+## 9. `torchada` 给所有工厂函数套了一层 Python 包装（可观测的固定成本）
+
+- **现象**：采样里 `torchada/_patch.py:1135 wrapped_fn` 经常占 20–34%——所有
+  `torch.empty/zeros/full/arange` 都过它（`_wrap_factory_function` 做 `device` 字符串翻译）。
+  单次成本小，但每层几千次调用就变成可观开销。
+- **判据**：`[samp]` 里 `wrapped_fn` 占比 > 5% ⇒ 说明"每层算子数量"太多，先减数量（融合/合并），
+  而不是去优化单个算子。
+- **可选**：`torch.empty.__wrapped__` 能拿到未包装的原函数（本项目暂未使用，需自测）。
+
+## 10. 其它已知（历史）
+
+- `torch.randn(..., device="musa")` 用的是**设备 RNG** ⇒ 跨进程对比结果无效，必须
+  `torch.randn(..., generator=g).to(dev)`。
+- `is_cuda` 断言在 MUSA 张量上恒为 False，判平台请用 `device.type != "cpu"` / `get_platform()`。
+- Triton-MUSA 的 `TruncFOp` 只接受 f32 源（f32→bf16 截断要在 torch 侧做）。
+- 捕获期**不支持分配**（连 `torch.empty(4)` 都失败）⇒ 图捕获必须配 arena 分配器。
