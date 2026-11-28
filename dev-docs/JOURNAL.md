@@ -11346,3 +11346,65 @@ Python 编排」里**：`_forward_layers_hc_pre_from_prev` → `forward_hc_pre_f
 py-spy 在这台机器 ptrace 被拒（`Permission denied`），所以加了 `_install_sampler()`
 （`tools/qfnmx_cpu_moe.py`，`SAMPLER_MS=<ms>` **热生效** + `SAMPLER_PRINT=1` 输出：
 每 N ms 抓主线程栈，按 `文件:行 函数` 计数打 top12）。用它把那 349 ms/层定位到具体行。
+
+## ⭐⭐ J335（2026-11-28 20:55）sampler 抓到真正的元凶：`store_v4` 的逐 token Python 循环（占 86%）
+
+### 怎么抓到的
+
+`_install_sampler()`（本轮新加，`SAMPLER_MS=20` 热生效）在 `TAG=j334`（`MOE_SKIP=1`）里给出：
+
+```
+[samp] n=409  qfnmx_store_v4.py:67 store_v4=86%  load_snapshot.py:306 file_lock=4%  ...
+[samp] n=85   _patch.py:427 _probe_op_out_dtype_broken=27%  dsv41_sparse.py:185 pool_pairs=26% ...
+```
+
+**86% 的主线程时间在 `store_v4`**。源码
+`kernels/ops/kvcache/qfnmx_store_v4.py:138` 有两条路径：
+
+```python
+if os.environ.get("XTS_STORE_V4_VECTOR", ...) != "1":
+    for t in range(T):                      # ← 服务一直在走这条
+        b = int(data_base[t].item())        #    每 token 2 次 device→host 同步
+        flat[b:b+448] = q_bytes[t]          #    逐字节切片赋值
+        ...
+```
+
+T=8192 ⇒ **每层约 1.6 万次同步**，每层 300+ ms。这就是 J332 里那 364 ms/层"模块之间"的时间。
+
+向量化路径**早就写好了、也早就验证过**（JOURNAL 第 9402 行："store_v4 循环版与向量化版
+T=8192/40960 全部 ok，回读正确"），只是默认值是 0，而且
+`os.environ` 读的环境变量**到不了 scheduler 子进程**（实测 `/proc/<sched>/environ` 里
+`XTS_*` 变量个数 = 0）⇒ 我之前每次 `env XTS_STORE_V4_VECTOR=1 bash launch_pf1.sh` 都无效。
+
+修法（已落地）：把 `qfnmx_store_v4.py` 里默认值 `"0"` → `"1"`（备份 `.bak_j335`）。
+
+### 效果（TAG=j336，默认走向量化）
+
+```
+trial1(cold, 边读盘边 pin 272 GB) 66.29 s
+trial2(warm)                     12.60 s  650.0 tok/s
+```
+
+采样占比变化：`store_v4` **86% → 12%**（✅ 元凶确实被干掉了），但 e2e **没有变快**
+（之前同配置 warm 是 10.95 s / 748 tok/s）。新的热点分布：
+
+```
+[samp] n=692  _gpu_moe_forward_bulk_impl=40%  _patch.py:1135 wrapped_fn=20%
+              store_v4=12%  _pin_memory=9%  _quant_rows=2%
+```
+
+### 为什么"去掉 6.7 s 反而更慢"——下一轮要验的假设
+
+1. `store_v4` 里还有 **4 处 `int(data_base.max())` / `int(s_base.max())` 越界检查**
+   ——每个都是 device→host 同步，**每层把整条流水线排空 4 次**，等于把 MoE 的异步执行切碎；
+   原先的逐 token 循环虽然慢，但和 GPU 是"并行"在跑（host 忙、GPU 也忙），
+   现在 host 变快了，反而更容易在每个同步点等处 GPU。
+   ⇒ 下一步：把这 4 个检查用 `QFNMX_STORE_V4_CHECK=1` 门控（默认关），再测。
+2. `_patch.py:1135 wrapped_fn` 占 20%（2.5 s）——还没查是什么。
+3. 本轮 warm 只拿到 1 个样本，且 748/557 双峰（padding）本身有 ±30% 噪声 ⇒
+   **需要每档 4+ 个请求才算数**。
+
+### 另外：第 3 个请求又出现"编码器跑完但请求不返回"
+
+`[wall] n=96`（≈4.8 个请求的编码器调用）但只有 2 个 trial 完成，bench 被自己的 timeout 杀掉。
+⇒ 挂死点在**编码器之后**（tail/CED replay 阶段），这与 J331 的"设备队列 wedged"一致。
