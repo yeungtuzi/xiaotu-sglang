@@ -297,3 +297,19 @@ out.copy_(res[..., :d_v].to(q.dtype))       # 跨步读 1.07 + 写 0.5
 等 6 s 再启动（`ready to roll` 之后还要 ~5 分钟才 `health=200`，见 §F.5）。
 
 **判据**：看到 `Decode batch` 出现在日志里而吞吐不推进 ⇒ 立刻停，不要等它自己好。
+
+---
+
+## §21 ⛔ **bench 客户端的 timeout 到期会杀死服务**（不只是这次请求失败）
+
+**实测（2026-11-29，J397）**：`bench_prefill.py --repeat 5` 被外层 `timeout 500` 掐断时，
+正在 in-flight 的那个 `/generate` 请求被标记为
+`Request is disconnected from the client side`，scheduler 的 batch 卡住，
+10 分钟后 watchdog 直接杀掉整个服务（GPU1 归零）。
+
+**纪律**：
+1. 跑基准时 `timeout` 必须**大于 `repeat × 单请求耗时 × 2`**（T=8192 单请求 10–13 s，`repeat 5` 至少给 300 s，
+   保守给 600 s），宁可等它自然结束；
+2. 绝不要为了"看看进度"去 `kill` bench 进程；
+3. 服务若已因此卡住：按核对过的 PID 杀掉 `sglang.launch` / `sglang::scheduler` / `sglang::detokenizer`，
+   等 5 s 后重启（`ready to roll` 之后还要 ~5 分钟才 `health=200`）。
