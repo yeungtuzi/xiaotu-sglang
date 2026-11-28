@@ -12938,3 +12938,48 @@ acc1 = acc1*α + w*k1 ; acc2 = acc2*α + w*k2
 即"一个 candidate 一次、但 D 分两块"。这样 lane 数与真实维度一致（576），
 累加器也变成 `[HB,512] + [HB,64]`。**先用 `probe/mla_pow2_waste.py` 的对照法验证数值一致 + 提速幅度**，
 再进服务 A/B。
+
+## ⭐ J388（2026-11-29 05:05）nope/rope 双 D 块 kernel：探针里快 2.28×，**服务里零收益**
+
+### 实现与验证
+
+在 shim 里新增 `_accumulate_indexed_attention_chunk_mla576_kernel`（head_dim=576 专用：
+nope 512 + rope 64 两块，各自 pow2），host 侧按 `head_dim == 576 and _mla_dsplit()` 分发。
+热开关 `/h/probe/mla_tune` 第 3 个数（0/1）。
+
+**数值一致性**（`probe/mla_dsplit_check.py`，含 -1 无效候选与 lens 截断分支）：
+
+```
+max_score  max_abs=1.9e-06   denom max_abs=1.8e-05   acc max_abs=1.6e-05   → 等价（非逐位相同，fp32 求和顺序不同）
+```
+
+**探针速度**（`probe/mla_pow2_waste.py`，T=2048/H=64/k=512）：
+
+| 版本 | D=576 耗时 |
+|---|---:|
+| 旧（BLOCK_D=1024） | 150.7 ms |
+| **新（512+64 双块）** | **66.1 ms** = **2.28×** ✅ |
+
+### 但服务里没变
+
+```
+dsplit=0, HB=4 : sparse_mla = 3293.1 ms
+dsplit=1, HB=4 : sparse_mla = 3293.1 ms      ← 完全一样
+dsplit=1, HB=8 : sparse_mla = 3983.8 ms      ← 更差
+dsplit=1, HB=16: sparse_mla = 6045.9 ms      ← 更差
+```
+
+### 判读
+
+探针的 KV 是 100000×576 bf16 = 115 MB（相对 cache 友好），服务里的 cache 是 213504 槽 ≈ 245 MB
+且每 token 的 512 个候选是**随机行**。⇒ **服务里的 MLA 是"随机 KV gather 的访存/延迟受限"，
+不是 lane 受限**；减少空转 lane 对延迟没有帮助。
+
+所以：**这个 kernel 保留（默认可关）、数值等价、探针更快，但生产上零收益**，
+因为瓶颈不在它这里。`mla_tune` 已恢复 `4 2 0`（关闭），`MLA_HEAD_BLOCK=4` 也恢复。
+
+### 这条线的最终结论
+
+稀疏 MLA 的 3.27 s 是**随机访存 + 延迟**，不是我之前猜的"空转 lane"或"tl.dot 慢"。
+要再快只能改算法（减少 topk 候选数）或做 KV 布局/预取优化（把随机行读取变成更友好的模式）——
+而 `index_topk` 已被断言锁死在 512/1024（J386）。

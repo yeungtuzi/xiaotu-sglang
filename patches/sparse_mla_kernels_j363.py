@@ -1042,6 +1042,16 @@ def _accumulate_indexed_attention_chunk_kernel(
 _PREFILL_INDEXED_HEAD_BLOCK = 8
 
 
+def _mla_dsplit() -> bool:
+    """J388：/h/probe/mla_tune 第 3 个数 = 1 时启用"nope/rope 双 D 块"kernel。"""
+    try:
+        with open("/h/probe/mla_tune") as f:
+            parts = f.read().split()
+        return len(parts) > 2 and int(parts[2]) == 1
+    except Exception:
+        return False
+
+
 def _mla_tune(idx: int, default: int) -> int:
     """J363：从 /h/probe/mla_tune 热读 num_warps / num_stages（两个整数）。
 
@@ -1174,6 +1184,72 @@ def _accumulate_indexed_attention_chunk_multihead_kernel(
     )
 
 
+@triton.jit
+def _accumulate_indexed_attention_chunk_mla576_kernel(
+    q_ptr, kv_flat_ptr, indices_ptr, lens_ptr,
+    max_score_ptr, denom_ptr, acc_ptr,
+    stride_q_t: tl.constexpr, stride_q_h: tl.constexpr, stride_q_d: tl.constexpr,
+    stride_kv_t, stride_kv_d: tl.constexpr,
+    stride_indices_t: tl.constexpr, stride_indices_c: tl.constexpr,
+    stride_state_t: tl.constexpr, stride_state_h: tl.constexpr,
+    stride_acc_t: tl.constexpr, stride_acc_h: tl.constexpr, stride_acc_d: tl.constexpr,
+    num_heads, num_candidates, candidate_offset, scale: tl.constexpr,
+    HEAD_BLOCK: tl.constexpr, BLOCK_D1: tl.constexpr, BLOCK_D2: tl.constexpr,
+):
+    """J388：ds41f 专用（head_dim=576 = nope 512 + rope 64）。
+
+    原 kernel 用 `BLOCK_D = next_power_of_2(576) = 1024`，**78% 的 lane 是 mask 掉的空转**；
+    实测同一个 kernel 在 BLOCK_D=1024 下比 BLOCK_D=512 慢 **3.02×**（见 probe/mla_pow2_waste.py）。
+    这里把 D 拆成两块、各自用自己的 pow2 宽度（512 / 64），lane 数与真实维度一致，
+    累加器也从 [HB,1024] 缩到 [HB,512]+[HB,64]，寄存器压力减半。
+    因为 512+64 正好覆盖 576，**不再需要 dim mask**。
+    """
+    token_idx = tl.program_id(0)
+    head_block_idx = tl.program_id(1)
+    head_offsets = head_block_idx * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)
+    head_mask = head_offsets < num_heads
+    d1 = tl.arange(0, BLOCK_D1)
+    d2 = tl.arange(0, BLOCK_D2) + BLOCK_D1
+
+    q_base = q_ptr + token_idx * stride_q_t + head_offsets[:, None] * stride_q_h
+    q1 = tl.load(q_base + d1[None, :] * stride_q_d, mask=head_mask[:, None], other=0.0).to(tl.float32)
+    q2 = tl.load(q_base + d2[None, :] * stride_q_d, mask=head_mask[:, None], other=0.0).to(tl.float32)
+
+    state_base = token_idx * stride_state_t
+    running_max = tl.load(max_score_ptr + state_base + head_offsets * stride_state_h,
+                          mask=head_mask, other=float("-inf"))
+    running_denom = tl.load(denom_ptr + state_base + head_offsets * stride_state_h,
+                            mask=head_mask, other=0.0)
+    acc_base = acc_ptr + token_idx * stride_acc_t + head_offsets[:, None] * stride_acc_h
+    a1 = tl.load(acc_base + d1[None, :] * stride_acc_d, mask=head_mask[:, None], other=0.0).to(tl.float32)
+    a2 = tl.load(acc_base + d2[None, :] * stride_acc_d, mask=head_mask[:, None], other=0.0).to(tl.float32)
+
+    valid_len = tl.load(lens_ptr + token_idx)
+    local_eff = tl.minimum(num_candidates, tl.maximum(valid_len - candidate_offset, 0))
+
+    for candidate_idx in range(0, local_eff):
+        kv_index = tl.load(indices_ptr + token_idx * stride_indices_t
+                           + candidate_idx * stride_indices_c)
+        if kv_index >= 0:
+            row = kv_flat_ptr + kv_index.to(tl.int64) * stride_kv_t
+            k1 = tl.load(row + d1 * stride_kv_d).to(tl.float32)
+            k2 = tl.load(row + d2 * stride_kv_d).to(tl.float32)
+            scores = (tl.sum(q1 * k1[None, :], axis=1)
+                      + tl.sum(q2 * k2[None, :], axis=1)) * scale
+            next_max = tl.maximum(running_max, scores)
+            previous_weight = tl.exp(running_max - next_max)
+            candidate_weight = tl.exp(scores - next_max)
+            a1 = a1 * previous_weight[:, None] + k1[None, :] * candidate_weight[:, None]
+            a2 = a2 * previous_weight[:, None] + k2[None, :] * candidate_weight[:, None]
+            running_denom = running_denom * previous_weight + candidate_weight
+            running_max = next_max
+
+    tl.store(max_score_ptr + state_base + head_offsets * stride_state_h, running_max, mask=head_mask)
+    tl.store(denom_ptr + state_base + head_offsets * stride_state_h, running_denom, mask=head_mask)
+    tl.store(acc_base + d1[None, :] * stride_acc_d, a1, mask=head_mask[:, None])
+    tl.store(acc_base + d2[None, :] * stride_acc_d, a2, mask=head_mask[:, None])
+
+
 def accumulate_indexed_sparse_mla_attention_chunk(
     q: torch.Tensor,
     kv_flat: torch.Tensor,
@@ -1210,6 +1286,22 @@ def accumulate_indexed_sparse_mla_attention_chunk(
     num_candidates = indices.shape[1]
     block_d = min(1024, next_power_of_2(head_dim))
     head_block = _PREFILL_INDEXED_HEAD_BLOCK
+
+    if head_dim == 576 and _mla_dsplit():
+        # J388：nope(512) + rope(64) 两块，避开 BLOCK_D=1024 的空转（实测 3.02×）
+        _grid = (num_tokens, triton.cdiv(num_heads, head_block))
+        _accumulate_indexed_attention_chunk_mla576_kernel[_grid](
+            q, kv_flat, indices, lens, max_score, denom, acc,
+            q.stride(0), q.stride(1), q.stride(2),
+            kv_flat.stride(0), kv_flat.stride(1),
+            indices.stride(0), indices.stride(1),
+            max_score.stride(0), max_score.stride(1),
+            acc.stride(0), acc.stride(1), acc.stride(2),
+            num_heads, num_candidates, candidate_offset, float(scale),
+            HEAD_BLOCK=head_block, BLOCK_D1=512, BLOCK_D2=64,
+            num_warps=_mla_tune(0, 4), num_stages=_mla_tune(1, 2),
+        )
+        return
 
     if num_heads >= head_block:
         grid = (num_tokens, triton.cdiv(num_heads, head_block))
