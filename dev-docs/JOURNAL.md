@@ -10776,3 +10776,134 @@ tail 层 T=128：loop total=85ms  comp=4.6ms  other=80ms  experts=6
 
 优化重点明确：**写融合算子把「LUT 展开 + gate_up bmm + SwiGLU + down bmm + 加权散播」串成一个 kernel**，
 而不是继续在 DMA/GEMM 上做文章。GEMM 已证明只值 4.8 ms/层。
+
+## ⭐ J320（2026-11-28）逐段实测：225 ms/层不是「LUT/散播/路由」值那么多，而是 **一次 index_select 阻塞了 host 28.6 ms/批**；修掉后 211.7 → 141.1 ms/层
+
+### 方法（这次不靠猜，全部可复验）
+
+1. `probe/moe_layer_breakdown2.py`（GPU2 空载）：按真实形状（H=5120, I=2304, E=384, topk=6, T=8192，
+   49152 槽位，单批 64 专家 / Mmax≈160）**逐段独立同步**测设备时间。
+   ⚠️ v1（`moe_layer_breakdown.py`）不做同步，host 计时被队列背压污染（bmm 610 ms vs 真值 14 ms），已废弃。
+2. `probe/moe_fused_ab.py` + `probe/bench_mod.py`：把模块文件本身放到 GPU2 上跑
+   （假 layer + 假 topk_output），可**改完立刻验证**，不必每次等 10 分钟重启。
+3. 模块内新增两个开关：`MOE_STEP_TIMING=1`（每批 host 分段）、`MOE_DEV_TIMING=1`（每层 2 个 event，
+   整请求结束统一算差值，遵守 J315「不许每层同步」）。
+
+### 逐段真值（单批 64 专家，设备时间）
+
+| 段 | 用时 | 说明 |
+|---|---:|---|
+| 路由（where/argsort/bincount/tolist） | **1.0 ms/层** | **不是瓶颈**；argsort(int64) 也只要 0.31 ms |
+| idx 填充（384 次切片赋值） | 1.5 ms/批 → 9 ms/层 | host 侧小 kernel 洪水 |
+| xg 收集 index_select | 0.17 ms/批 | 便宜 |
+| **g13/g2 的 index_select** | **28.6 ms/批 → 172 ms/层** ★ | 只搬 1.7 GB，却阻塞 host |
+| fp4→fp8 LUT 展开（v1） | 4.83 ms/批 → 29 ms/层 | ≈750 GB/s，已接近 HBM 带宽上限 |
+| GEMM 链（2×fp8 bmm + SwiGLU + 行量化） | 3.61 ms/批 → 21.6 ms/层 | 与 J319 的 4.8 ms 同量级 |
+| 散播 逐专家 index_add_×64 | 4.47 ms/批 → 27 ms/层 | |
+| 散播 合并成 1 次 index_add_ | **0.99 ms/批 → 6 ms/层** | 4.5× 快 |
+
+### 关键发现：28.6 ms/批 的元凶
+
+`g13` 是刚被 DMA 写过的 1.13 GB 缓冲；`g13.index_select(0, sel)` 表面上只做一次 gather，
+实测却让 host 阻塞 28.6 ms（≈ DMA 本身的 20 ms + 6 ms）。**只要 chunk 内专家连续，
+`sel` 就恒等于 `arange(gn)`，这个拷贝纯属多余**——DENSE_ALL=1 或命中率 100%（T=8192 时必然）都是这种情形。
+改成直接取视图 `g13[:gn]` 后，这一段归零。
+
+### 模块 A/B（GPU2，DENSE_ALL=1，生产 env；每项 4 次取最优）
+
+| 组合 | ms/层 |
+|---|---:|
+| 旧模块 + DOUBLE=0（= 交付基线） | **211.7** |
+| 旧模块 + DOUBLE=1 | 175.0 |
+| 新模块 + DOUBLE=0 | 199.4 |
+| **新模块 + DOUBLE=1** | **141.1（1.50×）** |
+
+新模块输出与旧模块**一致**：同输入下 sum 完全相同，mean|Δ|=1.2e-5、max|Δ|=512（bf16 级舍入）。
+
+### 另一条硬账：213 ms/层里设备只干了 84 ms
+
+`MOE_DEV_TIMING`（2 event/层）给出：`dev=213ms / host=213ms`，而 `expert_dev=83.6ms`。
+⇒ **设备有 ~130 ms/层在空转等 host**，与 J318「70 ms DMA 是队列背压」完全一致。
+⇒ 提高吞吐的第一顺位是「让 host 别阻塞、把 DMA 与计算重叠」，不是再抠 GEMM。
+
+### 已排除（不要再试）
+
+- **两字节 LUT 展开内核**（一次读 2 B → 写 1 个 uint32，表 33×65536=8.6 MB）：
+  数值 100% 等价（逐字节相同），但真路径里更慢（232.7 vs 201.1 ms/层）⇒ 展开已受带宽限制，指令数不是瓶颈。
+- 路由排序/bincount/tolist：1 ms/层，彻底排除（J316 的嫌疑 1/2/3 作废）。
+- 4 字节 LUT 内核（一次 4 nibble → 4 个 uint32 写）：比 v1 慢 0.72×，写模式反而不合并。
+
+### 两个必须记住的坑
+
+1. **跨进程对比必须固定输入**：`torch.randn(..., device="musa")` 用设备全局 RNG，每个进程不同
+   ⇒ 曾误判「新旧模块输出差 15%」，实际只是输入不同。基准脚本一律 `torch.randn(..., generator=g).to(dev)`。
+2. `_bmm_buffers` 的 `idx` 缓冲行 stride 是 `cap`（512），不是 `Mmax`；往它写内容的 kernel 必须显式传 stride
+   （`_idx_fill_kernel` 第一版按 Mmax 算，越界写坏了 3 个专家的槽位）。
+
+### 已落地代码（tools/qfnmx_cpu_moe.py，已部署到 /h/sglang-qsa/.../moe/）
+
+- `_bmm_compute_chunk`：连续 chunk 走 `g13[:gn]` 视图（`MOE_GSEL_FAST=1`，默认开，可关掉复验）；
+- `_scatter_batch_merged` + `MOE_FUSE=1`：整批合并成一次 index_add_（数值等价，1.5e-3 差异来自 fp32 加法结合律）；
+- `_idx_fill_kernel` + `MOE_IDXK=1`：一次 kernel 建好 padding 索引；
+- `_fp8_lut2` / `_expand_fp4_to_fp8_v2` + `MOE_EXPAND=2`：两字节展开（默认不用）；
+- `MOE_STEP_TIMING` / `MOE_DEV_TIMING` 两个诊断开关。
+
+### 下一步
+
+1. 端到端复核（本次重启 `TAG=j320`，DOUBLE=1 + DUMP_LAYERS + MOE_DEV_TIMING）；
+2. **把 124 ms/层 的 DMA 藏进计算**：现在每层 141 ms 已接近 max(124, 84)，要再往下必须
+   让 copy(k+1) 与 compute(k) 真正并行（`GPU_PREFILL_DOUBLE` 只是同块内重叠，跨 chunk 预取还没做）；
+3. 层内还有 ~435 ms 不在 MoE 里（20 层 13.9 s vs MoE 4.0 s），要拿 `DUMP_LAYERS` 的 attn/moe
+   对照 + tail 层 20 层的账，这部分才是当前最大项。
+
+## ⚠️ J321（2026-11-28）端到端复现失败：**磁盘上的 680085d 并不能复现 590 tok/s**，它 480 ms/层且第 4 个请求必崩
+
+### 三次启动的实测（同一台机、GPU1 独占）
+
+| 进程 | 模块 | 关键 env | 编码器 MoE | 结果 |
+|---|---|---|---:|---|
+| 13:15（上一会话遗留） | **内存里的 PF 实验版**（源码已于 13:25 被回退） | PINW=200, PHASE_TIMING=1 | **225 ms/层** | 跑了数个请求，540–590 tok/s |
+| 14:25 `j320` | 680085d + J320 改动 | PINW=200, PHASE_TIMING=0, DUMP_LAYERS | 530 ms/层 | 第 1 个 8192 请求崩（MUSA illegal access，报在 `torch.unique`） |
+| 14:40 `j320b` | 同上 | PINW=200, PHASE_TIMING=1（launch 脚本硬编码） | 1714 ms/层 | 第 1 个请求崩（同上） |
+| 14:53 `j320c` | 同上 | **PINW=600**, PHASE_TIMING=0 | 480 ms/层 | 第 3.5 个请求崩（nanobind refcount abort） |
+| 15:06 `j320d` | **还原成 680085d 原版** | PINW=600, PHASE_TIMING=0 | **480 ms/层** | **同样第 3.5 个请求崩（nanobind refcount abort，n=140 处）** |
+
+⇒ **崩溃与 J320 改动无关**（原版同样崩，崩点相同：n=140、同一处 nanobind 泄漏断言）。
+⇒ 但**性能也复现不了**：原版 680085d 在服务里是 480 ms/层，而 13:15 那个内存版是 225 ms/层。
+
+### 为什么“稳定 590 tok/s”不在磁盘上
+
+13:25 有人把 `qfnmx_cpu_moe.py` 回退成 680085d（sha `fe4f54…`），但 13:15 启动的进程**早已把旧模块载入内存**，
+它跑的其实是 **PF_PIPE + LOOP_TIMING 那一版**（日志里的 `[loop] total=225ms dma=74ms other=104ms`、
+`NO_SLOT_WAIT` 只有那一版才有）。源码被覆盖后，**只剩字节码**：
+`/h/sglang-qsa/python/sglang/srt/layers/moe/__pycache__/qfnmx_cpu_moe.cpython-310.pyc`（13:19，63 255 B）。
+⇒ 590 tok/s 的那个构建**不在 git 里**。
+
+⚠️ **.pyc 也救不回来了**（15:11 核查）：`__pycache__/qfnmx_cpu_moe.cpython-310.pyc` 已被后续两次
+部署重写（14:25 写成 J320 版、15:11 写成 680085d 版），13:19 那份已不存在。
+现在拿它做免源码导入，得到的其实还是 680085d（实测 173.8 ms/层，与 680085d+DOUBLE=1 的 175.0 一致）。
+
+⇒ 只能**按 patch 重建**：`patches/pf_pipe_wip_2026-11-28.patch` + J316 的 `[loop]/[dma]/NO_SLOT_WAIT` 埋点。
+
+### 顺带确认的两件事（对下一轮有用）
+
+1. **`PHASE_TIMING=1` 的代价比 J315 记的 30% 大得多**：同一模块同一天，
+   PHASE=1 → 1714 ms/层，PHASE=0 → 480 ms/层（**3.6×**）。它每层 `synchronize()` 把整个流水排空，
+   而当前 host 侧本来就落后设备 2–3 倍，排空代价被放大。⇒ 以后**任何**吞吐结论都不许在 PHASE_TIMING=1 下取。
+2. **`PIN_WEIGHTS_GB=200` 对 40 层不够**：40 层 × 6.8 GB = 272 GB > 200 GB ⇒ LRU 每轮把前 10 层踢掉、
+   下个请求重 pin（`pin_memory()` 每次 ~6.8 GB 主机拷贝）。PINW=600 后 1714 → 480 ms/层。
+   （272 GB pinned 对 1.2 TB 主机的完全放得下，已实测无 `[pin-weight] failed`。）
+3. 服务内 480 ms/层 vs 脱离服务单测 **142 ms/层**：差别在**显存余量**（服务里 free ≈6 GB，单测 69 GB），
+   每批 ~4 GB 的临时 buffer（`_bmm_buffers` 4.5 GB + 展开 2.2 GB）在余量边缘反复触发分配器同步。
+   ⇒ 「单测快、服务慢」的坑要先用 `torch.musa.mem_get_info()` 记录余量再下结论。
+
+### 当前机器状态（交接口径）
+
+- GPU1 **0 MiB、无 sglang 进程**（j320d 崩后未再起）；GPU2 空闲；GPU0 仍归其他 agent。
+- 磁盘模块 = 680085d 原版（`fe4f54…`），备份：`qfnmx_cpu_moe.py.bak_j319`（同 680085d）、
+  J320 改动版在 **`/h/probe/qfnmx_cpu_moe_j320.py`**（sha `9fd2c663…`）以及本仓库 `tools/qfnmx_cpu_moe.py`。
+- **未解释的遗留问题**：680085d 在服务里 480 ms/层，脱离服务单测只有 175 ms/层（同 env、同 GPU）。
+  服务里 free≈6 GB、单测 69 GB ⇒ 首查显存余量导致的分配器同步；其次是 PINW=600 下 272 GB pinned 的
+  内存压力。13:15 那版在 PINW=200 下是 225 ms/层，三者关系还没拆开。
+- 可复验探针：`probe/moe_layer_breakdown2.py`、`probe/moe_fused_ab.py`、`probe/bench_mod.py`、
+  `probe/tail_test.py`、`probe/stress.py`（全部 GPU2 直跑，不依赖服务）。

@@ -107,3 +107,83 @@ total_wall(encoder) = 503 ms = attention 52 + 路由 MoE 226 + 其它 ≈225
 
 - DMA 跨层预取（124 ms/层藏进 attention）；
 - attention 52 ms/层已不是瓶颈，暂不动。
+
+---
+
+# 更新（2026-11-28 14:30）：J320 落地「MoE 去阻塞」，单层 211.7 → 141.1 ms
+
+## 已改的代码（已部署，`/h/sglang-qsa/python/sglang/srt/layers/moe/qfnmx_cpu_moe.py`）
+
+| 开关 | 默认 | 作用 |
+|---|---|---|
+| `MOE_GSEL_FAST` | 1 | chunk 内专家连续时直接用 DMA 缓冲视图，**省掉 28.6 ms/批的 index_select 阻塞** |
+| `MOE_FUSE` | 0 | 整批合并成一次 `index_add_`（数值等价，实测真路径更慢，默认关） |
+| `MOE_IDXK` | 1（仅 FUSE=1 时） | 一次 kernel 建 padding 索引（替 384 次切片赋值） |
+| `MOE_EXPAND` | 1 | `=2` 用两字节 LUT（数值等价但更慢，默认不用） |
+| `MOE_STEP_TIMING` / `MOE_DEV_TIMING` | 0 | 每批 host 分段 / 每层 2 event 的设备耗时 |
+
+以上全部可用 `/h/probe/xts_env` **热调**，不需重启。
+
+## 实测（GPU2，与生产同 env）
+
+```
+旧模块 DOUBLE=0  211.7 ms/层     旧模块 DOUBLE=1  175.0
+新模块 DOUBLE=0  199.4 ms/层     新模块 DOUBLE=1  141.1   ← 1.50×
+```
+
+输出与旧模块一致（sum 相同，mean|Δ|=1.2e-5）。
+
+## 当前每层账（141 ms 档）
+
+```
+DMA 124 ms（6.8 GB @ 55 GB/s，PCIe 线速，不可降）
+计算 ~84 ms（展开 29 + GEMM 21.6 + 散播 27 + idx 9 + 收集 1）
+⇒ 141 ≈ 124 + 一点，说明重叠还不完全；理想重叠后 floor = 124 ms/层
+⇒ 20 层 MoE 下限 2.5 s ⇒ 单看 MoE 可到 3000+ tok/s
+```
+
+## ★ 结论：MoE 已经不是最大项了
+
+8192 端到端 13.9 s（590 tok/s）/ 20 层 = 695 ms/层，而 MoE 只占 141–225 ms。
+**剩下 ~450 ms/层在 MoE 之外**（attention 实测仅 52 ms/层、shared expert 0.3 ms/次）。
+下一步必须先拿 `DUMP_LAYERS=1` 的逐层 attn/moe 对照 + tail 20 层的账，找出这 450 ms。
+
+## 本次服务
+
+`TAG=j320`，`/h/probe/ds41f_j320.log`，env 见 `/h/probe/xts_env`
+（`GPU_PREFILL_DOUBLE=1` + `DUMP_LAYERS=1` + `MOE_DEV_TIMING=1`）。
+回退：`cp /h/sglang-qsa/.../moe/qfnmx_cpu_moe.py.bak_j319 → qfnmx_cpu_moe.py`。
+
+
+---
+
+# ⚠️ 更新（2026-11-28 15:20）：590 tok/s 那个构建**不在磁盘上**，先恢复构建再谈优化
+
+## 一句话
+
+13:15 那个进程跑的是 **PF_PIPE 实验版**（源码 13:25 被回退、只剩 13:19 的 `.pyc`）；
+磁盘上的 680085d **复现不出 590**：它是 480 ms/层，并且**第 4 个 8192 请求必崩**
+（nanobind refcount abort，`n=140` 处；换 PINW、换 PHASE_TIMING、甚至换回原版模块都一样）。
+
+⇒ **下一步第一件事：恢复那个构建**（见 JOURNAL J321），否则一切 A/B 都建立在错误的基线上。
+
+## 恢复只有一条路：按 patch 重建
+
+⚠️ `.pyc` 那条路已断（15:11 核查）：`__pycache__/qfnmx_cpu_moe.cpython-310.pyc` 被后续两次部署重写，
+13:19 那份已没了；现在免源码导入拿到的是 680085d。
+
+重建 = `patches/pf_pipe_wip_2026-11-28.patch` + J316 的 `[loop]/[dma]/NO_SLOT_WAIT` 埋点
++ `patches/moe_timing_diag_2026-11-28.patch`。
+
+## 无论如何都要先改的两条配置（已实测）
+
+- **`PINW=600`**：40 层 × 6.8 GB = 272 GB > 默认 200 GB ⇒ LRU 每轮踢掉前 10 层、下个请求重 pin。
+  18:00 那次实测把 1714 ms/层压到 480 ms/层。
+- **吞吐结论一律在 `PHASE_TIMING=0` 下取**：PHASE=1 时同一模块 1714 ms/层 vs 480 ms/层（3.6×）。
+
+## J320 的 1.5× 改进（保留，但**尚未在服务里验证**）
+
+`tools/qfnmx_cpu_moe.py` 已含：连续 chunk 走 `g13[:gn]` 视图（去掉 28.6 ms/批的 index_select 阻塞）、
+整批合并散播、kernel 建 idx、两字节 LUT、两个诊断开关。
+脱离服务在 GPU2 上：211.7 → 141.1 ms/层，输出与旧模块一致（mean|Δ|=1.2e-5）。
+部署副本：`/h/probe/qfnmx_cpu_moe_j320.py`。**等基线构建恢复后再叠这一层。**

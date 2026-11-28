@@ -724,6 +724,78 @@ def _expand_fp4_to_fp8(packed: torch.Tensor, scales: torch.Tensor, lut) -> torch
     return out.view(torch.float8_e4m3fn)
 
 
+# ---- J320：两字节 LUT 展开（一次处理 2 个 fp4 字节 = 4 个 nibble → 1 个 uint32 写）
+# v1 内核每元素「读 1 B → 写 2 B、查 1 次表」；这里每元素「读 2 B → 写 4 B、查 1 次表」，
+# 指令数减半。表 [33, 65536] int32 = 8.6 MB，L2 可容纳。
+_FP8_LUT2 = {}
+
+
+def _fp8_lut2(device):
+    key = str(device)
+    hit = _FP8_LUT2.get(key)
+    if hit is not None:
+        return hit
+    nib = torch.tensor(_FP8_NIB, dtype=torch.float32)
+    rows = []
+    for ki in range(33):
+        vals = nib * (2.0 ** (ki - _FP8_KOFF))
+        f8 = vals.to(torch.float8_e4m3fn).view(torch.uint8).to(torch.int32)
+        b16 = torch.arange(65536, dtype=torch.int64)
+        lo = b16 & 0xFF
+        hi = (b16 >> 8) & 0xFF
+        v_lo = (f8[lo >> 4] << 8) | f8[lo & 0xF]          # 该字节的 2 个 fp8（小端）
+        v_hi = (f8[hi >> 4] << 8) | f8[hi & 0xF]
+        rows.append(v_lo | (v_hi << 16))
+    lut = torch.stack(rows).to(device)
+    _FP8_LUT2[key] = lut
+    return lut
+
+
+@triton.jit
+def _fp4_expand_kernel2(p_ptr, s_ptr, lut_ptr, o32_ptr, K: tl.constexpr, BLOCK: tl.constexpr):
+    """[rows, K/4] int16（= K/2 字节 fp4）+ [rows, K/32] e8m0 → [rows, K/4] int32（= K 个 fp8）。"""
+    row = tl.program_id(0)
+    kb = tl.program_id(1)
+    KB: tl.constexpr = K // 4
+    off = kb * BLOCK + tl.arange(0, BLOCK)
+    m = off < KB
+    b16 = tl.load(p_ptr + row * KB + off, mask=m, other=0).to(tl.int32)
+    si = tl.load(s_ptr + row * (K // 32) + (off // 8), mask=m, other=127).to(tl.int32)
+    ki = tl.minimum(tl.maximum(si - 127 + 16, 0), 32) * 65536
+    v = tl.load(lut_ptr + ki + (b16 & 0xFFFF))
+    tl.store(o32_ptr + row * KB + off, v, mask=m)
+
+
+def _expand_fp4_to_fp8_v2(packed: torch.Tensor, scales: torch.Tensor, lut2) -> torch.Tensor:
+    """与 `_expand_fp4_to_fp8` 等价，但每元素吞吐约 2×。"""
+    e, n, kh = packed.shape
+    k = kh * 2
+    out = torch.empty((e, n, k), dtype=torch.uint8, device=packed.device)
+    rows = e * n
+    block = 512
+    _fp4_expand_kernel2[(rows, triton.cdiv(k // 4, block))](
+        packed.reshape(rows, kh).view(torch.int16).reshape(rows, kh // 2),
+        scales.reshape(rows, k // 32),
+        lut2,
+        out.view(torch.int32).reshape(rows, k // 4),
+        k, block, num_warps=4)
+    return out.view(torch.float8_e4m3fn)
+
+
+# ---- J320：一次 kernel 建好 padding 的 token 索引矩阵（替掉每专家一次切片赋值）
+@triton.jit
+def _idx_fill_kernel(o0_ptr, cj_ptr, order_ptr, idx_ptr, Mmax, stride, K, BLOCK: tl.constexpr):
+    j = tl.program_id(0)
+    pid1 = tl.program_id(1)
+    p = pid1 * BLOCK + tl.arange(0, BLOCK)
+    m = p < Mmax
+    o0 = tl.load(o0_ptr + j)
+    cj = tl.load(cj_ptr + j)
+    ok = m & (p < cj)
+    slot = tl.load(order_ptr + o0 + p, mask=ok, other=0)
+    tl.store(idx_ptr + j * stride + p, slot // K, mask=m)
+
+
 _BMM_FP8_MODE = {"m": None}
 _FP8_OK = {"v": True}
 
@@ -762,6 +834,27 @@ def _quant_rows(x: torch.Tensor):
     return (x / s).to(torch.float8_e4m3fn), s.squeeze(-1)
 
 
+def _scatter_batch_merged(out, y, batch, order, flat_w, K):
+    """J320：把一批内「每专家一次 index_add_」合并成**一次**。
+
+    批内各专家按 id 升序、专家内按槽位升序，拼起来正好等于 `order` 的连续区间，
+    因此可以先把 y 的紧凑行 `torch.cat` 成 [tot,H]，再一次性加权散播。
+    实测（GPU2，64 专家/批，Mmax≈160）：4.47 ms → 0.99 ms（4.5×），一层 6 批。
+    """
+    slots = []
+    rows = []
+    tot = 0
+    for j, (e, o0, cj) in enumerate(batch):
+        slots.append(order[o0:o0 + cj])
+        rows.append(y[j, :cj])
+        tot += cj
+    if tot == 0:
+        return
+    ycat = torch.cat(rows, 0)
+    scat = torch.cat(slots, 0)
+    out.index_add_(0, scat // K, ycat.float() * flat_w[scat].unsqueeze(-1))
+
+
 def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
                        group, lo, g13, g2, s13_g, s2_g, H, I, n_max):
     """按 ≤n_max 个「专家-分段」组成一批，两次 bmm；大专家按 cap 切分避免 padding 爆炸。"""
@@ -776,21 +869,56 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
             tasks.append((e, o0, n))
             o0 += n
             c -= n
+    _fuse = _env("MOE_FUSE", "0") == "1"
+    _idxk = _fuse and _env("MOE_IDXK", "1") == "1"
+    _step_t = _env("MOE_STEP_TIMING", "0") == "1"
+    _acc = dict(idx=0.0, gather=0.0, gsel=0.0, exp=0.0, gemm=0.0, scat=0.0) if _step_t else None
+    _tk = [0.0]
     for b0 in range(0, len(tasks), n_max):
+        if _acc is not None:
+            _tk[0] = time.perf_counter()
         batch = tasks[b0:b0 + n_max]
         gn = len(batch)
         Mmax = max(t[2] for t in batch)
         idx = st["idx"][:gn, :Mmax]
-        idx.zero_()
-        for j, (e, o0, cj) in enumerate(batch):
-            idx[j, :cj] = order[o0:o0 + cj] // K
+        if _idxk:
+            # J320：一次 kernel 写满（含 padding 的 0），替掉 gn 次切片赋值（实测 1.5 ms/批 → ~0.1）
+            _o0t = torch.tensor([t[1] for t in batch], dtype=torch.int32, device=dev)
+            _cjt = torch.tensor([t[2] for t in batch], dtype=torch.int32, device=dev)
+            _idx_fill_kernel[(gn, triton.cdiv(Mmax, 256))](
+                _o0t, _cjt, order, idx, Mmax, st["idx"].shape[1], K, 256)
+        else:
+            idx.zero_()
+            for j, (e, o0, cj) in enumerate(batch):
+                idx[j, :cj] = order[o0:o0 + cj] // K
+        if _acc is not None:
+            _acc["idx"] += time.perf_counter() - _tk[0]
+        if _acc is not None:
+            _tk[0] = time.perf_counter()
         xg = xb.index_select(0, idx.reshape(-1)).view(gn, Mmax, H)
 
-        sel = torch.tensor([e - lo for e, _, _ in batch], dtype=torch.long, device=dev)
-        g13s = g13.index_select(0, sel)
-        g2s = g2.index_select(0, sel)
-        s13s = s13_g.index_select(0, sel) if s13_g is not None else None
-        s2s = s2_g.index_select(0, sel) if s2_g is not None else None
+        if _acc is not None:
+            _acc["gather"] += time.perf_counter() - _tk[0]
+        if _acc is not None:
+            _tk[0] = time.perf_counter()
+        if (_env("MOE_GSEL_FAST", "1") == "1"
+                and all(e - lo == j for j, (e, _, _) in enumerate(batch))):
+            # J320：块内专家连续（DENSE_ALL / 命中率 100% 时的常态）⇒ 直接用 DMA 缓冲的视图，
+            # 省掉 1.5 GB/批 的 index_select（实测这个拷贝在 MUSA 上会阻塞 host 28.6 ms/批）。
+            g13s = g13[:gn]
+            g2s = g2[:gn]
+            s13s = s13_g[:gn] if s13_g is not None else None
+            s2s = s2_g[:gn] if s2_g is not None else None
+        else:
+            sel = torch.tensor([e - lo for e, _, _ in batch], dtype=torch.long, device=dev)
+            g13s = g13.index_select(0, sel)
+            g2s = g2.index_select(0, sel)
+            s13s = s13_g.index_select(0, sel) if s13_g is not None else None
+            s2s = s2_g.index_select(0, sel) if s2_g is not None else None
+        if _acc is not None:
+            _acc["gsel"] += time.perf_counter() - _tk[0]
+        if _acc is not None:
+            _tk[0] = time.perf_counter()
         def _compute_bf16():
             w13_flat = _materialize(g13s.reshape(gn * 2 * I, -1),
                                     s13s.reshape(gn * 2 * I, -1) if s13s is not None else None)
@@ -804,9 +932,14 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
 
         def _compute_fp8():
             # J277：fp4→fp8（尺度折进数值），fp8 bmm，权重体积是 bf16 的一半
-            lut = _fp8_lut(dev)
-            w13_f8 = _expand_fp4_to_fp8(g13s, s13s, lut).transpose(1, 2)   # [gn,H,2I]
-            w2_f8 = _expand_fp4_to_fp8(g2s, s2s, lut).transpose(1, 2)      # [gn,I,H]
+            if _env("MOE_EXPAND", "1") == "2":
+                lut2 = _fp8_lut2(dev)                                        # J320：两字节 LUT
+                w13_f8 = _expand_fp4_to_fp8_v2(g13s, s13s, lut2).transpose(1, 2)
+                w2_f8 = _expand_fp4_to_fp8_v2(g2s, s2s, lut2).transpose(1, 2)
+            else:
+                lut = _fp8_lut(dev)
+                w13_f8 = _expand_fp4_to_fp8(g13s, s13s, lut).transpose(1, 2)   # [gn,H,2I]
+                w2_f8 = _expand_fp4_to_fp8(g2s, s2s, lut).transpose(1, 2)      # [gn,I,H]
             xg8, sx = _quant_rows(xg)
             _gu = _bmm_fp8(xg8, w13_f8, Mmax, 2 * I)
             _gu = _gu * sx.unsqueeze(-1)
@@ -815,6 +948,10 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
             _y = _bmm_fp8(act8, w2_f8, Mmax, H)
             return _y * sa.unsqueeze(-1)
 
+        if _acc is not None:
+            _acc["exp"] += time.perf_counter() - _tk[0]
+        if _acc is not None:
+            _tk[0] = time.perf_counter()
         if (_env("MOE_FP8", "0") == "1" and s13s is not None and s2s is not None
                 and _FP8_OK["v"]):
             try:
@@ -826,12 +963,24 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
         else:
             y = _compute_bf16()
         
-        for j, (e, o0, cj) in enumerate(batch):
-            sel_tok = order[o0:o0 + cj]
-            out.index_add_(0, sel_tok // K, y[j, :cj].float() * flat_w[sel_tok].unsqueeze(-1))
+        if _acc is not None:
+            _acc["gemm"] += time.perf_counter() - _tk[0]
+        if _acc is not None:
+            _tk[0] = time.perf_counter()
+        if _fuse:
+            _scatter_batch_merged(out, y, batch, order, flat_w, K)
+        else:
+            for j, (e, o0, cj) in enumerate(batch):
+                sel_tok = order[o0:o0 + cj]
+                out.index_add_(0, sel_tok // K, y[j, :cj].float() * flat_w[sel_tok].unsqueeze(-1))
+        if _acc is not None:
+            _acc["scat"] += time.perf_counter() - _tk[0]
+            print(f"[step] idx={_acc['idx']*1e3:.1f} gather={_acc['gather']*1e3:.1f} "
+                  f"gsel={_acc['gsel']*1e3:.1f} expand={_acc['exp']*1e3:.1f} "
+                  f"gemm={_acc['gemm']*1e3:.1f} scatter={_acc['scat']*1e3:.1f}ms", flush=True)
 
 
-def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
+def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
     try:
         _lid = getattr(layer, "layer_id", -1)
         _st = _LY.setdefault(_lid, {"n": 0, "attn": 0.0, "moe": 0})
@@ -1205,6 +1354,41 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
 
 
 # ------------------------------------------- GPU prefill：双缓冲流水（拷贝藏进计算）
+# ---- J320：每层两个 event 的「干净设备耗时」（只在缓冲满时同步一次）----------
+_DEVQ: list = []
+
+
+def _dev_mark(layer_id, ev0, host_ms):
+    ev1 = torch.musa.Event(enable_timing=True)
+    ev1.record()
+    _DEVQ.append((layer_id, ev0, ev1, host_ms))
+    if len(_DEVQ) >= int(_env("MOE_DEV_TIMING_N", "20")):
+        # 只在这里同步一次：J315 已证明每层同步会把 588.9 拖到 416 tok/s
+        torch.musa.synchronize()
+        _parts = []
+        _dsum = _hsum = 0.0
+        for _lid, _a, _b, _hm in _DEVQ:
+            _d = _a.elapsed_time(_b)
+            _dsum += _d
+            _hsum += _hm
+            _parts.append(f"L{_lid}:dev={_d:.0f}/host={_hm:.0f}")
+        print(f"[dev-t] dev_sum={_dsum:.1f}ms host_sum={_hsum:.1f}ms  " + " ".join(_parts),
+              flush=True)
+        _DEVQ.clear()
+
+
+def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
+    """包装器：`XTS_MOE_DEV_TIMING=1` 时给每层记 2 个 event，整请求结束后统一算差值。"""
+    if _env("MOE_DEV_TIMING", "0") != "1":
+        return _gpu_moe_forward_bulk_impl(layer, hidden_states, topk_output)
+    _ev0 = torch.musa.Event(enable_timing=True)
+    _ev0.record()
+    _t0 = time.perf_counter()
+    _o = _gpu_moe_forward_bulk_impl(layer, hidden_states, topk_output)
+    _dev_mark(_layer_key(layer), _ev0, (time.perf_counter() - _t0) * 1e3)
+    return _o
+
+
 def _fused_slots(nbytes: int, device, nslots: int = 2):
     """融合路径的**双缓冲**暂存：pinned 主机缓冲 + 设备缓冲各 nslots 份。
 
