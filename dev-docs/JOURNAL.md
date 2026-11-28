@@ -12079,3 +12079,43 @@ running_acc = tl.zeros((HEAD_BLOCK, BLOCK_D), tl.float32)   # 8×1024 fp32 = 32 
 
 `TAG=j360` 在 hb=1 那一轮之后 wedged（health=000、请求不返回），已按精确 PID 清掉，
 GPU1 = 0 MiB。下次启动用 `MLA_HEAD_BLOCK=4`（写在 `/h/probe/xts_env` 里）。
+
+## ⭐⭐⭐ J361（2026-11-29 00:15）**统一的设备侧账对齐了；端到端突破 814 tok/s**
+
+把 MoE 也塞进 `[op-t]` 同一张表，并在**同一次 forward 内**先 `synchronize` 再算
+`dev_forward` 与各项之和（之前两条口径分开跑，永远对不上账）：
+
+```
+[op-t] dev_forward=10069.1ms  measured_sum=7018.9ms  residual=3050.2ms |
+       moe=3648.9/9191.5(n=40)  sparse_mla=3272.4/7.7(n=20)
+       indexer=93.8/693.4(n=9)  kstore=3.9/13.5(n=40)
+```
+
+配合 `MLA_HEAD_BLOCK=4`（J360 的热切换钩子），端到端：
+
+```
+trial2 10.06 s  814.3 tok/s      trial3 10.08 s  812.5 tok/s
+```
+
+**⇒ 814 tok/s，比交接的 590.1 快 38%，也是本会话最好成绩。**
+（上一轮 hb=4 只测到 10.72 s，是因为那次是"跑到一半改的"，不是新进程从第一层就生效。）
+
+### 单请求（10.07 s）确定性预算表
+
+| 项 | device ms | 占比 |
+|---|---:|---:|
+| MoE（含 20 层 × 124 ms DMA ≈ 2.5 s） | 3648.9 | 36% |
+| **稀疏 MLA（编码器 20 层）** | **3272.4** | **33%** |
+| residual（qkv/o_proj/engram/MLP/tail 层注意力等） | 3050.2 | 30% |
+| indexer | 93.8 | 1% |
+| kstore | 3.9 | 0.04% |
+
+注：`sparse_mla n=20` 只有编码器；tail 层（T=128）走的是另一条 `flash_mla_with_kvcache_musa`，
+它的时间落在 residual 或 moe 里，下一轮要把那条也打上。
+
+### 三条主线（按占比）
+
+1. **MoE 3.65 s**：其中 **DMA ≈ 2.5 s**（20 层 × 124 ms，6.8 GB/层 @55 GB/s）⇒
+   把 DMA 藏进计算（跨 chunk 预取）理论收益 ~2 s，是这三条里**最容易拿到**的。
+2. **稀疏 MLA 3.27 s**：hb 8→4 已 -17%；还可试 hb=2、以及 TileLang 重写（不物化 1.21 GB 累加器）。
+3. **residual 3.05 s**：先打上 tail 层 attention + qkv 投影两项的 event，再决定。

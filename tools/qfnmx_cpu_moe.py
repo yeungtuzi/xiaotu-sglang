@@ -204,7 +204,12 @@ def _install_step_timing() -> None:
             print(f"[fwd] prev dev_forward={_d:.1f}ms  prev host_forward={_STEP.get('prev_host', -1):.1f}ms",
                   flush=True)
         if _OPT["items"]:
-            _op_report()
+            torch.musa.synchronize()
+            try:
+                _dev_all = _ev0.elapsed_time(_ev1)
+            except Exception:
+                _dev_all = -1.0
+            _op_report(dev_all=_dev_all)
         _STEP["prev_ev"] = (_ev0, _ev1)
         _STEP["prev_host"] = (time.perf_counter() - t0) * 1000.0
         dt = (time.perf_counter() - t0) * 1000.0
@@ -1583,6 +1588,19 @@ def _dev_mark(layer_id, ev0, host_ms):
 
 def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
     """包装器：`XTS_MOE_DEV_TIMING=1` 时给每层记 2 个 event，整请求结束后统一算差值。"""
+    if _OPT.get("on"):
+        # J361：把 MoE 也放进 `[op-t]` 那张表里，这样**同一个请求**内
+        # moe / sparse_mla / indexer / kstore 与 dev_forward 总量一一对齐，
+        # 不再出现"单项 -0.66 s、端到端 -0.05 s"这种对不上账的情况。
+        _m0 = torch.musa.Event(enable_timing=True)
+        _m0.record()
+        _mt0 = time.perf_counter()
+        try:
+            return _gpu_moe_forward_bulk_impl(layer, hidden_states, topk_output)
+        finally:
+            _m1 = torch.musa.Event(enable_timing=True)
+            _m1.record()
+            _OPT["items"].append(("moe", _m0, _m1, (time.perf_counter() - _mt0) * 1e3))
     if _env("MOE_DEV_TIMING", "0") != "1":
         return _gpu_moe_forward_bulk_impl(layer, hidden_states, topk_output)
     _ev0 = torch.musa.Event(enable_timing=True)
@@ -2416,10 +2434,9 @@ def _install_op_timing() -> None:
     _OPT["on"] = True
 
 
-def _op_report() -> None:
+def _op_report(dev_all: float = -1.0) -> None:
     if not _OPT["items"]:
         return
-    torch.musa.synchronize()
     _agg = {}
     for _label, _a, _b, _hm in _OPT["items"]:
         try:
@@ -2431,7 +2448,9 @@ def _op_report() -> None:
         _cur[1] += _hm
         _cur[2] += 1
     _tot = sum(v[0] for v in _agg.values())
-    print("[op-t] dev_total=%.1fms  " % _tot
+    _res = dev_all - _tot if dev_all > 0 else float("nan")
+    print("[op-t] dev_forward=%.1fms  measured_sum=%.1fms  residual=%.1fms | " % (
+              dev_all, _tot, _res)
           + "  ".join("%s=%.1f/%.1f(n=%d)" % (k, v[0], v[1], v[2])
                       for k, v in sorted(_agg.items(), key=lambda kv: -kv[1][0])),
           flush=True)
