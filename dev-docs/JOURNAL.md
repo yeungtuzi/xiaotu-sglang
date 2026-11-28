@@ -11555,3 +11555,32 @@ J335 写的是「`store_v4` 的**逐 token Python 循环**占 86%，换成向量
 所以"做成融合算子"本身对这一步的收益有限（融合只省 launch），真正要做的是
 **让写入全程无同步**（偏移在 device 上算、不做任何 `.item()/int()/any()` 回读）——
 `qfnmx_kstore_fused.py` 的设计正好满足这一点，但它有个越界 bug（J340）。
+
+## ⭐ J342（2026-11-28 21:50）融合 kstore 单独验证：**内核本身不越界，但结果不是逐字节一致**
+
+新探针 `probe/kstore_fused_check.py`（GPU2，T=8192 / D=512 / page=64 / 合法槽位）：
+
+```
+[fused] 内核执行完成，无越界
+[ref]   参考实现完成
+[cmp]   不同字节数 = 298334 / 38338560   (0.78%)
+  byte[58] fused=221 ref=222      ← 全是 fp8 末位 ±1
+  byte[60] fused=99  ref=98
+```
+
+两个结论：
+
+1. **内核在合法输入下不越界** ⇒ 服务里 `XTS_KSTORE_FUSED=1` 挂掉的成因更可能是
+   **`out_loc` 里出现了越界槽位**（参考路径原来有边界检查，而我 J338 把它门控掉了；
+   融合路径**从头到尾没有检查**）。这正好解释了 JOURNAL 9262 行"长序列下这条链非法访存"。
+2. 但融合内核**不是逐字节一致**：0.78% 的 fp8 字节差 1 个 ulp（舍入方式不同）。
+   ⇒ 即便修好越界，启用前也要跑一次质量基线（ruler/输出比对），不能只看 tok/s。
+
+## J343（21:55）确认 out_loc 是否越界的手段
+
+打开 `QFNMX_WHO_READS=1`（`store_v4` 里已有的调试打印，只打一次）：
+```
+[who] store idx: n=... neg=... min=... max=...
+[who] store cache ptr=... shape=... stride=... page_size=... layout=... T=...
+```
+用 `max` 和 `cache.numel()/stride` 对比即可判定。已加入 `launch_pf1.sh`（备份 `.bak_j343`）。
