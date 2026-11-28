@@ -373,6 +373,7 @@ def _engine_enabled() -> bool:
 
 
 _ROWIDX = {"src": None, "dev": None, "n": 0, "key": None}
+_STALE_CNT: dict = {}
 
 
 def _row_index(rows, dev):
@@ -1216,8 +1217,22 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
         _order = torch.argsort(_fids, stable=True)
         _counts = torch.bincount(_fids, minlength=_n_experts + 1)[:_n_experts]
         _offs = torch.cat([_counts.new_zeros(1), _counts.cumsum(0)])
-        _counts_l = _counts.tolist()
-        _offs_l = _offs.tolist()
+        if _env("MOE_STALE_COUNTS", "0") == "1":
+            # 【仅归因用，⚠️ 结果必然错】复用同一层上一次的 counts，**不做 device→host 同步**，
+            # 用来量出 `_counts.tolist()`（每层一次流水线排空）到底值多少。
+            _pc = _STALE_CNT.get(layer_id)
+            if _pc is None:
+                _counts_l = _counts.tolist()
+                _offs_l = _offs.tolist()
+                _STALE_CNT[layer_id] = _counts_l
+            else:
+                _counts_l = _pc
+                _offs_l = [0]
+                for _c in _pc:
+                    _offs_l.append(_offs_l[-1] + _c)
+        else:
+            _counts_l = _counts.tolist()
+            _offs_l = _offs.tolist()
         if _env("MOE_STEP_TIMING", "0") == "1":
             # J322：真实路由分布统计（决定分批策略：padding 与 bmm 批量都取决于它）
             _cc = sorted((c for c in _counts_l if c > 0), reverse=True)
