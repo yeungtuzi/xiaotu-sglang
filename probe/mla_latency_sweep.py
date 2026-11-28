@@ -41,10 +41,16 @@ def bench(q, kv, idx, lens, ms, dn, ac, iters=3):
 def main():
     dev = "musa:0"
     import os
-    T, H, D, C, ROWS = 8192, 64, int(os.environ.get("D_DIM", "512")), 128, 213504
+    T, H, D, C, ROWS = 8192, 64, int(os.environ.get("D_DIM", "512")), int(os.environ.get("C_CAND", "128")), 213504
     g = torch.Generator().manual_seed(0)
     q = torch.randn(T, H, D, generator=g, dtype=torch.float32).to(torch.bfloat16).to(dev)
-    kv = torch.randn(ROWS, D, generator=g, dtype=torch.float32).to(torch.bfloat16).to(dev)
+    # J392：可选的"跨步视图"测试 —— 服务里 kv_flat 是 paged cache 的视图，
+    # stride(0) 可能不是 D（每槽 576 B 布局）。这里用 [ROWS, PAD] 再切 [:, :D] 复现。
+    _PAD = int(os.environ.get("KV_STRIDE", "0")) or D
+    _kv_full = torch.randn(ROWS, _PAD, generator=g, dtype=torch.float32).to(torch.bfloat16).to(dev)
+    kv = _kv_full[:, :D] if _PAD != D else _kv_full
+    print(f"kv stride(0)={kv.stride(0)} stride(1)={kv.stride(1)} contiguous={kv.is_contiguous()}",
+          flush=True)
     idx = torch.randint(0, ROWS, (T, C), generator=g).to(torch.int32).to(dev)
     import os
     _KL = int(os.environ.get("K_LEN", "512"))     # J390：服务里 lens 可能远小于 512
