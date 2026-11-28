@@ -11635,3 +11635,40 @@ trial4       12.62 s 649.2
 `TAG=j344` 已用修好的融合 kstore 起服务（`XTS_KSTORE_FUSED=1`），跑 8–10 个请求：
 - 若不崩 ⇒ 根因确认，且看 KV 写入从 ~11% 降到多少；
 - 若仍崩 ⇒ 还有第二处 stride/shape 假设，继续用探针对照。
+
+## ⭐⭐⭐ J346（2026-11-28 22:05）**10/10 请求不崩 + 中位 747.5 tok/s（8/9 落在 744–754）**
+
+`TAG=j344`：融合 kstore（`kv.contiguous()` 修好）+ 仪器化全关 + 边界检查门控 + 向量化 store。
+
+```
+trial1(cold) 66.72 s 122.8
+trial2 10.96 747.7   trial3 10.95 747.8   trial4 10.99 745.2   trial5 11.00 744.5
+trial6 10.89 752.0   trial7 10.87 753.9   trial8 10.96 747.5   trial9 10.98 746.3
+trial10 14.72 556.4
+=> 9 个 warm 样本：中位 10.96 s = 747.5 tok/s；服务全程存活，illegal/watchdog = 0
+```
+
+对比同轮 `TAG=j343`（kstore 关）：`746.0 / 742.9 / 649.2`（第 4 个请求后 bench 客户端没了）。
+
+**吞吐基本持平（747 vs 746），但稳定性完全不同**：9/9 完成，且 8 个样本挤在 744–754
+（此前是 557/748 两峰乱跳 + 每 2–10 个请求挂一次）。
+
+### 「每 N 个请求挂一次」的真凶大概率是 **`XTS_MOE_TIMING=1`**
+
+`launch_pf1.sh` 原本硬编码 `export XTS_MOE_TIMING=1`，这条路径**每次 MoE 调用**都要
+`_counts.tolist()`（device→host 同步）来打 `[cnt]`；J331 拿到的挂死栈正好停在
+`_counts.tolist()`（"设备队列 wedged"）。把 `STEP/PHASE/MOE_TIMING` 全部关掉后，
+本轮 10 个请求 0 次挂死。
+⇒ 之前几轮追的"神秘挂死"，很可能一直是**自己开的计时仪器**造成的。这条要写进纪律：
+**任何会在每个算子/每层里做 d2h 同步的计时开关，绝不能在生产配置里打开。**
+
+### 新的热点分布（`SAMPLER_MS=50`，稳态）
+
+```
+[samp] n=289  _gpu_moe_forward_bulk_impl=38%  _patch.py:1135 wrapped_fn=34%
+              k_norm_rope_store=10%  _bmm_compute_chunk=4%
+```
+
+`wrapped_fn` 是 torchada 给 `torch.empty/zeros/...` 套的 Python 包装（`_wrap_factory_function`），
+**占 34%** ⇒ 下一步应该**减少每层的分配次数**，尤其是 `_expand_fp4_to_fp8` 每 chunk 都
+`torch.empty([64,4608,512] bf16 ≈ 300 MB)` 这种。做法与 `_dbuf` 相同：按 slot 常驻、只增长。
