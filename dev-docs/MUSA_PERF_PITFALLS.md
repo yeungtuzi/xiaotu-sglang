@@ -165,3 +165,22 @@ ds41f 编码器层 MoE（384 专家、topk=6、T=8192、真实长尾 max≈8000 
 - **可能来源**（未定论）：GPU 温度/降频、KV cache 碎片、pin 缓存、每请求增长的
   Python 对象（本项目里 `_OPT["items"]` 的 event 列表是已知嫌疑，OP_TIMING=1 时每层追加）。
 - **做法**：A/B 时每档都用新进程；或者在同一进程内固定"第 k 个请求"口径并注明。
+
+## 13. `tl.dot` 在"小 M、宽 K"的 attention 形状上同样是负收益（稀疏 MLA 实测）
+
+- **场景**：稀疏 MLA prefill（T=8192, H=64, head_dim=576, topk=512）。
+- **原实现**：逐 candidate 标量循环，`running_acc=[4,1024]` fp32 = 16 KB 常量存活
+  ⇒ 结构性 spill，实测 **1.9 TFLOPS（峰值的 0.6%）**，164 ms/层。
+- **照 flash 结构重写**（分块 BLOCK_N + `tl.dot(q,k^T)` + `tl.dot(p,k)`，数值误差 1e-6）：
+
+  | 配置 | 原实现 | flash 重写 | |
+  |---|---:|---:|---|
+  | hb=16 bn=32 | 39.8 ms | 82.1 ms | **0.48×（更慢）** |
+  | hb=16 bn=16 | 39.5 ms | 198.7 ms | 0.20× |
+  | hb=32 bn=16 wp=8 | 40.0 ms | 170.1 ms | 0.24× |
+  | hb=8 bn=16 | — | Triton 编译断言 `emitOffsetForSliceLayout` | 不支持 |
+
+- **判据**：M ≤ 32 的 `tl.dot` 在 MUSA 上不要用（MMA 吃不满 + `BLOCK_D` 只能取 pow2 造成浪费）。
+  想提速只能：① 显式缩小 `BLOCK_D`（不要把 576 补到 1024）；② 换 TileLang/厂家 kernel；
+  ③ 改算法（减少 topk、分层近似）。**不要**默认"分块 + tl.dot 一定更快"。
+- 复现：`probe/sparse_mla_flash.py`（含 `--head-block/--block-n/--stages/--warps`）。

@@ -12170,3 +12170,47 @@ trial2 10.06 s  814.3 tok/s      trial3 10.08 s  812.5 tok/s
 或某个每请求增长的东西（`_OPT` 的 event 列表、pin 缓存、KV cache 碎片）有关。
 ⇒ **纪律：所有吞吐数字必须取自新进程的前 2 个请求**，否则会系统性低估。
 这条要补进 `MUSA_PERF_PITFALLS.md`。
+
+## ⭐ J364（2026-11-29 00:45）自己写了 flash 版稀疏 MLA：**数值对得上，但比原实现慢 2×**
+
+### 先把原 kernel 的病根看清楚了
+
+`/h/shim/vllm/.../sparse_mla_kernels.py::_accumulate_indexed_attention_chunk_multihead_kernel`：
+
+```python
+for candidate_idx in range(0, local_eff):          # ← 512 次迭代，一次一个 candidate
+    kv = tl.load(kv_flat + kv_index*stride + dim_offsets)      # 单行 576 元素
+    scores = tl.sum(q * kv[None, :], axis=1) * scale           # 纯逐元素，无 MMA
+    running_acc = running_acc * prev[:, None] + kv[None, :] * cur[:, None]
+```
+
+- 全程**没有张量核**（`tl.sum` 逐元素归约）；
+- `running_acc` 是 `[HEAD_BLOCK=4, BLOCK_D=1024]` fp32 = **16 KB**，必须跨 512 次迭代存活
+  ⇒ 结构性 spill；**每程序 512 × 16 KB = 8 MB** 局部内存流量。
+- 实测有效算力：8192 tok × 512 cand × 576 dim × 2 × 20 层 = 6.2 TFLOP / 3.27 s = **1.9 TFLOPS**
+  （峰值 300 TFLOPS 的 0.6%）。
+
+### 于是我写了一个标准 flash 结构（分块 + `tl.dot`）
+
+`probe/sparse_mla_flash.py`：每个程序 (token, head_block)，把 512 个 candidate 按 `BLOCK_N`
+分块，一次 gather `[BLOCK_N, 576]`，用 `tl.dot(q, k^T)` 出分数、`tl.dot(p, k)` 更新累加器
+（迭代次数 512 → 16）。**数值验证通过**（`max`/`denom` 相对误差 1e-6 量级）。
+
+但速度（T=512，单层）：
+
+| 配置 | reference（标量循环） | flash（分块 dot） | 结果 |
+|---|---:|---:|---|
+| hb=16 bn=32 | 39.8 ms | **82.1 ms** | **0.48×（更慢）** |
+| hb=16 bn=16 | 39.5 ms | 198.7 ms | 0.20× |
+| hb=32 bn=16 wp=8 | 40.0 ms | 170.1 ms | 0.24× |
+| hb=8 bn=16/32 | — | Triton 编译器断言失败 `emitOffsetForSliceLayout` | 不支持 |
+
+### 结论（写进 PITFALLS）
+
+**在这台 MUSA 上，`tl.dot` 对这组形状（M=HEAD_BLOCK≤32、K=1024、N≤32）不但不赚，还赔 2–5 倍。**
+原因：M 太小 → MMA 效率极低；且 `BLOCK_D=1024` 比真实的 576 多算 78%；再加上 2D gather
+的 lowering 不如"单行 576 元素连续载入"。
+
+⇒ **"用 Triton 重写稀疏 MLA" 这条路基本可以排除**。真要走重写，只能上 TileLang
+（或等厂家 kernel），并且必须避免 BLOCK_D 取 1024。这一条与 PITFALLS §1（`tl.dot` fp8）
+是同类证据的第二个独立样本。
