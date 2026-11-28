@@ -12214,3 +12214,55 @@ for candidate_idx in range(0, local_eff):          # ← 512 次迭代，一次�
 ⇒ **"用 Triton 重写稀疏 MLA" 这条路基本可以排除**。真要走重写，只能上 TileLang
 （或等厂家 kernel），并且必须避免 BLOCK_D 取 1024。这一条与 PITFALLS §1（`tl.dot` fp8）
 是同类证据的第二个独立样本。
+
+## ⭐⭐⭐ J365（2026-11-29 00:53）预算表补齐到 94%；发现两个新大头：稠密 GEMM 1.81 s + `hc_*_torch_impl` 兜底
+
+给 4 个 `*ParallelLinear` 与 `MQALayer._forward_prepare` 也打上 device event，一次 warm 请求：
+
+```
+[op-t] dev_forward=10060.5ms  measured_sum=9480.0ms  residual=580.4ms |
+  moe=3638.1(n=40)         sparse_mla=3271.2(n=20)
+  rowparallellinear=751.5(n=80)   columnparallellinear=734.1(n=80)
+  fwd_prepare=658.0(n=40)  replicatedlinear=324.6(n=58)
+  indexer=98.6(n=9)        kstore=3.9(n=40)
+```
+
+### 完整预算（单请求 10.06 s，94% 已归属）
+
+| 项 | device ms | 占比 |
+|---|---:|---:|
+| MoE（含 DMA 2.48 s） | 3638 | 36.2% |
+| 稀疏 MLA | 3271 | 32.5% |
+| **稠密投影（row+column+replicated）** | **1810** | **18.0%** |
+| `_forward_prepare`（qkv/rope/kv 写入/indexer） | 658 | 6.5% |
+| residual | 580 | 5.8% |
+| 合计 | 10060 | |
+
+### 新发现 1：稠密投影只有 **44 TFLOPS**（峰值 374 的 12%）
+
+按 config 算每层 `q_b_proj`(1536→64×576) ≈ 0.93 TFLOP + `o_proj`(36864→5120) ≈ 3.1 TFLOP
+⇒ 20 层约 **80 TFLOP**；实测 1.81 s ⇒ **44 TFLOPS**。
+若跑到厂商 bf16 实测值（374 TFLOPS）只需 214 ms ⇒ **这里有 ~1.6 s 可拿**。
+头号嫌疑：输入是 **fp32**（见下）。
+
+### 新发现 2：`hc_pre` 走的是 `_torch_impl` 兜底！
+
+`deepseek_v4.py:3490`：
+
+```python
+@compile_in_capture_mode
+def hc_pre_torch_impl(x, hc_fn):
+    x_flat = x.flatten(1).float()                       # ← 转 fp32
+    rsqrt = torch.rsqrt(x_flat.square().mean(-1, keepdim=True) + self.rms_norm_eps)
+    mixes = (F.linear(x_flat, hc_fn) * rsqrt).unsqueeze(1)   # ← fp32 GEMM
+```
+
+它的 docstring 明说：**"If *norm* is given and the TileLang path is active, …norm is fused into the kernel"**
+⇒ 这个模块本来就有 **TileLang 融合实现**，我们跑的是 **torch 兜底**。这正是用户说的
+"torch 的实现大部分是正确但非性能优化" 的活样本，而且 fp32 输入很可能就是投影只有 44 TFLOPS 的原因。
+
+### 下一轮（明确）
+
+1. 找 `hc_pre` 的 TileLang 路径开关（grep `hc_pre` 的调用点与 gate），在 MUSA 上试开；
+2. 若开不了，至少把 `hc_pre_torch_impl` 的 fp32 改成"bf16 GEMM + fp32 归约"，并把
+   `o_proj/q_b_proj` 的输入 dtype 打出来确认是否为 fp32。

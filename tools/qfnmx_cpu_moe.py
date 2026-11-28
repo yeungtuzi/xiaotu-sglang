@@ -2431,6 +2431,19 @@ def _install_op_timing() -> None:
           "flash_mla_sparse_fwd_musa", "sparse_mla", pre=_mla_tune)
     _wrap("sglang.kernels.ops.attention.dsv4.norm_rope",
           "fused_k_norm_rope_flashmla", "kstore_public")
+    # J365：MQALayer 里 sparse_mla 只占 3272 ms，剩下 3.8 s 一直没归属。
+    # 算术上最可能的是 MLA 的**稠密投影**：q_b_proj(1536→64×576=36864) 与
+    # o_proj(36864→5120)。按 config 算每层 ≈ 4.0 TFLOP，20 层 = 80 TFLOP；
+    # 若跑 374 TFLOPS 只要 214 ms，若只有 ~22 TFLOPS 就是 3.7 s —— 正好是缺口。
+    # 这些是 nn.Module 的子模块 forward，host 时间很小（异步），所以只有 device event 能看见。
+    for _cls, _mod in (("ReplicatedLinear", "sglang.srt.layers.linear"),
+                       ("ColumnParallelLinear", "sglang.srt.layers.linear"),
+                       ("MergedColumnParallelLinear", "sglang.srt.layers.linear"),
+                       ("RowParallelLinear", "sglang.srt.layers.linear")):
+        _wrap(_mod, "forward", _cls.lower(), cls=_cls)
+    # MQALayer._forward_prepare（含 qkv 投影/rope/kv 写入）——按类打
+    _wrap("sglang.srt.models.deepseek_v4", "_forward_prepare", "fwd_prepare",
+          cls="MQALayer")
     _OPT["on"] = True
 
 
