@@ -12702,3 +12702,49 @@ tasks = [(e, offs_l[e], counts_l[e]) for e in range(_i0, _i1 + 1)]   # ← 617 �
 - `MOE_DENSE_ROWS` **默认关闭**（代码里保留，未修复前不要开）；
 - 本轮无提速；可信口径仍是 **757–818（典型 ~790）**，降级环境里约 **755–761**；
 - 服务已死、GPU1 = 0 MiB（干净）。下次重启记得留足 ~5 分钟 warmup。
+
+## ⛔ J382（2026-11-29 03:45）修好了填洞逻辑，但**服务在容器重启后再也起不来（不是代码问题）**
+
+### 代码已修（窗口内填洞，J381 的错误已纠正）
+
+```python
+_w0 = max(lo, (_i0 // n_max) * n_max)
+_w1 = min(hi, ((_i1 // n_max) + 1) * n_max)
+for _w in range(_w0, _w1, n_max):
+    _win = [(e, offs_l[e], counts_l[e]) for e in range(_w, min(_w + n_max, _w1))]
+    if any(t[2] > 0 for t in _win):      # 整窗无命中丢弃，避免 Mmax=0
+        _filled.extend(_win)
+```
+
+每批仍 ≤ n_max 个专家（J381 崩在 617 个/批），窗口内 id 连续 ⇒ `_fast` 零拷贝应能命中。
+**但没能验证到。**
+
+### 阻塞：容器重启后服务无法进入健康状态
+
+`TAG=j382` 起来了（`ready to roll`），但 **15 分钟里 `/health` 一直是 503**：
+
+```
+sglang::scheduler   256–289% CPU（持续）     GPU1  0–10%（几乎不动）   42.6 GB 已加载
+sglang::detokenizer 1.9% CPU（活着但不响应 health ping）
+/dev/shm  1.2T / 仅用 8.0M   ⇒ 不是共享内存被清
+load average 29（宿主还有别的负载）
+```
+
+`ready to roll` 之后**调度器持续烧 256% CPU 而 GPU 空转**，这不是我的改动能造成的
+（我这轮只改了 MoE 的一处分支，且默认关闭）。合理推断是容器 `Exited` → `docker start`
+之后 sglang 的某个 host 侧状态坏了（最可能是 engram host table 的 48 个 checkpoint
+文件 page cache 被清后退化为逐次重读，或 detokenizer 的 IPC 重建失败）。
+
+已把服务停掉（GPU1 归零），避免它继续烧 CPU。
+
+### 本轮结论
+
+- **没有产生任何可信吞吐数字**；上轮降级环境里唯一有效的一组是 755–761 tok/s。
+- `MOE_DENSE_ROWS` 的窗口填洞版本**已部署但未验证**（默认关闭）。
+- 全局可信口径不变：**757–818 tok/s（典型 ~790）**。
+
+### 下一步（环境恢复后才是代码）
+
+1. **彻底重建容器**（`docker rm -f sgl52run` + 按原参数 `docker run`，而不是 `docker start`），
+   或让用户确认容器该用什么方式重起——这已经超出我能安全决定的范围（容器不是我的）；
+2. 服务健康后再做：1 个请求确认不崩 → `MOE_STEP_TIMING=1` 看 `gsel=` 是否从 21 ms 掉下来 → A/B。

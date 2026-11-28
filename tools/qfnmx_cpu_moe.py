@@ -1113,10 +1113,21 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
     # 填洞后 batch 略大（~50 → 64 个专家，GEMM 多 ~28% ≈ +3 ms/层），
     # 但省掉 126 ms/层的 gather。counts=0 的专家 M=0、scatter 里 index_add_ 空索引是 no-op。
     if tasks and _env("MOE_DENSE_ROWS", "0") == "1" and pre is None:
-        _ids = [t[0] for t in tasks]
-        _i0, _i1 = min(_ids), max(_ids)
-        if _i1 - _i0 + 1 > len(tasks):
-            tasks = [(e, offs_l[e], counts_l[e]) for e in range(_i0, _i1 + 1)]
+        # J382：**按 n_max 的 id 窗口填洞**（J381 的错误是按整个 group 跨度填，
+        # 结果一批能到 617 个专家，撞穿下层按 "每批 ≤ n_max" 设计的缓冲）。
+        # 窗口内补 counts=0 的专家 ⇒ 批内行号连续 ⇒ `_fast` 零拷贝生效；
+        # 窗口整体裁到 [lo, hi)，保证 g13 的行一定覆盖得到。
+        _ids = sorted(t[0] for t in tasks)
+        _i0, _i1 = _ids[0], _ids[-1]
+        _w0 = max(lo, (_i0 // n_max) * n_max)
+        _w1 = min(hi, ((_i1 // n_max) + 1) * n_max)
+        _filled = []
+        for _w in range(_w0, _w1, n_max):
+            _win = [(e, offs_l[e], counts_l[e]) for e in range(_w, min(_w + n_max, _w1))]
+            if any(t[2] > 0 for t in _win):      # 整窗无命中的直接丢掉，避免 Mmax=0
+                _filled.extend(_win)
+        if _filled and len(_filled) >= len(tasks):
+            tasks = _filled
     batches = [tasks[b0:b0 + n_max] for b0 in range(0, len(tasks), n_max)]
     batches.extend([t] for t in big)
     _fuse = _env("MOE_FUSE", "0") == "1"
