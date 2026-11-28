@@ -2121,8 +2121,13 @@ def _dump_layers(tag=""):
 
 
 def _install_stall_dump() -> None:
-    """XTS_STALL_DUMP=<秒>：主循环若在指定秒数内没有推进，就打印全线程栈（定位挂死）。"""
-    limit = float(os.environ.get("XTS_STALL_DUMP", "0") or 0)
+    """XTS_STALL_DUMP=<秒>：主循环若在指定秒数内没有推进，就打印全线程栈（定位挂死）。
+
+    J329：scheduler 是 launcher 再 exec 出来的子进程，**不继承 launcher 的 XTS_* 环境变量**
+    （实测 `/proc/<sched>/environ` 里一个都没有）⇒ 这两个诊断必须能从 /h/probe/xts_env 读，
+    否则永远 arming 不上。下面用 `_env()`（先读运行时文件）替代 `os.environ`。
+    """
+    limit = float(_env("STALL_DUMP", "0") or 0)
     if limit <= 0:
         return
     import faulthandler
@@ -2139,7 +2144,7 @@ def _install_stall_dump() -> None:
                 continue
             if time.time() - last_t >= limit:
                 print(f"[stall-dump] no MoE progress for {time.time() - last_t:.0f}s, n={n}", flush=True)
-            if os.environ.get("XTS_CLS_TICK") == "1":
+            if _env("CLS_TICK", "0") == "1":
                 _snap = sorted(((_k, _v - _TICK_PREV.get(_k, 0.0)) for _k, _v in _CLS.items()),
                                key=lambda kv: -kv[1])
                 _TICK_PREV.clear()
@@ -2157,7 +2162,7 @@ def _install_stall_dump() -> None:
 
 def _install_faulthandler() -> None:
     """XTS_FAULTHANDLER=1：注册 SIGUSR1 触发全线程栈（挂死时用 kill -USR1 取栈）。"""
-    if os.environ.get("XTS_FAULTHANDLER") != "1":
+    if _env("FAULTHANDLER", "0") != "1":
         return
     try:
         import faulthandler
