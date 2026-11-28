@@ -136,6 +136,8 @@
 AGENTS.md                本文件
 README.md                项目简介与结果速览
 dev-docs/                报告（append-only）、协议引用、状态台账
+  MUSA_PERF_PITFALLS.md  ⭐ MUSA/torch_musa/Triton-MUSA 的坑清单（实测+判据+正确写法）
+                         ——发现"厂家算子/torch 实现不对劲"时先查它，并把新发现补进去
   REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md
 probe/                   独立探针脚本（fp8 展开/带宽标定/图捕获/MoE 原型…）
 patches/                 对 sglang fork 的 unified diff + 新文件全文
