@@ -12899,3 +12899,42 @@ assert self.index_topk in (512, 1024), ...
 | 其它 | 1.24 s |
 
 **算术下限 ~9.4 s ≈ 865 tok/s**（把 MoE 的 0.7 s 也榨干）；**2000 tok/s（4.1 s）不可达**。
+
+## ⭐⭐⭐ J387（2026-11-29 04:55）找到 MLA 的真正病灶：**`BLOCK_D` 从 512 变 1024 慢了 3.02×**
+
+现有 kernel 里 `block_d = min(1024, next_power_of_2(head_dim))`，ds41f 的 `head_dim=576`
+⇒ **BLOCK_D=1024**，于是每条 load/计算都跑 1024 个 lane，其中 **448 个是被 mask 掉的空转**。
+
+`probe/mla_pow2_waste.py` 用同一个 kernel、只改 D 做对照（T=2048, H=64, k=512）：
+
+| head_dim | BLOCK_D | 耗时 | 有效算力 |
+|---:|---:|---:|---:|
+| 512 | 512 | **49.8 ms** | 1.38 TFLOPS |
+| 576 | **1024** | **150.7 ms** | 0.51 TFLOPS |
+
+**比值 3.02×** —— 远高于 lane 数比（1024/576 = 1.78×），说明空转 lane 除了浪费算力，
+还额外压了寄存器/共享内存（累加器 `[HB, 1024]` fp32 vs `[HB, 512]`）。
+
+### 这意味着什么
+
+稀疏 MLA 现在 3.27 s。如果把 D 拆成 **512 + 64 两段**（nope 512、rope 64），
+让每段用自己的 pow2 BLOCK_D（512 和 64），lane 数从 1024 降到 576 ⇒ 按上表趋势，
+**这一项有望从 3.27 s 掉到 ~1.1–1.6 s**。这是目前唯一还没被否掉的量级级收益。
+
+### 具体改法（下轮执行）
+
+改 shim 里 `_accumulate_indexed_attention_chunk_multihead_kernel` 的结构：
+
+```python
+# 现在：dim_offsets = tl.arange(0, BLOCK_D=1024)，mask < 576
+# 改成：两个 D 块，各自 masked
+d1 = tl.arange(0, 512)          # nope
+d2 = tl.arange(0, 64)           # rope
+k1 = load(..., d1, mask=d1<512); k2 = load(..., d2 + 512, mask=d2<64)
+score = tl.sum(q1 * k1, 1) + tl.sum(q2 * k2, 1)
+acc1 = acc1*α + w*k1 ; acc2 = acc2*α + w*k2
+```
+
+即"一个 candidate 一次、但 D 分两块"。这样 lane 数与真实维度一致（576），
+累加器也变成 `[HB,512] + [HB,64]`。**先用 `probe/mla_pow2_waste.py` 的对照法验证数值一致 + 提速幅度**，
+再进服务 A/B。
