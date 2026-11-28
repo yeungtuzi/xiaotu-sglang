@@ -12567,3 +12567,29 @@ J374 修好键之后预取能命中（hit=249），但 `moe` 纹丝不动（3638
    （advanced indexing / gather kernel / 先 gather 再量化）；
 3. 若 torch 的 gather 在这形状上就是慢（很可能，属 MUSA 的"正确但不优化"），
    就写一个 Triton 行搬 kernel（纯拷贝，无 dot，不会踩 `tl.dot` 的坑）。
+
+### J377 续：route-gather 为什么 126 ms/层 —— 代码级定位与修法（下轮执行）
+
+`_bmm_compute_chunk` 里：
+
+```python
+_rows = [(_pos[e] if _pos is not None else (e - lo)) for e, _, _ in batch]
+_fast = (MOE_GSEL_FAST=1 and _rows == list(range(_rows[0], _rows[0]+gn)))
+if pre is not None: ...          # 调用方没传 pre
+elif _fast:                      # 连续行号 ⇒ 直接切片，**零拷贝**
+    g13s = g13[_r0:_r0+gn]
+else:                            # 否则走 index_select —— 每批 1.13 GB 的 gather
+    sel = _row_index(_rows, dev)
+    g13s = g13.index_select(0, sel)       # ← 21 ms/批 × 6 批/层 = 126 ms
+```
+
+而 `tasks` 只装 **counts>0** 的专家（`elif c > 0`），所以批内行号 `e-lo` 是"命中集合"的偏移，
+**中间有洞**（84 个未命中的专家被跳过）⇒ `_fast` 永不成立 ⇒ 每层白搬 6×1.13 GB 的权重 gather。
+
+**修法（下轮做，收益 ~-2.5 s）**：当 `DENSE_ALL=1` 时让批**覆盖 [lo,hi) 内全部专家**
+（counts=0 的也放进批里，M=0、scatter 自然跳过），于是 `_rows == range(0, gn)`，
+`_fast` 成立 ⇒ 权重**零拷贝**。代价：bmm 的 batch 从 ~50 变 64（+28% GEMM 工作量 ≈ +3 ms/层），
+换掉 126 ms 的 gather。
+
+⚠️ 必须先建立**正确性校验**再上：counts=0 的专家参与了 bmm，若 scatter 的跳过条件写错会静默算错。
+验证方式：同一 id 请求改前/改后各跑一次，比对生成 token（或至少比对输出 logits/top-k）。
