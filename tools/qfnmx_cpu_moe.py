@@ -1112,6 +1112,10 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
     # 于是 `_fast` 永不成立，每批退化成 1.13 GB 的 index_select（21 ms × 6 批 = 126 ms/层）。
     # 填洞后 batch 略大（~50 → 64 个专家，GEMM 多 ~28% ≈ +3 ms/层），
     # 但省掉 126 ms/层的 gather。counts=0 的专家 M=0、scatter 里 index_add_ 空索引是 no-op。
+    # ⚠️ J383：此改动**已废弃**，不要启用。它原本是为了消掉"每批 21 ms 的权重 gather"，
+    # 但当前配置下 `[step] gsel=0.1 ms`（J377 引用的 21 ms 是旧配置的残留），目标已不存在。
+    # 另外 J381 的第一版实现（按整个 group 填洞）会造出 617 专家/批而崩，J382 改成按窗口填洞后
+    # 仍未验证——但既然前提不成立，就不再验证。
     if tasks and _env("MOE_DENSE_ROWS", "0") == "1" and pre is None:
         # J382：**按 n_max 的 id 窗口填洞**（J381 的错误是按整个 group 跨度填，
         # 结果一批能到 617 个专家，撞穿下层按 "每批 ≤ n_max" 设计的缓冲）。
