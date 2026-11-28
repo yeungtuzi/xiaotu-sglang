@@ -386,3 +386,58 @@ k_norm_rope_store=10%            _bmm_compute_chunk=4%
 
 距 2000 还差 2.68×；按上面的分解，必须同时把 encoder MoE 的 host 段（现在整请求 10.96 s
 里约 7 s）压到 4 s 以内。
+
+
+---
+
+# ⭐⭐ 状态更新（2026-11-29 00:40）：**817 tok/s（新进程），设备侧账已对齐**
+
+## 怎么起（当前最佳配置）
+
+```bash
+# /h/probe/xts_env 内容
+GPU_PREFILL_CHUNK=64  BMM_CHUNK=64  MOE_FP8=1  GPU_PREFILL_DOUBLE=1  DENSE_ALL=1
+PHASE_TIMING=0  MOE_FUSE=0  MOE_GSEL_STREAM=0  PREFILL_GPU_MIN_TOKENS=1
+OP_TIMING=1          # 想看 [op-t] 就开，不要时关掉
+MLA_HEAD_BLOCK=4     # ⚠️ 必设：默认 8 会慢 17%（见 J360/J362）
+
+docker exec -d sgl52run env CED_REPLAY=1 TAG=xxx PINW=600 MEMFRAC=0.50 bash /h/launch_pf1.sh
+```
+
+`launch_pf1.sh` 里必须保持：`XTS_KSTORE_FUSED=1`、`XTS_STEP_TIMING=0`、
+`XTS_PHASE_TIMING=0`、`XTS_MOE_TIMING=0`（后三个是计时仪器，开着会把服务搞挂，见 J346/J350）。
+
+## 实测（新进程前 2 个请求）
+
+```
+10.03 s → 817.2 tok/s      10.06 s → 814.3 tok/s      10.08 s → 812.5 tok/s
+```
+= +38% vs 交接的 590.1。
+
+⚠️ **同一进程连续测会越测越慢**（10.0 → 11.2 → 14.0 s），报数必须用新进程前 2 个请求。
+
+## 设备侧预算表（单请求 10.07 s，`[op-t]` 与 `dev_forward` 同请求对齐）
+
+| 项 | device ms | 占比 | 备注 |
+|---|---:|---:|---|
+| MoE（含 DMA 2.48 s = 20×124 ms） | 3649 | 36% | DMA 是硬件线速 55 GB/s，6.8 GB/层 |
+| 稀疏 MLA（编码器 20 层） | 3272 | 33% | 下界 20–370 ms（config 算过），有 10× 空间 |
+| residual | 3050 | 30% | tail 层注意力 + qkv/o_proj + engram/MLP，待拆 |
+| indexer | 94 | 1% | host 691 ms（逐 chunk Python 循环） |
+| kstore | 3.9 | 0.04% | 融合后已可忽略 |
+
+## 已排除（别再试）
+
+- MLA `num_warps/num_stages`：**默认 4/2 最优**（8/2 → 733，8/3 → 584）
+- MLA `head_block`：4 最优（8 → -17%，2 → 更差，1 → 卡死）
+- chunk 大小：64 最优（32 → 553，128 → 377）
+- 所有 host 侧"同步点"修复：0 收益（请求是设备瓶颈，host 在等）
+
+## 下一步（按收益排序）
+
+1. **稀疏 MLA 3.27 s → 目标是 0.4 s**：唯一出路是重写（TileLang / Triton 自写），
+   要求：不物化 `[T,H,D]` fp32 累加器（1.21 GB/层）、按 T 分块做 flash 式在线 softmax、
+   `BLOCK_D` 不浪费（576 → 现在按 1024 算，44% 空转）。
+2. **MoE 3.65 s**：DMA 2.48 s 是硬线速，只能"少传字节"（DENSE_ALL 下 384 个专家全传，
+   实际命中 ~300 ⇒ 理论上可省 22%）或让 compute 完全藏进 DMA（现在 181 ms/层 vs DMA 124 ms）。
+3. **residual 3.05 s**：把 tail 层注意力（走 `flash_mla_with_kvcache_musa`）与 qkv 投影打上 event。
