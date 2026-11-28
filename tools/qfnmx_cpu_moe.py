@@ -2127,8 +2127,8 @@ def _install_stall_dump() -> None:
     （实测 `/proc/<sched>/environ` 里一个都没有）⇒ 这两个诊断必须能从 /h/probe/xts_env 读，
     否则永远 arming 不上。下面用 `_env()`（先读运行时文件）替代 `os.environ`。
     """
-    limit = float(_env("STALL_DUMP", "0") or 0)
-    if limit <= 0:
+    _boot_limit = float(_env("STALL_DUMP", "0") or 0)
+    if _boot_limit <= 0 and _env("STALL_DUMP_ALWAYS", "1") == "0":
         return
     import faulthandler
     import sys as _sys
@@ -2138,6 +2138,11 @@ def _install_stall_dump() -> None:
         last_n, last_t = -1, time.time()
         while True:
             time.sleep(5.0)
+            # J331：每轮都重读运行时文件 ⇒ 写进 /h/probe/xts_env 即生效，不必重启
+            limit = float(_env("STALL_DUMP", "0") or 0)
+            if limit <= 0:
+                last_t = time.time()
+                continue
             n = _PROGRESS["n"]
             if n != last_n:
                 last_n, last_t = n, time.time()
@@ -2156,7 +2161,7 @@ def _install_stall_dump() -> None:
                 last_t = time.time()
 
     threading.Thread(target=_watch, daemon=True).start()
-    print(f"[stall-dump] armed ({limit:.0f}s)", flush=True)
+    print(f"[stall-dump] armed (boot={_boot_limit:.0f}s, 之后每轮重读 xts_env 的 STALL_DUMP)", flush=True)
 
 
 

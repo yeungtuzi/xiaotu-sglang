@@ -11252,3 +11252,44 @@ trial5       14.74 s 555.9     trial10 ——客户端等了 8 分钟仍未回�
 - 相对交接的 590.1 ⇒ **+27%（最好）/ +10%（中位）**；
 - 距离 2000 还差 2.7×，剩余大头是 host 侧（host 310–500 ms/层 vs dev 181–220 ms/层）
   和那 124 ms/层 的 DMA 仍未与计算重叠。
+
+## ⭐ J331（2026-11-28 20:10）拿到挂死的栈：**不是 pin、不是 MoE 内核，是设备队列整条卡住**
+
+### 怎么拿到的
+
+`_install_stall_dump` 原来读 `os.environ`（scheduler 子进程**不继承** launcher 的 `XTS_*`），
+改成 `_env()`（读 `/h/probe/xts_env`）+ 每 5 s 重读 ⇒ 写进文件即生效，不必重启。
+（中间踩了一个自造 bug：`print(f"...{limit}...")` 里 `limit` 已被改名成 `_boot_limit`，
+NameError 把 `TAG=j331` 那个进程一启动就打死——已修。）
+
+`TAG=j332` 跑到第 10 个请求挂住，45 s 后 stall-dump 自动 dump 全线程栈：
+
+```
+Thread 0x00007f013f2ff1c0 (most recent call first):
+  File ".../qfnmx_cpu_moe.py", line 1179 in _gpu_moe_forward_bulk_impl
+  File ".../qfnmx_cpu_moe.py", line 1485 in gpu_moe_forward_bulk
+  File ".../qfnmx_cpu_moe.py", line 2026 in _cpu_moe_forward_inner
+  ...
+```
+
+line 1179 就是 **`_counts_l = _counts.tolist()`**（路由 counts 的 device→host 同步）。
+
+### 结论
+
+主线程卡在**一个 device→host 同步**上 ⇒ **GPU 队列已经不动了**（不是 host 忙、不是 pin 卡住、
+不是 Python 死锁）。即某个更早的内核把队列弄死了，后续任何同步都永远等不到。
+这与前面几次「`torch.unique` / `_pinned_scale_u8` / `torch.empty` 处报 illegal memory access」
+是同一个病灶的不同表现：**队列被污染，报错点取决于下一个同步落在哪里**。
+
+### 仍然值得怀疑的三处（都在这条热路径上）
+
+1. `_expand_fp4_to_fp8` 的输出 + `.transpose(1,2)` 视图直接喂 `torch.bmm(out=...)`；
+2. `_bmm_fp8` 里复用的 `out` 缓冲跨层/跨批重复使用（`torch.empty` 每次都新申请，但缓存分配器会复用）；
+3. J322 之后 `_dbuf` 池永不释放，但 **`comp[slot]` 的 event 只按 `% 2` 记**，
+   若 `depth` 与 `% 2` 不一致（曾把 DEPTH 调到 3 又调回 2），槽位保护就会错位。
+
+### 下一步（最省事的二分，一次重启搞定）
+
+`MOE_SKIP=1`（MoE 直接返回 0，已知在代码里）连跑 12 个请求：
+- 不挂 ⇒ 病灶在 MoE 内核/缓冲（上面前两条），可直接二分 `MOE_FP8=0`（走 bf16 物化路径）对照；
+- 还挂 ⇒ 病灶在 MoE 之外（attention/engram/其他内核），MoE 这条线可以先放。
