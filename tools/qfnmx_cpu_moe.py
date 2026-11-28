@@ -653,7 +653,12 @@ _DBUF = {"key": None, "stream": None, "gpus": None, "dma": None, "comp": None, "
 # 做法：层 L 的 MoE 结束时，立刻在 copy stream 上把 **L+1 整层** 的 w13/w2
 # 拷进一个整层缓冲（2 个槽轮转，共 13.6 GB）；层 L+1 的 MoE 进来时直接切片用，
 # **一次 copy 都不发**，只 wait 一个 event。
-_PF = {
+# ⚠️ J373：本模块可能被**两次导入**（`sglang.srt.layers.moe.qfnmx_cpu_moe` 与裸
+# `qfnmx_cpu_moe`），产生两个 `_PF` 实例 ⇒ 一个实例里 kick、另一个实例里查，永远 miss。
+# 用 builtins 挂一个**进程级单例**，保证两边看到同一份状态。
+import builtins as _bi
+
+_PF = _bi.__dict__.setdefault("_QFNMX_PF_STATE", {
     "on": None,          # None=未探测；True/False
     "dev": None,
     "b13": [None, None], "b2": [None, None],   # 两个槽的整层 device 缓冲
@@ -661,19 +666,24 @@ _PF = {
     "layer": [None, None],                     # 该槽里装的是哪一层的 id
     "layers": {},                              # layer_id -> layer 对象（第一遍收集）
     "n": 0,
-}
+})
 
 
 def _pf_for_layer(device, layer_id):
     """若整层预取命中，返回 (g13, g2, ev)；否则 (None, None, None)。"""
     if not _PF.get("on"):
         return None, None, None
-    key = id(device)
+    # ⚠️ J374 根因：原来用 `id(device)` 做键，但 `x.device` 每次访问都返回**新的**
+    # torch.device 对象，id 每次都不同 ⇒ 预取里写进去的 dev 与查询时的 dev 永远不等，
+    # 于是这里在"dev 不匹配"这个早退分支悄悄返回 None（连命中计数都走不到）。
+    key = str(device)
     if _PF["dev"] != key:
         return None, None, None
     for slot in (0, 1):
         if _PF["layer"][slot] == layer_id:
+            _PF["hit"] = _PF.get("hit", 0) + 1
             return _PF["b13"][slot], _PF["b2"][slot], _PF["ev"][slot]
+    _PF["miss"] = _PF.get("miss", 0) + 1
     return None, None, None
 
 
@@ -702,7 +712,7 @@ def _pf_kick(device, layer_id):
         p2 = _pinned_weight(layer, "w2")
         if p13 is None or p2 is None:
             return
-        key = id(device)
+        key = str(device)          # J374：不能用 id(device)，见 _pf_for_layer 的注释
         slot = int(layer_id) % 2
         if _PF["dev"] != key:
             _PF["dev"] = key
@@ -734,7 +744,8 @@ def _pf_kick(device, layer_id):
         _PF["layer"][slot] = layer_id
         _PF["n"] += 1
         if _PF["n"] <= 3 or _PF["n"] % 40 == 0:
-            print(f"[pf] prefetch layer={layer_id} slot={slot} n={_PF['n']}", flush=True)
+            print(f"[pf] mod={__name__} pf={id(_PF)} prefetch layer={layer_id} "
+                  f"slot={slot} n={_PF['n']}", flush=True)
     except Exception as _e:
         print(f"[pf] kick failed: {type(_e).__name__}: {_e}", flush=True)
         _PF["on"] = False
@@ -1631,7 +1642,12 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
         e0 = e1
 
     # J368：本层所有 chunk 都已入队 ⇒ 立刻把**下一层整层**搬进来，
-    # 让 124 ms 的 DMA 与下一层的 attention（~355 ms，完全不碰 MoE 权重）重叠。
+    # 让 128 ms 的 DMA 与下一层的 attention（~320 ms，完全不碰 MoE 权重）重叠。
+    if _PF.get("on"):
+        _PF["calls"] = _PF.get("calls", 0) + 1
+        if _PF["calls"] % 20 == 0:
+            print(f"[pf] mod={__name__} pf={id(_PF)} calls={_PF['calls']} "
+                  f"hit={_PF.get('hit', 0)} miss={_PF.get('miss', 0)}", flush=True)
     _pf_kick(device, _lk + 1)
 
     if _phase_on:
