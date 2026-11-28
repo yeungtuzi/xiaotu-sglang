@@ -11584,3 +11584,54 @@ J335 写的是「`store_v4` 的**逐 token Python 循环**占 86%，换成向量
 [who] store cache ptr=... shape=... stride=... page_size=... layout=... T=...
 ```
 用 `max` 和 `cache.numel()/stride` 对比即可判定。已加入 `launch_pf1.sh`（备份 `.bak_j343`）。
+
+## ⭐⭐ J344（2026-11-28 22:00）**找到融合 kstore 崩掉的根因：内核隐含假设 `kv` 连续**
+
+### 证据链
+
+1. 服务里 `[who] store idx: n=8192 neg=0 min=256 max=8447`，cache `(834, 149760)`、`page_size=256`
+   ⇒ 槽位上限 = 834×256 = **213,504**，`max=8447` **远没越界** ⇒ 崩因不是 out_loc；
+2. 新探针 `probe/kstore_fused_check.py`（合法槽位 + 连续输入）：内核跑完不越界，
+   但和参考实现差 0.78% 的 fp8 字节（±1 ulp，舍入方式不同）；
+3. 新探针 `probe/kstore_strided_check.py`：把 `kv` 换成 strided 视图（`big[:, :512]`，stride=(2D,1)）：
+   ```
+   [contig ] 内核 ok，与连续副本差异 = 0
+   [strided] 内核 ok，与连续副本差异 = 4593317 字节   ← 静默写错
+   ```
+   原因：内核用 `kv_ptr + off*D + d` **扁平寻址**，完全忽略行 stride。
+   探针里 `big` 是 2D 宽所以只"读错"不"读出界"；**服务里这个视图的底层分配正好在末尾结束
+   ⇒ 扁平寻址读到分配区之外 ⇒ illegal memory access**（J340 的那次崩溃）。
+
+### 修法（已落地并验证）
+
+`qfnmx_kstore_fused.py::k_norm_rope_store` 开头补连续化（工作副本
+`patches/qfnmx_kstore_fused_j342.py`）：
+
+```python
+kv = kv.contiguous()          # T=8192,D=512 bf16 ⇒ 8 MB/层，可忽略
+positions = positions.contiguous()
+```
+
+验证（同一探针）：
+
+```
+[contig ] 差异 = 0
+[strided] 差异 = 0      ← 修好了
+```
+
+### 基线（同轮、`TAG=j343`，仪器化全关 + 边界检查门控 + 向量化 store）
+
+```
+trial1(cold) 59.86 s 136.9
+trial2       10.98 s 746.0
+trial3       11.03 s 742.9
+trial4       12.62 s 649.2
+```
+⇒ **快峰稳定在 743–746 tok/s**（3 个样本里 2 个），慢峰 649。
+这组数字是在"没有任何计时仪器 + 没有每层 d2h 同步"的干净配置下取的，比之前的 748 更可信。
+
+## J345（22:05）下一步
+
+`TAG=j344` 已用修好的融合 kstore 起服务（`XTS_KSTORE_FUSED=1`），跑 8–10 个请求：
+- 若不崩 ⇒ 根因确认，且看 KV 写入从 ~11% 降到多少；
+- 若仍崩 ⇒ 还有第二处 stride/shape 假设，继续用探针对照。

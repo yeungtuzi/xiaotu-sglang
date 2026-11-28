@@ -71,6 +71,15 @@ def _k_store(kv_ptr, w_ptr, freq_ptr, pos_ptr, flat_ptr, dbase_ptr, sbase_ptr,
 def k_norm_rope_store(kv: torch.Tensor, weight: torch.Tensor, eps: float,
                       freqs_cis: torch.Tensor, positions: torch.Tensor,
                       cache: torch.Tensor, out_loc: torch.Tensor, page_size: int) -> None:
+    # ⚠️ J344 根因：内核用 `kv_ptr + off*D + d` **扁平寻址**，隐含假设 kv 连续。
+    # 服务里 `kv` 是 fused qkv 的视图（stride=(2D,1) 之类），此时
+    #   ① 结果静默写错（探针实测：strided 与连续副本差 4.59 MB 字节）；
+    #   ② 若视图的底层分配正好在末尾结束，扁平寻址会读出分配区外 ⇒ **illegal memory access**
+    #      （J340 在服务里开 XTS_KSTORE_FUSED=1，3 个请求后正是这个报错）。
+    # 参考路径（`kv.to(torch.float32)`）天然处理 stride，所以只有融合路径会中招。
+    # 这里补一次 contiguous（T=8192、D=512 bf16 = 8 MB/层，可忽略）。
+    kv = kv.contiguous()
+    positions = positions.contiguous()
     T = kv.shape[0]
     if T == 0:
         return
