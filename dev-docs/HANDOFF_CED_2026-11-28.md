@@ -293,3 +293,54 @@ MOE_FUSE=0                MOE_GSEL_STREAM=0   PREFILL_GPU_MIN_TOKENS=1
 
 `MOE_SKIP=1` 连跑 12 个请求（二分病灶是否在 MoE 内），再 `MOE_FP8=0` 对照 bf16 路径。
 挂死在 J331 已有栈可依（`_counts.tolist()` 处，设备队列 wedged）。
+
+
+---
+
+# 状态（2026-11-28 21:00）⭐ 口径变了：**MoE 只占 1/3，大头是 store_v4 的 Python 循环**
+
+## 三个决定性数字（都来自本轮实测）
+
+1. `MOE_SKIP=1`（MoE 返回全零）连跑 14 个 8192 请求 **全部完成、一个没挂**，e2e 7.33 s ⇒
+   **1117 tok/s**。即"MoE 完全免费"的上限也只有 1117 ⇒ 2000 必须先砍 MoE 之外的时间。
+2. `[step-t]`：`attn=25 ms(40 层)`、`moe=0`、**`rest=7282 ms`** ⇒ 364 ms/层既不是 attn 也不是 MoE。
+3. 自己写的采样剖析器（`SAMPLER_MS=20`，见下）打出
+   **`qfnmx_store_v4.py:67 store_v4=86%`** —— 主线程 86% 的时间在这里。
+
+## store_v4 是什么、为什么慢
+
+`kernels/ops/kvcache/qfnmx_store_v4.py`：把 prefill 的 KV 写进 V4 分页布局（每 token 584 B）。
+默认走**逐 token Python 循环**，每 token 两次 `.item()`（device→host 同步）+ 逐字节切片赋值
+⇒ T=8192 时**每层约 1.6 万次同步**。
+
+**向量化路径早就写好并验证过**（JOURNAL 9402 行：循环版/向量化版 T=8192/40960 回读均正确），
+只是默认 0，而且它读的是 `os.environ` —— **scheduler 子进程不继承 launcher 的 `XTS_*`**
+（实测 `/proc/<sched>/environ` 里 XTS 变量数 = 0），所以命令行传 env 一直无效。
+
+已改：默认值 `"0"`→`"1"`（备份 `qfnmx_store_v4.py.bak_j335`）。效果：`store_v4` 占比 86%→12%，
+**但 e2e 没变快**（12.60 s / 650 tok/s vs 之前 10.95 s / 748）。原因待查，最可能：
+
+- `store_v4` 里还有 **4 处 `int(data_base.max())` / `int(s_base.max())` 越界检查**，
+  每处都是 device→host 同步 ⇒ **每层把流水线排空 4 次**，把 MoE 的异步执行切碎；
+  原先 host 慢、GPU 忙是"并行"的，现在 host 快了反而在每个同步点等处 GPU。
+  ⇒ 下一步：把这 4 个检查用 `QFNMX_STORE_V4_CHECK=1` 门控（默认关）。
+- `_patch.py:1135 wrapped_fn` 占 20%（2.5 s），还没查。
+
+## 新工具：采样剖析器（务必用起来）
+
+`tools/qfnmx_cpu_moe.py` 里的 `_install_sampler()`：`SAMPLER_MS=20`（**热生效**，写进
+`/h/probe/xts_env` 即可）+ `SAMPLER_PRINT=1`，每 40 次 MoE 调用打印主线程栈热点 top12。
+py-spy 在这台机器 ptrace 被拒，这是唯一可用的剖析手段。
+
+## 当前状态
+
+- 服务在跑（`TAG=j336`，GPU1 68 GB），但**每 2–5 个请求会挂一次**（挂点在编码器之后，
+  即 tail/CED replay 阶段；`MOE_SKIP=1` 时不挂 ⇒ 与 MoE 路径相关）。
+- 可信 best 仍是 **748–752 tok/s**（J330，路由已验证）；本轮 650 tok/s 属"慢峰 + 1 个样本"，
+  不足以判定向量化是退化。
+
+## 下一轮顺序（按性价比）
+
+1. 门控掉 `store_v4` 的 4 个边界检查，再和"循环版"做一次 **每档 4+ 请求** 的 A/B；
+2. 查 `_patch.py:1135 wrapped_fn`（20%）；
+3. 挂死：用 `SAMPLER_MS`/`STALL_DUMP` 在挂住时看栈（现在两个都能热开）。
