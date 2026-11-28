@@ -1159,7 +1159,11 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
             _acc["idx"] += time.perf_counter() - _tk[0]
         if _acc is not None:
             _tk[0] = time.perf_counter()
+        _xg0 = _opt_ev()
+        if _xg0 is not None:
+            _xg0.record()
         xg = xb.index_select(0, idx.reshape(-1)).view(gn, Mmax, H)
+        _opt_mark("moe_xgather", _xg0, _opt_ev())
 
         if _acc is not None:
             _acc["gather"] += time.perf_counter() - _tk[0]
@@ -1243,6 +1247,9 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
 
         def _compute_fp8():
             # J277：fp4→fp8（尺度折进数值），fp8 bmm，权重体积是 bf16 的一半
+            _ex0 = _opt_ev()
+            if _ex0 is not None:
+                _ex0.record()
             if _env("MOE_EXPAND", "1") == "2":
                 lut2 = _fp8_lut2(dev)                                        # J320：两字节 LUT
                 w13_f8 = _expand_fp4_to_fp8_v2(g13s, s13s, lut2).transpose(1, 2)
@@ -1254,12 +1261,17 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
                                             out=_eb["w13"][:gn]).transpose(1, 2)   # [gn,H,2I]
                 w2_f8 = _expand_fp4_to_fp8(g2s, s2s, lut,
                                            out=_eb["w2"][:gn]).transpose(1, 2)     # [gn,I,H]
+            _opt_mark("moe_expand", _ex0, _opt_ev())
+            _q0 = _opt_ev()
+            if _q0 is not None:
+                _q0.record()
             xg8, sx = _quant_rows(xg)
             _gu = _bmm_fp8(xg8, w13_f8, Mmax, 2 * I)
             _gu = _gu * sx.unsqueeze(-1)
             _act = torch.nn.functional.silu(_gu[..., :I]) * _gu[..., I:]
             act8, sa = _quant_rows(_act)
             _y = _bmm_fp8(act8, w2_f8, Mmax, H)
+            _opt_mark("moe_gemm", _q0, _opt_ev())
             return _y * sa.unsqueeze(-1)
 
         if _acc is not None:
@@ -1281,12 +1293,16 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
             _acc["gemm"] += time.perf_counter() - _tk[0]
         if _acc is not None:
             _tk[0] = time.perf_counter()
+        _sc0 = _opt_ev()
+        if _sc0 is not None:
+            _sc0.record()
         if _fuse:
             _scatter_batch_merged(out, y, batch, order, flat_w, K)
         else:
             for j, (e, o0, cj) in enumerate(batch):
                 sel_tok = order[o0:o0 + cj]
                 out.index_add_(0, sel_tok // K, y[j, :cj].float() * flat_w[sel_tok].unsqueeze(-1))
+        _opt_mark("moe_scatter", _sc0, _opt_ev())
         if _acc is not None:
             _acc["scat"] += time.perf_counter() - _tk[0]
             print(f"[step] gn={gn} Mmax={Mmax} fast={int(_fast)} "
@@ -2497,6 +2513,17 @@ def _samp_report() -> None:
 
 
 _OPT = {"items": [], "on": None}
+
+
+def _opt_ev():
+    """J384：`OP_TIMING=1` 时返回一个 device event，否则 None（零开销）。"""
+    return torch.musa.Event(enable_timing=True) if _OPT.get("on") else None
+
+
+def _opt_mark(label, ev0, ev1):
+    if ev0 is not None and ev1 is not None:
+        ev1.record()
+        _OPT["items"].append((label, ev0, ev1, 0.0))
 
 
 def _install_op_timing() -> None:
