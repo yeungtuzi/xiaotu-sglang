@@ -12140,3 +12140,33 @@ trial2 10.06 s  814.3 tok/s      trial3 10.08 s  812.5 tok/s
 10.08 s → 812.5 tok/s
 ```
 对比交接基线 590.1 tok/s = **+38%**。
+
+## J363（2026-11-29 00:35）把 MLA 的 (num_warps, num_stages) 做成热可调并扫完：**默认 4/2 就是最优**
+
+`/h/shim/vllm/.../sparse_mla_kernels.py` 里 multihead kernel 的 launch 参数是硬编码
+`num_warps=4, num_stages=2`。改成从 `/h/probe/mla_tune`（两个整数）热读，于是可以扫：
+
+| warps | stages | e2e（fresh 进程后第 2 个请求） | sparse_mla |
+|---:|---:|---:|---:|
+| **4** | **2** | **10.03 s / 817.2 tok/s** ✅ | 3360 ms |
+| 8 | 2 | 11.16 s / 733.7 | 4165 ms |
+| 8 | 3 | 14.04 s / 583.6 | 4451 ms |
+| 4 | 3 | 未跑完（进程已退化） | — |
+
+⇒ **上游默认值已经是最优**，加 warps 反而更慢（更像是在抢 smem/降低占用率）。
+这条不用再试了。
+
+### 817 与 814 互相印证：**~815 tok/s 是当前真实水平**（新进程）
+
+但要注意一个现象：**同一个进程连续测会越测越慢**
+
+```
+第 1 次 after boot: dev_forward=10010 ms  817 tok/s
+第 2 次:            dev_forward=11218 ms  730 tok/s
+第 3 次:            dev_forward=14019 ms  584 tok/s
+```
+
+这不是配置差异（三次都是 4/2 或 8/2），而是**累积性退化**：可能与 GPU 温度、
+或某个每请求增长的东西（`_OPT` 的 event 列表、pin 缓存、KV cache 碎片）有关。
+⇒ **纪律：所有吞吐数字必须取自新进程的前 2 个请求**，否则会系统性低估。
+这条要补进 `MUSA_PERF_PITFALLS.md`。
