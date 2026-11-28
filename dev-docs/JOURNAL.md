@@ -12593,3 +12593,46 @@ else:                            # 否则走 index_select —— 每批 1.13 GB 
 
 ⚠️ 必须先建立**正确性校验**再上：counts=0 的专家参与了 bmm，若 scatter 的跳过条件写错会静默算错。
 验证方式：同一 id 请求改前/改后各跑一次，比对生成 token（或至少比对输出 logits/top-k）。
+
+## J378/J379（2026-11-29 02:55）实现了 gather 修复；但**容器意外退出 + 宿主负载飙升**，验证中断
+
+### 已实现（默认关闭，未验证）
+
+`_bmm_compute_chunk` 里加 `MOE_DENSE_ROWS=1`：把批内的"洞"填满 ——
+
+```python
+if tasks and _env("MOE_DENSE_ROWS", "0") == "1" and pre is None:
+    _i0, _i1 = min(_ids), max(_ids)
+    tasks = [(e, offs_l[e], counts_l[e]) for e in range(_i0, _i1 + 1)]
+```
+
+填洞后 `_rows` 连续 ⇒ 命中 `_fast` 零拷贝分支 ⇒ 应省掉 126 ms/层的权重 gather。
+counts=0 的专家 M=0、`index_add_` 空索引是 no-op，理论上安全。**但还没做正确性校验**。
+
+### 中断原因：容器 `sgl52run` 自己 Exited(0)
+
+```
+sgl52run Exited (0) About a minute ago
+```
+已用 `docker start sgl52run` 恢复（`/h` 内容完好，`xts_env` 未丢）。
+但**恢复后同样配置明显变慢**：
+
+| | 容器重启前 | 重启后 |
+|---|---:|---:|
+| warm | 10.0 s / **815 tok/s** | 13.5 s / **606 tok/s** |
+| cold | 60 s | **137 s** |
+
+同时宿主 `uptime` 显示 **load average 21–27**（GPU0 那边还有别的 agent 在跑）。
+⇒ 这台机器现在是**噪声/降级状态**，此刻的吞吐数字与之前的不可比。
+
+### 纪律（补一条）
+
+**取数前先看宿主负载**：`uptime` 的 1 分钟负载 > 10 时不要报吞吐数字；
+容器 Exited 后重启必须重新做"冷启动 → 2 个 warm 请求"基线，不能沿用旧基线。
+
+### 下一轮
+
+1. 先确认宿主负载恢复 → 重做基线；
+2. 用 `probe/gen_check.py`（还没跑通，需查为什么无输出）做 **MOE_DENSE_ROWS 的正确性校验**：
+   temperature=0、同一 prompt，dense off/on 两次输出必须逐字相同；
+3. 校验通过后再谈 A/B 提速（预期 -126 ms/层）。

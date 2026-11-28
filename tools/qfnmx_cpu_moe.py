@@ -1107,6 +1107,16 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
                 c -= n
         elif c > 0:
             tasks.append((e, o0, c))
+    # J378：把批内的"洞"填满 —— 让 _rows 连续，从而命中下面的 `_fast` 零拷贝分支。
+    # 背景（J377）：tasks 只装 counts>0 的专家，命中集合的行号中间有洞，
+    # 于是 `_fast` 永不成立，每批退化成 1.13 GB 的 index_select（21 ms × 6 批 = 126 ms/层）。
+    # 填洞后 batch 略大（~50 → 64 个专家，GEMM 多 ~28% ≈ +3 ms/层），
+    # 但省掉 126 ms/层的 gather。counts=0 的专家 M=0、scatter 里 index_add_ 空索引是 no-op。
+    if tasks and _env("MOE_DENSE_ROWS", "0") == "1" and pre is None:
+        _ids = [t[0] for t in tasks]
+        _i0, _i1 = min(_ids), max(_ids)
+        if _i1 - _i0 + 1 > len(tasks):
+            tasks = [(e, offs_l[e], counts_l[e]) for e in range(_i0, _i1 + 1)]
     batches = [tasks[b0:b0 + n_max] for b0 in range(0, len(tasks), n_max)]
     batches.extend([t] for t in big)
     _fuse = _env("MOE_FUSE", "0") == "1"
