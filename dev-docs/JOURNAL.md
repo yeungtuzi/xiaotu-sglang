@@ -10606,3 +10606,38 @@ Config does not support fused shared expert(s). Shared experts fusion optimizati
 3. 若 shared expert 是 fp8 权重（非 fp4），则用 `_quant_rows` + `_bmm_fp8` 直接算，不经过 LUT；
 4. 预期：225 ms → 与其它专家同量级（**5–15 ms/层**）⇒ 20 层省 **≈4.2 s**
    （13.9 s → ~9.7 s ≈ **845 tok/s**），且这只是第一刀。
+
+## J312（2026-11-28）PF_PIPE 预取流水已实现但**受显存限制无法启用**；基线复核 588.9 tok/s
+
+### 本轮做了什么
+
+1. 实现 `PF_PIPE`：chunk 级「copy(k+1) ∥ compute(k)」双槽流水（独立 copy stream + 每槽 event），
+   只覆盖热路径（`_bmm_n>0` 且权重已 pinned），非 PF 路径零改动；
+2. 三次启动实测，每次都在热身阶段被 OOM 打死，traceback 指向
+   `_dbuf_state`（`qfnmx_cpu_moe.py:606`）里的 `torch.empty(nbytes)`：
+   ```
+   torch.OutOfMemoryError: MUSA out of memory. Tried to allocate 6.25 GiB.
+   GPU 0 total 79.91 GiB, free ≈6 GiB
+   ```
+3. 回退到 J299/J305 的已知良好模块后复核：
+   ```
+   run1 162.1（首请求，含 lazy pinning）→ run2 503.5 → run3 561.6 → run4 588.9 tok/s，进程存活
+   ```
+
+### 结论（两条硬约束）
+
+- **显存是硬闸门**：`MEMFRAC=0.50` 时 8192 请求运行中只剩 ~6 GB 空闲；
+  PF 要多 2×1.13 GB 槽缓冲 ⇒ 直接 OOM。要测 PF 必须先给基线腾出 ≥4 GB；
+- **未 pinned 的首请求会瞬时申请 6.25 GiB**（整层 staging）⇒ 也是 OOM 源；
+  正解是**在请求路径外预热 pinning**，而不是靠运行中 lazy pin。
+
+### 下一步（下轮直接执行）
+
+1. 基线瘦身：`GPU_PREFILL_CHUNK=32` + `BMM_CHUNK=32` + `MEMFRAC=0.45`（缓冲从 ~6 GB 降到 ~2.5 GB）；
+2. 把 pinning 提到**请求前**（首次 `cpu_moe_forward` 之外触发，或启动后跑一个 1024 预热请求）；
+3. 再开 `PF_PIPE=1` 做 A/B，验证「copy(k+1) ∥ compute(k)」能否把 124 ms/层的 DMA 隐藏掉。
+
+### 产物
+
+- PF 实现已存为补丁：`patches/pf_pipe_wip_2026-11-28.patch`（111 行）；
+- 模块已回退到 `680085d` 版本（稳定基线）。

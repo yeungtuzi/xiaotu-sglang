@@ -1,0 +1,103 @@
+diff --git a/tools/qfnmx_cpu_moe.py b/tools/qfnmx_cpu_moe.py
+index 26985f8..cc80b25 100644
+--- a/tools/qfnmx_cpu_moe.py
++++ b/tools/qfnmx_cpu_moe.py
+@@ -940,6 +940,98 @@ def gpu_moe_forward_bulk(layer, hidden_states: torch.Tensor, topk_output):
+         _offs = torch.cat([_counts.new_zeros(1), _counts.cumsum(0)])
+         _counts_l = _counts.tolist()
+         _offs_l = _offs.tolist()
++    # J310：PF_PIPE —— chunk 级 DMA 预取与计算重叠（只做增量，不改现有非 PF 路径）
++    #
++    # 旧循环：copy(k) → wait → compute(k)，DMA 与 compute 串行，124 ms/层的搬运无法隐藏。
++    # 本路径：copy(k+1) 在 compute(k) 之前发出（独立 copy stream + 双槽），
++    #        compute(k) 只 wait 自己的 DMA 事件 ⇒ copy(k+1) ∥ compute(k)。
++    _pf_on = (_env("PF_PIPE", "0") == "1" and _bmm_n > 0)
++    _pf_p13 = _pinned_weight(layer, "w13") if _pf_on else None
++    _pf_p2 = _pinned_weight(layer, "w2") if _pf_on else None
++    _pf_on = _pf_on and _pf_p13 is not None and _pf_p2 is not None
++    if _pf_on:
++        _pf_per = layer.w13_weight[0].numel() + layer.w2_weight[0].numel()
++        _pf_span = 0
++        for _i0 in range(0, len(experts), chunk):
++            _g0 = experts[_i0:_i0 + chunk]
++            _pf_span = max(_pf_span, _g0[-1] - _g0[0] + 1)
++        _pf_st = _dbuf_state(device, _pf_span * _pf_per)
++        _pf_stream = _pf_st["stream"]
++        _pf_gpus = _pf_st["gpus"]
++        _pf_nslot = len(_pf_gpus)
++        _pf_ev = [torch.musa.Event() for _ in range(_pf_nslot)]
++        _pf_done = [torch.musa.Event() for _ in range(_pf_nslot)]
++
++        def _pf_scale(_which, _w, _lo, _hi):
++            _sc = getattr(layer, "w13_weight_scale_inv" if _which == "w13" else "w2_weight_scale_inv", None)
++            if _sc is None:
++                return None, None
++            if _env("PIN_SCALES", "0") == "1":
++                _o = _pinned_scale_u8(layer, _which)[_lo:_hi]
++            else:
++                _scs = _sc[_lo:_hi]
++                _o = _scale_to_u8(_w.reshape(-1, _w.shape[-1]), _scs.reshape(-1, _scs.shape[-1]))
++            return _o, tuple(_w.shape[:-1]) + (_o.shape[-1],)
++
++        def _pf_issue(_i, _e0, _e1):
++            _grp = experts[_e0:_e1]
++            _lo, _hi = min(_grp), max(_grp) + 1
++            _w13h = layer.w13_weight[_lo:_hi]
++            _w2h = layer.w2_weight[_lo:_hi]
++            _s13g, _s13s = _pf_scale("w13", _w13h, _lo, _hi)
++            _s2g, _s2s = _pf_scale("w2", _w2h, _lo, _hi)
++            _b13 = _w13h.numel()
++            _b2 = _w2h.numel()
++            _slot = _i % _pf_nslot
++            _gb = _pf_gpus[_slot]
++            _g13 = _gb[:_b13].view(_w13h.dtype).view(_w13h.shape)
++            _g2 = _gb[_b13:_b13 + _b2].view(_w2h.dtype).view(_w2h.shape)
++            with torch.musa.stream(_pf_stream):
++                if _i >= _pf_nslot:
++                    _pf_stream.wait_event(_pf_done[_slot])
++                _g13.copy_(_pf_p13[_lo:_hi], non_blocking=True)
++                _g2.copy_(_pf_p2[_lo:_hi], non_blocking=True)
++                _pf_ev[_slot].record(_pf_stream)
++            return {"slot": _slot, "grp": _grp, "lo": _lo, "g13": _g13, "g2": _g2,
++                    "s13g": _s13g, "s13s": _s13s, "s2g": _s2g, "s2s": _s2s}
++
++        def _pf_run(_p):
++            torch.musa.current_stream().wait_event(_pf_ev[_p["slot"]])
++            _s13d = (_p["s13g"].to(device, non_blocking=_p["s13g"].is_pinned()).view(*_p["s13s"])
++                     if _p["s13g"] is not None else None)
++            _s2d = (_p["s2g"].to(device, non_blocking=_p["s2g"].is_pinned()).view(*_p["s2s"])
++                    if _p["s2g"] is not None else None)
++            for _b0 in range(0, len(_p["grp"]), _bmm_n):
++                _bmm_compute_chunk(layer, xb, out, flat_w, K, _order, _offs_l, _counts_l,
++                                   _p["grp"][_b0:_b0 + _bmm_n], _p["lo"],
++                                   _p["g13"], _p["g2"], _s13d, _s2d, H, I, _bmm_n)
++            _pf_done[_p["slot"]].record()
++
++        _pf_pend = None
++        _pf_i = 0
++        for _e0i in range(0, len(experts), chunk):
++            _p = _pf_issue(_pf_i, _e0i, min(_e0i + chunk, len(experts)))
++            _pf_i += 1
++            if _pf_pend is not None:
++                _pf_run(_pf_pend)
++            _pf_pend = _p
++        if _pf_pend is not None:
++            _pf_run(_pf_pend)
++        if _phase_on:
++            print(f"[phase] T={T} pf_pipe=1 chunks={_pf_i} "
++                  f"wall={(time.perf_counter() - _phase_t0) * 1000.0:.1f}ms", flush=True)
++        return out.to(hidden_states.dtype)
++
++    # J311：未 pinned 时 staging 会一次性申请整块 ~6.3 GiB（实测多次 OOM 打死进程）。
++    # 检测到未 pinned 就把 chunk 压到 16（瞬时缓冲 ~1.6 GiB），pinning 生效后自然回到 64。
++    _pg13 = _pinned_weight(layer, "w13")
++    _pg2 = _pinned_weight(layer, "w2")
++    if _pg13 is None or _pg2 is None:
++        if chunk > 16:
++            chunk = 16
++            _bmm_n = min(_bmm_n, chunk) if _bmm_n > 0 else _bmm_n
++            if _env("PIN_DBG", "0") == "1":
++                print(f"[pin] L={getattr(layer,'layer_id',-1)} unpinned -> chunk=16", flush=True)
+     e0 = 0
+     while e0 < len(experts):
+         e1 = min(e0 + chunk, len(experts))
