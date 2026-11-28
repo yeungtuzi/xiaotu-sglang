@@ -12487,3 +12487,35 @@ key = id(device)          # ← 错
 让等待粒度降到 21 ms。这是下一轮的方向；本轮不改了。
 
 **默认仍关闭**（`MOE_LAYER_PREFETCH=0`）。
+
+## ⭐ J376（2026-11-29 02:24）热切换 A/B 不可行（会崩）+ 进程间方差 ±4%
+
+### 热切换扫描失败
+
+写了 `patches/sweep_hot.sh` 想一次跑 6 档（DENSE_ALL / MOE_FUSE / chunk / bmm chunk），
+结果只有第一档出了数，之后服务直接崩：
+
+```
+deepseek_v4.py:2885 _forward_prepare
+  qfnmx_cpu_moe.py:2538 _fn → _e1.record()
+RuntimeError: MUSA error: an illegal memory access was encountered
+```
+
+（栈又是异步报错的落点，不是真凶。）**结论：这些是结构性开关，只能在新进程里改**——
+与 J 早期记录的"热切换 GPU_PREFILL_DEPTH / MOE_FP8 会把进程搞成极慢状态"一致。
+⇒ **以后任何 DENSE_ALL / MOE_FUSE / chunk / bmm 的 A/B 都必须新起进程**，别想省时间。
+
+### 进程间方差：同一配置 757 ~ 818 tok/s（±4%）
+
+新进程、同一 env、同一模型：
+
+| 轮次 | warm 结果 |
+|---|---|
+| j372 | 814.4 / **818.3** |
+| j375 | **817.9** / 814.2 |
+| j376 | 761.8 / 757.3 |
+
+⇒ **报数必须给区间**：当前水平 **757–818 tok/s（典型 ~790）**，
+相对交接 590.1 是 **+28% ~ +39%**。之前只报 818 是偏乐观的。
+
+方差来源未定（GPU 与 GPU0 上的其他 agent 共享整卡电源/散热、每次启动的 KV/权重显存布局不同）。
