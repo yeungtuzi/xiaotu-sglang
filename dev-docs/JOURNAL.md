@@ -11909,3 +11909,44 @@ DeepseekV2MoE=1.0、DeepseekV2MLP=0.5` ⇒ 20 层合计约 0.36 s。
 `run_attn_hc` / `run_ffn_hc` / `hc_pre` / `hc_post` / `MoeRowTransport.__init__`+`return_output`，
 各记一对 device event，下一次调用时算 `elapsed_time`（无需额外同步）。
 拿到这四段之后，7.24 s 就能切成确定的几块——这比继续猜有用。
+
+## ⭐⭐⭐ J357（2026-11-28 23:35）**真正的第一大项是 attention 路径，不是 MoE**
+
+`[cls-t]`（`_timed_call` 的每模块累计，单位 ms，`MOE_SKIP=1` 那一轮，总 7206.6）：
+
+```
+[cls-t] tot=7206.6  MQALayer=7092.3  DeepseekV2MoE=39.9  DeepseekV2MLP=21.0
+        RowParallelLinear=13.7  ReplicatedLinear=12.3  RMSNorm=7.8
+        MergedColumnParallelLinear=6.3  ColumnParallelLinear=6.0
+        MoEGate=2.4  Engram=1.7  FusedMoE=1.5  EngramHasher=1.1
+```
+
+**`MQALayer = 7092 ms`，占非 MoE 设备时间的 98%。**
+
+### 全局账（单请求 T=8192，device 口径）
+
+| 项 | 时间 | 占比 |
+|---|---:|---:|
+| **attention 路径（MQALayer：indexer + sparse MLA + store）** | **7.09 s** | **66%** |
+| MoE（含 6.8 GB/层 DMA） | 3.57 s | 33% |
+| engram / MLP / 其它 | ~0.15 s | 1% |
+| 合计 | 10.81 s | |
+
+⚠️ 注意 `[step-t]` 里的 `attn=120 ms` 是另一套 hook（只计一部分），**不要用它算 attention 的账**；
+以 `[cls-t]` 的 `MQALayer` 为准。
+
+### 这也解释了为什么前 5 轮全在 MoE 上白忙
+
+MoE 最多只能贡献 3.57 s 的改善空间；即使 MoE 全免费，也只能到 1130 tok/s（J356 实测）。
+要 2000 tok/s（4.1 s），**必须把 attention 路径从 7.09 s 砍到 ~1 s**。
+
+### attention 路径内部待拆（下一轮）
+
+`deepseek_v4.py::MQALayer.forward` 里依次是：
+1. `_forward_prepare` → `_compute_kv_to_cache`（`set_swa_key_buffer_radix_fused_norm_rope` → 已融合的 kstore）
+2. `_forward_prepare` → `forward_low_ratio_sources` → `_low_ratio_index_topk`
+   → `dsv4/v41_indexer/full_topk.py::topk_prefill` → **`_torch_prefill`（Python 逐 chunk 循环 + `torch.topk`）**
+   ← **这就是用户说的"torch 纯软件算子"，也是 TileLang/融合 kernel 的第一候选**
+3. `flash_mla_sparse_fwd_musa`（真正的稀疏 MLA）
+
+拆法同 J355：在这三个边界各夹一对 device event。
