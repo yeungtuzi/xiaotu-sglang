@@ -11436,3 +11436,47 @@ if os.environ.get("QFNMX_STORE_V4_CHECK", "0") == "1":   # J338 起默认关
 
 `[wall] moe=335 ms/层`（FP8 路径是 480–515），但**DMA 翻倍**（13.6 GB/层），
 冷启动 66.9 s、warm 单请求 >4 min 才 1 个 trial ⇒ **不可用**，仅作为二分手段。
+
+## ⭐ J339（2026-11-28 21:35）回答「KV 写入能不能做成融合算子」：**能，而且三处里已有两处写好，只是全被默认关掉了**
+
+### 现状：一个 KV 写入要 ~10–13 次 eager launch
+
+`qfnmx_musa_ops.py::fused_k_norm_rope_store_musa`（默认路径）：
+
+```
+v = kv.to(f32)                     # 1
+var = v.pow(2).mean(...)           # 2~3
+normed = (v*rsqrt).to(dtype)       # 2
+normed = normed * kv_weight        # 1
+apply_rotary_emb_triton(切片)       # 1~2
+store_v4(normed, ...)              # 6 (torch) + 1 (scatter)
+```
+
+### 已经写好的两个融合版本（都在 `kernels/ops/kvcache/`）
+
+| 文件 | 融合程度 | 现状 |
+|---|---|---|
+| `qfnmx_store_fused.py::_scatter_kernel` | torch 量化 + **1 个 Triton 散射 kernel**（替代逐字节赋值） | 未被调用 |
+| `qfnmx_kstore_fused.py::_k_store` | **全融合**：带 weight 的 RMSNorm + RoPE + fp8 量化 + ue8m0 block scale + 分页写入，**1 个 kernel 顶 ~10 次 launch** | `XTS_KSTORE_FUSED=1`，默认 0 |
+
+两者都是 J235 写的，JOURNAL 8498 行还明确写着"**默认关，验证过的加速路径**"。
+
+### 为什么一直没生效（同一个坑，第三次）
+
+这些开关读的是 `os.environ`，而 **scheduler 是 launcher 再 exec 出来的子进程，
+`/proc/<sched>/environ` 里 `XTS_*` 变量个数 = 0** ⇒ 我在命令行上写 `env XTS_...=1 bash launch_pf1.sh`
+从来都没传进去过。
+
+### 本轮已翻转的三个默认值（都留了备份）
+
+1. `qfnmx_store_v4.py`：`STORE_V4_VECTOR` 0 → **1**（逐 token 循环 → 向量化，86% → 12%）
+2. `qfnmx_store_v4.py`：4 个边界检查 → `QFNMX_STORE_V4_CHECK=1` 才做（去掉每层 4 次流水线排空）
+3. `qfnmx_musa_ops.py`：`KSTORE_FUSED` 0 → **1**（KV 写入 ~10 次 launch → 1 次）
+   备份 `.bak_j339`
+
+### 可继续往下融的空间（还没做）
+
+- 向量化版仍在 Python 里拼 `data_base[:,None] + cols[None,:]`（8192×576 的 int64 索引张量，约 37 MB/层）；
+  全融合 kernel 里这些偏移在 device 上算，可省掉；
+- `store_fused` 的量化还是 6 个 torch kernel，可以并进 `_k_store`；
+- 再进一步：把 K/V 两个 store 合成一个 kernel（V 侧无 RoPE）。
