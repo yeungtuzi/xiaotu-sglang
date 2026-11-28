@@ -11480,3 +11480,56 @@ store_v4(normed, ...)              # 6 (torch) + 1 (scatter)
   全融合 kernel 里这些偏移在 device 上算，可省掉；
 - `store_fused` 的量化还是 6 个 torch kernel，可以并进 `_k_store`；
 - 再进一步：把 K/V 两个 store 合成一个 kernel（V 侧无 RoPE）。
+
+## ⭐ J340（2026-11-28 21:45）开融合 kstore 的实测：**能跑，但 3 个请求后踩内存**；顺带发现仪器化一直被硬开着
+
+### 实测
+
+`launch_pf1.sh` 里把 `XTS_KSTORE_FUSED` 改 1（同时 `STEP/PHASE/MOE_TIMING` 改 0），重启：
+
+```
+trial1(cold) 58.28 s 140.6
+trial2       14.68 s 557.9
+trial3       10.90 s 751.6   ← 与历史最好持平
+然后 —— 服务挂：illegal memory access
+```
+
+**栈（这次非常干净，直接指到融合 kernel）**：
+
+```
+deepseek_v4_memory_pool.py:2412 set_swa_key_buffer_radix_fused_norm_rope
+  → norm_rope.py:338 fused_k_norm_rope_flashmla
+  → qfnmx_musa_ops.py:130 fused_k_norm_rope_store_musa
+  → qfnmx_kstore_fused.py:79 k_norm_rope_store
+      if bool(neg.any()):
+RuntimeError: MUSA error: an illegal memory access was encountered
+```
+
+`bool(neg.any())` 只是**下一个同步点**（MUSA/ROCm 的异步报错惯例），真正的越界在它前面那个
+`_k_store` kernel 里。JOURNAL 9262 行早就记过同一条链（"长序列下 set_swa_key_buffer_radix_fused
+→ fused_k_norm_rope_store_musa 发生非法访存"）——所以这个融合 kernel **当年就是因为这个被关掉的**，
+不是没验证过速度，而是有越界 bug。
+
+⇒ 已把 `XTS_KSTORE_FUSED` 改回 **0**。要用它必须先修 `_k_store` 的越界。
+
+### 顺带：仪器化三个开关一直被硬编码打开
+
+`launch_pf1.sh` 原本：
+
+```
+export XTS_STEP_TIMING=1     # 每个 batch 打一行 [step]（含 _counts.tolist() 同步）
+export XTS_PHASE_TIMING=1    # 每个 chunk 记 2 个 event，flush 时 elapsed_time()
+export XTS_MOE_TIMING=1      # 每次 MoE 调用做一次 d2h 同步
+```
+
+**这三个都是纯仪器化，且 `MOE_TIMING` 每次 MoE 调用都要一次 device→host 同步**
+（会切碎异步流水线）。本轮已全部改成 0（备份 `launch_pf1.sh.bak_j340`）。
+
+### 下一步（修 `_k_store` 越界）的候选点
+
+- `tl.store(flat_ptr + db + gg, ...)`：`gg` 最大 8×64=512 > NOPE=448，虽然有 `gg < NOPE` 掩码，
+  但 `q` 的形状是 [8,64]，掩码是 [8,64]，写入偏移 `db + gg` 对 448..511 的项被掩掉 —— 需确认掩码确实生效；
+- rope 部分 `tl.store(flat_ptr + db + NOPE + br)`，`br` 用 `tl.arange(0, ROPE_B)`，需确认 ROPE_B=128 与 `.to(uint16)` 的 2 倍关系；
+- `kv_ptr` 侧：`tl.load(kv_ptr + off*D + gg, mask=gg<NOPE)` 当 D=512、gg 达 511 时越界但被掩掉；
+- 最省事的验证：在 GPU2 上用 `probe/` 造一个 T=8192、slots 充足的 cache 直接调
+  `k_norm_rope_store`，和 `store_v4` 逐字节对比（JOURNAL 9402 行做过同类对比，可复用脚本）。
