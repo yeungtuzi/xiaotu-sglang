@@ -12666,3 +12666,39 @@ PID     USER      S  %CPU   %MEM   TIME+      COMMAND
 
 本轮**没有产生任何可信数字**，也没有打开 `MOE_DENSE_ROWS`（未验证的改动不启用）。
 按纪律：等宿主负载回落（load < 10）后再重做冷启动基线 + `MOE_DENSE_ROWS` 校验。
+
+## J381（2026-11-29 03:24）`MOE_DENSE_ROWS` 首次实测：**形状不匹配直接崩**，实现有错，已关闭
+
+### 事实
+
+- 服务恢复（`health=200`，注意**容器重启后要 ~5 分钟才真正就绪**，因为 engram 的 page cache 被丢了）；
+- A/B 里 `off1` 正常：**761.2 / 755.0 tok/s**（与当前降级环境的水平一致）；
+- 切到 `MOE_DENSE_ROWS=1` 后**第二个请求就崩**：
+
+```
+RuntimeError: The expanded size of the tensor (512) must match the existing size (617)
+at non-singleton dimension 0.  Target sizes: [512...
+```
+
+### 为什么会崩（我的实现错在哪）
+
+我按 **整个 group 的 id 跨度** 填洞：
+
+```python
+_ids = [t[0] for t in tasks]; _i0, _i1 = min(_ids), max(_ids)
+tasks = [(e, offs_l[e], counts_l[e]) for e in range(_i0, _i1 + 1)]   # ← 617 个
+```
+
+若命中专家的 id 跨度是 105..721，`tasks` 就有 **617 项**，随后再按 `n_max=64` 切批，
+但下层缓冲（`_bmm_buffers(dev, n_max, ...)`、`_exp_bufs(gn)`）是按「一批 ≤ n_max 个专家」设计的，
+于是 `517/617` 这种尺寸直接撞上断言。
+
+**正确做法**：洞只在**单个 n_max 窗口内**填（每个窗口内 id 连续即可命中 `_fast`），
+即先按 id 排序命中专家、再按 id 窗口 `[w, w+n_max)` 生成 task（窗口内缺失的 id 用 counts=0 补齐），
+而不是在整个 group 上填。这样每批 ≤ n_max 个专家，缓冲假设不变。
+
+### 结论
+
+- `MOE_DENSE_ROWS` **默认关闭**（代码里保留，未修复前不要开）；
+- 本轮无提速；可信口径仍是 **757–818（典型 ~790）**，降级环境里约 **755–761**；
+- 服务已死、GPU1 = 0 MiB（干净）。下次重启记得留足 ~5 分钟 warmup。
