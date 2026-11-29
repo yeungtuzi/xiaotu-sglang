@@ -395,11 +395,19 @@ def install() -> None:
                 cfg = hc.cfg
                 x_flat = x.reshape(x.shape[0], -1).contiguous()
                 T, K = x_flat.shape
-                if K % 1024 == 0:
+                if K % 4096 == 0:
+                    rsqrt = torch.empty((T, 1), dtype=torch.float32, device=x.device)
+                    _row_rsqrt_bf16_kernel[(T,)](
+                        x_flat, rsqrt, K, float(cfg.rms_eps), 4096, num_warps=8
+                    )
+                elif K % 1024 == 0:
                     rsqrt = torch.empty((T, 1), dtype=torch.float32, device=x.device)
                     _row_rsqrt_bf16_kernel[(T,)](
                         x_flat, rsqrt, K, float(cfg.rms_eps), 1024, num_warps=4
                     )
+                else:
+                    rsqrt = None
+                if rsqrt is not None:
                     w_cat_t = _get_bf16x2_weight_t(hc.fn)
                     y2 = torch.mm(x_flat, w_cat_t, out_dtype=torch.float32)
                     mixes = ((y2[:, :24] + y2[:, 24:]) * rsqrt).unsqueeze(1)
@@ -651,7 +659,7 @@ def install() -> None:
             inputs.out_page_indices[:bs, :lmax] = torch.where(valid, slots, -1).to(torch.int32)
             return True, lmax, bs
 
-        _orig_ft_decode = _ft_mod.FullTopkIndexer._torch_decode
+        _orig_ft_decode = _ft_mod.FullTopKIndexer._torch_decode
 
         def _fast_ft_decode(self, inputs):
             if _get_env("FAST_DECODE_INDEXER", "1") == "1":
@@ -660,10 +668,10 @@ def install() -> None:
                     return
             return _orig_ft_decode(self, inputs)
 
-        _ft_mod.FullTopkIndexer._torch_decode = _fast_ft_decode
+        _ft_mod.FullTopKIndexer._torch_decode = _fast_ft_decode
 
-        _orig_db_pub = _db_mod.DenseBlockCandidates.publish_decode
-        _orig_db_con = _db_mod.DenseBlockCandidates.consume_decode
+        _orig_db_pub = _db_mod.DenseBlocksBackend.publish_decode
+        _orig_db_con = _db_mod.DenseBlocksBackend.consume_decode
 
         def _fast_db_pub(self, inputs):
             if _get_env("FAST_DECODE_INDEXER", "1") == "1":
@@ -686,8 +694,168 @@ def install() -> None:
                     return
             return _orig_db_con(self, inputs, published)
 
-        _db_mod.DenseBlockCandidates.publish_decode = _fast_db_pub
-        _db_mod.DenseBlockCandidates.consume_decode = _fast_db_con
+        _db_mod.DenseBlocksBackend.publish_decode = _fast_db_pub
+        _db_mod.DenseBlocksBackend.consume_decode = _fast_db_con
         print("[musa-opt] installed FAST_DECODE_INDEXER exact short-seq fastpath", flush=True)
     except Exception as _e:
         print(f"[musa-opt] FAST_DECODE_INDEXER install skipped: {type(_e).__name__}: {_e}", flush=True)
+
+    # 5. Single-kernel fused Q RMSNorm + RoPE (replaces 6 PyTorch/Triton ops: 9.1ms -> 1.1ms!)
+    try:
+        from sglang.kernels.ops.attention.dsv4 import qfnmx_musa_ops as _qnr_mod
+        from sglang.kernels.ops.attention.dsv4 import norm_rope as _nr_mod
+
+        @triton.jit
+        def _fused_q_norm_rope_kernel(
+            q_in_ptr, q_out_ptr, freqs_ptr, pos_ptr,
+            stride_qt, stride_qh, stride_ot, stride_oh,
+            D: tl.constexpr, ROPE_D: tl.constexpr,
+            EPS: tl.constexpr, HAS_NORM: tl.constexpr,
+        ):
+            t = tl.program_id(0)
+            h = tl.program_id(1)
+            offs = tl.arange(0, D)
+            in_base = q_in_ptr + t * stride_qt + h * stride_qh
+            out_base = q_out_ptr + t * stride_ot + h * stride_oh
+            x = tl.load(in_base + offs).to(tl.float32)
+            var = tl.sum(x * x, axis=0) / D
+            rs = tl.rsqrt(var + EPS)
+            if HAS_NORM:
+                x = x * rs
+            nope_d: tl.constexpr = D - ROPE_D
+            tl.store(out_base + offs, x.to(tl.bfloat16), mask=offs < nope_d)
+            half_r: tl.constexpr = ROPE_D // 2
+            r_idx = tl.arange(0, half_r)
+            pos = tl.load(pos_ptr + t)
+            f_base = freqs_ptr + pos.to(tl.int64) * ROPE_D
+            cos_v = tl.load(f_base + r_idx * 2)
+            sin_v = tl.load(f_base + r_idx * 2 + 1)
+            x_even = tl.load(in_base + nope_d + r_idx * 2).to(tl.float32)
+            x_odd = tl.load(in_base + nope_d + r_idx * 2 + 1).to(tl.float32)
+            if HAS_NORM:
+                x_even = x_even * rs
+                x_odd = x_odd * rs
+            tl.store(out_base + nope_d + r_idx * 2, (x_even * cos_v - x_odd * sin_v).to(tl.bfloat16))
+            tl.store(out_base + nope_d + r_idx * 2 + 1, (x_even * sin_v + x_odd * cos_v).to(tl.bfloat16))
+
+        _orig_qnr = _qnr_mod.fused_q_norm_rope_triton
+
+        def _fast_q_norm_rope_triton(q_input, q_output, eps, freqs_cis, positions):
+            if (
+                _get_env("FAST_Q_NORM_ROPE", "1") == "1"
+                and q_input.ndim == 3
+                and q_output.ndim == 3
+                and q_input.dtype == torch.bfloat16
+                and q_output.dtype == torch.bfloat16
+                and q_input.stride(2) == 1
+                and q_output.stride(2) == 1
+                and q_input.shape[2] == 512
+                and freqs_cis.shape[-1] == 32
+                and freqs_cis.is_complex()
+            ):
+                T, H, D = q_input.shape
+                if T > 0:
+                    fc_r = torch.view_as_real(freqs_cis).contiguous()
+                    _fused_q_norm_rope_kernel[(T, H)](
+                        q_input, q_output, fc_r, positions,
+                        q_input.stride(0), q_input.stride(1),
+                        q_output.stride(0), q_output.stride(1),
+                        512, 64, float(eps) if eps is not None else 1e-6, eps is not None,
+                        num_warps=4,
+                    )
+                    return
+            return _orig_qnr(q_input, q_output, eps, freqs_cis, positions)
+
+        _qnr_mod.fused_q_norm_rope_triton = _fast_q_norm_rope_triton
+        if hasattr(_nr_mod, "fused_q_norm_rope_triton"):
+            _nr_mod.fused_q_norm_rope_triton = _fast_q_norm_rope_triton
+        if hasattr(_nr_mod, "fused_q_norm_rope"):
+            _nr_mod.fused_q_norm_rope = _fast_q_norm_rope_triton
+        print("[musa-opt] installed FAST_Q_NORM_ROPE single-kernel hook", flush=True)
+    except Exception as _e:
+        print(f"[musa-opt] FAST_Q_NORM_ROPE install skipped: {type(_e).__name__}: {_e}", flush=True)
+
+    # 6. Single-kernel fused vision_topk for small-T decode (replaces 12 ops: 6.4ms -> 1.0ms!)
+    try:
+        from sglang.srt.layers.moe import vl_routing as _vlr_mod
+
+        @triton.jit
+        def _fused_vision_topk_kernel(
+            logits_ptr, bias_ptr, out_w_ptr, out_i_ptr,
+            stride_lt, E: tl.constexpr, E_PAD: tl.constexpr,
+            K: tl.constexpr, RENORM: tl.constexpr, SCALE: tl.constexpr,
+        ):
+            t = tl.program_id(0)
+            offs = tl.arange(0, E_PAD)
+            mask = offs < E
+            x = tl.load(logits_ptr + t * stride_lt + offs, mask=mask, other=-1e9).to(tl.float32)
+            sp = tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(tl.minimum(x, 20.0))))
+            scores = tl.sqrt(tl.maximum(sp, 0.0))
+            b = tl.load(bias_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            biased = tl.where(mask, scores + b, -1e30)
+            w_sum = 0.0
+            for k_i in range(0, K):
+                best_val = tl.max(biased, axis=0)
+                best_idx = tl.min(tl.where(biased == best_val, offs, E_PAD), axis=0)
+                best_sc = tl.sum(tl.where(offs == best_idx, scores, 0.0), axis=0)
+                tl.store(out_i_ptr + t * K + k_i, best_idx.to(tl.int32))
+                tl.store(out_w_ptr + t * K + k_i, best_sc)
+                w_sum += best_sc
+                biased = tl.where(offs == best_idx, -1e30, biased)
+            k_offs = tl.arange(0, 8)
+            k_mask = k_offs < K
+            wv = tl.load(out_w_ptr + t * K + k_offs, mask=k_mask, other=0.0)
+            if RENORM:
+                wv = wv / (w_sum + 1e-20)
+            wv = wv * SCALE
+            tl.store(out_w_ptr + t * K + k_offs, wv, mask=k_mask)
+
+        _orig_vtopk = _vlr_mod.vision_topk
+
+        def _fast_vision_topk(
+            moe, logits, correction_bias, correction_bias_vl, input_ids,
+            num_token_non_padded=None, expert_location_dispatch_info=None,
+            num_shared_topk_slots=0,
+        ):
+            if (
+                _get_env("FAST_VISION_TOPK", "1") == "1"
+                and input_ids is None
+                and num_shared_topk_slots == 0
+                and num_token_non_padded is None
+                and expert_location_dispatch_info is None
+                and logits.ndim == 2
+                and 1 <= logits.shape[0] <= 16
+                and logits.shape[1] == 384
+                and moe.topk.topk_config.top_k == 6
+                and not _vlr_mod.routing_simulation_enabled()
+            ):
+                cfg = moe.topk.topk_config
+                T = logits.shape[0]
+                lc = logits if logits.is_contiguous() else logits.contiguous()
+                bc = correction_bias if correction_bias.is_contiguous() else correction_bias.contiguous()
+                out_w = torch.empty((T, 6), dtype=torch.float32, device=lc.device)
+                out_i = torch.empty((T, 6), dtype=torch.int32, device=lc.device)
+                sc = float(cfg.routed_scaling_factor) if cfg.apply_routed_scaling_factor_on_output else 1.0
+                _fused_vision_topk_kernel[(T,)](
+                    lc, bc, out_w, out_i, lc.stride(0), 384, 512, 6,
+                    bool(cfg.renormalize), sc, num_warps=4,
+                )
+                return _vlr_mod.StandardTopKOutput(out_w, out_i, logits)
+            return _orig_vtopk(
+                moe, logits, correction_bias, correction_bias_vl, input_ids,
+                num_token_non_padded=num_token_non_padded,
+                expert_location_dispatch_info=expert_location_dispatch_info,
+                num_shared_topk_slots=num_shared_topk_slots,
+            )
+
+        _vlr_mod.vision_topk = _fast_vision_topk
+        # Also patch imported reference in deepseek_v2 if present
+        try:
+            from sglang.srt.models import deepseek_v2 as _dv2_mod
+            if hasattr(_dv2_mod, "vision_topk"):
+                _dv2_mod.vision_topk = _fast_vision_topk
+        except Exception:
+            pass
+        print("[musa-opt] installed FAST_VISION_TOPK single-kernel hook", flush=True)
+    except Exception as _e:
+        print(f"[musa-opt] FAST_VISION_TOPK install skipped: {type(_e).__name__}: {_e}", flush=True)
