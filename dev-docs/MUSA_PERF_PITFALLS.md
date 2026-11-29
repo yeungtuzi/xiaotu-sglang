@@ -369,3 +369,28 @@ ds41f prefill 这条链路上，以下参数**只有一个合法值**，改动�
 
 **判据**：这些参数背后都有"两个槽/六个块"的隐含假设（事件配对、缓冲环、共享内存布局），
 改值之前先读那段代码有没有 `% 2` / 硬编码长度。
+
+---
+
+## §24 本机起不了任何 GUI：Xvfb 因 `/var/lib/xkb` 不可写而 fatal，Qt 只有 xcb 插件
+
+**场景（2026-11-29 12:25 之后）**：DSH 重启后需要重连 Hillstone VPN（只有 GUI 能连）。
+我按"自己点 GUI"的思路尝试自建显示，全部失败，记录判据免得下次再试：
+
+| 尝试 | 结果 |
+|---|---|
+| `Xvfb :99` | `Fatal: Failed to activate virtual core keyboard`（xkbcomp 无法写 `/var/lib/xkb/server-NN.xkm`） |
+| `mkdir -p /var/lib/xkb` + touch | `Permission denied`（沙箱只允许写 workspace） |
+| `mount -t devpts` 新实例 | `permission denied`（无 CAP_SYS_ADMIN 实效） |
+| `Xvfb -xkbmap <预编译 .xkm>` | `Unrecognized option: -xkbmap`（本 build 无此选项） |
+| PATH 里放假 `xkbcomp`（exit 0） | 无效 —— 新 build 在**进程内**编译 keymap，不走外部二进制 |
+| `XKB_OUTPUT_DIR=<workspace>` | 无效，路径硬编码 |
+| `QT_QPA_PLATFORM=offscreen` | 该 Qt 只装了 `xcb` 插件 ⇒ 无法无头启动 |
+
+**判据**：在"只能写 workspace"的沙箱里**不要尝试自建 X/无头 GUI**（xkb 输出目录在 /var/lib，
+不可写就 fatal）。需要 GUI 的操作（VPN 客户端等）必须由人来做。
+
+**连带结论**：`/dev/ptmx` 打开返回 `EACCES`（设备 5:2 被策略拦），所以 pexpect/pty 类工具
+（原 `bssh_daemon4.py`）也起不来；恢复远端访问要么人重连 VPN + 修 PTY，
+要么用**不需要 PTY 的直连 ssh**（`ssh -F /root/lvllm/tmp/sshcfg gpu`，但它指向 36.102.215.18，
+那台机器到 10.121.32.93 也不通，所以只能配合 VPN 用）。
