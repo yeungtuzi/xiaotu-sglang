@@ -270,7 +270,15 @@ def _install_step_timing() -> None:
 
             def _mqal_forward(self, *a, **k):
                 t0 = time.perf_counter()
+                # J415：给**整个 MQALayer.forward** 夹一对 device event。
+                # 目的：把"未分桶"的那部分显形 —— 报告里 mqalayer 总量减去已知子项
+                # （sparse_mla / moe / rowparallel / columnparallel / replicated / fwd_prepare / kstore）
+                # 就是还没归因的 per-layer 残余，用来决定下一步打哪。
+                _q0 = _opt_ev()
+                if _q0 is not None:
+                    _q0.record()
                 r = _orig_mqal(self, *a, **k)
+                _opt_mark("mqalayer", _q0, _opt_ev())
                 _lid = getattr(self, "layer_id", -1)
                 _st = _LY.setdefault(_lid, {"n": 0, "attn": 0.0, "moe": 0})
                 _st["n"] += 1
