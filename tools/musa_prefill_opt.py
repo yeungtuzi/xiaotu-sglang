@@ -616,3 +616,78 @@ def install() -> None:
         print("[musa-opt] installed MUSA_SAFE_FIX hooks (async_h2d + candidate_blocks + write_prefill + idx_reduce + kv_mla_clamp)", flush=True)
     except Exception as _e:
         print(f"[musa-opt] MUSA_SAFE_FIX install skipped: {type(_e).__name__}: {_e}", flush=True)
+
+    # 4. Exact Decode Indexer Fastpath (FAST_DECODE_INDEXER=1):
+    #    When lmax <= index_topk (all compressed positions fit in top-k), every valid
+    #    position 0..lens-1 is mathematically guaranteed to be selected -> write slots
+    #    directly without running queries/head_weights/fp4_index_logits_decode/topk!
+    try:
+        from sglang.srt.layers.attention.dsv4.v41_indexer import (
+            dense_blocks as _db_mod,
+            full_topk as _ft_mod,
+            types as _vt_mod,
+        )
+
+        def _exact_short_decode_write(inputs, req_to_token):
+            req, pos = inputs.req_rows, inputs.positions
+            bs = int(req.shape[0])
+            if bs == 0:
+                inputs.reset_outputs()
+                return True, 0, None
+            ratio = int(inputs.compress_ratio)
+            meta = inputs.paged_metadata
+            lmax = min(int(meta.max_compressed_seq_len), int(req_to_token.shape[1]) // ratio)
+            topk = int(inputs.indexer.index_topk)
+            if lmax == 0:
+                inputs.reset_outputs()
+                return True, 0, None
+            if lmax > topk:
+                return False, lmax, None
+            inputs.reset_outputs()
+            lens = (pos + 1) // ratio
+            j = torch.arange(lmax, device=pos.device)
+            valid = j[None, :] < lens[:, None]
+            slots = req_to_token[req[:, None], (j * ratio)[None, :]].to(torch.int64) // ratio
+            inputs.out_page_indices[:bs, :lmax] = torch.where(valid, slots, -1).to(torch.int32)
+            return True, lmax, bs
+
+        _orig_ft_decode = _ft_mod.FullTopkIndexer._torch_decode
+
+        def _fast_ft_decode(self, inputs):
+            if _get_env("FAST_DECODE_INDEXER", "1") == "1":
+                ok, _, _ = _exact_short_decode_write(inputs, self.req_to_token)
+                if ok:
+                    return
+            return _orig_ft_decode(self, inputs)
+
+        _ft_mod.FullTopkIndexer._torch_decode = _fast_ft_decode
+
+        _orig_db_pub = _db_mod.DenseBlockCandidates.publish_decode
+        _orig_db_con = _db_mod.DenseBlockCandidates.consume_decode
+
+        def _fast_db_pub(self, inputs):
+            if _get_env("FAST_DECODE_INDEXER", "1") == "1":
+                req, pos = inputs.req_rows, inputs.positions
+                bs = int(req.shape[0])
+                ratio = int(inputs.compress_ratio)
+                lmax = min(int(inputs.paged_metadata.max_compressed_seq_len), int(self.req_to_token.shape[1]) // ratio)
+                if bs > 0 and 0 < lmax <= min(int(inputs.indexer.index_topk), int(self.topk_blocks) * int(self.block_size)):
+                    ok, _, _ = _exact_short_decode_write(inputs, self.req_to_token)
+                    if ok:
+                        n_blk = (lmax + int(self.block_size) - 1) // int(self.block_size)
+                        blks = torch.arange(n_blk, dtype=torch.int32, device=pos.device).unsqueeze(0).expand(bs, -1).contiguous()
+                        return _vt_mod.BlockIds(blocks=blks)
+            return _orig_db_pub(self, inputs)
+
+        def _fast_db_con(self, inputs, published):
+            if _get_env("FAST_DECODE_INDEXER", "1") == "1":
+                ok, _, _ = _exact_short_decode_write(inputs, self.req_to_token)
+                if ok:
+                    return
+            return _orig_db_con(self, inputs, published)
+
+        _db_mod.DenseBlockCandidates.publish_decode = _fast_db_pub
+        _db_mod.DenseBlockCandidates.consume_decode = _fast_db_con
+        print("[musa-opt] installed FAST_DECODE_INDEXER exact short-seq fastpath", flush=True)
+    except Exception as _e:
+        print(f"[musa-opt] FAST_DECODE_INDEXER install skipped: {type(_e).__name__}: {_e}", flush=True)

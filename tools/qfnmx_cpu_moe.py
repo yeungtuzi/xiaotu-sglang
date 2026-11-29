@@ -2966,6 +2966,12 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
     _ts = time.perf_counter()
     _TIMING["cp"] = _TIMING.get("cp", 0.0) + (_tc - _t0)
     _TIMING["sy"] = _TIMING.get("sy", 0.0) + (_ts - _tc)
+    if _env("DECODE_LAYER_SYNC", "0") == "1":
+        _ls = _TIMING.setdefault("lsync", [])
+        _ls.append((layer_id, (_ts - _tc) * 1000.0))
+        if len(_ls) >= 40:
+            print("[lsync] " + " ".join(f"L{lid}={ms:.2f}" for lid, ms in _ls), flush=True)
+            _ls.clear()
     _t1 = _ts
 
     # Optional Full-40-Layer Hot-Expert GPU Residency + CPU/GPU Concurrent Split
