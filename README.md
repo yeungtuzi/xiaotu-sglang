@@ -1,9 +1,15 @@
 # xiaotu-sglang
 
-在摩尔线程 **MTT S5000（MUSA）** 上用 **SGLang** 引擎跑 `qfn-mxfp4`
-（`Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`，TP=2，权重全驻留 GPU、全部计算在 GPU 上）的工程线。
+基于 **SGLang** 的推理引擎 fork（上游 **sglang-musa**），同时支持 **CUDA / MUSA** 两条后端，
+并针对摩尔线程 **MTT S5000** 做了 prefill / decode 的专门优化：
 
-> 与 `repos/xiaotu-llm`（ds41f 的混合推理线）**互相独立**，章程不同，见 `AGENTS.md`。
+- **权重装载**：既可**全驻留 GPU**，也支持 **GPU + CPU 混合** —— 吸收了同作者公开项目
+  [Xiaotu-LLM](https://github.com/yeungtuzi/Xiaotu-LLM) 的混合推理与显存管理思路；
+- **模型线**：`qfn-mxfp4`（`Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`，TP=2，全 GPU 计算）与
+  `ds41f`（`DeepSeek-V4.1-Flash`，CED 20 层 prefill，单卡 TP=1）；
+- **优化面**：融合算子、MXFP4/FP8 反量化、稀疏 MLA、MoE H2D 流水、CUDA 图捕获、冷 prefill / decode 双线。
+
+> 项目约定（含 CED 20 层口径、重启纪律、MUSA 平台注意事项）见 `AGENTS.md`。
 
 ## 目标与现状
 

@@ -55,20 +55,29 @@
 2. 这条命令会超过 **90 s** 吗？（超了拆成 `docker exec -d` + ≤60 s 短轮询）
 3. 我引用的事实（层数/口径/上游行为）**出处**写进回复了吗？
 
-## 0.1 当前唯一目标（2026-11-27 起）
+## 0.1 当前目标（2026-11-29 更新）
 
-**TP=1 单卡把 ds41f 的 prefill 提速到 qfn 同等水平（2000 tok/s 为达标线）**，
-做法照 qfn：具体 Python 代码、启动/融合算子、排除 torch 兜底、Triton 性能排查，必要时 TileLang 融合算子。
-唯一验收口径：真实服务端到端 T=8192 prefill。不做长上下文/decode/TP=2 的横向工作。
+**prefill 线已结案**：ds41f 单卡 TP=1、`T=8192` 从修完数值正确性的真实基线 `908.5` 提到
+**`1682 tok/s`**（峰值 `1739`；工程推荐 `RESIDENT_LAYERS=2` + `MEMFRAC=0.28`，仍留 ~29 GiB 给 decode）。
+未到 2000 达标线，但收益显著（+85%），用户已确认收口 —— 见 `dev-docs/DS41F_PREFILL_RESULT_V2.md`。
 
-# AGENTS.md —— xiaotu-sglang（独立项目）
+**下一目标：decode**（用户 2026-11-29 Turn 54 定）。开工前先确认口径（qfn 还是 ds41f、
+单流还是并发、目标 tok/s），并注意 ds41f 的 `/generate` 带 `max_new_tokens>=1` 有把服务搞
+wedge 的已知风险（`MUSA_PERF_PITFALLS.md` §20），须先正面解决。
 
-> **本项目与 `repos/xiaotu-llm` 是两条独立的线，互不约束。**
-> - `xiaotu-llm` 的 feature/musa 线：服务 **ds41f**，项目章程是「CPU+GPU 混合推理，禁止以显存常驻为目标」。
-> - **本项目 `xiaotu-sglang`**：服务 **qfn-mxfp4**，章程是「**权重全驻留 GPU、全部计算在 GPU 上**」，用 SGLang 引擎。
+# AGENTS.md —— xiaotu-sglang
+
+> **定位（2026-11-29 更新）**：本项目是基于 **sglang-musa** 的 SGLang 引擎 fork，
+> 同时支持 **CUDA / MUSA** 后端、**GPU 全驻留与 GPU+CPU 混合**两种权重装载方式，
+> 并针对 **MTT S5000** 做 prefill / decode 优化；混合推理与显存管理思路参考同工作区
+> `repos/xiaotu-llm`（公开仓库 `Xiaotu-LLM`）。
 >
-> ⇒ 看到"禁止显存常驻""混合推理"之类的条款，那是 xiaotu-llm 的，**不适用于这里**。
-> 同理"不许阻塞前台"是 xiaotu-llm 的第一纪律；本项目**不受其约束**（但仍应避免让用户无谓等待）。
+> - `qfn-mxfp4` 线（最初目标）：服务 `Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`，
+>   **权重全驻留 GPU、全部计算在 GPU 上**，TP=2。
+> - `ds41f` 线（2026-11-26 起）：服务 `DeepSeek-V4.1-Flash`，CED 20 层 prefill + decode，单卡 TP=1。
+>
+> ⇒ `xiaotu-llm` 的"禁止显存常驻""不许阻塞前台"等条款**不是本项目的强制章程**，
+> 但其混合推理/显存管理经验可以作为参考。
 
 ## 1. 项目定义（2026-11-18 起）
 
