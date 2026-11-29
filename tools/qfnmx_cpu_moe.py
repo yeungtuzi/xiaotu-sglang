@@ -1004,17 +1004,18 @@ def _try_get_resident(layer, layer_id: int, device, T: int):
 
 
 def _kick_next_chunks(device, cur_layer_id: int, chunk: int):
-    """在编码器层 cur_layer_id 末尾，把下一个非常驻编码器层的前 pf_n 个 chunk 预取到 _DBUF。"""
+    """在层 cur_layer_id 末尾，把下一个非常驻层的前 pf_n 个 chunk 预取到 _DBUF。"""
     if _env("MOE_CHUNK_PF", "0") != "1":
         return
     if _env("GPU_PREFILL_DOUBLE", "0") != "1":
         return
-    if cur_layer_id < 0 or cur_layer_id >= 19:
+    max_lid = 39 if _env("TAIL_CHUNK_PF", "1") == "1" else 19
+    if cur_layer_id < 0 or cur_layer_id >= max_lid:
         return
     n_res = int(_env("RESIDENT_LAYERS", "0"))
     res_set = _resident_layer_set(n_res) if n_res > 0 else set()
     next_lid = None
-    for cand in range(cur_layer_id + 1, 20):
+    for cand in range(cur_layer_id + 1, max_lid + 1):
         if cand in _RESIDENT or (cand in res_set and cand not in _RESIDENT_SKIP):
             continue
         next_lid = cand
@@ -1328,7 +1329,7 @@ def _fp8_lut2(device):
     nib = torch.tensor(_FP8_NIB, dtype=torch.float32)
     rows = []
     for ki in range(33):
-        vals = nib * (2.0 ** (ki - _FP8_KOFF))
+        vals = (nib * (2.0 ** (ki - _FP8_KOFF))).clamp(-448.0, 448.0)
         f8 = vals.to(torch.float8_e4m3fn).view(torch.uint8).to(torch.int32)
         b16 = torch.arange(65536, dtype=torch.int64)
         lo = b16 & 0xFF
@@ -1356,16 +1357,18 @@ def _fp4_expand_kernel2(p_ptr, s_ptr, lut_ptr, o32_ptr, K: tl.constexpr, BLOCK: 
     tl.store(o32_ptr + row * KB + off, v, mask=m)
 
 
-def _expand_fp4_to_fp8_v2(packed: torch.Tensor, scales: torch.Tensor, lut2) -> torch.Tensor:
-    """与 `_expand_fp4_to_fp8` 等价，但每元素吞吐约 2×。"""
+def _expand_fp4_to_fp8_v2(packed: torch.Tensor, scales: torch.Tensor, lut2,
+                          out: torch.Tensor = None) -> torch.Tensor:
+    """与 `_expand_fp4_to_fp8` 等价，但每元素吞吐约 2×（复用预分配输出缓冲）。"""
     e, n, kh = packed.shape
     k = kh * 2
-    out = torch.empty((e, n, k), dtype=torch.uint8, device=packed.device)
+    if out is None:
+        out = torch.empty((e, n, k), dtype=torch.uint8, device=packed.device)
     rows = e * n
     block = 512
     _fp4_expand_kernel2[(rows, triton.cdiv(k // 4, block))](
-        packed.reshape(rows, kh).view(torch.int16).reshape(rows, kh // 2),
-        scales.reshape(rows, k // 32),
+        packed.view(torch.uint8).reshape(rows, kh).contiguous().view(torch.int16),
+        scales.view(torch.uint8).reshape(rows, k // 32).contiguous(),
         lut2,
         out.view(torch.int32).reshape(rows, k // 4),
         k, block, num_warps=4)
@@ -1662,9 +1665,12 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
             if _ex0 is not None:
                 _ex0.record()
             if _env("MOE_EXPAND", "1") == "2":
-                lut2 = _fp8_lut2(dev)                                        # J320：两字节 LUT
-                w13_f8 = _expand_fp4_to_fp8_v2(g13s, s13s, lut2).transpose(1, 2)
-                w2_f8 = _expand_fp4_to_fp8_v2(g2s, s2s, lut2).transpose(1, 2)
+                lut2 = _fp8_lut2(dev)                                        # J320：两字节 LUT + 缓冲复用
+                _eb = _exp_bufs(dev, gn, I, H)
+                w13_f8 = _expand_fp4_to_fp8_v2(g13s, s13s, lut2,
+                                               out=_eb["w13"][:gn]).transpose(1, 2)
+                w2_f8 = _expand_fp4_to_fp8_v2(g2s, s2s, lut2,
+                                              out=_eb["w2"][:gn]).transpose(1, 2)
             else:
                 lut = _fp8_lut(dev)
                 _eb = _exp_bufs(dev, gn, I, H)
@@ -1732,43 +1738,66 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
                   f"gsel={_acc['gsel']*1e3:.1f} expand={_acc['exp']*1e3:.1f} "
                   f"gemm={_acc['gemm']*1e3:.1f} scatter={_acc['scat']*1e3:.1f}ms", flush=True)
 
-    # 2026-11-29 BIG_EXPERT_MM=1：大专家（c > cap）整块 2D fp8 mm，只展开一次权重（消除重复展开 + 512 切片）
+    # 2026-11-29 BIG_EXPERT_MM=1：大专家（c > cap）整块 2D fp8 mm，只展开一次权重（融合量化 + prequant + LUT2）
     if big_full:
-        lut = _fp8_lut(dev)
+        _use_v2 = _env("MOE_EXPAND", "1") == "2"
+        _lut_bf = _fp8_lut2(dev) if _use_v2 else _fp8_lut(dev)
         _eb = _exp_bufs(dev, 1, I, H)
         _pos = pre[0] if pre is not None else None
         _g13_src = pre[1] if pre is not None else g13
         _g2_src = pre[2] if pre is not None else g2
         _s13_src = pre[3] if pre is not None else s13_g
         _s2_src = pre[4] if pre is not None else s2_g
+        _fq_big = _env("MOE_FUSED_QUANT", "1") == "1"
         for e, o0, cj in big_full:
             r_idx = _pos[e] if _pos is not None else (e - lo)
             _ex0 = _opt_ev()
             if _ex0 is not None:
                 _ex0.record()
-            w13_2d = _expand_fp4_to_fp8(
-                _g13_src[r_idx:r_idx + 1], _s13_src[r_idx:r_idx + 1], lut, out=_eb["w13"][:1]
-            )[0].t()
-            w2_2d = _expand_fp4_to_fp8(
-                _g2_src[r_idx:r_idx + 1], _s2_src[r_idx:r_idx + 1], lut, out=_eb["w2"][:1]
-            )[0].t()
+            if _use_v2:
+                w13_2d = _expand_fp4_to_fp8_v2(
+                    _g13_src[r_idx:r_idx + 1], _s13_src[r_idx:r_idx + 1], _lut_bf, out=_eb["w13"][:1]
+                )[0].t()
+                w2_2d = _expand_fp4_to_fp8_v2(
+                    _g2_src[r_idx:r_idx + 1], _s2_src[r_idx:r_idx + 1], _lut_bf, out=_eb["w2"][:1]
+                )[0].t()
+            else:
+                w13_2d = _expand_fp4_to_fp8(
+                    _g13_src[r_idx:r_idx + 1], _s13_src[r_idx:r_idx + 1], _lut_bf, out=_eb["w13"][:1]
+                )[0].t()
+                w2_2d = _expand_fp4_to_fp8(
+                    _g2_src[r_idx:r_idx + 1], _s2_src[r_idx:r_idx + 1], _lut_bf, out=_eb["w2"][:1]
+                )[0].t()
             _opt_mark("moe_expand", _ex0, _opt_ev())
             _xg0 = _opt_ev()
             if _xg0 is not None:
                 _xg0.record()
             sel_tok = order[o0:o0 + cj]
             tok_ids = sel_tok // K
-            xg = xb.index_select(0, tok_ids)
+            if preq is not None:
+                if (H & 3) == 0:
+                    xg8 = preq[0].view(torch.int32).index_select(0, tok_ids).view(torch.float8_e4m3fn)
+                else:
+                    xg8 = preq[0].view(torch.uint8).index_select(0, tok_ids).view(torch.float8_e4m3fn)
+                sx = preq[1].index_select(0, tok_ids)
+                xg = None
+            else:
+                xg = xb.index_select(0, tok_ids)
+                xg8 = sx = None
             _opt_mark("moe_xgather", _xg0, _opt_ev())
             _q0 = _opt_ev()
             if _q0 is not None:
                 _q0.record()
-            xg8, sx = _quant_rows(xg)
+            if xg8 is None:
+                xg8, sx = _quant_rows_fused(xg) if _fq_big else _quant_rows(xg)
             gu_out = torch.empty((cj, 2 * I), dtype=torch.bfloat16, device=dev)
             torch.mm(xg8, w13_2d, out=gu_out)
-            gu = gu_out * sx.unsqueeze(-1)
-            act = _swiglu_act(gu[..., :I], gu[..., I:], _lim)
-            act8, sa = _quant_rows(act)
+            if _fq_big:
+                act8, sa = _scale_silu_mul_quant_fused(gu_out, sx, I, _lim)
+            else:
+                gu = gu_out * sx.unsqueeze(-1)
+                act = _swiglu_act(gu[..., :I], gu[..., I:], _lim)
+                act8, sa = _quant_rows(act)
             y_out = torch.empty((cj, H), dtype=torch.bfloat16, device=dev)
             torch.mm(act8, w2_2d, out=y_out)
             _opt_mark("moe_gemm", _q0, _opt_ev())
@@ -1922,10 +1951,16 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
                   f"lt64={sum(1 for c in _cc if c < 64)}", flush=True)
     _lk = _layer_key(layer)
     _PF["layers"][_lk] = layer          # J368：为整层/跨层 chunk 预取留句柄
-    _is_dense_all = (
-        _env("DENSE_ALL", "0") == "1"
-        and T >= int(_env("DENSE_MIN_T", "4096"))
+    _tail_dense_min = int(_env("TAIL_DENSE_MIN_HITS", "256"))
+    _promote_dense = (
+        not _want_dense_all
+        and _env("DENSE_ALL", "0") == "1"
+        and _tail_dense_min > 0
+        and len(experts) >= _tail_dense_min
     )
+    if _promote_dense:
+        experts = list(range(_n_experts))
+    _is_dense_all = _want_dense_all or _promote_dense
     if not _is_dense_all and _PF_CHUNKS:
         _PF_CHUNKS.clear()
     _res_layer = _try_get_resident(layer, _lk, device, T)
@@ -2290,7 +2325,7 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
             print(f"[sync-chk] moe L={_lk_chk} chunk e0={e0}..{e1} ok", flush=True)
         e0 = e1
 
-    if _is_dense_all and 0 <= _lk < 19:
+    if _is_dense_all and 0 <= _lk < (39 if _env("TAIL_CHUNK_PF", "1") == "1" else 19):
         _kick_next_chunks(device, _lk, chunk)
 
     if _XFER["calls"] and _XFER["calls"] % 120 == 0:
