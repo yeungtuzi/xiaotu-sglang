@@ -862,31 +862,32 @@ def _pf_kick(device, layer_id):
         _PF["on"] = False
 
 
-def _dbuf_state(device, nbytes: int):
+def _dbuf_state(device, nbytes: int, sbytes: int = 0):
     # J272：深度可调（默认 2）。更深的流水能让 DMA 与 compute 重叠更充分；
     # 每层缓冲 ~1.15 GB，深度 3 = 3.5 GB 显存。
     #
     # ⭐ J322（2026-11-28）：**只增长、绝不重建**。
-    # 旧实现把 nbytes 也放进 key，而编码器块（64 专家 1.13 GB）与 tail 块（8 专家 0.14 GB）
-    # 每个请求都会交替 ⇒ 每请求 free+alloc 两次 2×1.13 GB。这些 buffer 在 compute 流上分配、
-    # 却由 copy 流读写（从未 record_stream），释放后缓存分配器会立刻把块交给下一次分配
-    # ⇒ 拷贝流还在写的时候内存已被复用 ⇒ **MUSA illegal memory access**。
-    # 崩溃栈正好落在 `_dbuf_state` 的 `torch.empty(nbytes)`（与 J312 记的位置相同）。
     # 现在 key 只含 device，容量取历史最大值，池子永不释放。
+    # ⭐ 2026-11-29：补齐 comp_recorded（支持显式 _active_slot + depth>=3）与 sbufs（scale 走 copy 流）。
     depth = max(2, int(_env("GPU_PREFILL_DEPTH", "2")))
     key = str(device)
     need = int(nbytes)
+    sneed = int(sbytes)
     st = _DBUF
     if (st["key"] != key or st.get("depth") != depth
-            or int(st.get("cap", 0)) < need or st["gpus"] is None):
+            or int(st.get("cap", 0)) < need
+            or int(st.get("scap", 0)) < sneed
+            or st["gpus"] is None):
         same_dev = st["key"] == key
         cap = max(need, int(st.get("cap", 0)) if same_dev else 0)
+        scap = max(sneed, int(st.get("scap", 0)) if same_dev else 0, 1)
         if same_dev:
             # 只在扩容时排空一次：旧 buffer 可能仍被 copy 流排队使用
             torch.musa.synchronize()
-            # J324：**先释放再申请**。列表推导在 st.update 之前执行，旧 buffer 仍被引用
-            # ⇒ 峰值 = 旧+新（深度 3→4 时 +3.4 GB，显存只剩 2 GB 时直接 OOM 打死进程）。
+            _PF_CHUNKS.clear()
+            # J324：**先释放再申请**。
             st["gpus"] = None
+            st["sbufs"] = None
             st["dma"] = None
             st["comp"] = None
             torch.musa.empty_cache()
@@ -894,13 +895,147 @@ def _dbuf_state(device, nbytes: int):
             key=key,
             depth=depth,
             cap=cap,
+            scap=scap,
             stream=st["stream"] if st["stream"] is not None else torch.musa.Stream(),
             gpus=[torch.empty(cap, dtype=torch.uint8, device=device) for _ in range(depth)],
+            sbufs=[torch.empty(scap, dtype=torch.uint8, device=device) for _ in range(depth)],
             dma=[torch.musa.Event() for _ in range(depth)],
             comp=[torch.musa.Event() for _ in range(depth)],
-            k=int(st.get("k", 0)),
+            comp_recorded=[False] * depth,
+            k=0,
         )
     return st
+
+
+# ------------------------------------------------- 显存常驻编码器层 + 跨层 chunk 预取
+_RESIDENT: dict = _bi.__dict__.setdefault("_XTS_RESIDENT_LAYERS", {})
+_RESIDENT_SKIP: set = _bi.__dict__.setdefault("_XTS_RESIDENT_SKIP", set())
+_PF_CHUNKS: dict = _bi.__dict__.setdefault("_XTS_PF_CHUNKS", {})
+
+
+def _resident_layer_set(n_res: int, n_enc: int = 20) -> set:
+    """均匀交错选取 n_res 个编码器层（0..n_enc-1）常驻显存，最大化非常驻层的 PCIe 预取窗口。"""
+    if n_res <= 0:
+        return set()
+    if n_res >= n_enc:
+        return set(range(n_enc))
+    return {int(i * n_enc // n_res) for i in range(n_res)}
+
+
+def _try_get_resident(layer, layer_id: int, device, T: int):
+    """若编码器层 layer_id 命中/可加入显存常驻，返回 (w13_g, w2_g, s13_g, s2_g)；否则 None。"""
+    n_res = int(_env("RESIDENT_LAYERS", "0"))
+    if n_res <= 0 or layer_id < 0 or layer_id >= 20:
+        return None
+    hit = _RESIDENT.get(layer_id)
+    if hit is not None:
+        return hit
+    if T < int(_env("DENSE_MIN_T", "4096")):
+        return None
+    if layer_id not in _resident_layer_set(n_res) or len(_RESIDENT) >= n_res:
+        return None
+    if layer_id in _RESIDENT_SKIP:
+        return None
+    try:
+        p13 = _pinned_weight(layer, "w13")
+        p2 = _pinned_weight(layer, "w2")
+        src13 = p13 if p13 is not None else layer.w13_weight
+        src2 = p2 if p2 is not None else layer.w2_weight
+        s13 = _pinned_scale_u8(layer, "w13") if getattr(layer, "w13_weight_scale_inv", None) is not None else None
+        s2 = _pinned_scale_u8(layer, "w2") if getattr(layer, "w2_weight_scale_inv", None) is not None else None
+        need = int(src13.numel() * src13.element_size() + src2.numel() * src2.element_size())
+        if s13 is not None:
+            need += int(s13.numel() * s13.element_size())
+        if s2 is not None:
+            need += int(s2.numel() * s2.element_size())
+        reserve_bytes = int(float(_env("RESIDENT_RESERVE_GB", "10.0")) * (1 << 30))
+        free_b, _tot_b = torch.musa.mem_get_info(device)
+        if free_b - need < reserve_bytes:
+            _RESIDENT_SKIP.add(layer_id)
+            print(f"[resident] skip L={layer_id}: free={free_b/2**30:.1f}GiB "
+                  f"need={need/2**30:.2f}GiB reserve={reserve_bytes/2**30:.1f}GiB", flush=True)
+            return None
+        rw13 = src13.to(device, non_blocking=False)
+        rw2 = src2.to(device, non_blocking=False)
+        rs13 = s13.to(device, non_blocking=False) if s13 is not None else None
+        rs2 = s2.to(device, non_blocking=False) if s2 is not None else None
+        _RESIDENT[layer_id] = (rw13, rw2, rs13, rs2)
+        free_after, _ = torch.musa.mem_get_info(device)
+        print(f"[resident] cached encoder L={layer_id} ({need/2**30:.2f}GiB), "
+              f"total={len(_RESIDENT)}/{n_res}, free_after={free_after/2**30:.1f}GiB", flush=True)
+        return _RESIDENT[layer_id]
+    except Exception as _e:
+        _RESIDENT_SKIP.add(layer_id)
+        print(f"[resident] L={layer_id} failed: {type(_e).__name__}: {_e}", flush=True)
+        return None
+
+
+def _kick_next_chunks(device, cur_layer_id: int, chunk: int):
+    """在编码器层 cur_layer_id 末尾，把下一个非常驻编码器层的前 pf_n 个 chunk 预取到 _DBUF。"""
+    if _env("MOE_CHUNK_PF", "0") != "1":
+        return
+    if _env("GPU_PREFILL_DOUBLE", "0") != "1":
+        return
+    if cur_layer_id < 0 or cur_layer_id >= 19:
+        return
+    n_res = int(_env("RESIDENT_LAYERS", "0"))
+    res_set = _resident_layer_set(n_res) if n_res > 0 else set()
+    next_lid = None
+    for cand in range(cur_layer_id + 1, 20):
+        if cand in _RESIDENT or (cand in res_set and cand not in _RESIDENT_SKIP):
+            continue
+        next_lid = cand
+        break
+    if next_lid is None:
+        return
+    next_layer = _PF["layers"].get(next_lid)
+    if next_layer is None:
+        return
+    p13 = _pinned_weight(next_layer, "w13")
+    p2 = _pinned_weight(next_layer, "w2")
+    if p13 is None or p2 is None:
+        return
+    use_ps = _env("PIN_SCALES", "0") == "1" and getattr(next_layer, "w13_weight_scale_inv", None) is not None
+    ps13 = _pinned_scale_u8(next_layer, "w13") if use_ps else None
+    ps2 = _pinned_scale_u8(next_layer, "w2") if use_ps else None
+    n_exp = int(p13.shape[0])
+    depth = max(2, int(_env("GPU_PREFILL_DEPTH", "2")))
+    pf_n = min(max(1, int(_env("MOE_CHUNK_PF_N", "1"))), depth - 1)
+    for ci in range(pf_n):
+        lo = ci * chunk
+        hi = min(lo + chunk, n_exp)
+        if lo >= n_exp or (next_lid, lo, hi) in _PF_CHUNKS:
+            continue
+        w13s = p13[lo:hi]
+        w2s = p2[lo:hi]
+        b13 = int(w13s.numel())
+        b2 = int(w2s.numel())
+        sb13 = int(ps13[lo:hi].numel()) if ps13 is not None else 0
+        sb2 = int(ps2[lo:hi].numel()) if ps2 is not None else 0
+        _db = _dbuf_state(device, b13 + b2, sb13 + sb2)
+        if len(_PF_CHUNKS) >= _db["depth"] - 1:
+            break
+        _slot = _db["k"] % _db["depth"]
+        _db["k"] += 1
+        _cst = _db["stream"]
+        _gpu = _db["gpus"][_slot]
+        g13 = _gpu[:b13].view(w13s.dtype).view(w13s.shape)
+        g2 = _gpu[b13:b13 + b2].view(w2s.dtype).view(w2s.shape)
+        s13_g = s2_g = None
+        if ps13 is not None and ps2 is not None:
+            _sbuf = _db["sbufs"][_slot]
+            s13_g = _sbuf[:sb13].view(ps13.dtype).view(ps13[lo:hi].shape)
+            s2_g = _sbuf[sb13:sb13 + sb2].view(ps2.dtype).view(ps2[lo:hi].shape)
+        with torch.musa.stream(_cst):
+            if _db["comp_recorded"][_slot]:
+                _cst.wait_event(_db["comp"][_slot])
+            g13.copy_(w13s, non_blocking=True)
+            g2.copy_(w2s, non_blocking=True)
+            if s13_g is not None:
+                s13_g.copy_(ps13[lo:hi], non_blocking=True)
+                s2_g.copy_(ps2[lo:hi], non_blocking=True)
+            _db["dma"][_slot].record(_cst)
+        _PF_CHUNKS[(next_lid, lo, hi)] = (_slot, g13, g2, s13_g, s2_g, b13 + b2)
 
 
 
@@ -1207,15 +1342,25 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
     # J322：超过 cap 的专家（真实路由有倾斜，8192 时确实有）**单独成批**。
     # 否则它会被切成两段塞进同一个 64 专家的批里，把整批 padding 抬到 Mmax，
     # 同时让下面的「连续视图」快路径失效（实测 gsel 从 ~0 涨到 58 ms/批）。
-    tasks, big = [], []
+    tasks, big, big_full = [], [], []
+    _big_mm = (
+        _env("BIG_EXPERT_MM", "1") == "1"
+        and _env("MOE_FP8", "0") == "1"
+        and s13_g is not None
+        and s2_g is not None
+        and _FP8_OK["v"]
+    )
     for e in group:
         c, o0 = counts_l[e], offs_l[e]
         if c > cap:
-            while c > 0:
-                n = min(c, cap)
-                big.append((e, o0, n))
-                o0 += n
-                c -= n
+            if _big_mm:
+                big_full.append((e, o0, c))
+            else:
+                while c > 0:
+                    n = min(c, cap)
+                    big.append((e, o0, n))
+                    o0 += n
+                    c -= n
         elif c > 0:
             tasks.append((e, o0, c))
     # J378：把批内的"洞"填满 —— 让 _rows 连续，从而命中下面的 `_fast` 零拷贝分支。
@@ -1421,6 +1566,52 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
                   f"gsel={_acc['gsel']*1e3:.1f} expand={_acc['exp']*1e3:.1f} "
                   f"gemm={_acc['gemm']*1e3:.1f} scatter={_acc['scat']*1e3:.1f}ms", flush=True)
 
+    # 2026-11-29 BIG_EXPERT_MM=1：大专家（c > cap）整块 2D fp8 mm，只展开一次权重（消除重复展开 + 512 切片）
+    if big_full:
+        lut = _fp8_lut(dev)
+        _eb = _exp_bufs(dev, 1, I, H)
+        _pos = pre[0] if pre is not None else None
+        _g13_src = pre[1] if pre is not None else g13
+        _g2_src = pre[2] if pre is not None else g2
+        _s13_src = pre[3] if pre is not None else s13_g
+        _s2_src = pre[4] if pre is not None else s2_g
+        for e, o0, cj in big_full:
+            r_idx = _pos[e] if _pos is not None else (e - lo)
+            _ex0 = _opt_ev()
+            if _ex0 is not None:
+                _ex0.record()
+            w13_2d = _expand_fp4_to_fp8(
+                _g13_src[r_idx:r_idx + 1], _s13_src[r_idx:r_idx + 1], lut, out=_eb["w13"][:1]
+            )[0].t()
+            w2_2d = _expand_fp4_to_fp8(
+                _g2_src[r_idx:r_idx + 1], _s2_src[r_idx:r_idx + 1], lut, out=_eb["w2"][:1]
+            )[0].t()
+            _opt_mark("moe_expand", _ex0, _opt_ev())
+            _xg0 = _opt_ev()
+            if _xg0 is not None:
+                _xg0.record()
+            sel_tok = order[o0:o0 + cj]
+            tok_ids = sel_tok // K
+            xg = xb.index_select(0, tok_ids)
+            _opt_mark("moe_xgather", _xg0, _opt_ev())
+            _q0 = _opt_ev()
+            if _q0 is not None:
+                _q0.record()
+            xg8, sx = _quant_rows(xg)
+            gu_out = torch.empty((cj, 2 * I), dtype=torch.bfloat16, device=dev)
+            torch.mm(xg8, w13_2d, out=gu_out)
+            gu = gu_out * sx.unsqueeze(-1)
+            act = torch.nn.functional.silu(gu[..., :I]) * gu[..., I:]
+            act8, sa = _quant_rows(act)
+            y_out = torch.empty((cj, H), dtype=torch.bfloat16, device=dev)
+            torch.mm(act8, w2_2d, out=y_out)
+            _opt_mark("moe_gemm", _q0, _opt_ev())
+            _sc0 = _opt_ev()
+            if _sc0 is not None:
+                _sc0.record()
+            out.index_add_(0, tok_ids, (y_out * sa.unsqueeze(-1)).float() * flat_w[sel_tok].unsqueeze(-1))
+            _opt_mark("moe_scatter", _sc0, _opt_ev())
+
 
 def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
     try:
@@ -1556,137 +1747,250 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
                   f"max={_cc[0] if _n else 0} p50={_q(0.5)} p90={_q(0.1)} "
                   f"gt512={sum(1 for c in _cc if c > 512)} gt1024={sum(1 for c in _cc if c > 1024)} "
                   f"lt64={sum(1 for c in _cc if c < 64)}", flush=True)
+    _lk = _layer_key(layer)
+    _PF["layers"][_lk] = layer          # J368：为整层/跨层 chunk 预取留句柄
+    _is_dense_all = (
+        _env("DENSE_ALL", "0") == "1"
+        and T >= int(_env("DENSE_MIN_T", "4096"))
+    )
+    if not _is_dense_all and _PF_CHUNKS:
+        _PF_CHUNKS.clear()
+    _res_layer = _try_get_resident(layer, _lk, device, T)
+    _p13_full = None if _res_layer is not None else _pinned_weight(layer, "w13")
+    _p2_full = None if _res_layer is not None else _pinned_weight(layer, "w2")
+    _ps13_full = None
+    _ps2_full = None
+    if _res_layer is None and _env("PIN_SCALES", "0") == "1" and getattr(layer, "w13_weight_scale_inv", None) is not None:
+        _ps13_full = _pinned_scale_u8(layer, "w13")
+        _ps2_full = _pinned_scale_u8(layer, "w2")
+    if _env("MOE_LAYER_PREFETCH", "0") == "1" and _env("MOE_PF_AT_START", "1") == "1":
+        _pf_kick(device, _lk + 1)
     e0 = 0
     while e0 < len(experts):
         e1 = min(e0 + chunk, len(experts))
         group = experts[e0:e1]
         lo, hi = min(group), max(group) + 1
 
-        w13_host = layer.w13_weight[lo:hi]
-        w2_host = layer.w2_weight[lo:hi]
-        s13_host = getattr(layer, "w13_weight_scale_inv", None)
-        s2_host = getattr(layer, "w2_weight_scale_inv", None)
-        s13_host = s13_host[lo:hi] if s13_host is not None else None
-        s2_host = s2_host[lo:hi] if s2_host is not None else None
-        _cached_s13 = _cached_s2 = None
-        if _env("PIN_SCALES", "0") == "1":
-            # Cache compacted uint8 scales once, avoiding per-request int32-byte extraction.
-            _cached_s13 = _pinned_scale_u8(layer, "w13")[lo:hi]
-            _cached_s2 = _pinned_scale_u8(layer, "w2")[lo:hi]
-
-        b13 = w13_host.numel()
-        b2 = w2_host.numel()
+        _active_slot = None
+        _compact_pre = None
+        _compact_pos = None
+        s13_g = s2_g = None
         stage = gpu = None
-        _p13 = _pinned_weight(layer, "w13")
-        _p2 = _pinned_weight(layer, "w2")
-        _lk = _layer_key(layer)
-        _PF["layers"][_lk] = layer          # J368：为整层预取留句柄
-        # J413：把"下一层的整层预取"**提前到本层开头**（J369 是在层末 kick，只剩 ~58 ms 窗口，
-        # 而一层要搬 118.6 ms ⇒ 白预取）。放在层首，本层有 ~178 ms 的窗口，足够盖住 118.6 ms。
-        if _env("MOE_LAYER_PREFETCH", "0") == "1" and _env("MOE_PF_AT_START", "1") == "1":
-            _pf_kick(device, _lk + 1)
-        if _p13 is not None and _p2 is not None:
-            # J202：源权重已 pinned ⇒ 直接 DMA，省掉每层 6.7 GiB 的 host→pinned memcpy。
-            _pf_g13, _pf_g2, _pf_ev = _pf_for_layer(device, _lk)
-            if _pf_g13 is not None:
-                # J368：整层预取命中 ⇒ 这里一次 copy 都不发，直接切片 + wait event
-                g13 = _pf_g13[lo:hi]
-                g2 = _pf_g2[lo:hi]
-                torch.musa.current_stream().wait_event(_pf_ev)
-            elif _pipe_on:
-                # J206：pinned 源 + 专用 copy stream + 双设备槽 ⇒ DMA 与 compute 重叠。
-                _pipe_k += 1
-                _slot = _pipe_k % 2
-                _pgpu = _pipe_state["gpus"][_slot]
-                _cstream = _pipe_state["stream"]
-                g13 = _pgpu[:b13].view(w13_host.dtype).view(w13_host.shape)
-                g2 = _pgpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
-                with torch.musa.stream(_cstream):
-                    if _pipe_k >= 2:
-                        _cstream.wait_event(_pipe_state["comp"][_slot])
-                    g13.copy_(_p13[lo:hi], non_blocking=True)
-                    g2.copy_(_p2[lo:hi], non_blocking=True)
-                    _pipe_state["dma"][_slot].record(_cstream)
-                torch.musa.current_stream().wait_event(_pipe_state["dma"][_slot])
-            elif _env("GPU_PREFILL_DOUBLE", "0") == "1":
-                # J249：双缓冲 + 独立 copy stream ⇒ DMA(k+1) 与 compute(k) 重叠
-                _db = _dbuf_state(device, b13 + b2)
-                _dbk = _db["k"]
-                _db["k"] = _dbk + 1
-                _slot = _dbk % _db.get("depth", 2)
-                _cst = _db["stream"]
-                _gpu = _db["gpus"][_slot]
-                g13 = _gpu[:b13].view(w13_host.dtype).view(w13_host.shape)
-                g2 = _gpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
-                _dd0 = torch.musa.Event(enable_timing=True) if _phase_on else None
-                _dd1 = torch.musa.Event(enable_timing=True) if _phase_on else None
-                with torch.musa.stream(_cst):
-                    if _dbk >= _db.get("depth", 2):
-                        # 该槽两轮前被 compute 用过；等它完成再覆盖
-                        _cst.wait_event(_db["comp"][_slot])
-                    if _phase_on:
-                        _dd0.record(_cst)
-                    g13.copy_(_p13[lo:hi], non_blocking=True)
-                    g2.copy_(_p2[lo:hi], non_blocking=True)
-                    if _phase_on:
-                        _dd1.record(_cst)
-                    _db["dma"][_slot].record(_cst)
-                if _phase_on:
-                    _phase_dev["h2d"].append((_dd0, _dd1))
-                # J385：统计真实搬运量 vs 区间跨度 —— 验证"范围外白搬 28%"这个推断
-                _XFER["bytes"] += int(b13) + int(b2)
+        w13_host = None
+        w2_host = None
+        s13_host = None
+        s2_host = None
+        _cached_s13 = _cached_s2 = None
+        _tc = time.perf_counter()
+
+        if _res_layer is not None:
+            # 2026-11-29 显存常驻编码器层：零 H2D、零 _DBUF 槽、零 dmawait
+            rw13, rw2, rs13, rs2 = _res_layer
+            g13 = rw13[lo:hi]
+            g2 = rw2[lo:hi]
+            s13_g = rs13[lo:hi] if rs13 is not None else None
+            s2_g = rs2[lo:hi] if rs2 is not None else None
+        else:
+            _pf_hit = _PF_CHUNKS.pop((_lk, lo, hi), None) if _is_dense_all else None
+            if _pf_hit is not None:
+                # 2026-11-29 跨层 chunk 预取命中：权重与 scale 已在 copy 流发出
+                _active_slot, g13, g2, s13_g, s2_g, _pf_bytes = _pf_hit
+                _db = _DBUF
+                _XFER["bytes"] += int(_pf_bytes)
                 _XFER["hits"] += len(group)
                 _XFER["range"] += int(hi - lo)
                 _XFER["calls"] += 1
                 _w0 = _opt_ev()
                 if _w0 is not None:
                     _w0.record()
-                torch.musa.current_stream().wait_event(_db["dma"][_slot])
+                torch.musa.current_stream().wait_event(_db["dma"][_active_slot])
                 _opt_mark("moe_dmawait", _w0, _opt_ev())
+                if s13_g is None and getattr(layer, "w13_weight_scale_inv", None) is not None:
+                    w13_host = layer.w13_weight[lo:hi]
+                    w2_host = layer.w2_weight[lo:hi]
+                    s13_host = layer.w13_weight_scale_inv[lo:hi]
+                    s2_host = layer.w2_weight_scale_inv[lo:hi]
+                    if _ps13_full is not None:
+                        _cached_s13 = _ps13_full[lo:hi]
+                        _cached_s2 = _ps2_full[lo:hi]
+            elif (
+                not _is_dense_all
+                and _env("TAIL_COMPACT", "1") == "1"
+                and (hi - lo) > len(group)
+                and _p13_full is not None
+                and _p2_full is not None
+                and _env("GPU_PREFILL_DOUBLE", "0") == "1"
+            ):
+                # 2026-11-29 TAIL_COMPACT：稀疏尾块只搬命中的 len(group) 个专家（<=chunk），
+                # 消除 [min(group):max(group)+1] 跨度 3-7x 白搬与 _DBUF 12.5 GiB 暴涨。
+                cn = len(group)
+                e13_shape = tuple(layer.w13_weight.shape[1:])
+                e2_shape = tuple(layer.w2_weight.shape[1:])
+                cb13 = cn * int(layer.w13_weight[0].numel())
+                cb2 = cn * int(layer.w2_weight[0].numel())
+                sb13 = sb2 = 0
+                if _ps13_full is not None and _ps2_full is not None:
+                    sb13 = cn * int(_ps13_full[0].numel())
+                    sb2 = cn * int(_ps2_full[0].numel())
+                _db = _dbuf_state(device, cb13 + cb2, sb13 + sb2)
+                _active_slot = _db["k"] % _db["depth"]
+                _db["k"] += 1
+                _cst = _db["stream"]
+                _gpu = _db["gpus"][_active_slot]
+                g13 = _gpu[:cb13].view(layer.w13_weight.dtype).view((cn,) + e13_shape)
+                g2 = _gpu[cb13:cb13 + cb2].view(layer.w2_weight.dtype).view((cn,) + e2_shape)
+                if _ps13_full is not None and _ps2_full is not None:
+                    _sbuf = _db["sbufs"][_active_slot]
+                    s13_g = _sbuf[:sb13].view(_ps13_full.dtype).view((cn,) + tuple(_ps13_full.shape[1:]))
+                    s2_g = _sbuf[sb13:sb13 + sb2].view(_ps2_full.dtype).view((cn,) + tuple(_ps2_full.shape[1:]))
+                with torch.musa.stream(_cst):
+                    if _db["comp_recorded"][_active_slot]:
+                        _cst.wait_event(_db["comp"][_active_slot])
+                    for _j, _e in enumerate(group):
+                        g13[_j].copy_(_p13_full[_e], non_blocking=True)
+                        g2[_j].copy_(_p2_full[_e], non_blocking=True)
+                        if s13_g is not None:
+                            s13_g[_j].copy_(_ps13_full[_e], non_blocking=True)
+                            s2_g[_j].copy_(_ps2_full[_e], non_blocking=True)
+                    _db["dma"][_active_slot].record(_cst)
+                _XFER["bytes"] += int(cb13 + cb2)
+                _XFER["hits"] += cn
+                _XFER["range"] += cn
+                _XFER["calls"] += 1
+                _w0 = _opt_ev()
+                if _w0 is not None:
+                    _w0.record()
+                torch.musa.current_stream().wait_event(_db["dma"][_active_slot])
+                _opt_mark("moe_dmawait", _w0, _opt_ev())
+                if s13_g is None and getattr(layer, "w13_weight_scale_inv", None) is not None:
+                    _w13_sel = layer.w13_weight[group]
+                    _w2_sel = layer.w2_weight[group]
+                    _s13_sel = layer.w13_weight_scale_inv[group]
+                    _s2_sel = layer.w2_weight_scale_inv[group]
+                    s13_g = _scale_to_u8(_w13_sel.reshape(-1, _w13_sel.shape[-1]),
+                                         _s13_sel.reshape(-1, _s13_sel.shape[-1])).view(cn, _w13_sel.shape[1], -1).to(device)
+                    s2_g = _scale_to_u8(_w2_sel.reshape(-1, _w2_sel.shape[-1]),
+                                        _s2_sel.reshape(-1, _s2_sel.shape[-1])).view(cn, _w2_sel.shape[1], -1).to(device)
+                _compact_pos = {_e: _j for _j, _e in enumerate(group)}
+                _compact_pre = (_compact_pos, g13, g2, s13_g, s2_g)
             else:
-                _, gpu = _bulk_buffers(b13 + b2, device)   # 只要 device 缓冲；pinned 源已是权重本体
-                g13 = gpu[:b13].view(w13_host.dtype).view(w13_host.shape)
-                g2 = gpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
-                g13.copy_(_p13[lo:hi], non_blocking=True)
-                g2.copy_(_p2[lo:hi], non_blocking=True)
-        elif _env("GPU_PREFILL_STAGE", "1") != "1":
-            # 不做 CPU 侧暂存：直接 pageable→GPU 整块拷贝（由驱动内部 staging）
-            g13 = w13_host.to(device, non_blocking=True)
-            g2 = w2_host.to(device, non_blocking=True)
-        elif _pipe_on:
-            _pipe_k += 1
-            _slot = _pipe_k % 2
-            _pst = _pipe_state["stages"][_slot]
-            _pgpu = _pipe_state["gpus"][_slot]
-            _cstream = _pipe_state["stream"]
-            if _pipe_k >= 2:
-                # 该槽两轮前的 DMA 必须读完 pinned，host 才能覆盖。
-                _pipe_state["dma"][_slot].synchronize()
-            st13 = _pst[:b13].view(w13_host.dtype).view(w13_host.shape)
-            st13.copy_(w13_host)
-            st2 = _pst[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
-            st2.copy_(w2_host)
-            g13 = _pgpu[:b13].view(w13_host.dtype).view(w13_host.shape)
-            g2 = _pgpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
-            with torch.musa.stream(_cstream):
-                if _pipe_k >= 2:
-                    # 该 GPU 缓冲两轮前被 compute 用过；等它完成再覆盖。
-                    _cstream.wait_event(_pipe_state["comp"][_slot])
-                g13.copy_(st13, non_blocking=True)
-                g2.copy_(st2, non_blocking=True)
-                _pipe_state["dma"][_slot].record(_cstream)
-            # compute 留在当前流：等本块的 DMA 完成即可，后续层/attention 天然有序。
-            torch.musa.current_stream().wait_event(_pipe_state["dma"][_slot])
-        else:
-            stage, gpu = _bulk_buffers(b13 + b2, device)
+                w13_host = layer.w13_weight[lo:hi]
+                w2_host = layer.w2_weight[lo:hi]
+                s13_host = getattr(layer, "w13_weight_scale_inv", None)
+                s2_host = getattr(layer, "w2_weight_scale_inv", None)
+                s13_host = s13_host[lo:hi] if s13_host is not None else None
+                s2_host = s2_host[lo:hi] if s2_host is not None else None
+                if _ps13_full is not None:
+                    _cached_s13 = _ps13_full[lo:hi]
+                    _cached_s2 = _ps2_full[lo:hi]
 
-        _tc = time.perf_counter()
+                b13 = w13_host.numel()
+                b2 = w2_host.numel()
+                _p13 = _p13_full
+                _p2 = _p2_full
+                if _p13 is not None and _p2 is not None:
+                    # J202：源权重已 pinned ⇒ 直接 DMA，省掉每层 6.7 GiB 的 host→pinned memcpy。
+                    _pf_g13, _pf_g2, _pf_ev = _pf_for_layer(device, _lk)
+                    if _pf_g13 is not None:
+                        # J368：整层预取命中 ⇒ 这里一次 copy 都不发，直接切片 + wait event
+                        g13 = _pf_g13[lo:hi]
+                        g2 = _pf_g2[lo:hi]
+                        torch.musa.current_stream().wait_event(_pf_ev)
+                    elif _pipe_on:
+                        # J206：pinned 源 + 专用 copy stream + 双设备槽 ⇒ DMA 与 compute 重叠。
+                        _pipe_k += 1
+                        _slot = _pipe_k % 2
+                        _pgpu = _pipe_state["gpus"][_slot]
+                        _cstream = _pipe_state["stream"]
+                        g13 = _pgpu[:b13].view(w13_host.dtype).view(w13_host.shape)
+                        g2 = _pgpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
+                        with torch.musa.stream(_cstream):
+                            if _pipe_k >= 2:
+                                _cstream.wait_event(_pipe_state["comp"][_slot])
+                            g13.copy_(_p13[lo:hi], non_blocking=True)
+                            g2.copy_(_p2[lo:hi], non_blocking=True)
+                            _pipe_state["dma"][_slot].record(_cstream)
+                        torch.musa.current_stream().wait_event(_pipe_state["dma"][_slot])
+                    elif _env("GPU_PREFILL_DOUBLE", "0") == "1":
+                        # J249：双缓冲 + 独立 copy stream ⇒ DMA(k+1) 与 compute(k) 重叠
+                        sb13 = int(_cached_s13.numel()) if _cached_s13 is not None else 0
+                        sb2 = int(_cached_s2.numel()) if _cached_s2 is not None else 0
+                        _db = _dbuf_state(device, b13 + b2, sb13 + sb2)
+                        _active_slot = _db["k"] % _db["depth"]
+                        _db["k"] += 1
+                        _cst = _db["stream"]
+                        _gpu = _db["gpus"][_active_slot]
+                        g13 = _gpu[:b13].view(w13_host.dtype).view(w13_host.shape)
+                        g2 = _gpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
+                        if _cached_s13 is not None and _cached_s2 is not None:
+                            _sbuf = _db["sbufs"][_active_slot]
+                            s13_g = _sbuf[:sb13].view(_cached_s13.dtype).view(_cached_s13.shape)
+                            s2_g = _sbuf[sb13:sb13 + sb2].view(_cached_s2.dtype).view(_cached_s2.shape)
+                        _dd0 = torch.musa.Event(enable_timing=True) if _phase_on else None
+                        _dd1 = torch.musa.Event(enable_timing=True) if _phase_on else None
+                        with torch.musa.stream(_cst):
+                            if _db["comp_recorded"][_active_slot]:
+                                _cst.wait_event(_db["comp"][_active_slot])
+                            if _phase_on:
+                                _dd0.record(_cst)
+                            g13.copy_(_p13[lo:hi], non_blocking=True)
+                            g2.copy_(_p2[lo:hi], non_blocking=True)
+                            if s13_g is not None:
+                                s13_g.copy_(_cached_s13, non_blocking=True)
+                                s2_g.copy_(_cached_s2, non_blocking=True)
+                            if _phase_on:
+                                _dd1.record(_cst)
+                            _db["dma"][_active_slot].record(_cst)
+                        if _phase_on:
+                            _phase_dev["h2d"].append((_dd0, _dd1))
+                        # J385：统计真实搬运量 vs 区间跨度
+                        _XFER["bytes"] += int(b13) + int(b2)
+                        _XFER["hits"] += len(group)
+                        _XFER["range"] += int(hi - lo)
+                        _XFER["calls"] += 1
+                        _w0 = _opt_ev()
+                        if _w0 is not None:
+                            _w0.record()
+                        torch.musa.current_stream().wait_event(_db["dma"][_active_slot])
+                        _opt_mark("moe_dmawait", _w0, _opt_ev())
+                    else:
+                        _, gpu = _bulk_buffers(b13 + b2, device)
+                        g13 = gpu[:b13].view(w13_host.dtype).view(w13_host.shape)
+                        g2 = gpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
+                        g13.copy_(_p13[lo:hi], non_blocking=True)
+                        g2.copy_(_p2[lo:hi], non_blocking=True)
+                elif _env("GPU_PREFILL_STAGE", "1") != "1":
+                    g13 = w13_host.to(device, non_blocking=True)
+                    g2 = w2_host.to(device, non_blocking=True)
+                elif _pipe_on:
+                    _pipe_k += 1
+                    _slot = _pipe_k % 2
+                    _pst = _pipe_state["stages"][_slot]
+                    _pgpu = _pipe_state["gpus"][_slot]
+                    _cstream = _pipe_state["stream"]
+                    if _pipe_k >= 2:
+                        _pipe_state["dma"][_slot].synchronize()
+                    st13 = _pst[:b13].view(w13_host.dtype).view(w13_host.shape)
+                    st13.copy_(w13_host)
+                    st2 = _pst[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
+                    st2.copy_(w2_host)
+                    g13 = _pgpu[:b13].view(w13_host.dtype).view(w13_host.shape)
+                    g2 = _pgpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
+                    with torch.musa.stream(_cstream):
+                        if _pipe_k >= 2:
+                            _cstream.wait_event(_pipe_state["comp"][_slot])
+                        g13.copy_(st13, non_blocking=True)
+                        g2.copy_(st2, non_blocking=True)
+                        _pipe_state["dma"][_slot].record(_cstream)
+                    torch.musa.current_stream().wait_event(_pipe_state["dma"][_slot])
+                else:
+                    stage, gpu = _bulk_buffers(b13 + b2, device)
+
         if stage is not None:
             if _stage_fence and _staged_any:
-                # 只等上一块的 DMA，不等它的 compute：允许 host staging 与 GPU 计算重叠。
                 _dma_ev.synchronize()
             st13 = stage[:b13].view(w13_host.dtype).view(w13_host.shape)
-            st13.copy_(w13_host)                   # host → pinned（一次 memcpy）
+            st13.copy_(w13_host)
             st2 = stage[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
             st2.copy_(w2_host)
             if _phase_on:
@@ -1696,7 +2000,7 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
             if _phase_on:
                 _d0.record()
             g13 = gpu[:b13].view(w13_host.dtype).view(w13_host.shape)
-            g13.copy_(st13, non_blocking=True)     # pinned → GPU（DMA）
+            g13.copy_(st13, non_blocking=True)
             g2 = gpu[b13:b13 + b2].view(w2_host.dtype).view(w2_host.shape)
             g2.copy_(st2, non_blocking=True)
             if _stage_fence:
@@ -1714,7 +2018,6 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
                 w2d = w.reshape(-1, w.shape[-1])
                 o = _scale_to_u8(w2d, sc.reshape(-1, sc.shape[-1]))
                 target_shape = (*w.shape[:-1], o.shape[-1])
-            # Cached compact scale is pinned; enqueue DMA without host-side blocking.
             return o.to(device, non_blocking=o.is_pinned()).view(*target_shape)
 
         _BULK_TIMING["copy"] += time.perf_counter() - _tc
@@ -1723,8 +2026,10 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
         if _phase_on:
             _st = time.perf_counter()
             _s0.record()
-        s13_g = _flat_scale(w13_host, s13_host, _cached_s13) if s13_host is not None else None
-        s2_g = _flat_scale(w2_host, s2_host, _cached_s2) if s2_host is not None else None
+        if s13_g is None and s13_host is not None:
+            s13_g = _flat_scale(w13_host, s13_host, _cached_s13)
+        if s2_g is None and s2_host is not None:
+            s2_g = _flat_scale(w2_host, s2_host, _cached_s2)
         if _phase_on:
             _phase_host["scale_host"] += time.perf_counter() - _st
             _s1.record()
@@ -1740,10 +2045,8 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
             for _b0 in range(0, len(group), _bmm_n):
                 _bmm_compute_chunk(layer, xb, out, flat_w, K, _order, _offs_l, _counts_l,
                                    group[_b0:_b0 + _bmm_n], lo, g13, g2, s13_g, s2_g,
-                                   H, I, _bmm_n)
+                                   H, I, _bmm_n, pre=_compact_pre)
         elif _env("BATCH_SCATTER", "0") == "1" and _split_fast:
-            # J268：把「每专家一次 index_select + 一次 index_add_」合并成每 chunk 各一次
-            # （384 次/层 → 6 次/层），直接砍掉 GPU 侧的小 kernel 启动数。
             _gs = [e for e in group if _offs_l[e + 1] > _offs_l[e]]
             if _gs:
                 _c0i = _offs_l[_gs[0]]
@@ -1755,7 +2058,7 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
                 for e in _gs:
                     _a = _offs_l[e] - _c0i
                     _b = _offs_l[e + 1] - _c0i
-                    _i = e - lo
+                    _i = _compact_pos[e] if _compact_pos is not None else (e - lo)
                     _w13 = _materialize(g13[_i].detach(),
                                         s13_g[_i].detach() if s13_g is not None else None)
                     _w2 = _materialize(g2[_i].detach(),
@@ -1771,8 +2074,6 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
         else:
             for e in group:
                 if _split_fast:
-                    # J207：用一次 argsort/bincount 的排序结果切片，避免每个专家一次
-                    # `.nonzero().numel()` 的**隐式同步**（384 次/层，此前是 host 时间主项）。
                     _a = _offs_l[e]
                     _b = _offs_l[e + 1]
                     if _b <= _a:
@@ -1784,7 +2085,7 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
                     if sel.numel() == 0:
                         continue
                     tok = sel // K
-                i = e - lo
+                i = _compact_pos[e] if _compact_pos is not None else (e - lo)
                 w13 = _materialize(g13[i].detach(), s13_g[i].detach() if s13_g is not None else None)
                 w2 = _materialize(g2[i].detach(), s2_g[i].detach() if s2_g is not None else None)
                 xi = xb.index_select(0, tok)
@@ -1800,11 +2101,13 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
             _phase_host["dequant_gemm_host"] += time.perf_counter() - _comp_host0
         if _pipe_on:
             _pipe_state["comp"][_pipe_k % 2].record()
-        if _env("GPU_PREFILL_DOUBLE", "0") == "1":
-            _db2 = _DBUF
-            if _db2["comp"] is not None:
-                _db2["comp"][(_db2["k"] - 1) % 2].record()
+        if _active_slot is not None and _DBUF["comp"] is not None:
+            _DBUF["comp"][_active_slot].record()
+            _DBUF["comp_recorded"][_active_slot] = True
         e0 = e1
+
+    if _is_dense_all and 0 <= _lk < 19:
+        _kick_next_chunks(device, _lk, chunk)
 
     if _XFER["calls"] and _XFER["calls"] % 120 == 0:
         _gb = _XFER["bytes"] / 2 ** 30
@@ -2833,10 +3136,18 @@ def _install_alloc_debug() -> None:
         print(f"[alloc] probe install failed: {_e}", flush=True)
 
 
+def _install_musa_prefill_opt() -> None:
+    try:
+        from sglang.srt.layers.moe import musa_prefill_opt
+        musa_prefill_opt.install()
+    except Exception as _e:
+        print(f"[musa-opt] install failed: {type(_e).__name__}: {_e}", flush=True)
+
+
 _install_alloc_debug()
 _install_faulthandler()
 _install_stall_dump()
 _install_sampler()
 _install_op_timing()
-
 _install_step_timing()
+_install_musa_prefill_opt()
