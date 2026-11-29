@@ -1201,7 +1201,7 @@ def _fp8_lut(device):
     nib = torch.tensor(_FP8_NIB, dtype=torch.float32)
     rows = []
     for ki in range(33):
-        vals = nib * (2.0 ** (ki - _FP8_KOFF))
+        vals = (nib * (2.0 ** (ki - _FP8_KOFF))).clamp(-448.0, 448.0)
         f8 = vals.to(torch.float8_e4m3fn).view(torch.uint8).to(torch.int64)
         b = torch.arange(256, dtype=torch.int64)
         rows.append((f8[(b >> 4) & 0xF] << 8) | f8[b & 0xF])
@@ -1218,8 +1218,9 @@ def _fp4_expand_kernel(p_ptr, s_ptr, lut_ptr, o16_ptr, K: tl.constexpr, BLOCK: t
     HB: tl.constexpr = K // 2
     off = kb * BLOCK + tl.arange(0, BLOCK)
     m = off < HB
-    b = tl.load(p_ptr + row * HB + off, mask=m, other=0).to(tl.int32)
-    sc = tl.load(s_ptr + row * (K // 32) + (off // 16), mask=m, other=127).to(tl.int32)
+    # 2026-11-29 关键修复：checkpoint 权重是 signed int8，必须 & 0xFF 避免负下标读穿 LUT 导致 NaN/IMA
+    b = tl.load(p_ptr + row * HB + off, mask=m, other=0).to(tl.int32) & 0xFF
+    sc = tl.load(s_ptr + row * (K // 32) + (off // 16), mask=m, other=127).to(tl.int32) & 0xFF
     ki = tl.minimum(tl.maximum(sc - 127 + 16, 0), 32)
     v = tl.load(lut_ptr + ki * 256 + b)
     tl.store(o16_ptr + row * HB + off, v.to(tl.uint16), mask=m)
@@ -1259,8 +1260,8 @@ def _expand_fp4_to_fp8(packed: torch.Tensor, scales: torch.Tensor, lut,
     rows = e * n
     block = 1024
     _fp4_expand_kernel[(rows, triton.cdiv(k // 2, block))](
-        packed.reshape(rows, kh).contiguous(),
-        scales.reshape(rows, k // 32).contiguous(),
+        packed.view(torch.uint8).reshape(rows, kh).contiguous(),
+        scales.view(torch.uint8).reshape(rows, k // 32).contiguous(),
         lut,
         out.view(torch.uint16).reshape(rows, k // 2),
         k, block, num_warps=8)
@@ -2288,8 +2289,14 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
         _out_inf = int(torch.isinf(out).sum().item())
         _in_mx = float(xb.abs().max().item()) if xb.numel() else 0.0
         _out_mx = float(out.abs().max().item()) if out.numel() else 0.0
+        _extra = ""
+        if _lk == 0:
+            _s13_p = getattr(layer, "w13_weight_scale_inv", None)
+            _extra = (f" w13={tuple(layer.w13_weight.shape)}/{layer.w13_weight.dtype}"
+                      f" s13={(tuple(_s13_p.shape), str(_s13_p.dtype)) if _s13_p is not None else None}"
+                      f" fw_max={float(flat_w.abs().max().item()) if flat_w.numel() else 0.0:.3g}")
         print(f"[nan-probe] moe L={_lk} T={T} in_nan={_in_nan} in_inf={_in_inf} in_max={_in_mx:.3g} "
-              f"out_nan={_out_nan} out_inf={_out_inf} out_max={_out_mx:.3g}", flush=True)
+              f"out_nan={_out_nan} out_inf={_out_inf} out_max={_out_mx:.3g}{_extra}", flush=True)
     return out.to(hidden_states.dtype)
 
 
