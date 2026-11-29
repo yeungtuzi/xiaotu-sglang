@@ -64,6 +64,88 @@ def _get_bf16x2_weight_t(fn: torch.Tensor) -> torch.Tensor:
     return w_cat_t
 
 
+@triton.jit
+def _fp8_blk32_gemv_m1_kernel(
+    x_ptr, w_ptr, ws_ptr, out_ptr,
+    N: tl.constexpr, K: tl.constexpr,
+    stride_wn, stride_wk, stride_wsn, stride_wsk,
+    BN: tl.constexpr, BK: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    mask_n = offs_n < N
+    acc = tl.zeros((BN,), dtype=tl.float32)
+    offs_k = tl.arange(0, BK)
+    ws_n = offs_n // 32
+    for k0 in range(0, K, BK):
+        k = k0 + offs_k
+        mask_k = k < K
+        xv = tl.load(x_ptr + k, mask=mask_k, other=0.0).to(tl.float32)
+        wv = tl.load(
+            w_ptr + offs_n[:, None] * stride_wn + k[None, :] * stride_wk,
+            mask=mask_n[:, None] & mask_k[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        ws = tl.load(
+            ws_ptr + ws_n[:, None] * stride_wsn + (k // 32)[None, :] * stride_wsk,
+            mask=mask_n[:, None] & mask_k[None, :],
+            other=1.0,
+        ).to(tl.float32)
+        acc += tl.sum(wv * ws * xv[None, :], axis=1)
+    tl.store(out_ptr + offs_n, acc.to(tl.bfloat16), mask=mask_n)
+
+
+@triton.jit
+def _fp8_blk32_gemv_smallm_kernel(
+    x_ptr, w_ptr, ws_ptr, out_ptr,
+    M, N: tl.constexpr, K: tl.constexpr,
+    stride_xm, stride_wn, stride_wk, stride_wsn, stride_wsk, stride_om,
+    BN: tl.constexpr, BK: tl.constexpr,
+):
+    """Shared-weight fused FP8-Block32 GEMV for 2 <= M <= 4 (reads weight ONCE!)."""
+    pid_n = tl.program_id(0)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    mask_n = offs_n < N
+    acc0 = tl.zeros((BN,), dtype=tl.float32)
+    acc1 = tl.zeros((BN,), dtype=tl.float32)
+    acc2 = tl.zeros((BN,), dtype=tl.float32)
+    acc3 = tl.zeros((BN,), dtype=tl.float32)
+    offs_k = tl.arange(0, BK)
+    ws_n = offs_n // 32
+    for k0 in range(0, K, BK):
+        k = k0 + offs_k
+        mask_k = k < K
+        wv = tl.load(
+            w_ptr + offs_n[:, None] * stride_wn + k[None, :] * stride_wk,
+            mask=mask_n[:, None] & mask_k[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        ws = tl.load(
+            ws_ptr + ws_n[:, None] * stride_wsn + (k // 32)[None, :] * stride_wsk,
+            mask=mask_n[:, None] & mask_k[None, :],
+            other=1.0,
+        ).to(tl.float32)
+        w_eff = wv * ws
+        x0 = tl.load(x_ptr + 0 * stride_xm + k, mask=mask_k, other=0.0).to(tl.float32)
+        acc0 += tl.sum(w_eff * x0[None, :], axis=1)
+        if M > 1:
+            x1 = tl.load(x_ptr + 1 * stride_xm + k, mask=mask_k, other=0.0).to(tl.float32)
+            acc1 += tl.sum(w_eff * x1[None, :], axis=1)
+        if M > 2:
+            x2 = tl.load(x_ptr + 2 * stride_xm + k, mask=mask_k, other=0.0).to(tl.float32)
+            acc2 += tl.sum(w_eff * x2[None, :], axis=1)
+        if M > 3:
+            x3 = tl.load(x_ptr + 3 * stride_xm + k, mask=mask_k, other=0.0).to(tl.float32)
+            acc3 += tl.sum(w_eff * x3[None, :], axis=1)
+    tl.store(out_ptr + 0 * stride_om + offs_n, acc0.to(tl.bfloat16), mask=mask_n)
+    if M > 1:
+        tl.store(out_ptr + 1 * stride_om + offs_n, acc1.to(tl.bfloat16), mask=mask_n)
+    if M > 2:
+        tl.store(out_ptr + 2 * stride_om + offs_n, acc2.to(tl.bfloat16), mask=mask_n)
+    if M > 3:
+        tl.store(out_ptr + 3 * stride_om + offs_n, acc3.to(tl.bfloat16), mask=mask_n)
+
+
 def _fast_blk32_dequant_linear(
     input_2d: torch.Tensor,
     weight: torch.Tensor,
@@ -71,8 +153,40 @@ def _fast_blk32_dequant_linear(
     bias: torch.Tensor | None,
     mode: str,
 ) -> torch.Tensor:
-    """On-the-fly BF16 dequant of [N, K] block-[32,32] FP8 weight + vendor F.linear."""
+    """On-the-fly BF16 dequant of [N, K] block-[32,32] FP8 weight + vendor F.linear,
+    or fused FP8xBF16 GEMV for 1 <= M <= 4 (reads weight once, zero BF16 materialization)."""
+    m = input_2d.shape[0]
     n, k = weight.shape
+    if (
+        mode == "1"
+        and 1 <= m <= 4
+        and _get_env("FAST_FP8_GEMV", "1") == "1"
+    ):
+        x_c = input_2d if input_2d.is_contiguous() else input_2d.contiguous()
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=x_c.device)
+        BN = 16 if n >= 4096 else 8
+        BK = 128
+        if m == 1:
+            _fp8_blk32_gemv_m1_kernel[(triton.cdiv(n, BN),)](
+                x_c, weight, weight_scale, out,
+                n, k,
+                weight.stride(0), weight.stride(1),
+                weight_scale.stride(0), weight_scale.stride(1),
+                BN, BK, num_warps=4,
+            )
+        else:
+            _fp8_blk32_gemv_smallm_kernel[(triton.cdiv(n, BN),)](
+                x_c, weight, weight_scale, out,
+                m, n, k,
+                x_c.stride(0),
+                weight.stride(0), weight.stride(1),
+                weight_scale.stride(0), weight_scale.stride(1),
+                out.stride(0),
+                BN, BK, num_warps=4,
+            )
+        if bias is not None:
+            out.add_(bias)
+        return out
     w_bf16 = (
         weight.to(torch.bfloat16).view(n // 32, 32, k // 32, 32)
         * weight_scale.to(torch.bfloat16)[:, None, :, None]

@@ -2849,7 +2849,7 @@ def _get_engine(layer, layer_id: int):
     cfg.top_k = int(layer.top_k) if hasattr(layer, "top_k") else 6
     cfg.hidden_size = int(hidden)
     cfg.intermediate_size = int(inter)
-    cfg.max_batch_size = int(_env("ENGINE_MAX_BS", "32"))   # J234：decode 专用，scratch 越小越热
+    cfg.max_batch_size = int(_env("ENGINE_MAX_BS", "64"))   # J234：decode 专用，scratch 越小越热
     cfg.max_num_seqs = 256
     cfg.stride = 32
     cfg.group_min_len = 10
@@ -2893,6 +2893,54 @@ def _conv_bufs(T: int, H: int, K: int):
     return b
 
 
+_HOT_POOLS: dict = {}
+
+
+def _get_hot_pool(layer, layer_id: int, device: torch.device, H: int, I: int):
+    """Lazily allocate per-layer GPU hot-expert pool when HOT_EXPERTS_PER_LAYER > 0."""
+    n_slots = int(_env("HOT_EXPERTS_PER_LAYER", "0") or 0)
+    if n_slots <= 0:
+        return None
+    pool = _HOT_POOLS.get(layer_id)
+    if pool is not None:
+        return pool
+    try:
+        from sglang.srt.layers.moe.hot_expert_pool import LayerHotPool
+
+        w13 = layer.w13_weight.detach()
+        w2 = layer.w2_weight.detach()
+        E = int(w13.shape[0])
+        s13 = _pinned_scale_u8(layer, "w13")
+        s2 = _pinned_scale_u8(layer, "w2")
+        if s13 is None or s2 is None:
+            s13_raw = getattr(layer, "w13_weight_scale_inv", None)
+            s2_raw = getattr(layer, "w2_weight_scale_inv", None)
+            s13 = _scale_to_u8(w13.reshape(-1, w13.shape[-1]), s13_raw.reshape(-1, s13_raw.shape[-1])).reshape(E, 2 * I, -1)
+            s2 = _scale_to_u8(w2.reshape(-1, w2.shape[-1]), s2_raw.reshape(-1, s2_raw.shape[-1])).reshape(E, H, -1)
+        win = int(_env("HOT_EXPERTS_WINDOW", "64") or 64)
+        pool = LayerHotPool(
+            layer_id=layer_id,
+            num_experts=E,
+            num_slots=min(n_slots, E),
+            H=H,
+            I=I,
+            device=device,
+            w13_cpu=w13,
+            w2_cpu=w2,
+            s13_u8_cpu=s13,
+            s2_u8_cpu=s2,
+            window=win,
+        )
+        _HOT_POOLS[layer_id] = pool
+        if layer_id == 0:
+            mb = min(n_slots, E) * (2 * I * (H // 2) + H * (I // 2)) / (1 << 20)
+            print(f"[hot-pool] enabled: slots={min(n_slots, E)}/layer (~{mb:.0f} MiB/layer, ~{mb*40/1024:.1f} GiB total), window={win}", flush=True)
+        return pool
+    except Exception as _he:
+        print(f"[hot-pool] L{layer_id} init failed: {_he}", flush=True)
+        return None
+
+
 def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
     import numpy as np
 
@@ -2901,6 +2949,7 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
     T = x.shape[0]
     K = topk_output.topk_ids.shape[-1]
     H = x.shape[-1]
+    I = int(layer.w2_weight.shape[-1]) * 2
     layer_id = _layer_key(layer)
     eng = _ENGINES.get(layer_id)
     if eng is None:
@@ -2918,12 +2967,42 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
     _TIMING["cp"] = _TIMING.get("cp", 0.0) + (_tc - _t0)
     _TIMING["sy"] = _TIMING.get("sy", 0.0) + (_ts - _tc)
     _t1 = _ts
+
+    # Optional Full-40-Layer Hot-Expert GPU Residency + CPU/GPU Concurrent Split
+    pool = _get_hot_pool(layer, layer_id, device, H, I) if T <= 16 else None
+    out_gpu_res = None
+    run_cpu = True
+    if pool is not None:
+        from sglang.srt.layers.moe.hot_expert_pool import launch_gpu_hot_experts
+
+        ids_flat = b["ids"].reshape(-1).tolist()
+        wts_flat = b["wts"].reshape(-1).tolist()
+        gpu_toks, gpu_slots, gpu_wts, hit_indices = pool.split_and_update(ids_flat, wts_flat, T, K)
+        if gpu_toks:
+            _lim = 10.0 if _env("SWIGLU_CLAMP", "1") == "1" else 0.0
+            # Launch GPU hot-expert fused MXFP4 GEMV ASYNCHRONOUSLY BEFORE CPU call!
+            out_gpu_res = launch_gpu_hot_experts(pool, x, gpu_toks, gpu_slots, gpu_wts, T, _lim)
+            if len(hit_indices) == T * K:
+                run_cpu = False
+            else:
+                # Mask out GPU hits so xiaotu_moe skips them with zero memory reads
+                w_flat = b["wts"].reshape(-1)
+                for hi in hit_indices:
+                    w_flat[hi] = 0.0
+
     # J234：binding 同时接受裸指针与 numpy；这里传 data_ptr，避免每层构造 numpy 视图
-    eng.cpu_prefill(int(T), int(K), int(b["ids"].data_ptr()), int(b["wts"].data_ptr()),
-                    int(b["x"].data_ptr()), int(b["out"].data_ptr()))
+    if run_cpu:
+        eng.cpu_prefill(int(T), int(K), int(b["ids"].data_ptr()), int(b["wts"].data_ptr()),
+                        int(b["x"].data_ptr()), int(b["out"].data_ptr()))
     _t2 = time.perf_counter()
-    b["out_gpu"].copy_(b["out"], non_blocking=True)
-    _r = b["out_gpu"].to(hidden_states.dtype)
+    if run_cpu and out_gpu_res is not None:
+        b["out_gpu"].copy_(b["out"], non_blocking=True)
+        _r = (b["out_gpu"] + out_gpu_res).to(hidden_states.dtype)
+    elif out_gpu_res is not None:
+        _r = out_gpu_res.to(hidden_states.dtype)
+    else:
+        b["out_gpu"].copy_(b["out"], non_blocking=True)
+        _r = b["out_gpu"].to(hidden_states.dtype)
     if _env("ENG_VERIFY", "0") == "1" and layer_id == 0:
         try:
             _ids_c = topk_output.topk_ids.detach().cpu().long()
@@ -2963,10 +3042,17 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
             _moe_ms = (_TIMING["eng_pre"] + _TIMING["eng_call"] + _TIMING["eng_post"]) * 1000.0
             _nl = max(1, _n - _TIMING.get("n_prev", 0))
             _TIMING["n_prev"] = _n
+            _hp_str = ""
+            if _HOT_POOLS:
+                _hh = sum(p.hits for p in _HOT_POOLS.values())
+                _ht = sum(p.total for p in _HOT_POOLS.values())
+                _hs = sum(p.swaps for p in _HOT_POOLS.values())
+                _hu = sum(p.used_slots for p in _HOT_POOLS.values())
+                _hp_str = f" | hot={_hh}/{_ht}({100.0*_hh/max(1,_ht):.1f}%) used={_hu} swaps={_hs}"
             print(f"[eng-t] pre={_TIMING['eng_pre']/_nl*1000:.2f} "
                   f"(copy={_TIMING.get('cp',0.0)/_nl*1000:.2f} sync={_TIMING.get('sy',0.0)/_nl*1000:.2f}) "
                   f"call={_TIMING['eng_call']/_nl*1000:.2f} post={_TIMING['eng_post']/_nl*1000:.2f} ms/layer "
-                  f"| step={_step_ms:.1f}ms moe40={_moe_ms:.1f}ms rest={_step_ms-_moe_ms:.1f}ms",
+                  f"| step={_step_ms:.1f}ms moe40={_moe_ms:.1f}ms rest={_step_ms-_moe_ms:.1f}ms{_hp_str}",
                   flush=True)
             _TIMING["cp"] = 0.0
             _TIMING["sy"] = 0.0
