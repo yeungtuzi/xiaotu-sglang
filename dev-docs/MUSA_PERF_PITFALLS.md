@@ -446,3 +446,28 @@ ip -br addr show tun0                           # 应出现 200.125.x.x
    BW=128 就会逼近 192 KB 上限（实测 BW=128 明显变慢，BW=32 直接崩）。
 
 **教训**：把"A 配置下不行"写成"这个方向不行"是极危险的概括。写台账时必须带上**配置前提**。
+
+---
+
+## §26 ⛔ ds41f 数值正确性三大静默 Bug（2026-11-29 全部修复）
+
+1. **`/h/ids_20k.json` 词表越界**：ds41f `vocab_size = 129,280`，但 `/h/ids_20k.json` 含高达 `221,794` 的 token ID（前 8192 中 5 个越界，8192..16384 中 7 个越界），直接导致 `embed_tokens` 越界产生 `NaN`。基准语料必须取模 `% 129280` 或用 ds41f tokenizer 重新编码。
+2. **FP4→FP8 展开 `int8` 符号扩展越界（commit `9623458`）**：checkpoint 中 `w13/w2_weight` 为有符号 `torch.int8`（`-128..+127`），`_fp4_expand_kernel` 未转 `uint8` 导致 43% 负字节做负偏移查表并越过 `lut_ptr` 首地址。修复：`.view(torch.uint8)` + 内核 `& 0xFF` + `_fp8_lut` `.clamp(-448.0, 448.0)`。
+3. **`_scale_to_u8` 把 `float32` scale 零化（commit `34f4528`）**：SGLang 加载后的 `w13/w2_weight_scale_inv` 为 `torch.float32`（`2^(e-127)`），旧代码按小端取第 0 字节（恒为 `0x00`），把全部 40 层 MoE 输出静默清零。修复：抽取 IEEE-754 指数 `((scale.contiguous().view(torch.int32) >> 23) & 0xFF).to(torch.uint8)`，并补齐 DeepSeek-V4.1 的 `swiglu_limit=10.0` 截断（`gate<=10`, `up in [-10,10]`）。
+
+---
+
+## §27 ⛔ `L=20 / L=24` 稀疏 Indexer 与异步 H2D 触发 MUSA IMA 的 5 条根因（commit `73ddb1e`）
+
+1. **`candidate_blocks.py:207, 227`（仅 `L=24+` 候选消费者触发）**：3D `by_block.gather` 使用 0-stride 广播视图索引，叠加 `scores.topk(..., sorted=False)` 后无界 `blocks.gather`；修复：索引 `.contiguous()` + `sorted=True` + `clamp(0, n-1)`。
+2. **`index_score_reduce.py:116`**：MUSA 下 `tensor.is_cuda == True` 且 `torch.version.hip is None`，误入 CUDA 专用 Triton `_reduce_32_heads`；修复：MUSA 回退至 PyTorch `(scores.relu() * weights.unsqueeze(-1)).sum(dim=1).float()`。
+3. **`device.py:618` (`async_h2d` / `async_h2d_stack`)**：匿名 `pin_memory=True` CPU 临时张量在 `non_blocking=True` H2D 完成前被析构（这也是为何 `MUSA_LAUNCH_BLOCKING=1` 下不复现）；修复：MUSA 上改同步拷贝 `non_blocking=False`。
+4. **`fp8_kernel.py:643`**：`FAST_BLK32=0` 或 `M < 64` 落入无配置默认 `num_stages=3` Triton FP8 GEMM（见 §3/§15）；修复：`FAST_BLK32_MIN_T=1` 全量走厂商 BF16 `F.linear`。
+5. **`qfnmx_musa_ops.py` (`flash_mla_with_kvcache_musa` & `_banded_sparse_mla_kernel`)**：前者缺少 `slots < num_pages * page_size` 上界清洗，后者缺少 `rows >= 0` 负索引守卫（commit `3422585` + `73ddb1e`）。
+
+---
+
+## §28 ⛔ 两字节大表 `LUT2`（8.6 MB）在 MTT S5000 上反慢 4.5× + 显存常驻层收益递减
+
+- **GPU2 实测**：1 字节小表 `v1`（16.5 KB L1 常驻）展开 64 专家 `w13` 耗时 **`3.72 ms`（605 GB/s，已打满 HBM 写墙）**；2 字节大表 `LUT2`（8.6 MB）因冲刷 L2 退化至 **`16.79 ms`（4.5× 更慢）**；纯位运算零表 `v6_arith` 因指令吞吐限制为 `5.37 ms`。⇒ 保持 `MOE_EXPAND=1`。
+- **常驻层显存帕累托前沿**：开启 `MOE_CHUNK_PF=1` + `TAIL_DENSE_MIN_HITS=256` 后，纯算法（`RES=0`）已达 **`1,617 tok/s`**（仅占 `33.9 GiB`）；`RES=2`（`+13.4 GiB`）达 **`1,665 tok/s`** 且保留 **`~30 GiB`** 给 `4×512K` KV + decode；`RES=6` 天花板为 **`1,739.5 tok/s`**（`74.4 GiB`，仅剩 `5.6 GiB`）；`RES=7`（`reserve=2.0 GiB`）会 OOM（`75.04 GiB` 分配后缺 `640 MiB`）。⇒ 生产保留 `RESIDENT_RESERVE_GB >= 6.0`，工程推荐 `MEMFRAC=0.28` + `RESIDENT_LAYERS=2`。
