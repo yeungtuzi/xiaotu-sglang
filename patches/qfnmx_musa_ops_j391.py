@@ -208,9 +208,9 @@ def flash_mla_sparse_fwd_musa(
             _ts = set()
             flash_mla_sparse_fwd_musa._stat_ts = _ts
         _big = int(idx.shape[0]) >= 1024
-        if _n_stat <= 2 or _n_stat % 200 == 0 or (_big and int(idx.shape[0]) not in _ts):
-            if _big:
-                _ts.add(int(idx.shape[0]))
+        # J407：每次 T>=1024 都打印（之前按 T 去重，只看到第一个变体，导致误判"所有调用都连续"）
+        if _n_stat <= 2 or _big:
+            pass
             with torch.no_grad():
                 v = idx.to(torch.int64)
                 vp = (v[:, 1:] >= 0) & (v[:, :-1] >= 0)

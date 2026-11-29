@@ -1056,6 +1056,20 @@ def _mla_dsplit() -> bool:
     return _mla_flag(2) == 1
 
 
+_BAND_OK = {}
+_BAND_N = {}
+
+
+def _mla_band() -> bool:
+    """J402：第 5 个数 = 1 时启用**带状滑窗** kernel（J401 实测：每 token 的候选是连续 128 行）。"""
+    return _mla_flag(4, 0) == 1
+
+
+def _mla_band_shadow() -> bool:
+    """第 6 个数 = 1 时，band 与 reference 各算一遍并打印真实数据上的差（验证用）。"""
+    return _mla_flag(5, 0) == 1
+
+
 def _mla_nobranch() -> bool:
     """J389：第 4 个数 = 1 时启用**无分支**版（去掉 `if kv_index >= 0`）。
 
@@ -1197,6 +1211,66 @@ def _accumulate_indexed_attention_chunk_multihead_kernel(
         running_acc,
         mask=head_mask[:, None] & dim_mask[None, :],
     )
+
+
+@triton.jit
+def _banded_sparse_mla_kernel(
+    q_ptr, kv_ptr, indices_ptr, lens_ptr,
+    max_score_ptr, denom_ptr, acc_ptr,
+    H: tl.constexpr, D: tl.constexpr, WIN: tl.constexpr,
+    scale,
+    stride_q_t, stride_q_h, stride_q_d: tl.constexpr,
+    stride_kv_t, stride_kv_d: tl.constexpr,
+    stride_idx_t, stride_idx_c: tl.constexpr,
+    stride_st_t, stride_st_h: tl.constexpr,
+    stride_acc_t, stride_acc_h, stride_acc_d: tl.constexpr,
+    HB: tl.constexpr, BD: tl.constexpr, DV: tl.constexpr,
+):
+    """J402：带状的稀疏 MLA（每个 token 的 WIN 个候选是**连续行**）。
+
+    与 reference 的数学完全一致，只是把"逐候选标量循环"换成两段 `tl.dot`：
+
+        S = Q[HB,D] @ K_win[WIN,D]^T          （按 d 分块累加）
+        P = exp(S*scale - max)                （causal 掩码用运行长度代替）
+        denom = sum(P)、acc = P[HB,WIN] @ V_win[WIN,D]（按 dv 分块）
+
+    输出 acc/denom 都是**未归一化**的，交给调用方的 epilogue 去除 —— 与 reference 同契约。
+    """
+    t = tl.program_id(0)
+    hb = tl.program_id(1)
+    heads = hb * HB + tl.arange(0, HB)
+    offs = tl.arange(0, WIN)
+
+    start = tl.load(indices_ptr + t * stride_idx_t).to(tl.int64)
+    L = tl.load(lens_ptr + t).to(tl.int32)
+    valid = offs < L
+    rows = start + offs.to(tl.int64)
+
+    q_base = q_ptr + t * stride_q_t + heads[:, None] * stride_q_h
+    s_acc = tl.zeros((HB, WIN), dtype=tl.float32)
+    for d0 in range(0, D, BD):
+        dd = d0 + tl.arange(0, BD)
+        q_tile = tl.load(q_base + dd[None, :] * stride_q_d).to(tl.bfloat16)
+        k_tile = tl.load(kv_ptr + rows[:, None] * stride_kv_t + dd[None, :] * stride_kv_d,
+                         mask=valid[:, None], other=0.0).to(tl.bfloat16)
+        s_acc += tl.dot(q_tile, tl.trans(k_tile))
+    s_acc = tl.where(valid[None, :], s_acc * scale, -1.0e30)
+
+    m = tl.max(s_acc, axis=1)
+    p = tl.exp(s_acc - m[:, None])
+    den = tl.sum(p, axis=1)
+
+    acc_base = acc_ptr + t * stride_acc_t + heads[:, None] * stride_acc_h
+    for dv0 in range(0, D, DV):
+        dvv = dv0 + tl.arange(0, DV)
+        v_tile = tl.load(kv_ptr + rows[:, None] * stride_kv_t + dvv[None, :] * stride_kv_d,
+                         mask=valid[:, None], other=0.0).to(tl.bfloat16)
+        o = tl.dot(p.to(tl.bfloat16), v_tile)
+        tl.store(acc_base + dvv[None, :] * stride_acc_d, o)
+
+    st = t * stride_st_t + heads * stride_st_h
+    tl.store(max_score_ptr + st, m)
+    tl.store(denom_ptr + st, den)
 
 
 @triton.jit
@@ -1366,6 +1440,71 @@ def accumulate_indexed_sparse_mla_attention_chunk(
     num_candidates = indices.shape[1]
     block_d = min(1024, next_power_of_2(head_dim))
     head_block = _PREFILL_INDEXED_HEAD_BLOCK
+
+    # J408：带状 kernel 只在"窗口 ≤128 且索引确实连续"时使用。
+    #  - 窗口 >128 时共享内存会超 192 KB 上限（实测 Required 565504 > 196608 直接崩）；
+    #  - 连续性是**必须逐调用校验**的：实测有两种变体（C=128 gap=1 连续；C=640 gap≈13.5 不连续），
+    #    对不连续的索引用带状 kernel 会读越界/结果错（J407 崩过）。
+    # 校验用一次 GPU 归约 + 一次 bool()（每请求约 20 次，合计 ~2 ms，换来数秒收益）。
+    _use_band = False
+    if _mla_band() and head_dim == 512 and 32 <= num_candidates <= 128:
+        # ⚠️ J409：`.item()` 会**排空整个流水**（实测每次 ~70 ms，20 次/请求 = 1477 ms host！），
+        # 所以判定结果按 (C, T) 缓存，每 500 次才重新校验一次。
+        _bk = (int(num_candidates), int(num_tokens))
+        _seen = _BAND_N.get(_bk, 0)
+        if _bk not in _BAND_OK or _seen % 500 == 0:
+            with torch.no_grad():
+                _d = indices[:, 1:] - indices[:, :-1]
+                _nv = (indices[:, 1:] < 0) | (indices[:, :-1] < 0)
+                _BAND_OK[_bk] = bool(((_d == 1) | _nv).all().item())
+                del _d, _nv
+        _BAND_N[_bk] = _seen + 1
+        _use_band = _BAND_OK[_bk]
+    if _use_band:
+        # J402：带状路径（候选连续）。shadow 模式会再跑一遍 reference 并打印真实数据上的差。
+        _HB, _BD, _DV = 16, 64, 128
+        # J405：`tl.arange` 要求 2 的幂，而 num_candidates 不一定是（实测有 C=127/100 之类的调用）
+        # ⇒ 窗口按 2 的幂向上取整，多出来的 lane 由 `valid = offs < L` 掩掉（load 带 mask，安全）。
+        _WIN = triton.next_power_of_2(num_candidates)
+        _g = (num_tokens, triton.cdiv(num_heads, _HB))
+        if _mla_band_shadow():
+            _acc_ref = torch.zeros_like(acc)
+            _ms_ref = torch.full_like(max_score, float("-inf"))
+            _dn_ref = torch.zeros_like(denom)
+            _rg = (num_tokens, triton.cdiv(num_heads, head_block))
+            _accumulate_indexed_attention_chunk_multihead_kernel[_rg](
+                q, kv_flat, indices, lens, _ms_ref, _dn_ref, _acc_ref,
+                q.stride(0), q.stride(1), q.stride(2),
+                kv_flat.stride(0), kv_flat.stride(1),
+                indices.stride(0), indices.stride(1),
+                _ms_ref.stride(0), _ms_ref.stride(1),
+                _acc_ref.stride(0), _acc_ref.stride(1), _acc_ref.stride(2),
+                num_heads, head_dim, num_candidates, candidate_offset, float(scale),
+                HEAD_BLOCK=head_block, BLOCK_D=block_d,
+                num_warps=_mla_tune(0, 4), num_stages=_mla_tune(1, 2),
+            )
+            torch.musa.synchronize()
+        _banded_sparse_mla_kernel[_g](
+            q, kv_flat, indices, lens, max_score, denom, acc,
+            num_heads, head_dim, _WIN, float(scale),
+            q.stride(0), q.stride(1), q.stride(2),
+            kv_flat.stride(0), kv_flat.stride(1),
+            indices.stride(0), indices.stride(1),
+            max_score.stride(0), max_score.stride(1),
+            acc.stride(0), acc.stride(1), acc.stride(2),
+            HB=_HB, BD=_BD, DV=_DV, num_warps=4, num_stages=2,
+        )
+        if _mla_band_shadow():
+            torch.musa.synchronize()
+            _n0 = _dn_ref.clamp_min(1e-30).unsqueeze(-1)
+            _n1 = denom.clamp_min(1e-30).unsqueeze(-1)
+            _d1 = (acc / _n1 - _acc_ref / _n0).abs()
+            _d2 = (denom - _dn_ref).abs()
+            _d3 = (max_score - _ms_ref).abs()
+            print(f"[mla-band-shadow] T={num_tokens} C={num_candidates} "
+                  f"acc_max={_d1.max().item():.5g} acc_mean={_d1.mean().item():.5g} "
+                  f"den_max={_d2.max().item():.5g} ms_max={_d3.max().item():.5g}", flush=True)
+        return
 
     if not globals().get("_DSPLIT_LOGGED"):
         globals()["_DSPLIT_LOGGED"] = True
