@@ -1254,25 +1254,28 @@ def _banded_sparse_mla_kernel(
 
     for w0 in range(0, C, BW):
         cols = w0 + tl.arange(0, BW)
-        valid = cols < L
+        in_bounds = (cols < L) & (cols < C)
         rows = tl.load(indices_ptr + t * stride_idx_t + cols * stride_idx_c,
-                       mask=valid, other=0).to(tl.int64)
+                       mask=in_bounds, other=-1).to(tl.int64)
+        valid = in_bounds & (rows >= 0)
+        rows_safe = tl.where(valid, rows, 0)
         s_acc = tl.zeros((HB, BW), dtype=tl.float32)
         for d0 in range(0, D, BD):
             dd = d0 + tl.arange(0, BD)
             q_tile = tl.load(q_base + dd[None, :] * stride_q_d).to(tl.bfloat16)
-            k_tile = tl.load(kv_ptr + rows[:, None] * stride_kv_t + dd[None, :] * stride_kv_d,
+            k_tile = tl.load(kv_ptr + rows_safe[:, None] * stride_kv_t + dd[None, :] * stride_kv_d,
                              mask=valid[:, None], other=0.0).to(tl.bfloat16)
             s_acc += tl.dot(q_tile, tl.trans(k_tile))
-        s_acc = tl.where(valid[None, :], s_acc * scale, -1.0e30)
+        s_acc = tl.where(valid[None, :], s_acc * scale, float("-inf"))
 
         m_new = tl.maximum(m, tl.max(s_acc, axis=1))
-        alpha = tl.exp(m - m_new)
-        p = tl.exp(s_acc - m_new[:, None])
+        m_safe = tl.where(m_new > -1.0e29, m_new, 0.0)
+        alpha = tl.where(m > -1.0e29, tl.exp(m - m_safe), 0.0)
+        p = tl.where(valid[None, :], tl.exp(s_acc - m_safe[:, None]), 0.0)
         dsum = dsum * alpha + tl.sum(p, axis=1)
         o_acc = o_acc * alpha[:, None]
 
-        v_tile = tl.load(kv_ptr + rows[:, None] * stride_kv_t + d_all[None, :] * stride_kv_d,
+        v_tile = tl.load(kv_ptr + rows_safe[:, None] * stride_kv_t + d_all[None, :] * stride_kv_d,
                          mask=valid[:, None], other=0.0).to(tl.bfloat16)
         o_acc += tl.dot(p.to(tl.bfloat16), v_tile)
         m = m_new
@@ -1306,15 +1309,17 @@ def _mla_2p_qk_kernel(
         return
     heads = tl.arange(0, HB)
     cols = w0 + tl.arange(0, BW)
-    valid = (cols < L) & (cols < C)
-    rows = tl.load(idx_ptr + t * sit + cols, mask=valid, other=0).to(tl.int64)
+    in_bounds = (cols < L) & (cols < C)
+    rows = tl.load(idx_ptr + t * sit + cols, mask=in_bounds, other=-1).to(tl.int64)
+    valid = in_bounds & (rows >= 0)
+    rows_safe = tl.where(valid, rows, 0)
     q_base = q_ptr + t * sqt + heads[:, None] * sqh
     s_acc = tl.zeros((HB, BW), dtype=tl.float32)
     for d0 in range(0, D, BD):
         dd = d0 + tl.arange(0, BD)
         q_tile = tl.load(q_base + dd[None, :]).to(tl.bfloat16)
         k_tile = tl.load(
-            kv_ptr + rows[:, None] * skt + dd[None, :],
+            kv_ptr + rows_safe[:, None] * skt + dd[None, :],
             mask=valid[:, None], other=0.0,
         ).to(tl.bfloat16)
         s_acc += tl.dot(q_tile, tl.trans(k_tile))
@@ -1349,15 +1354,18 @@ def _mla_2p_softmax_kernel(
         valid = (offs < L) & (offs < C)
         s = tl.load(s_ptr + base + offs, mask=valid, other=-1.0e30)
         m = tl.maximum(m, tl.max(s, axis=0))
+    has_any = m > -1.0e29
+    m_safe = tl.where(has_any, m, 0.0)
     dsum = 0.0
     for c0 in range(0, C, BC):
         offs = c0 + tl.arange(0, BC)
         valid = (offs < L) & (offs < C)
         s = tl.load(s_ptr + base + offs, mask=valid, other=-1.0e30)
-        p = tl.where(valid, tl.exp(s - m), 0.0)
+        v_s = valid & (s > -1.0e29)
+        p = tl.where(v_s, tl.exp(s - m_safe), 0.0)
         dsum += tl.sum(p, axis=0)
         tl.store(p_ptr + base + offs, p.to(tl.bfloat16), mask=(offs < C))
-    tl.store(ms_ptr + st, m)
+    tl.store(ms_ptr + st, tl.where(has_any, m, float("-inf")))
     tl.store(dn_ptr + st, dsum)
 
 
@@ -1372,7 +1380,7 @@ def _mla_2p_pv_kernel(
     lt = tl.program_id(0)
     dvb = tl.program_id(1)
     t = t_off + lt
-    L = tl.load(lens_ptr + t).to(tl.int32)
+    L = tl.minimum(tl.load(lens_ptr + t).to(tl.int32), C)
     heads = tl.arange(0, HB)
     dv_offs = dvb * DV + tl.arange(0, DV)
     o_acc = tl.zeros((HB, DV), dtype=tl.float32)
@@ -1380,14 +1388,16 @@ def _mla_2p_pv_kernel(
     for bi in range(0, n_blk):
         w0 = bi * BW
         cols = w0 + tl.arange(0, BW)
-        valid = (cols < L) & (cols < C)
-        rows = tl.load(idx_ptr + t * sit + cols, mask=valid, other=0).to(tl.int64)
+        in_bounds = (cols < L) & (cols < C)
+        rows = tl.load(idx_ptr + t * sit + cols, mask=in_bounds, other=-1).to(tl.int64)
+        valid = in_bounds & (rows >= 0)
+        rows_safe = tl.where(valid, rows, 0)
         p_tile = tl.load(
             p_ptr + (lt * HB + heads[:, None]) * C + cols[None, :],
             mask=valid[None, :], other=0.0,
         )
         v_tile = tl.load(
-            kv_ptr + rows[:, None] * skt + dv_offs[None, :],
+            kv_ptr + rows_safe[:, None] * skt + dv_offs[None, :],
             mask=valid[:, None], other=0.0,
         ).to(tl.bfloat16)
         o_acc += tl.dot(p_tile, v_tile)
@@ -1496,7 +1506,7 @@ def accumulate_indexed_sparse_mla_attention_chunk(
 
     # J410：换成"按索引 gather + flash 分块"的通用版 —— 不再要求索引连续，
     # 也不再限制 C 的上限（共享内存只与 BW 有关）。实测 C=640 变体 3.77×、C=128 变体 3–4×。
-    if _mla_band() and head_dim == 512 and 32 <= num_candidates <= 2048:
+    if _mla_band() and head_dim == 512 and candidate_offset == 0 and 32 <= num_candidates <= 2048:
         # J412：HB/BW/warps 改成从 mla_tune 第 7/8/9 个数热读（默认 64/64/8），
         # 这样可以在服务里直接扫，不用每次重启（每次 ~12 分钟）。
         _HB = _mla_tune(6, 64)
