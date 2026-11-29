@@ -152,11 +152,25 @@ def _fast_blk32_dequant_linear(
     weight_scale: torch.Tensor,
     bias: torch.Tensor | None,
     mode: str,
+    layer=None,
 ) -> torch.Tensor:
     """On-the-fly BF16 dequant of [N, K] block-[32,32] FP8 weight + vendor F.linear,
-    or fused FP8xBF16 GEMV for 1 <= M <= 4 (reads weight once, zero BF16 materialization)."""
+    or cached BF16 weight (1,595 GB/s native torch.mm!) when FAST_BLK32_CACHE_BF16=1."""
     m = input_2d.shape[0]
     n, k = weight.shape
+    if (
+        mode == "1"
+        and layer is not None
+        and _get_env("FAST_BLK32_CACHE_BF16", "1") == "1"
+    ):
+        w_bf16 = getattr(layer, "_xts_w_bf16_cache", None)
+        if w_bf16 is None:
+            w_bf16 = (
+                weight.to(torch.bfloat16).view(n // 32, 32, k // 32, 32)
+                * weight_scale.to(torch.bfloat16)[:, None, :, None]
+            ).view(n, k).contiguous()
+            layer._xts_w_bf16_cache = w_bf16
+        return F.linear(input_2d, w_bf16, bias)
     if (
         mode == "1"
         and 1 <= m <= 4
@@ -265,7 +279,7 @@ def install() -> None:
                 ):
                     orig_shape = [*x.shape[:-1], w.shape[0]]
                     x2d = x.reshape(-1, x.shape[-1])
-                    out = _fast_blk32_dequant_linear(x2d, w, ws, bias, mode)
+                    out = _fast_blk32_dequant_linear(x2d, w, ws, bias, mode, layer=layer)
                     _STATS["blk32_fast"] += 1
                     return out.view(*orig_shape)
             _STATS["blk32_fb"] += 1

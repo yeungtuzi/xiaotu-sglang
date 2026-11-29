@@ -2987,8 +2987,10 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
             else:
                 # Mask out GPU hits so xiaotu_moe skips them with zero memory reads
                 w_flat = b["wts"].reshape(-1)
+                i_flat = b["ids"].reshape(-1)
                 for hi in hit_indices:
                     w_flat[hi] = 0.0
+                    i_flat[hi] = -1
 
     # J234：binding 同时接受裸指针与 numpy；这里传 data_ptr，避免每层构造 numpy 视图
     if run_cpu:
