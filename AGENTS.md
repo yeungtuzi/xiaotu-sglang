@@ -79,15 +79,18 @@ wedge 的已知风险（`MUSA_PERF_PITFALLS.md` §20），须先正面解决。
 > ⇒ `xiaotu-llm` 的"禁止显存常驻""不许阻塞前台"等条款**不是本项目的强制章程**，
 > 但其混合推理/显存管理经验可以作为参考。
 
-## 1. 项目定义（2026-11-18 起）
+## 1. 项目定义（2026-11-18 起，数据更新至 2026-11-29）
 
 **目标**：在 MUSA S5000 `worker32093` 上，用 **SGLang** 引擎、**TP=2** 运行
 `Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`（简称 qfn-mxfp4），达成：
 
 | 指标 | 目标 | 当前最好（实测） |
 |---|---:|---:|
-| prefill | **> 4,000 tok/s** | 1,732 tok/s |
-| decode（长输出） | **> 500 tok/s** | 5.9 tok/s（171 ms/步）|
+| prefill | **> 4,000 tok/s** | **3,731.8 tok/s**（16K 载荷，干净 MUSA 5.2 栈）|
+| decode 单流 | **> 500 tok/s** | **31.0 tok/s**（MTP 开；非 MTP 18.5）|
+| decode 并发 | **> 500 tok/s** | **695.6 tok/s**（bs=192，非 MTP，纯解码边际法）|
+
+> 与 `README.md` 的「目标与现状」表保持同源（2026-11-29 核对）。单流 decode 仍是最大缺口。
 
 **口径**：`docs/BENCH_PROTOCOL.md` §2 —— 15K 载荷 + `max_tokens=min_tokens=N` + `ignore_eos=true` + salt + warmup，N=1024（或 256），n ≥ 4×并发。
 
@@ -154,9 +157,18 @@ scripts/                 启动脚本、基准脚本、质量检查
 notes/                   零散记录
 ```
 
-## 7. 当前状态（2026-11-18 14:20）
+## 7. 当前状态（2026-11-29 更新）
 
-- 已达成：QSA prefill 配置 MUSA 化（190→66 ms/层）、QSA 空批次崩溃修复、容量断言改 readback、
-  图捕获根因定位 + 零分配 PoC、MXFP4→FP8 无损 LUT 展开、fp8 带宽/GEMM 能力标定。
-- 未达成：prefill 1,732（目标 4,000）、decode 5.9（目标 500）。
-- 进行中：**全 FP8 计算链路**（存储保持 4-bit，计算前 LUT 动态展开成 fp8，走厂商 `_scaled_mm`）。
+**两条模型线的现状**
+
+| 线 | prefill | decode |
+|---|---|---|
+| `qfn-mxfp4`（TP=2，全驻留 GPU） | **3,731.8 tok/s**（16K 载荷，目标 4,000，达成 93%） | 单流 **31.0**（MTP）/ 18.5（非 MTP）；并发 **695.6**（bs=192） |
+| `ds41f`（TP=1，单卡） | **1,682 tok/s**（`T=8192` 冷 prefill，真实基线 908.5 → +85%；峰值 1,739） | 尚未测（下一步） |
+
+- **已达成**（11-18 起累计）：QSA prefill MUSA 化（190→66 ms/层）、QSA 空批次崩溃修复、
+  容量断言改 readback、MUSA **零分配图捕获** PoC（48 层算子链 2.90×）、MXFP4→FP8 无损 LUT 展开、
+  FP8/bf16 GEMM 与 bf16 GEMV 带宽标定；ds41f 侧 8 个静默正确性/IMA bug 根治（`MUSA_PERF_PITFALLS` §26–§28）。
+- **最大缺口**：decode 单流（qfn 31.0 vs 目标 500）；ds41f decode 尚无基线数据。
+- **进行中/下一步**：**decode**（用户 11-29 指定）。开工前先确认口径（qfn 还是 ds41f、单流还是并发、
+  目标 tok/s），并先解决 ds41f `/generate` 带 `max_new_tokens>=1` 的 wedge 风险（`MUSA_PERF_PITFALLS` §20）。
