@@ -1470,6 +1470,10 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
         _p2 = _pinned_weight(layer, "w2")
         _lk = _layer_key(layer)
         _PF["layers"][_lk] = layer          # J368：为整层预取留句柄
+        # J413：把"下一层的整层预取"**提前到本层开头**（J369 是在层末 kick，只剩 ~58 ms 窗口，
+        # 而一层要搬 118.6 ms ⇒ 白预取）。放在层首，本层有 ~178 ms 的窗口，足够盖住 118.6 ms。
+        if _env("MOE_LAYER_PREFETCH", "0") == "1" and _env("MOE_PF_AT_START", "1") == "1":
+            _pf_kick(device, _lk + 1)
         if _p13 is not None and _p2 is not None:
             # J202：源权重已 pinned ⇒ 直接 DMA，省掉每层 6.7 GiB 的 host→pinned memcpy。
             _pf_g13, _pf_g2, _pf_ev = _pf_for_layer(device, _lk)
@@ -1705,7 +1709,8 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
         if _PF["calls"] % 20 == 0:
             print(f"[pf] mod={__name__} pf={id(_PF)} calls={_PF['calls']} "
                   f"hit={_PF.get('hit', 0)} miss={_PF.get('miss', 0)}", flush=True)
-    _pf_kick(device, _lk + 1)
+    if _env("MOE_PF_AT_START", "1") != "1":
+        _pf_kick(device, _lk + 1)
 
     if _phase_on:
         _e1.record()
