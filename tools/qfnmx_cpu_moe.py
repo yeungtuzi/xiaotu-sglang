@@ -373,6 +373,11 @@ def _install_step_timing() -> None:
 
             def _mqal_forward(self, *a, **k):
                 t0 = time.perf_counter()
+                _lid = getattr(self, "layer_id", -1)
+                _sm = _env("SYNC_MODE", "0")
+                if _sm in ("1", "2", "3") and (_sm == "2" or _lid >= 18):
+                    torch.musa.synchronize()
+                    print(f"[sync-chk] attn L={_lid} start ok", flush=True)
                 # J415：给**整个 MQALayer.forward** 夹一对 device event。
                 # 目的：把"未分桶"的那部分显形 —— 报告里 mqalayer 总量减去已知子项
                 # （sparse_mla / moe / rowparallel / columnparallel / replicated / fwd_prepare / kstore）
@@ -382,7 +387,9 @@ def _install_step_timing() -> None:
                     _q0.record()
                 r = _orig_mqal(self, *a, **k)
                 _opt_mark("mqalayer", _q0, _opt_ev())
-                _lid = getattr(self, "layer_id", -1)
+                if _sm in ("1", "2", "3") and (_sm == "2" or _lid >= 18):
+                    torch.musa.synchronize()
+                    print(f"[sync-chk] attn L={_lid} end ok", flush=True)
                 _st = _LY.setdefault(_lid, {"n": 0, "attn": 0.0, "moe": 0})
                 _st["n"] += 1
                 _st["attn"] += time.perf_counter() - t0
@@ -708,6 +715,15 @@ def gpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
     x = hidden_states.reshape(-1, hidden_states.shape[-1])
     T, H = x.shape
     I = int(layer.w2_weight.shape[-1]) * 2
+    _sm = _env("SYNC_MODE", "0")
+    _lk_chk = _layer_key(layer)
+    if _sm in ("1", "2", "3") and (_sm == "2" or _lk_chk >= 18):
+        torch.musa.synchronize()
+        print(f"[sync-chk] moe L={_lk_chk} T={T} start ok", flush=True)
+    _lim_bulk = 0.0
+    if _env("SWIGLU_CLAMP", "1") == "1":
+        _lim_bulk = float(getattr(layer, "swiglu_clamp_limit", None)
+                          or getattr(layer, "swiglu_limit", None) or 10.0)
     ids = topk_output.topk_ids.to(torch.long)
     wts = topk_output.topk_weights.to(torch.float32)
     if _env("MOE_DBG_SHAPE") == "1":
@@ -746,6 +762,9 @@ def gpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
         act = torch.nn.functional.silu(g) * u
         y = torch.nn.functional.linear(act, w2)
         out.index_add_(0, tok, y.float() * flat_w[sel].unsqueeze(-1))
+    if _sm in ("1", "2", "3") and (_sm == "2" or _lk_chk >= 18):
+        torch.musa.synchronize()
+        print(f"[sync-chk] moe L={_lk_chk} T={T} end ok", flush=True)
     return out.to(hidden_states.dtype)
 
 
@@ -1136,6 +1155,7 @@ def _fused_quant_rows_fp8_kernel(
 def _fused_scale_silu_mul_quant_fp8_kernel(
     GU_ptr, Sx_ptr, Out8_ptr, Scale_ptr,
     N_rows, I: tl.constexpr,
+    LIM: tl.constexpr,
     BLOCK_I: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -1149,6 +1169,9 @@ def _fused_scale_silu_mul_quant_fp8_kernel(
         m = offs < I
         g = tl.load(base + offs, mask=m, other=0.0).to(tl.float32) * sx
         u = tl.load(base + I + offs, mask=m, other=0.0).to(tl.float32) * sx
+        if LIM > 0.0:
+            g = tl.minimum(g, LIM)
+            u = tl.minimum(tl.maximum(u, -LIM), LIM)
         a = (g * tl.sigmoid(g)) * u
         amax = tl.maximum(amax, tl.max(tl.abs(a), axis=0))
     sc = tl.maximum(amax / 448.0, 1e-6)
@@ -1159,6 +1182,9 @@ def _fused_scale_silu_mul_quant_fp8_kernel(
         m = offs < I
         g = tl.load(base + offs, mask=m, other=0.0).to(tl.float32) * sx
         u = tl.load(base + I + offs, mask=m, other=0.0).to(tl.float32) * sx
+        if LIM > 0.0:
+            g = tl.minimum(g, LIM)
+            u = tl.minimum(tl.maximum(u, -LIM), LIM)
         a = (g * tl.sigmoid(g)) * u
         qa = tl.minimum(tl.maximum(a / sc, -448.0), 448.0)
         tl.store(out_base + offs, qa.to(tl.float8e4nv), mask=m)
@@ -1176,16 +1202,23 @@ def _quant_rows_fused(x: torch.Tensor):
     return o8, sc
 
 
-def _scale_silu_mul_quant_fused(gu: torch.Tensor, sx: torch.Tensor, I: int):
+def _scale_silu_mul_quant_fused(gu: torch.Tensor, sx: torch.Tensor, I: int, lim: float = 0.0):
     orig = gu.shape[:-1]
     nr = gu.numel() // (2 * I)
     o8 = torch.empty((*orig, I), dtype=torch.float8_e4m3fn, device=gu.device)
     sc = torch.empty(orig, dtype=torch.float32, device=gu.device)
     _fused_scale_silu_mul_quant_fp8_kernel[(nr,)](
         gu.reshape(nr, 2 * I).contiguous(), sx.reshape(nr).contiguous(),
-        o8.reshape(nr, I), sc.reshape(nr), nr, I, 1024, num_warps=4
+        o8.reshape(nr, I), sc.reshape(nr), nr, I, float(lim), 1024, num_warps=4
     )
     return o8, sc
+
+
+def _swiglu_act(g: torch.Tensor, u: torch.Tensor, lim: float = 0.0) -> torch.Tensor:
+    if lim > 0.0:
+        g = g.clamp(max=lim)
+        u = u.clamp(min=-lim, max=lim)
+    return torch.nn.functional.silu(g) * u
 
 
 # ---------------------------------------------- J277: qfn 式 fp8 MoE 通路
@@ -1430,6 +1463,10 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
     dev = xb.device
     st = _bmm_buffers(dev, n_max, H, I)
     cap = st["cap"]
+    _lim = 0.0
+    if _env("SWIGLU_CLAMP", "1") == "1":
+        _lim = float(getattr(layer, "swiglu_clamp_limit", None)
+                     or getattr(layer, "swiglu_limit", None) or 10.0)
     # J322：超过 cap 的专家（真实路由有倾斜，8192 时确实有）**单独成批**。
     # 否则它会被切成两段塞进同一个 64 专家的批里，把整批 padding 抬到 Mmax，
     # 同时让下面的「连续视图」快路径失效（实测 gsel 从 ~0 涨到 58 ms/批）。
@@ -1608,7 +1645,7 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
                                    s2s.reshape(gn * H, -1) if s2s is not None else None)
             st["w2"][:gn].copy_(w2_flat.view(gn, H, I).transpose(1, 2))
             _gu = torch.bmm(_xg_b, st["w13"][:gn])
-            _act = torch.nn.functional.silu(_gu[..., :I]) * _gu[..., I:]
+            _act = _swiglu_act(_gu[..., :I], _gu[..., I:], _lim)
             return torch.bmm(_act, st["w2"][:gn])
 
         def _compute_fp8():
@@ -1637,7 +1674,7 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
                 else:
                     xg8, sx = _quant_rows_fused(xg)
                 _gu = _bmm_fp8(xg8, w13_f8, Mmax, 2 * I)
-                act8, sa = _scale_silu_mul_quant_fused(_gu, sx, I)
+                act8, sa = _scale_silu_mul_quant_fused(_gu, sx, I, _lim)
             else:
                 if xg8_pre is not None:
                     xg8, sx = xg8_pre, sx_pre
@@ -1645,7 +1682,7 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
                     xg8, sx = _quant_rows(xg)
                 _gu = _bmm_fp8(xg8, w13_f8, Mmax, 2 * I)
                 _gu = _gu * sx.unsqueeze(-1)
-                _act = torch.nn.functional.silu(_gu[..., :I]) * _gu[..., I:]
+                _act = _swiglu_act(_gu[..., :I], _gu[..., I:], _lim)
                 act8, sa = _quant_rows(_act)
             _y = _bmm_fp8(act8, w2_f8, Mmax, H)
             _opt_mark("moe_gemm", _q0, _opt_ev())
@@ -1722,7 +1759,7 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
             gu_out = torch.empty((cj, 2 * I), dtype=torch.bfloat16, device=dev)
             torch.mm(xg8, w13_2d, out=gu_out)
             gu = gu_out * sx.unsqueeze(-1)
-            act = torch.nn.functional.silu(gu[..., :I]) * gu[..., I:]
+            act = _swiglu_act(gu[..., :I], gu[..., I:], _lim)
             act8, sa = _quant_rows(act)
             y_out = torch.empty((cj, H), dtype=torch.bfloat16, device=dev)
             torch.mm(act8, w2_2d, out=y_out)
@@ -1757,6 +1794,15 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
     x = hidden_states.reshape(-1, hidden_states.shape[-1])
     T, H = x.shape
     I = int(layer.w2_weight.shape[-1]) * 2
+    _sm = _env("SYNC_MODE", "0")
+    _lk_chk = _layer_key(layer)
+    if _sm in ("1", "2", "3") and (_sm == "2" or _lk_chk >= 18):
+        torch.musa.synchronize()
+        print(f"[sync-chk] moe L={_lk_chk} T={T} start ok", flush=True)
+    _lim_bulk = 0.0
+    if _env("SWIGLU_CLAMP", "1") == "1":
+        _lim_bulk = float(getattr(layer, "swiglu_clamp_limit", None)
+                          or getattr(layer, "swiglu_limit", None) or 10.0)
     ids = topk_output.topk_ids.to(torch.long)
     wts = topk_output.topk_weights.to(torch.float32)
     if _env("MOE_DBG_SHAPE") == "1":
@@ -2194,7 +2240,7 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
                     _half = _w13.shape[0] // 2
                     _g = torch.nn.functional.linear(_xi, _w13[:_half])
                     _u = torch.nn.functional.linear(_xi, _w13[_half:])
-                    _act = torch.nn.functional.silu(_g) * _u
+                    _act = _swiglu_act(_g, _u, _lim_bulk)
                     _y = torch.nn.functional.linear(_act, _w2)
                     _parts.append(_y.float() * flat_w[_sel_all[_a:_b]].unsqueeze(-1))
                 out.index_add_(0, _tok_all, torch.cat(_parts, 0))
@@ -2219,7 +2265,7 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
                 half = w13.shape[0] // 2
                 g = torch.nn.functional.linear(xi, w13[:half])
                 u = torch.nn.functional.linear(xi, w13[half:])
-                act = torch.nn.functional.silu(g) * u
+                act = _swiglu_act(g, u, _lim_bulk)
                 y = torch.nn.functional.linear(act, w2)
                 out.index_add_(0, tok, y.float() * flat_w[sel].unsqueeze(-1))
         if _phase_on:
@@ -2231,6 +2277,9 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
         if _active_slot is not None and _DBUF["comp"] is not None:
             _DBUF["comp"][_active_slot].record()
             _DBUF["comp_recorded"][_active_slot] = True
+        if _sm == "3" and _lk_chk >= 18:
+            torch.musa.synchronize()
+            print(f"[sync-chk] moe L={_lk_chk} chunk e0={e0}..{e1} ok", flush=True)
         e0 = e1
 
     if _is_dense_all and 0 <= _lk < 19:
@@ -2300,6 +2349,9 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
                       f" fw_max={float(flat_w.abs().max().item()) if flat_w.numel() else 0.0:.3g}")
         print(f"[nan-probe] moe L={_lk} T={T} in_nan={_in_nan} in_inf={_in_inf} in_max={_in_mx:.3g} "
               f"out_nan={_out_nan} out_inf={_out_inf} out_max={_out_mx:.3g}{_extra}", flush=True)
+    if _sm in ("1", "2", "3") and (_sm == "2" or _lk_chk >= 18):
+        torch.musa.synchronize()
+        print(f"[sync-chk] moe L={_lk_chk} T={T} end ok", flush=True)
     return out.to(hidden_states.dtype)
 
 
