@@ -105,7 +105,7 @@ def build_strided(T, C, rows, dev):
     return idx, lens
 
 
-def one(T, C, kind="band", HB=4, BW=64, BD=64, stages=1, dev="musa:0"):
+def one(T, C, kind="band", HB=4, BW=64, BD=64, stages=1, nw=4, dev="musa:0"):
     H, D = 64, 512
     rows_n = T
     g = torch.Generator().manual_seed(0)
@@ -137,11 +137,11 @@ def one(T, C, kind="band", HB=4, BW=64, BD=64, stages=1, dev="musa:0"):
             ms2.stride(0), ms2.stride(1),
             ac2.stride(0), ac2.stride(1), ac2.stride(2))
     _flash_band_kernel[grid](q, kv, idx, lens, ms2, dn2, ac2, *args,
-                             HB=HB, BW=BW, BD=BD, num_warps=4, num_stages=stages)
+                             HB=HB, BW=BW, BD=BD, num_warps=nw, num_stages=stages)
     torch.musa.synchronize()
     t0 = time.perf_counter()
     _flash_band_kernel[grid](q, kv, idx, lens, ms2, dn2, ac2, *args,
-                             HB=HB, BW=BW, BD=BD, num_warps=4, num_stages=stages)
+                             HB=HB, BW=BW, BD=BD, num_warps=nw, num_stages=stages)
     torch.musa.synchronize()
     tf = (time.perf_counter() - t0) * 1e3
 
@@ -154,13 +154,13 @@ def one(T, C, kind="band", HB=4, BW=64, BD=64, stages=1, dev="musa:0"):
 
 if __name__ == "__main__":
     import sys as _s
-    if len(_s.argv) > 1 and _s.argv[1] == "hb16":
-        for hb in (16, 32):
-            for kind, c in (("band", 128), ("strided", 640)):
+    if len(_s.argv) > 1 and _s.argv[1] == "sweep":
+        for hb, bw, nw in ((16, 64, 4), (32, 64, 4), (16, 128, 4), (32, 128, 8), (64, 64, 8)):
+            for kind, c in (("strided", 640),):
                 try:
-                    one(8192, c, kind, HB=hb, BW=64, BD=64, stages=1)
+                    one(8192, c, kind, HB=hb, BW=bw, BD=64, stages=1, nw=nw)
                 except Exception as e:
-                    print(f"HB={hb} {kind} C={c} FAIL {type(e).__name__}: {str(e)[:90]}", flush=True)
+                    print(f"HB={hb} BW={bw} nw={nw} {kind} C={c} FAIL {type(e).__name__}: {str(e)[:80]}", flush=True)
     else:
         one(8192, 128, "band")
         one(8192, 640, "strided")
