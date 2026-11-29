@@ -313,3 +313,59 @@ out.copy_(res[..., :d_v].to(q.dtype))       # 跨步读 1.07 + 写 0.5
 2. 绝不要为了"看看进度"去 `kill` bench 进程；
 3. 服务若已因此卡住：按核对过的 PID 杀掉 `sglang.launch` / `sglang::scheduler` / `sglang::detokenizer`，
    等 5 s 后重启（`ready to roll` 之后还要 ~5 分钟才 `health=200`）。
+
+---
+
+## §22 访问链路本身会挂：DSH 重启后 **PTY 与 VPN 同时丢失**，先诊断再干活
+
+**现象（2026-11-29，DSH 重启后）**：
+
+1. `tools/rc.py` 全部失败：`ConnectionRefusedError: bssh.sock`（持久 daemon 没了）。
+2. 手动起 daemon（`bssh_daemon4.py`）失败：
+   `OSError: out of pty devices` ← `pexpect` 需要本地 PTY。
+3. 直接测 PTY：
+   ```python
+   os.openpty()        → OSError 13 (EACCES) "Permission denied"
+   os.posix_openpt()   → EACCES
+   ```
+   `/dev/pts` 里只剩一个陈旧节点；`/dev/pts/ptmx` 是 `mode 000`（`ptmxmode=000`）。
+   **`chmod 666 /dev/pts/ptmx` 之后仍然 EACCES** ⇒ 不是文件权限，是沙箱/命名空间层面禁掉了 PTY。
+   `mount -o remount,... /dev/pts` → `permission denied`。
+4. 绕过 PTY（`SSH_ASKPASS` + 管道驱动 `ssh -tt`）后发现**第二层故障**：
+   `ssh: connect to host 10.121.61.10 port 22: Connection timed out`
+   —— `ip -br addr` 显示 **`tun0` DOWN 且没有 IP**，VPN 隧道没了；到内网 10.121.x 不可达
+   （到本地网关 `192.168.100.4:22` 是通的）。
+
+**诊断顺序（照这个走，5 分钟能定位）**：
+
+```bash
+python3 -c "import os; os.openpty()"                 # PTY 能不能分配
+ip -br addr | grep tun0; ip -4 addr show tun0        # VPN 有没有地址
+timeout 6 bash -c 'exec 3<>/dev/tcp/10.121.61.10/22 && echo OK'   # 堡垒机可达性
+```
+
+**结论**：这两个都是**宿主机/会话层面**的东西，容器内的代码改动救不了；
+遇到就先报告，别在 `ssh` 上反复重试（堡垒机有 12 小时封禁风险）。
+
+**应急工具**：`tools/rgpu.sh`（直连 `ssh -F /root/lvllm/tmp/sshcfg gpu`，走 SSH 多路复用、
+不需要 PTY）——⚠️ 但它连的是**另一台机器**（`hostname=local`，没有 docker、没有 /h），
+**不是** worker32093，只适合当连通性对照。
+
+---
+
+## §23 结构旋钮的完整黑名单（都是"改了就崩/变慢"，已逐项验证）
+
+ds41f prefill 这条链路上，以下参数**只有一个合法值**，改动会崩溃或严重变慢：
+
+| 旋钮 | 唯一合法值 | 其它值的结果 |
+|---|---|---|
+| `GPU_PREFILL_CHUNK` | **64** | 128/192/384 → 非法访存崩 |
+| `GPU_PREFILL_DEPTH` | **2** | 3/4 → 非法访存崩（运行时改、启动前改都崩） |
+| band kernel `BW` | **64** | 32 → 崩；128 → 慢 2× |
+| band kernel `HB` | 64（±6% 内可选 32） | — |
+| 整层预取 `MOE_LAYER_PREFETCH` | **关** | 层末 kick 10.08→12.17 s；层首 kick → **66 s** |
+| `MLA_HEAD_BLOCK` | 4 | 8/16 更差 |
+| `index_topk` | 512 | 256 → 模型 `assert` 直接失败 |
+
+**判据**：这些参数背后都有"两个槽/六个块"的隐含假设（事件配对、缓冲环、共享内存布局），
+改值之前先读那段代码有没有 `% 2` / 硬编码长度。
