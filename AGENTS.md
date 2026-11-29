@@ -96,18 +96,40 @@ wedge 的已知风险（`MUSA_PERF_PITFALLS.md` §20），须先正面解决。
 
 ## 2. 环境（硬事实，勿再"重新发现"）
 
+> 两条模型线跑在**不同的容器与软件栈**上，**不要混用**。共同点：同一台开发机 `worker32093`
+> （`10.121.32.93`，用户 `mccuseradmin`）；**只碰 GPU1/GPU2，严禁碰 GPU0**。
+
+### 2.1 `qfn-mxfp4` 线（TP=2，全驻留 GPU）
+
 | 项 | 值 |
 |---|---|
-| 跳板 | `10.121.61.10` → TUI `"1"+Enter`×3 → `worker32093`(10.121.32.93)，用户 `mccuseradmin` |
-| 持久 SSH | `tmp/s5000-access/bssh_send.py`（客户端）/ `bssh_daemon.py`（daemon）|
-| 容器 | `sgltest`；python `/root/.virtualenvs/sglang-default/bin/python`（3.10.12, torch 2.9.0 MUSA）|
+| 容器 / 端口 | `sgltest` / 31000（`curl 127.0.0.1:31000/health`）|
+| python | `/root/.virtualenvs/sglang-default/bin/python`（3.10.12，torch 2.9.0 MUSA）|
 | sglang fork | `/home/mccuseradmin/s5000/sglang-qsa/python/sglang`（**非 git 仓库**，改动靠 `.bak_*` 备份）|
 | 依赖 overlay | `/home/mccuseradmin/s5000/sgl_deps`；`PYTHONPATH=/home/mccuseradmin/s5000/sgl_deps:/home/mccuseradmin/s5000/sglang-qsa/python` |
-| 设备 | `MUSA_VISIBLE_DEVICES=1,2`（**GPU0 有别的 agent 在用，禁止碰**）|
 | 模型 | `/data/models/Qwen/Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`（117 GB，MXFP4 专家 + FP8 其余）|
-| 服务端口 | 31000（`curl 127.0.0.1:31000/health`）|
-| 启动脚本 | `scripts/launch_nocache.sh`（稳定配置）、`launch_fm2.sh`（fast MoE + 探针）|
-| 服务启动耗时 | ≈4–5 分钟 |
+| 设备 | `MUSA_VISIBLE_DEVICES=1,2` |
+| 启动 | `scripts/launch_nocache.sh`（稳定）、`launch_fm2.sh`（fast MoE + 探针）；≈4–5 分钟到 ready |
+
+### 2.2 `ds41f` 线（TP=1，单卡）
+
+| 项 | 值 |
+|---|---|
+| 容器 / 端口 | `sgl52run` / 31010 |
+| 软件栈 | 镜像 `xiaotu/sglang-musa52:v1`：torch **2.11.0.post2+musa5.2.0** + torch_musa 2.11；`python3.10`，`PYTHONPATH=/opt/py52` |
+| ⚠️ torch 版本 | **必须用镜像自带 torch 2.11**；PyPI 的 torch 2.11 不能用（`libtorch_python.so` 不再导出 `handle_torch_function`，torch_musa 缺符号）|
+| 模型 | `/data/models/deepseek-ai/DeepSeek-V4.1-Flash-1017`（475.1 GiB）|
+| 设备 | **只用 GPU1**（单卡 TP=1）|
+| 启动 | `docker exec -d sgl52run env CED_REPLAY=1 TAG=... PINW=600 MEMFRAC=0.28 bash /h/launch_pf1.sh`；`ready to roll` 后还要数分钟才 `health=200` |
+| 热配置 | `/h/probe/xts_env`（每次调用重读，改完无需重启）、`/h/probe/mla_tune`（生产 = `4 2 0 0 1 0 64 64 8`）|
+
+### 2.3 访问方式（2026-11-29 起）
+
+- 远端命令：`ssh musa '<cmd>'`，或 `python3 tools/rc.py --host '<cmd>'`（宿主）/ `python3 tools/rc.py '<cmd>'`（默认进容器）。
+  **已改为直连开发机，不经堡垒机**（`RC_DIRECT=0` 可回退旧的 daemon 路径；那条路已不可靠）。
+- VPN `tun0` 断开时：`Xvfb :99` + `HillstoneSecureConnect` + `xdotool mousemove 266 257 click 1`，
+  出现 `200.125.x.x` 即恢复（详见 `MUSA_PERF_PITFALLS.md` §24；需要 `danger-full-access` 文件策略，否则 Xvfb 写不了 `/var/lib/xkb`）。
+- 单条远端命令控制在 **90 s 内**；长任务用 `docker exec -d` 后台跑 + 短轮询。
 
 ## 3. 硬件能力（**已实测/已反汇编验证**，禁止再凭直觉否定）
 
@@ -138,8 +160,9 @@ wedge 的已知风险（`MUSA_PERF_PITFALLS.md` §20），须先正面解决。
 
 1. **只碰 GPU1/GPU2**；GPU0 属于其他 agent。
 2. 杀 sglang 进程时：只在容器内、按**已核对的 PID** 杀；⛔ 禁止 `pkill -f`（历史两次误杀自己的 shell）。
-3. SSH daemon 单会话：**远端命令保持在 90 秒内**，长任务用 `docker exec -d` 后台跑 + 短查询。
-   会话卡死时用 `pgrep -x python3 -a | grep -F bssh_daemo` 找 PID（**不要用 `pgrep -f`**，会匹配到自己）后重启 daemon。
+3. 远端：直连 `ssh musa`（`ControlMaster 1h`）或 `tools/rc.py`；**单条命令保持在 90 秒内**，
+   长任务用 `docker exec -d` 后台跑 + 短轮询。连接卡死时先看是否被自己的 `ssh` 会话占住
+   （`ps -eo pid,args | grep -F 'ssh musa'`），**不要用 `pgrep -f`**（会匹配到自己）。
 4. 每次改动都要有 `.bak_*` 备份；源码目录不是 git 仓库。
 
 ## 6. 目录结构
