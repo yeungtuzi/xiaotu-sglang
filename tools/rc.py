@@ -25,7 +25,29 @@ CONTAINER = os.environ.get("SGL_CONTAINER", "sgltest")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07")
 
 
+DIRECT = os.environ.get("RC_DIRECT", "1") == "1"
+SSH_HOST = os.environ.get("RC_SSH_HOST", "musa")
+
+
+def _direct(cmd, timeout=180):
+    """J416：直连 MUSA 开发机（10.121.32.93），走 ssh ControlMaster 长连接。
+
+    2026-11-29 起堡垒机 daemon 路径在 DSH 重启后不可靠（pexpect 起不来），
+    而开发机现在可以直连（VPN 恢复后 10.121.32.93:22 通，密钥已装）。
+    同一条 mux 连接被复用（ControlMaster auto / ControlPersist 3600），
+    不会出现"频繁新登录"的问题。
+    """
+    import subprocess
+    p = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", SSH_HOST, cmd],
+        capture_output=True, text=True, timeout=timeout + 30,
+    )
+    return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+
 def daemon(cmd, timeout=180):
+    if DIRECT:
+        return _direct(cmd, timeout=timeout)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout + 60)
     s.connect(SOCK)
