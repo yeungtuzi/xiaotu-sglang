@@ -92,7 +92,7 @@ wedge 的已知风险（`MUSA_PERF_PITFALLS.md` §20），须先正面解决。
 
 > 与 `README.md` 的「目标与现状」表保持同源（2026-11-29 核对）。单流 decode 仍是最大缺口。
 
-**口径**：`docs/BENCH_PROTOCOL.md` §2 —— 15K 载荷 + `max_tokens=min_tokens=N` + `ignore_eos=true` + salt + warmup，N=1024（或 256），n ≥ 4×并发。
+**口径**：`dev-docs/BENCH_PROTOCOL.md` §2/§6 —— 15K 载荷 + `max_tokens=min_tokens=N` + `ignore_eos=true` + salt + warmup，N=1024（或 256），n ≥ 4×并发。
 
 ## 2. 环境（硬事实，勿再"重新发现"）
 
