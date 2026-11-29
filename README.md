@@ -13,6 +13,13 @@
 | decode 单流 | > 500 tok/s | **31.0 tok/s**（MTP 开） | 非 MTP 18.5 |
 | decode 并发 | > 500 tok/s | **695.6 tok/s**（bs=192） | 非 MTP，纯解码（边际法） |
 
+### ds41f 单卡 prefill（TP=1，2026-11-29）
+
+另一条线（`ds41f` = DeepSeek-V4.1-Flash）的单卡 prefill 从 **590.1 → 1002 tok/s（+70%）**，
+靠把稀疏 MLA 重写成"按索引 gather 整行 + flash 分块 + 两张量核 matmul（HB=64）"的 Triton kernel
+（`sparse_mla` 3254 → 984 ms，数值与 reference 等价）。
+完整结果、预算拆解、已排除清单见 [`dev-docs/DS41F_PREFILL_RESULT.md`](dev-docs/DS41F_PREFILL_RESULT.md)。
+
 口径：`docs/BENCH_PROTOCOL.md` §2（15K 载荷 + `max_tokens=min_tokens=N` + `ignore_eos` + salt + warmup）。
 并发解码表用的是 512 prompt / 128 new / 64 base 的边际法（扣掉 prefill），详见 `dev-docs/JOURNAL.md` J152。
 
