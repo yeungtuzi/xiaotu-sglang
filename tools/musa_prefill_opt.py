@@ -139,7 +139,7 @@ def install() -> None:
                 and not getattr(self, "use_npu_block_fp8", False)
                 and not isinstance(x, tuple)
             ):
-                min_t = int(_get_env("FAST_BLK32_MIN_T", "64"))
+                min_t = int(_get_env("FAST_BLK32_MIN_T", "1"))
                 w = getattr(layer, "weight", None)
                 ws = getattr(layer, "weight_scale_inv", None)
                 bs = getattr(self, "weight_block_size", None)
@@ -181,7 +181,7 @@ def install() -> None:
                     weight,
                     weight_scale,
                     block_size,
-                    int(_get_env("FAST_BLK32_MIN_T", "64")),
+                    int(_get_env("FAST_BLK32_MIN_T", "1")),
                 )
             ):
                 orig_shape = [*input.shape[:-1], weight.shape[0]]
@@ -291,3 +291,200 @@ def install() -> None:
         print("[musa-opt] installed MUSA_MHC hooks (mhc_post_split_h + bf16x2 mix_stats)", flush=True)
     except Exception as _e:
         print(f"[musa-opt] MUSA_MHC install skipped: {type(_e).__name__}: {_e}", flush=True)
+
+    # 3. MUSA safety fixes for IMA root causes identified on L=20 / L=24 tail & indexer:
+    #   (a) async_h2d / async_h2d_stack: avoid ephemeral pin_memory=True non_blocking=True H2D
+    #   (b) candidate_blocks.topk_among_blocks & candidate_topk: contiguous 3D gather index,
+    #       sorted=True topk, and clamped block_of_pick before blocks.gather
+    #   (c) scoring.write_prefill: clamp(0, lc - 1) before request.slots indexing
+    #   (d) index_score_reduce.reduce_head_scores: bypass Triton _reduce_32_heads on MUSA
+    #   (e) flash_mla_with_kvcache_musa: upper-bound clamp on slot indices (extra/main)
+    try:
+        import sglang.srt.utils.device as _dev_mod
+
+        _orig_async_h2d = _dev_mod.async_h2d
+        _orig_async_h2d_stack = getattr(_dev_mod, "async_h2d_stack", None)
+
+        def _safe_async_h2d(args, *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+            if _get_env("MUSA_SAFE_FIX", "1") == "1":
+                return torch.tensor(args, dtype=dtype).to(device, non_blocking=False)
+            return _orig_async_h2d(args, dtype=dtype, device=device)
+
+        def _safe_async_h2d_stack(tensors, *, device: torch.device) -> torch.Tensor:
+            if _get_env("MUSA_SAFE_FIX", "1") == "1":
+                if not tensors[0].is_cpu:
+                    return torch.stack(tensors).to(device)
+                return torch.stack(tensors).to(device, non_blocking=False)
+            return _orig_async_h2d_stack(tensors, device=device)
+
+        _dev_mod.async_h2d = _safe_async_h2d
+        if _orig_async_h2d_stack is not None:
+            _dev_mod.async_h2d_stack = _safe_async_h2d_stack
+
+        for _mname in (
+            "sglang.srt.layers.attention.dsv4.v41_indexer.scoring",
+            "sglang.srt.layers.attention.deepseek_v4_backend",
+            "sglang.srt.layers.attention.dsv4.attn_metadata_kernels",
+        ):
+            try:
+                _m = __import__(_mname, fromlist=["*"])
+                if hasattr(_m, "async_h2d"):
+                    _m.async_h2d = _safe_async_h2d
+                if _orig_async_h2d_stack is not None and hasattr(_m, "async_h2d_stack"):
+                    _m.async_h2d_stack = _safe_async_h2d_stack
+            except Exception:
+                pass
+
+        from sglang.kernels.ops.attention.dsv4 import candidate_blocks as _cb_mod
+
+        _orig_topk_among = _cb_mod.topk_among_blocks
+        _orig_cand_topk = _cb_mod.candidate_topk
+
+        def _safe_candidate_topk(
+            scores: torch.Tensor,
+            blocks: torch.Tensor,
+            k: int,
+            block_size: int = _cb_mod.CANDIDATE_BLOCK_SIZE,
+        ) -> torch.Tensor:
+            if _get_env("MUSA_SAFE_FIX", "1") != "1":
+                return _orig_cand_topk(scores, blocks, k, block_size)
+            if scores.shape[1] == 0 or blocks.shape[1] == 0:
+                return torch.full(
+                    (scores.shape[0], k), -1, dtype=torch.int64, device=scores.device
+                )
+            kk = min(k, scores.shape[1])
+            top = scores.contiguous().topk(kk, dim=-1, sorted=True)
+            t_idx = top.indices.to(torch.int64).clamp(0, scores.shape[1] - 1)
+            block_of_pick = (t_idx // block_size).clamp(0, blocks.shape[1] - 1)
+            picked = blocks.to(torch.int64).contiguous().gather(1, block_of_pick) * block_size + (
+                t_idx - block_of_pick * block_size
+            )
+            picked = picked.masked_fill(
+                (top.values == -torch.inf) | torch.isnan(top.values), -1
+            )
+            if picked.shape[1] < k:
+                picked = F.pad(picked, (0, k - picked.shape[1]), value=-1)
+            return picked
+
+        def _safe_topk_among_blocks(
+            scores: torch.Tensor,
+            lens: torch.Tensor,
+            blocks: torch.Tensor,
+            k: int,
+            block_size: int,
+        ) -> torch.Tensor:
+            if _get_env("MUSA_SAFE_FIX", "1") != "1":
+                return _orig_topk_among(scores, lens, blocks, k, block_size)
+            rows, width = scores.shape
+            n = blocks.shape[1]
+            if width == 0 or n == 0:
+                return torch.full((rows, k), -1, dtype=torch.int64, device=scores.device)
+            if width % block_size:
+                scores = F.pad(scores, (0, -width % block_size), value=-torch.inf)
+            scores = scores.contiguous()
+            num_blocks = scores.shape[1] // block_size
+            by_block = scores.view(rows, num_blocks, block_size)
+            blocks64 = blocks.to(torch.int64).contiguous()
+            ids = blocks64.clamp(0, num_blocks - 1)
+            # Contiguous 3D gather index avoids 0-stride expanded gather hazard on MUSA.
+            idx3 = ids.unsqueeze(-1).expand(rows, n, block_size).contiguous()
+            candidates = by_block.gather(1, idx3)
+            offsets = torch.arange(block_size, device=scores.device, dtype=lens.dtype)
+            room = lens[:, None] - blocks64 * block_size
+            drop = (offsets[None, None, :] >= room[:, :, None]) | (blocks64 < 0)[:, :, None]
+            candidates.masked_fill_(drop, -torch.inf)
+            return _safe_candidate_topk(candidates.reshape(rows, n * block_size), blocks64, k, block_size)
+
+        _cb_mod.candidate_topk = _safe_candidate_topk
+        _cb_mod.topk_among_blocks = _safe_topk_among_blocks
+        try:
+            from sglang.srt.layers.attention.dsv4.v41_indexer import dense_blocks as _db_mod
+
+            _db_mod.candidate_topk = _safe_candidate_topk
+            _db_mod.topk_among_blocks = _safe_topk_among_blocks
+        except Exception:
+            pass
+
+        try:
+            from sglang.srt.layers.attention.dsv4.v41_indexer import scoring as _sc_mod
+
+            _orig_write_prefill = _sc_mod.write_prefill
+
+            def _safe_write_prefill(inputs, request, chunk, idx):
+                if _get_env("MUSA_SAFE_FIX", "1") != "1":
+                    return _orig_write_prefill(inputs, request, chunk, idx)
+                k, lc = request.k, request.lc
+                idx = idx.sort(dim=-1).values
+                reach = (idx >= 0) & (idx < chunk.lens[:, None])
+                safe_idx = idx.clamp(0, max(lc - 1, 0))
+                if inputs.out_page_indices is not None:
+                    inputs.out_page_indices[chunk.tok, :k] = torch.where(
+                        reach, request.slots[safe_idx], -1
+                    ).to(torch.int32)
+                inputs.out_raw_indices[chunk.tok, :k] = torch.where(reach, idx, -1).to(torch.int32)
+
+            _sc_mod.write_prefill = _safe_write_prefill
+            for _mname in (
+                "sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks",
+                "sglang.srt.layers.attention.dsv4.v41_indexer.full_topk",
+            ):
+                try:
+                    _m = __import__(_mname, fromlist=["*"])
+                    if hasattr(_m, "write_prefill"):
+                        _m.write_prefill = _safe_write_prefill
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        try:
+            from sglang.kernels.ops.attention.dsv4 import index_score_reduce as _isr_mod
+            from sglang.srt.layers.attention.dsv4 import dsv41_sparse as _sp_mod
+
+            _orig_reduce = _isr_mod.reduce_head_scores
+
+            def _safe_reduce_head_scores(scores: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+                if _get_env("MUSA_SAFE_FIX", "1") == "1" and _get_env("SAFE_IDX_REDUCE", "1") == "1":
+                    return (scores.relu() * weights.unsqueeze(-1)).sum(dim=1).float()
+                return _orig_reduce(scores, weights)
+
+            _isr_mod.reduce_head_scores = _safe_reduce_head_scores
+            if hasattr(_sp_mod, "reduce_head_scores"):
+                _sp_mod.reduce_head_scores = _safe_reduce_head_scores
+        except Exception:
+            pass
+
+        try:
+            from sglang.kernels.ops.attention.dsv4 import qfnmx_musa_ops as _qops_mod
+
+            _orig_kv_mla = getattr(_qops_mod, "flash_mla_with_kvcache_musa", None)
+            if _orig_kv_mla is not None:
+                _psize = int(getattr(_qops_mod, "_PAGE_SIZE", 256))
+
+                def _safe_kv_mla(q, k_cache, head_dim_v, *a, indices=None, extra_k_cache=None, extra_indices_in_kvcache=None, **kw):
+                    if _get_env("MUSA_SAFE_FIX", "1") == "1":
+                        if indices is not None and k_cache is not None:
+                            _max_s = int(k_cache.shape[0]) * _psize
+                            indices = torch.where((indices >= 0) & (indices < _max_s), indices, torch.full_like(indices, -1))
+                        if extra_indices_in_kvcache is not None and extra_k_cache is not None:
+                            _max_es = int(extra_k_cache.shape[0]) * _psize
+                            extra_indices_in_kvcache = torch.where(
+                                (extra_indices_in_kvcache >= 0) & (extra_indices_in_kvcache < _max_es),
+                                extra_indices_in_kvcache,
+                                torch.full_like(extra_indices_in_kvcache, -1),
+                            )
+                    return _orig_kv_mla(
+                        q, k_cache, head_dim_v, *a,
+                        indices=indices,
+                        extra_k_cache=extra_k_cache,
+                        extra_indices_in_kvcache=extra_indices_in_kvcache,
+                        **kw,
+                    )
+
+                _qops_mod.flash_mla_with_kvcache_musa = _safe_kv_mla
+        except Exception:
+            pass
+
+        print("[musa-opt] installed MUSA_SAFE_FIX hooks (async_h2d + candidate_blocks + write_prefill + idx_reduce + kv_mla_clamp)", flush=True)
+    except Exception as _e:
+        print(f"[musa-opt] MUSA_SAFE_FIX install skipped: {type(_e).__name__}: {_e}", flush=True)
