@@ -14,10 +14,14 @@
 | 数值 | 与 reference 等价（acc_max 5.1e-3 / acc_mean 8.3e-5，非有限值数量一致） |
 | **下一目标** | **decode**（见 §6） |
 
-## 1. ⚠️ 当前服务状态：**挂了，需要重启**
+## 1. 当前服务状态：**已重启并健康（`TAG=j426`，health=200）**
 
-最后一次 bench 期间 detokenizer 无响应（`Health check failed ... detokenizer for last 20 seconds`），
-进程还在但已 wedge。**新会话第一条命令就是重启**：
+交班前已重启好，新会话可以直接 `quickcheck`。若你接手时 health≠200，按下法重启
+（`TAG` 换新值即可）：
+
+> 交班前最后观察到的一次 wedge：bench 期间 detokenizer 20 s 无响应
+> （`Health check failed ... detokenizer for last 20 seconds`），进程还在但不响应 /health。
+> 这是**已知的 wedge 模式**，处理办法只有一个：杀掉重起。
 
 ```bash
 cd /root/lvllm/repos/xiaotu-sglang
