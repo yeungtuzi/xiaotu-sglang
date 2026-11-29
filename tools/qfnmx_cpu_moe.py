@@ -1123,7 +1123,8 @@ def _fused_quant_rows_fp8_kernel(
         offs = h0 + tl.arange(0, BLOCK_H)
         m = offs < H
         x = tl.load(base + offs, mask=m, other=0.0).to(tl.float32)
-        tl.store(out_base + offs, (x / sc).to(tl.float8e4nv), mask=m)
+        q = tl.minimum(tl.maximum(x / sc, -448.0), 448.0)
+        tl.store(out_base + offs, q.to(tl.float8e4nv), mask=m)
 
 
 @triton.jit
@@ -1154,7 +1155,8 @@ def _fused_scale_silu_mul_quant_fp8_kernel(
         g = tl.load(base + offs, mask=m, other=0.0).to(tl.float32) * sx
         u = tl.load(base + I + offs, mask=m, other=0.0).to(tl.float32) * sx
         a = (g * tl.sigmoid(g)) * u
-        tl.store(out_base + offs, (a / sc).to(tl.float8e4nv), mask=m)
+        qa = tl.minimum(tl.maximum(a / sc, -448.0), 448.0)
+        tl.store(out_base + offs, qa.to(tl.float8e4nv), mask=m)
 
 
 def _quant_rows_fused(x: torch.Tensor):
@@ -1388,7 +1390,7 @@ def _bmm_fp8(a: torch.Tensor, b: torch.Tensor, m: int, n: int) -> torch.Tensor:
 def _quant_rows(x: torch.Tensor):
     """按行量化到 fp8（行内除以 amax/448），返回 (fp8, 行 scale)。"""
     s = (x.abs().amax(dim=-1, keepdim=True) / 448.0).clamp_min(1e-6)
-    return (x / s).to(torch.float8_e4m3fn), s.squeeze(-1)
+    return (x / s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn), s.squeeze(-1)
 
 
 def _scatter_batch_merged(out, y, batch, order, flat_w, K):
@@ -1413,7 +1415,7 @@ def _scatter_batch_merged(out, y, batch, order, flat_w, K):
 
 
 def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
-                       group, lo, g13, g2, s13_g, s2_g, H, I, n_max, pre=None):
+                       group, lo, g13, g2, s13_g, s2_g, H, I, n_max, pre=None, preq=None):
     """按 ≤n_max 个「专家-分段」组成一批，两次 bmm；大专家按 cap 切分避免 padding 爆炸。
 
     `pre` = (pos, g13s, g2s, s13s, s2s)：调用方已经在 **copy 流**上把本 group 的权重
@@ -1474,7 +1476,9 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
     batches = [tasks[b0:b0 + n_max] for b0 in range(0, len(tasks), n_max)]
     batches.extend([t] for t in big)
     _fuse = _env("MOE_FUSE", "0") == "1"
-    _idxk = _fuse and _env("MOE_IDXK", "1") == "1"
+    # 2026-11-29：_idx_fill_kernel 每批两次 pageable H2D 同步（torch.tensor(..., device=dev)），默认关闭；
+    # 仅保留 _scatter_batch_merged。
+    _idxk = _fuse and _env("MOE_IDXK", "0") == "1"
     _step_t = _env("MOE_STEP_TIMING", "0") == "1"
     _acc = dict(idx=0.0, gather=0.0, gsel=0.0, exp=0.0, gemm=0.0, scat=0.0) if _step_t else None
     _tk = [0.0]
@@ -1501,7 +1505,16 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
         _xg0 = _opt_ev()
         if _xg0 is not None:
             _xg0.record()
-        xg = xb.index_select(0, idx.reshape(-1)).view(gn, Mmax, H)
+        _use_fp8_path = (_env("MOE_FP8", "0") == "1" and s13_g is not None and s2_g is not None and _FP8_OK["v"])
+        if preq is not None and _use_fp8_path:
+            _idx_flat = idx.reshape(-1)
+            xg8_pre = preq[0].index_select(0, _idx_flat).view(gn, Mmax, H)
+            sx_pre = preq[1].index_select(0, _idx_flat).view(gn, Mmax)
+            xg = None
+        else:
+            xg = xb.index_select(0, idx.reshape(-1)).view(gn, Mmax, H)
+            xg8_pre = None
+            sx_pre = None
         _opt_mark("moe_xgather", _xg0, _opt_ev())
 
         if _acc is not None:
@@ -1574,6 +1587,7 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
         if _acc is not None:
             _tk[0] = time.perf_counter()
         def _compute_bf16():
+            _xg_b = xg if xg is not None else xb.index_select(0, idx.reshape(-1)).view(gn, Mmax, H)
             if st["w13"] is None:
                 st["w13"] = torch.empty((st["n"], H, 2 * I), dtype=torch.bfloat16, device=dev)
                 st["w2"] = torch.empty((st["n"], I, H), dtype=torch.bfloat16, device=dev)
@@ -1583,7 +1597,7 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
             w2_flat = _materialize(g2s.reshape(gn * H, -1),
                                    s2s.reshape(gn * H, -1) if s2s is not None else None)
             st["w2"][:gn].copy_(w2_flat.view(gn, H, I).transpose(1, 2))
-            _gu = torch.bmm(xg, st["w13"][:gn])
+            _gu = torch.bmm(_xg_b, st["w13"][:gn])
             _act = torch.nn.functional.silu(_gu[..., :I]) * _gu[..., I:]
             return torch.bmm(_act, st["w2"][:gn])
 
@@ -1608,11 +1622,17 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
             if _q0 is not None:
                 _q0.record()
             if _env("MOE_FUSED_QUANT", "1") == "1":
-                xg8, sx = _quant_rows_fused(xg)
+                if xg8_pre is not None:
+                    xg8, sx = xg8_pre, sx_pre
+                else:
+                    xg8, sx = _quant_rows_fused(xg)
                 _gu = _bmm_fp8(xg8, w13_f8, Mmax, 2 * I)
                 act8, sa = _scale_silu_mul_quant_fused(_gu, sx, I)
             else:
-                xg8, sx = _quant_rows(xg)
+                if xg8_pre is not None:
+                    xg8, sx = xg8_pre, sx_pre
+                else:
+                    xg8, sx = _quant_rows(xg)
                 _gu = _bmm_fp8(xg8, w13_f8, Mmax, 2 * I)
                 _gu = _gu * sx.unsqueeze(-1)
                 _act = torch.nn.functional.silu(_gu[..., :I]) * _gu[..., I:]
@@ -1856,6 +1876,14 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
         _ps2_full = _pinned_scale_u8(layer, "w2")
     if _env("MOE_LAYER_PREFETCH", "0") == "1" and _env("MOE_PF_AT_START", "1") == "1":
         _pf_kick(device, _lk + 1)
+    _preq = None
+    if (
+        _bmm_n > 0
+        and _env("MOE_FP8", "0") == "1"
+        and _env("MOE_PREQUANT", "0") == "1"
+        and _FP8_OK["v"]
+    ):
+        _preq = _quant_rows_fused(xb) if _env("MOE_FUSED_QUANT", "1") == "1" else _quant_rows(xb)
     e0 = 0
     while e0 < len(experts):
         e1 = min(e0 + chunk, len(experts))
@@ -2136,7 +2164,7 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
             for _b0 in range(0, len(group), _bmm_n):
                 _bmm_compute_chunk(layer, xb, out, flat_w, K, _order, _offs_l, _counts_l,
                                    group[_b0:_b0 + _bmm_n], lo, g13, g2, s13_g, s2_g,
-                                   H, I, _bmm_n, pre=_compact_pre)
+                                   H, I, _bmm_n, pre=_compact_pre, preq=_preq)
         elif _env("BATCH_SCATTER", "0") == "1" and _split_fast:
             _gs = [e for e in group if _offs_l[e + 1] > _offs_l[e]]
             if _gs:
@@ -2249,6 +2277,15 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
                 f"dequant={_BULK_TIMING['dequant']:.1f}s",
                 flush=True,
             )
+    if _env("NAN_PROBE", "0") == "1" and 0 <= _lk <= 3:
+        _in_nan = int(torch.isnan(xb).sum().item())
+        _in_inf = int(torch.isinf(xb).sum().item())
+        _out_nan = int(torch.isnan(out).sum().item())
+        _out_inf = int(torch.isinf(out).sum().item())
+        _in_mx = float(xb.abs().max().item()) if xb.numel() else 0.0
+        _out_mx = float(out.abs().max().item()) if out.numel() else 0.0
+        print(f"[nan-probe] moe L={_lk} T={T} in_nan={_in_nan} in_inf={_in_inf} in_max={_in_mx:.3g} "
+              f"out_nan={_out_nan} out_inf={_out_inf} out_max={_out_mx:.3g}", flush=True)
     return out.to(hidden_states.dtype)
 
 

@@ -212,6 +212,7 @@ def install() -> None:
         from sglang.kernels.ops.layernorm.mhc import hc_split_sinkhorn
 
         _orig_post = _mhc_mod.post
+        _nan_post_seq = [0]
 
         def _fast_mhc_post(cfg, x, residual, post_mix, comb):
             if (
@@ -225,13 +226,29 @@ def install() -> None:
                 and residual.shape == (x.shape[0], 4, x.shape[1])
             ):
                 _STATS["mhc_post"] += 1
-                return mhc_post_split_h(
+                res = mhc_post_split_h(
                     x.contiguous(),
                     residual.contiguous(),
                     post_mix.contiguous(),
                     comb.contiguous(),
                 )
-            return _orig_post(cfg, x, residual, post_mix, comb)
+            else:
+                res = _orig_post(cfg, x, residual, post_mix, comb)
+            if _get_env("NAN_PROBE", "0") == "1" and x.shape[0] >= 128:
+                _k = _nan_post_seq[0]
+                _nan_post_seq[0] = _k + 1
+                if _k < 10:
+                    xn = int(torch.isnan(x).sum().item())
+                    rn = int(torch.isnan(residual).sum().item())
+                    on = int(torch.isnan(res).sum().item())
+                    pn = int(torch.isnan(post_mix).sum().item())
+                    cn = int(torch.isnan(comb).sum().item())
+                    xmx = float(x.abs().max().item()) if x.numel() else 0.0
+                    omx = float(res.abs().max().item()) if res.numel() else 0.0
+                    print(f"[nan-probe] mhc_post#{_k} T={x.shape[0]} x_nan={xn} res_in_nan={rn} pm_nan={pn} cb_nan={cn} out_nan={on} x_max={xmx:.3g} out_max={omx:.3g}", flush=True)
+            elif _nan_post_seq[0] != 0 and _get_env("NAN_PROBE", "0") != "1":
+                _nan_post_seq[0] = 0
+            return res
 
         _mhc_mod.post = _fast_mhc_post
 
