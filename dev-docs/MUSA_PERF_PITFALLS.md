@@ -388,7 +388,26 @@ ds41f prefill 这条链路上，以下参数**只有一个合法值**，改动�
 | `QT_QPA_PLATFORM=offscreen` | 该 Qt 只装了 `xcb` 插件 ⇒ 无法无头启动 |
 
 **判据**：在"只能写 workspace"的沙箱里**不要尝试自建 X/无头 GUI**（xkb 输出目录在 /var/lib，
-不可写就 fatal）。需要 GUI 的操作（VPN 客户端等）必须由人来做。
+不可写就 fatal）。
+
+### ⚠️ 2026-11-29 14:00 更正：**这条只在 workspace-write 下成立**
+
+把 DSH 文件策略放宽到 **danger-full-access** 后，`Xvfb :99` 立刻能起，
+和 VPN 客户端也能跑起来，而且 VPN **完全不需要人工**：
+
+```bash
+Xvfb :99 -screen 0 1400x900x24 -nolisten tcp &
+export DISPLAY=:99
+LD_LIBRARY_PATH=/opt/apps/com.hillstonenet.secureconnect/files/lib \
+QT_QPA_PLATFORM_PLUGIN_PATH=/opt/apps/com.hillstonenet.secureconnect/files/plugins \
+setsid /opt/apps/com.hillstonenet.secureconnect/files/bin/HillstoneSecureConnect -style fusion &
+sleep 10
+import -window root /root/lvllm/tmp/vpn.png     # 看窗口；Connect 按钮在 (266,257)
+xdotool mousemove 266 257 click 1               # 密码已保存，一次点击即 Online
+ip -br addr show tun0                           # 应出现 200.125.x.x
+```
+
+⇒ 铁律：**"我做不到"的结论必须带上沙箱前提**。这次因为没带，白等了用户 2.5 小时。
 
 **连带结论**：`/dev/ptmx` 打开返回 `EACCES`（设备 5:2 被策略拦），所以 pexpect/pty 类工具
 （原 `bssh_daemon4.py`）也起不来；恢复远端访问要么人重连 VPN + 修 PTY，
