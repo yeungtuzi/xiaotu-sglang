@@ -3064,7 +3064,51 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
     return _r
 
 
+class _SimpleTopK:
+    __slots__ = ("topk_ids", "topk_weights")
+
+    def __init__(self, topk_ids: torch.Tensor, topk_weights: torch.Tensor):
+        self.topk_ids = topk_ids
+        self.topk_weights = topk_weights
+
+
+def _make_graph_break_moe():
+    try:
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+            eager_on_graph,
+        )
+
+        @eager_on_graph(
+            output_factory=lambda layer, hidden_states, topk_ids, topk_weights: torch.empty_like(hidden_states),
+            pass_output=True,
+        )
+        def _run(layer, hidden_states: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor, out=None):
+            res = _cpu_moe_forward_body(layer, hidden_states, _SimpleTopK(topk_ids, topk_weights))
+            if out is not None:
+                out.copy_(res)
+                return out
+            return res
+
+        return _run
+    except Exception:
+        return None
+
+
+_GRAPH_BREAK_MOE = None
+_GRAPH_BREAK_INIT = False
+
+
 def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
+    global _GRAPH_BREAK_MOE, _GRAPH_BREAK_INIT
+    if not _GRAPH_BREAK_INIT:
+        _GRAPH_BREAK_INIT = True
+        _GRAPH_BREAK_MOE = _make_graph_break_moe()
+    if _GRAPH_BREAK_MOE is not None:
+        return _GRAPH_BREAK_MOE(layer, hidden_states, topk_output.topk_ids, topk_output.topk_weights)
+    return _cpu_moe_forward_body(layer, hidden_states, topk_output)
+
+
+def _cpu_moe_forward_body(layer, hidden_states: torch.Tensor, topk_output):
     _PROGRESS["n"] += 1
     if _env("SAMPLER_PRINT", "0") == "1" and _PROGRESS["n"] % 40 == 0:
         _samp_report()
