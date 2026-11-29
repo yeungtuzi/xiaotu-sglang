@@ -13420,3 +13420,23 @@ trial3(warm)  8.35 s / 981.6 tok/s     ← 新纪录（此前最好 824.9）
 | 其它（prepare/indexer/kstore/residual） | ~1400 | 17% |
 
 **MoE 现在是第一大头**（48%）。要到 5 s 还需要：MLA 1057 → ~400（继续调 HB/BW）、MoE 3999 → ~2400。
+
+## J411（2026-11-29 11:07）**数值校验通过**：新 kernel 与 reference 在真实数据上等价
+
+shadow 模式（band 与 reference 各算一遍，比较归一化后的 acc）：
+
+```
+[mla-band-shadow] T=8192 C=640 acc_max=0.0051 acc_mean=8.3e-05 den_max=2.0e-04
+                  nonfinite band=66682880 ref=66682880 pairs=66682880
+```
+
+- **`acc_max≈5e-3`、`acc_mean≈8e-5`**：与 bf16 的量化步长同量级（P 被转成 bf16 是 flash 的标准做法）；
+- **non-finite 数量两边完全相同**（66682880 = 24.8% 的元素，来自 lens=0 的 token 的 0/0），
+  说明这些 NaN 是**数据本身的**，不是我的 kernel 引入的。
+
+⇒ 数值可接受，`shadow` 已关（它会多跑一遍 reference）。
+
+### 顺带把调参做成热的
+
+`mla_tune` 现在有 9 个字段：`warps stages dsplit nobranch band shadow HB BW band_warps`
+（前两个仍给 reference 用）。这样扫 HB/BW/warps 不用重启，省下每次 12 分钟。

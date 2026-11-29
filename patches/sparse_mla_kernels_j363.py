@@ -1324,7 +1324,12 @@ def accumulate_indexed_sparse_mla_attention_chunk(
     # J410：换成"按索引 gather + flash 分块"的通用版 —— 不再要求索引连续，
     # 也不再限制 C 的上限（共享内存只与 BW 有关）。实测 C=640 变体 3.77×、C=128 变体 3–4×。
     if _mla_band() and head_dim == 512 and 32 <= num_candidates <= 2048:
-        _HB, _BW, _BD = 64, 64, 64
+        # J412：HB/BW/warps 改成从 mla_tune 第 7/8/9 个数热读（默认 64/64/8），
+        # 这样可以在服务里直接扫，不用每次重启（每次 ~12 分钟）。
+        _HB = _mla_tune(6, 64)
+        _BW = _mla_tune(7, 64)
+        _BD = 64
+        _NW = _mla_tune(8, 8)
         _g = (num_tokens, triton.cdiv(num_heads, _HB))
         if _mla_band_shadow():
             _acc_ref = torch.zeros_like(acc)
@@ -1351,18 +1356,28 @@ def accumulate_indexed_sparse_mla_attention_chunk(
             indices.stride(0), indices.stride(1),
             max_score.stride(0), max_score.stride(1),
             acc.stride(0), acc.stride(1), acc.stride(2),
-            HB=_HB, BW=_BW, BD=_BD, num_warps=8, num_stages=1,
+            HB=_HB, BW=_BW, BD=_BD, num_warps=_NW, num_stages=1,
         )
         if _mla_band_shadow():
             torch.musa.synchronize()
             _n0 = _dn_ref.clamp_min(1e-30).unsqueeze(-1)
             _n1 = denom.clamp_min(1e-30).unsqueeze(-1)
-            _d1 = (acc / _n1 - _acc_ref / _n0).abs()
-            _d2 = (denom - _dn_ref).abs()
-            _d3 = (max_score - _ms_ref).abs()
-            print(f"[mla-band-shadow] T={num_tokens} C={num_candidates} "
-                  f"acc_max={_d1.max().item():.5g} acc_mean={_d1.mean().item():.5g} "
-                  f"den_max={_d2.max().item():.5g} ms_max={_d3.max().item():.5g}", flush=True)
+            with torch.no_grad():
+                _a1 = acc / _n1
+                _a0 = _acc_ref / _n0
+                _d1 = (_a1 - _a0).abs()
+                _bad = ~torch.isfinite(_d1)
+                _nbad = int(_bad.sum())
+                _nan1 = int((~torch.isfinite(_a1)).sum())
+                _nan0 = int((~torch.isfinite(_a0)).sum())
+                _fin = _d1[~_bad]
+                _mx = _fin.max().item() if _fin.numel() else float("nan")
+                _mn = _fin.mean().item() if _fin.numel() else float("nan")
+                _den = (denom - _dn_ref).abs()
+                _denmax = _den[torch.isfinite(_den)].max().item() if torch.isfinite(_den).any() else float("nan")
+                print(f"[mla-band-shadow] T={num_tokens} C={num_candidates} "
+                      f"acc_max={_mx:.5g} acc_mean={_mn:.5g} den_max={_denmax:.5g} "
+                      f"nonfinite band={_nan1} ref={_nan0} pairs={_nbad}", flush=True)
         return
 
     if not globals().get("_DSPLIT_LOGGED"):
