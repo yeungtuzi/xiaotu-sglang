@@ -20,7 +20,7 @@ import socket
 import sys
 
 SOCK = os.environ.get("BSSH_SOCK", "/root/lvllm/tmp/s5000-access/bssh.sock")
-CONTAINER = os.environ.get("SGL_CONTAINER", "sgltest")
+CONTAINER = os.environ.get("SGL_CONTAINER", "sgl52run")
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07")
 
