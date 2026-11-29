@@ -585,3 +585,39 @@ MLA `head_block≠4`、MLA `warps/stages≠4/2`、Triton 稀疏 MLA 重写、`hc
 - 启动脚本里 `EXTRA_OVERRIDE` 的 JSON **不能带空格**（`{"index_topk":256}`），否则被 `$EXTRA` 词法拆分。
 - 宿主有 4 个共租 `python3`（各 ~200% CPU，累计 7400+ 分钟）+ 有时还有别的 sglang（6090% CPU / 583 GB），
   load 20–70 时吞吐会掉到 600–700，**这不是回归**。
+
+---
+
+# 附录 G：**恢复访问的三步（人工）** —— 2026-11-29 12:25 之后当前卡点
+
+DSH 于 12:25 重启后同时坏了两样东西，导致我完全够不到 GPU 宿主：
+
+## G.1 必须人工做的两件事
+
+```bash
+# ① 重连 VPN（只有 GUI 能做；我起不了任何图形显示，见 MUSA_PERF_PITFALLS §24）
+#    隧道在 12:25:59 被销毁（secureconnect.log: "Destroy Session s5000"），tun0 现在无地址。
+#    连好后应该是：ip -br addr show tun0  → 有 10.x 地址
+
+# ② 修 PTY（/dev/ptmx 打开报 EACCES，设备 5:2 被策略拦）
+python3 -c "import os; os.openpty(); print('pty OK')"
+#    不过 —— 只要 VPN 通了，其实**不用 PTY**：
+#    tools/rc.py 依赖的 bssh_daemon 需要 pty，但直连 ssh 不需要。
+```
+
+## G.2 我这边恢复访问后立刻会做的事（已备好，一条命令）
+
+```bash
+tools/quickcheck.sh j416      # 健康 → 3 请求计时 → 完整 [op-t] 分桶
+```
+
+`quickcheck.sh` 是本轮新加的：一条命令做完健康检查、`repeat 3` 吞吐（timeout 600，遵守 §21）、
+以及把 `[op-t]` 的**所有桶**按行展开打印。
+同时本轮给 `MQALayer.forward` 加了 `mqalayer` device-event 桶 —— 它是拆解"其它 1400 ms"的关键，
+因为 `mqalayer − (已知子项) = 未归因残余`，而之前从没给每层总量打过点。
+
+## G.3 访问恢复后的优先级（不超过 3 次重启）
+
+1. `quickcheck.sh` 拿基线 + 拆 `mqalayer` 残余（目标：找出 1400 ms 里可动的部分）；
+2. 若"其它"里 indexer/prepare 有可动的，改一处（与下一次重启合并）；
+3. 目标：把 7.84 s（1045 tok/s）推到 6.5 s（≈1260），再决定要不要碰稠密 GEMM。
