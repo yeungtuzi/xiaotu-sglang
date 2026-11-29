@@ -13,12 +13,37 @@
 | decode 单流 | > 500 tok/s | **31.0 tok/s**（MTP 开） | 非 MTP 18.5 |
 | decode 并发 | > 500 tok/s | **695.6 tok/s**（bs=192） | 非 MTP，纯解码（边际法） |
 
-### ds41f 单卡 prefill（TP=1，2026-11-29）
+### ds41f 单卡冷 prefill（TP=1，2026-11-29 结案）
 
-另一条线（`ds41f` = DeepSeek-V4.1-Flash）的单卡 prefill 从 **590.1 → 1002 tok/s（+70%）**，
-靠把稀疏 MLA 重写成"按索引 gather 整行 + flash 分块 + 两张量核 matmul（HB=64）"的 Triton kernel
-（`sparse_mla` 3254 → 984 ms，数值与 reference 等价）。
-完整结果、预算拆解、已排除清单见 [`dev-docs/DS41F_PREFILL_RESULT.md`](dev-docs/DS41F_PREFILL_RESULT.md)。
+另一条线（`ds41f` = DeepSeek-V4.1-Flash）的单卡 prefill，口径为 `T=8192`、CED 20 层 +
+`T=128` SWA 尾层回放、`--disable-radix-cache` 且每条请求断言 `cached_tokens == 0`：
+
+| 版本 | tok/s | e2e | 备注 |
+|---|---:|---:|---|
+| 修复数值正确性后的真实基线 | 908.5 | 9.02 s | 旧链路有 3 处静默 bug，MoE 输出实际被清零 |
+| **纯算法（零额外显存）** | **1,617** | 5.05 s | 已超原定 1,200–1,500 目标 |
+| **工程推荐（常驻 2 层）** | **1,682** | 4.84 s | 仍留 ~29 GiB 给 decode + `4×512K` KV |
+| 显存极限（常驻 6 层） | 1,739 | 4.71 s | 仅剩 5.6 GiB，不上线 |
+
+思路（按收益排序）：
+
+1. **稀疏 MLA 改 2-pass 零溢出核**：整行索引 gather + flash 分块（`T_CHUNK=2048`）+ online softmax，
+   消除原单遍核 128 KB 寄存器溢出，`sparse_mla` 812 → 366 ms；`HB=64` 让单 token 的 64 个 head
+   共享候选 KV 行、拼成真张量核 matmul（M=64）——这是最大单点收益。
+2. **稠密 FP8 block-[32,32] 换厂商 BF16 `F.linear`**：22–32 TFLOPS 的 Triton GEMM → 1,809 → 158 ms，
+   同时绕开 `M<64` 时 `num_stages=3` 的 MUSA IMA。
+3. **mHC 算子融合 + 单遍 rsqrt**：724 → 24 ms，峰值显存 −2.68 GiB。
+4. **MoE 计算/通信流水重构**：融合 FP8 量化与 SwiGLU clamp（`moe_gemm` 985 → 474 ms）、
+   合并散播（`moe_scatter` 362 → 176 ms）、大专家整块 2D GEMM、`T=128` 尾块连续 DMA +
+   跨层 chunk-0 预取藏进 Attention。
+5. **交错常驻编码器层**：2 层常驻（13.4 GiB）换到 1.68×，同时给 decode 留足空间。
+
+过程中顺带根治 8 个静默正确性 / MUSA IMA bug（词表越界、`int8` 负偏移 LUT 损坏 43% 权重、
+`float32` scale 被按低字节零化、稀疏 indexer 0-stride gather、异步 H2D 悬空指针等），
+详见 [`dev-docs/MUSA_PERF_PITFALLS.md`](dev-docs/MUSA_PERF_PITFALLS.md) §26–§28。
+
+结案报告：[`dev-docs/DS41F_PREFILL_RESULT_V2.md`](dev-docs/DS41F_PREFILL_RESULT_V2.md)（含逐项对账与回滚 tag）；
+更早的过程记录：[`dev-docs/DS41F_PREFILL_RESULT.md`](dev-docs/DS41F_PREFILL_RESULT.md)。
 
 口径：`docs/BENCH_PROTOCOL.md` §2（15K 载荷 + `max_tokens=min_tokens=N` + `ignore_eos` + salt + warmup）。
 并发解码表用的是 512 prompt / 128 new / 64 base 的边际法（扣掉 prefill），详见 `dev-docs/JOURNAL.md` J152。
