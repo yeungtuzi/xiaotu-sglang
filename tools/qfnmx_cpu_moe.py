@@ -581,10 +581,15 @@ def dequant_fp4(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
 def _scale_to_u8(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """把各种容器形态的 e8m0 scale 转成 [rows, cols/32] 的 uint8。
 
-    SGLang 里 fp4 专家的 scale 常见是 **int32 容器**（每个 int32 只放一个 ue8m0 字节，
-    其余 3 字节是填充），所以 `scale.view(uint8)` 会得到 4 倍列数；这里按小端取每 4 字节的第 0 个。
+    支持：
+    - uint8 / float8_e8m0fnu（列数 == expected）：直接按 uint8 返回；
+    - torch.float32（DeepSeek-V4.1-Flash 实际加载形态，值为 2^(e-127)）：提取 IEEE-754
+      bits[30:23] 偏置指数（2026-11-29 修复：旧代码按 int32 容器取 byte 0，恒为 0x00）；
+    - int32 容器（每 4 字节第 0 字节存 ue8m0）：按小端取第 0 字节。
     """
     expected = (weight.shape[-1] * 2) // 32
+    if scale.dtype == torch.float32 and scale.shape[-1] == expected:
+        return ((scale.contiguous().view(torch.int32) >> 23) & 0xFF).to(torch.uint8).contiguous()
     su = scale.view(torch.uint8)
     if su.shape[-1] == expected:
         return su.contiguous()
@@ -1780,19 +1785,10 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
         _e0.record()
     _route0 = time.perf_counter() if _phase_on else 0.0
     _n_experts = int(layer.w13_weight.shape[0])
-    if (
+    _want_dense_all = (
         _env("DENSE_ALL", "0") == "1"
         and T >= int(_env("DENSE_MIN_T", "4096"))
-    ):
-        # J198：大 T 下命中率 91–98%，按命中的专家分块要 `unique().tolist()` 每层同步，
-        # 会把上一层的设备工作 drain 掉，host staging 与 GPU 计算无法重叠。此时直接
-        # 流式搬全部专家（多传 2–16% 字节），换掉每层同步与路由依赖。
-        experts = list(range(_n_experts))
-    else:
-        experts = torch.unique(flat_ids)
-        experts = experts[(experts >= 0) & (experts < _n_experts)].tolist()
-    if _phase_on:
-        _phase_host["route"] = time.perf_counter() - _route0
+    )
     chunk = int(_env("GPU_PREFILL_CHUNK", "32"))
 
     _stage_fence = _env("STAGE_FENCE", "0") == "1"
@@ -1809,26 +1805,11 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
         _bmm_n = max(_bmm_n, chunk)
     if _bmm_n > 0 and _env("BMM_DECOUPLE", "0") != "1":
         chunk = min(chunk, _bmm_n)
-    _pipe_on = _env("BULK_PIPE", "0") == "1"
-    _pipe_state = None
-    _pipe_k = -1
-    if _pipe_on:
-        _span = 0
-        for _i in range(0, len(experts), chunk):
-            _g = experts[_i:_i + chunk]
-            _span = max(_span, _g[-1] - _g[0] + 1)
-        _per = layer.w13_weight[0].numel() + layer.w2_weight[0].numel()
-        _pipe_state = _bulk_pipe_state(_span * _per, device)
     _order = None
     _offs_l = _counts_l = None
     _split_fast = _env("SPLIT_FAST", "0") == "1"
     if _bmm_n > 0 or _split_fast:
-        # J257：padding 行会带 -1 的专家 id，bincount/argsort 遇到负数在 MUSA 上直接
-        # illegal memory access（J256 里 5 个 chunk 崩溃的根因）。把负数改写成哨兵
-        # id=_n_experts：它排在所有合法 id 之后，因此不影响各专家的 offset 切片。
-        # J259：padding 行不仅可能有 -1，还可能有**任意垃圾值**（未初始化）。bincount 会按
-        # max(id)+1 分配输出，垃圾大值会直接撑爆/挂死设备。这里把一切不在 [0, n_experts)
-        # 的 id 都归到哨兵桶 _n_experts。
+        # J257/J259：把所有非法 id 归到哨兵桶 _n_experts，防止 bincount/argsort/unique 非法访存
         _valid = (flat_ids >= 0) & (flat_ids < _n_experts)
         _fids = torch.where(
             _valid, flat_ids, torch.full_like(flat_ids, _n_experts)
@@ -1837,8 +1818,6 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
         _counts = torch.bincount(_fids, minlength=_n_experts + 1)[:_n_experts]
         _offs = torch.cat([_counts.new_zeros(1), _counts.cumsum(0)])
         if _env("MOE_STALE_COUNTS", "0") == "1":
-            # 【仅归因用，⚠️ 结果必然错】复用同一层上一次的 counts，**不做 device→host 同步**，
-            # 用来量出 `_counts.tolist()`（每层一次流水线排空）到底值多少。
             _pc = _STALE_CNT.get(layer_id)
             if _pc is None:
                 _counts_l = _counts.tolist()
@@ -1852,6 +1831,30 @@ def _gpu_moe_forward_bulk_impl(layer, hidden_states: torch.Tensor, topk_output):
         else:
             _counts_l = _counts.tolist()
             _offs_l = _offs.tolist()
+        if _want_dense_all:
+            experts = list(range(_n_experts))
+        else:
+            # 2026-11-29：直接从已清洗的 _counts_l 构造命中专家，免去 tail 层 20 次 torch._unique2 同步
+            experts = [e for e, c in enumerate(_counts_l) if c > 0]
+    else:
+        if _want_dense_all:
+            experts = list(range(_n_experts))
+        else:
+            _valid = (flat_ids >= 0) & (flat_ids < _n_experts)
+            experts = torch.unique(flat_ids[_valid]).tolist()
+    if _phase_on:
+        _phase_host["route"] = time.perf_counter() - _route0
+    _pipe_on = _env("BULK_PIPE", "0") == "1"
+    _pipe_state = None
+    _pipe_k = -1
+    if _pipe_on:
+        _span = 0
+        for _i in range(0, len(experts), chunk):
+            _g = experts[_i:_i + chunk]
+            _span = max(_span, _g[-1] - _g[0] + 1)
+        _per = layer.w13_weight[0].numel() + layer.w2_weight[0].numel()
+        _pipe_state = _bulk_pipe_state(_span * _per, device)
+    if _bmm_n > 0 or _split_fast:
         if _env("MOE_STEP_TIMING", "0") == "1":
             # J322：真实路由分布统计（决定分批策略：padding 与 bmm 批量都取决于它）
             _cc = sorted((c for c in _counts_l if c > 0), reverse=True)
