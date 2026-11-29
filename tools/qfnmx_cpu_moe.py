@@ -2918,6 +2918,32 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
     _t2 = time.perf_counter()
     b["out_gpu"].copy_(b["out"], non_blocking=True)
     _r = b["out_gpu"].to(hidden_states.dtype)
+    if _env("ENG_VERIFY", "0") == "1" and layer_id == 0:
+        try:
+            _ids_c = topk_output.topk_ids.detach().cpu().long()
+            _wts_c = topk_output.topk_weights.detach().cpu().float()
+            _x_c = x.detach().cpu().bfloat16()
+            _ref = torch.zeros((T, H), dtype=torch.float32)
+            _lim = float(getattr(layer, "swiglu_clamp_limit", None) or getattr(layer, "swiglu_limit", None) or 10.0)
+            for _t in range(T):
+                for _k in range(K):
+                    _e = int(_ids_c[_t, _k])
+                    if _e < 0:
+                        continue
+                    _w13 = _materialize(layer.w13_weight[_e].detach(), getattr(layer, "w13_weight_scale_inv", None)[_e].detach()).float()
+                    _w2 = _materialize(layer.w2_weight[_e].detach(), getattr(layer, "w2_weight_scale_inv", None)[_e].detach()).float()
+                    _gu = _x_c[_t].float() @ _w13.t()
+                    _I = _w13.shape[0] // 2
+                    _g = _gu[:_I].clamp(-_lim, _lim)
+                    _u = _gu[_I:].clamp(-_lim, _lim)
+                    _ref[_t] += float(_wts_c[_t, _k]) * ((torch.nn.functional.silu(_g) * _u) @ _w2.t())
+            _got = b["out"].float()
+            _cos = torch.nn.functional.cosine_similarity(_got.flatten(), _ref.flatten(), dim=0).item()
+            _rel = (_got - _ref).norm().item() / max(_ref.norm().item(), 1e-8)
+            print(f"[eng-verify] L0 T={T} x_dtype={x.dtype} ids_dtype={topk_output.topk_ids.dtype} wts_dtype={topk_output.topk_weights.dtype} "
+                  f"shape={tuple(hidden_states.shape)} cos={_cos:.6f} rel={_rel:.6f} got_max={_got.abs().max().item():.2f} ref_max={_ref.abs().max().item():.2f}", flush=True)
+        except Exception as _ve:
+            print(f"[eng-verify] err: {_ve}", flush=True)
     if _env("DECODE_TIMING") == "1":
         _TIMING["eng_pre"] = _TIMING.get("eng_pre", 0.0) + (_t1 - _t0)
         _TIMING["eng_call"] = _TIMING.get("eng_call", 0.0) + (_t2 - _t1)
@@ -2938,6 +2964,10 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
                   flush=True)
             _TIMING["cp"] = 0.0
             _TIMING["sy"] = 0.0
+            if _env("STEP_TIMING", "0") != "1":
+                _TIMING["eng_pre"] = 0.0
+                _TIMING["eng_call"] = 0.0
+                _TIMING["eng_post"] = 0.0
             _TIMING["tok_t"] = _now
     return _r
 
