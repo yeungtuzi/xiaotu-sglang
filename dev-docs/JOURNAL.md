@@ -13291,3 +13291,51 @@ trial3 11.23 s / 729.5 tok/s
 ⇒ **776.9 tok/s（10.5 s）这个口径是可复现的**，不是单次运气；最好样本 824.9（9.93 s）。
 
 服务终态：`TAG=j398`、`health=200`、`mla_tune="4 2 0 0"`、`OP_TIMING` 关闭、工作树干净。
+
+## ⭐⭐⭐ J401（2026-11-29 08:55）**推翻我自己的瓶颈结论**：这个"稀疏 MLA"其实是**因果滑窗 128**，根本不是随机 gather
+
+打开索引统计（新加的 `XTS_MLA_IDX_STATS`，热读 `/h/probe/xts_env`）后，prefill 那一次调用：
+
+```
+[mla-idx-stats] call=21 T=8192 C=128 rows=8192 kv_dtype=torch.bfloat16 kv_contig=True
+                kv_stride=512 q_dtype=torch.bfloat16 n_valid=1040448
+                sorted_frac=1.0000 dup_frac=0.0000 gap_mean=1.0 gap_p50=1 gap_p95=1
+                unique_used=8192 reuse=127.0x
+```
+
+### 逐条读出来的事实
+
+| 观察 | 含义 |
+|---|---|
+| `rows=8192`，`kv_dtype=bf16`，`CONTIG=True` | kernel 读的 KV 是 **8192 行 × 512 × bf16 = 16 MB** 的**工作区**，**装得进 L2**（不是我之前假设的 213504 槽 / 208 MiB！） |
+| `sorted_frac=1.0000`、`gap_p50=gap_p95=1`、`dup=0` | 每个 token 的 128 个候选是**严格连续升序**的 128 行：`idx, idx+1, …, idx+127` |
+| `unique_used=8192`、`reuse=127.0x` | 每行被 ~127 个 token 用到 |
+| `n_valid = 1040448` | **精确等于** `sum_{t=0}^{8191} min(128, t+1) = 8192×128 − 8128 = 1040448` |
+
+⇒ **每个 token 就是看它自己的因果滑窗 128（`[t-127, t]`，开头截断）**。
+这不是"topk 稀疏随机取行"，而是**带状的滑窗注意力**——数据完全连续，而且工作区只有 16 MB。
+
+### 因此我之前的两个结论都作废
+
+1. **"208 MiB 工作集装不进 L2、随机 gather 延迟受限"** —— 错。真实工作区 16 MB，在 L2 里，且是连续读。
+2. **"kernel 已经是极限、没有可回收的"** —— 也错。现在算一下计算量：
+   `T×H×C×D×2 = 8192×64×128×512×2 = 6.87 GFLOP`，
+   而 kernel 花 **162 ms** ⇒ 有效 **42 TFLOPS** —— 远低于这台卡的 fp8/bf16 峰值。
+   原因是那条 kernel 是**逐候选标量循环**（每轮 2 次 512 宽 load + 归约），根本没走张量核。
+
+### 正确的修法（这才是方向 2 该做的）
+
+既然每个 token 的候选是**连续 128 行**，就可以按**带状 flash attention** 写：
+
+```python
+# 每个 token 取连续 [128, 512] 的 K/V 块（无需 gather）
+K = tl.load(kv + start*stride + (arange(128)[:,None]*stride + arange(512)[None,:]))
+S = tl.dot(Q[HB,512], K.T)        # 张量核：(HB×128)
+P = softmax(S)
+acc = tl.dot(P[HB,128], V[128,512])
+```
+
+两次 `tl.dot` 就是标准的 flash 结构，形状 (4×128)、(4×512) 都够大，能真正吃到张量核。
+预期 `162 ms → 15–40 ms/层`（视是否需要 online softmax 分块），即 **MLA 3.25 s → 0.3–0.8 s**。
+
+这才是有量级意义的一条路，而且**不动算法**（窗口/权重/数学都不变，只是换实现）。

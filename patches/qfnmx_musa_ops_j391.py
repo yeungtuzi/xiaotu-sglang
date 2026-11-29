@@ -147,6 +147,22 @@ def fused_k_norm_rope_store_musa(
         store_v4(normed, kvcache, out_loc, page_size)
 
 
+def _hot_env(name: str, default: str = "") -> str:
+    """J401：先读 /h/probe/xts_env（per-call 热读），再退回进程环境。
+
+    原来 `XTS_MLA_IDX_DEBUG` 只查 os.environ，而 scheduler 不继承命令行 env ⇒ 永远读不到。
+    """
+    try:
+        with open("/h/probe/xts_env") as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                if k == name:
+                    return v
+    except Exception:
+        pass
+    return os.environ.get(name, default)
+
+
 @_timed('flash_mla_sparse_fwd_musa')
 def flash_mla_sparse_fwd_musa(
     q: torch.Tensor,
@@ -182,7 +198,37 @@ def flash_mla_sparse_fwd_musa(
     T, H, D = q.shape
     _rows = kv_flat.shape[0]
     idx = torch.where((idx >= 0) & (idx < _rows), idx, torch.full_like(idx, -1))
-    if __import__("os").environ.get("XTS_MLA_IDX_DEBUG") == "1":
+    if _hot_env("XTS_MLA_IDX_STATS") == "1":
+        # J401：期权 2 需要的第一个事实 —— 候选索引到底是什么访问模式。
+        # 打印：rows(工作区行数)、每 token 的候选是否升序、相邻间距分布、被用到的唯一行数与重复度。
+        _n_stat = getattr(flash_mla_sparse_fwd_musa, "_stat_n", 0) + 1
+        flash_mla_sparse_fwd_musa._stat_n = _n_stat
+        _ts = getattr(flash_mla_sparse_fwd_musa, "_stat_ts", None)
+        if _ts is None:
+            _ts = set()
+            flash_mla_sparse_fwd_musa._stat_ts = _ts
+        _big = int(idx.shape[0]) >= 1024
+        if _n_stat <= 2 or _n_stat % 200 == 0 or (_big and int(idx.shape[0]) not in _ts):
+            if _big:
+                _ts.add(int(idx.shape[0]))
+            with torch.no_grad():
+                v = idx.to(torch.int64)
+                vp = (v[:, 1:] >= 0) & (v[:, :-1] >= 0)
+                dd = (v[:, 1:] - v[:, :-1])[vp]
+                inc = ((dd > 0).float().mean().item() if dd.numel() else float("nan"))
+                eq = ((dd == 0).float().mean().item() if dd.numel() else float("nan"))
+                gaps = dd[dd > 0].float()
+                used = torch.unique(v[v >= 0]).numel()
+                nz = int((v >= 0).sum())
+                gstr = (f"gap_mean={gaps.mean().item():.1f} gap_p50={gaps.median().item():.0f} "
+                        f"gap_p95={gaps.quantile(0.95).item():.0f}") if gaps.numel() else "gap=n/a"
+                print(f"[mla-idx-stats] call={_n_stat} T={v.shape[0]} C={v.shape[1]} rows={_rows} "
+                      f"kv_dtype={kv_flat.dtype} kv_contig={kv_flat.is_contiguous()} "
+                      f"kv_stride={kv_flat.stride(0)} q_dtype={q.dtype} "
+                      f"n_valid={nz} sorted_frac={inc:.4f} dup_frac={eq:.4f} {gstr} "
+                      f"unique_used={used} reuse={nz / max(used, 1):.1f}x", flush=True)
+
+    if _hot_env("XTS_MLA_IDX_DEBUG") == "1":
         _n = _rows
         _debug_seen = getattr(flash_mla_sparse_fwd_musa, "_seen", 0) + 1
         flash_mla_sparse_fwd_musa._seen = _debug_seen
