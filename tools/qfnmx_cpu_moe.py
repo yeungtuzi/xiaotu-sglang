@@ -1508,7 +1508,11 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
         _use_fp8_path = (_env("MOE_FP8", "0") == "1" and s13_g is not None and s2_g is not None and _FP8_OK["v"])
         if preq is not None and _use_fp8_path:
             _idx_flat = idx.reshape(-1)
-            xg8_pre = preq[0].index_select(0, _idx_flat).view(gn, Mmax, H)
+            # MUSA torch.index_select 不支持 float8_e4m3fn；转 int32（4 字节向量化）或 uint8 视图后再还原
+            if (H & 3) == 0:
+                xg8_pre = preq[0].view(torch.int32).index_select(0, _idx_flat).view(torch.float8_e4m3fn).view(gn, Mmax, H)
+            else:
+                xg8_pre = preq[0].view(torch.uint8).index_select(0, _idx_flat).view(torch.float8_e4m3fn).view(gn, Mmax, H)
             sx_pre = preq[1].index_select(0, _idx_flat).view(gn, Mmax)
             xg = None
         else:
