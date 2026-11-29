@@ -184,7 +184,25 @@ def _install_step_timing() -> None:
     orig_model = DeepseekV4Model.forward
     orig_logits = LogitsProcessor.forward
 
+    # J422：CPU 侧 profiler（MUSA 没有 kineto ⇒ 只能拿 CPU 侧，但正好用来回答
+    # "host 是不是瓶颈"：如果 host 墙 ≈ device 墙，那 GPU 大部分时间在等 host 发命令，
+    # 这时 CPU 火焰表里的第一名就是真正该优化的东西。
+    _PROF = {"on": _env("XTS_PROF") == "1", "p": None, "n": 0, "armed": False}
+    if _PROF["on"]:
+        try:
+            from torch.profiler import profile as _tp, ProfilerActivity as _PA
+
+            _PROF["p"] = _tp(activities=[_PA.CPU])
+        except Exception as _pe:  # noqa: BLE001
+            print(f"[prof] disabled: {_pe}", flush=True)
+            _PROF["on"] = False
+
     def model_forward(self, *a, **k):
+        if _PROF["on"]:
+            _PROF["n"] += 1
+            if _PROF["n"] == 2:          # 第 2 个 forward 才是热的
+                _PROF["p"].start()
+                _PROF["armed"] = True
         t0 = time.perf_counter()
         # J355：给整个 forward 夹一对 device event（**不额外同步**）：
         # 上一次 forward 的 event 到现在必然已完成，elapsed_time 可直接算。
@@ -195,6 +213,16 @@ def _install_step_timing() -> None:
         r = orig_model(self, *a, **k)
         _ev1 = torch.musa.Event(enable_timing=True)
         _ev1.record()
+        if _PROF.get("armed"):
+            _PROF["armed"] = False
+            try:
+                _PROF["p"].stop()
+                print("[prof] ---- self CPU time top ----", flush=True)
+                print(_PROF["p"].key_averages().table(
+                    sort_by="self_cpu_time_total", row_limit=30), flush=True)
+            except Exception as _pe2:  # noqa: BLE001
+                print(f"[prof] dump failed: {_pe2}", flush=True)
+            _PROF["on"] = False
         _pv = _STEP.get("prev_ev")
         if _pv is not None:
             try:
@@ -256,12 +284,87 @@ def _install_step_timing() -> None:
 
         def attn_forward(self, *a, **k):
             t0 = time.perf_counter()
+            # J416：attention 后端整体也夹一对 device event —— 这样
+            #   mqalayer − (attnbackend + moe) = 每层里既不是 attention 也不是 MoE 的部分
+            # 能直接算出来，不需要再猜。
+            _a0 = _opt_ev()
+            if _a0 is not None:
+                _a0.record()
             r = orig_attn(self, *a, **k)
+            _opt_mark("attnbackend", _a0, _opt_ev())
             _STEP["attn"] = _STEP.get("attn", 0.0) + (time.perf_counter() - t0)
             _STEP["attn_n"] = _STEP.get("attn_n", 0) + 1
             return r
 
         DeepseekV4AttnBackend.forward = attn_forward
+        # J419：最外层两个 span —— 用来定位 `[op-t]` 里那 ~1726 ms 未归因残余。
+        #   causallm − model_fwd  = embedding / lm_head / sampler
+        #   model_fwd − Σ(layer)  = 层循环以外的模型代码（dspark 头、final norm 等）
+        try:
+            from sglang.srt.models.deepseek_v4 import (
+                DeepseekV4Model as _V4Model,
+                DeepseekV4ForCausalLM as _V4LM,
+            )
+
+            _orig_model_fwd = _V4Model.forward
+
+            def _model_fwd(self, *a, **k):
+                _m0 = _opt_ev()
+                if _m0 is not None:
+                    _m0.record()
+                r = _orig_model_fwd(self, *a, **k)
+                _opt_mark("model_fwd", _m0, _opt_ev())
+                return r
+
+            _V4Model.forward = _model_fwd
+
+            _orig_lm_fwd = _V4LM.forward
+
+            def _lm_fwd(self, *a, **k):
+                _l0 = _opt_ev()
+                if _l0 is not None:
+                    _l0.record()
+                r = _orig_lm_fwd(self, *a, **k)
+                _opt_mark("causallm", _l0, _opt_ev())
+                return r
+
+            _V4LM.forward = _lm_fwd
+            print("[op-t] model/lm spans installed", flush=True)
+        except Exception as _me:
+            print(f"[op-t] model spans skipped: {type(_me).__name__}: {_me}", flush=True)
+
+        # J418：engram（本配置是 CPU placement）与 hasher 也打 device span ——
+        # `[op-t]` 里有 1726 ms（21%）既不在 moe 也不在 mqalayer 里，engram 是头号嫌疑。
+        try:
+            from sglang.srt.layers.engram import Engram as _Engram, EngramHasher as _Hasher
+
+            _orig_engram = _Engram.forward
+
+            def _engram_forward(self, *a, **k):
+                _e0 = _opt_ev()
+                if _e0 is not None:
+                    _e0.record()
+                r = _orig_engram(self, *a, **k)
+                _opt_mark("engram", _e0, _opt_ev())
+                return r
+
+            _Engram.forward = _engram_forward
+
+            if hasattr(_Hasher, "forward"):
+                _orig_hash = _Hasher.forward
+
+                def _hasher_forward(self, *a, **k):
+                    _h0 = _opt_ev()
+                    if _h0 is not None:
+                        _h0.record()
+                    r = _orig_hash(self, *a, **k)
+                    _opt_mark("engramhash", _h0, _opt_ev())
+                    return r
+
+                _Hasher.forward = _hasher_forward
+            print("[op-t] engram spans installed", flush=True)
+        except Exception as _ee:
+            print(f"[op-t] engram spans skipped: {type(_ee).__name__}: {_ee}", flush=True)
         # J274：按层统计 attention/indexer 的真实执行次数与耗时（验证「prefill 只算前 20 层」）
         try:
             from sglang.srt.models.deepseek_v4 import MQALayer as _MQAL

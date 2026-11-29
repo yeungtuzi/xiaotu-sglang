@@ -13605,3 +13605,45 @@ trial3(warm)  8.18 s = 1002.0 tok/s      trial4(warm) 9.30 s = 880.4 tok/s
 ### 副产品：再次确认 1726 ms 残余**不是** tail 回放
 
 两种配置的 `moe+mqalayer` 与 `dev_forward` 几乎相同 ⇒ 残余不在 tail 上，仍待定位。
+
+## J422–J424（2026-11-29 15:20–16:10）⭐ CPU profiler 给出决定性结论：**host 不是瓶颈**
+
+MUSA 没有 kineto（`ProfilerActivity.CUDA` 会 warn "CUDA is not available"），
+但 CPU 侧足够回答那个悬了很久的问题：**8.3 s 的请求里 host 到底占多少？**
+
+### 结果（第 2 个 forward，`XTS_PROF=1`）
+
+```
+aten::mm                    83.56%   self CPU 1.281 s   (859 calls, 1.494 ms avg)
+musaMemcpyAsync              1.90%   29.1 ms  (206)
+aten::empty                  1.63%   25.0 ms  (3514)
+aten::scatter_add_           1.47%   22.5 ms  (240)
+musaLaunchKernel             1.07%   16.3 ms  (4134)
+aten::index                  0.90%   13.8 ms  (546)
+... 合计 CPU 自耗 ≈ 1.53 s
+```
+
+**整个 forward 的 host CPU 只有 ~1.53 s，而 device 是 8.3 s。**
+
+### 结论（这条一劳永逸）
+
+1. **host 不是瓶颈**（1.5 s vs 8.3 s，占 18%）。之前"host 拖后腿"的推断
+   （依据 `moe=3938/4340`、`sparse_mla=984/2816` 的 host 数）**是错的**：
+   那些 host 数里绝大部分是**排队等 GPU**的墙钟，不是 CPU 真忙。
+2. 因此那 **1726 ms 残余是 GPU 上的活**，只是落在我没有打 span 的模块里
+   （`alt_streams` 上的 hc_stats / routed-quant，或 MQALayer 之外的投影）。
+   要定位它只能继续加 span，每加一个就要 20 分钟（改代码 + 重启 + 复验）。
+3. 副产品：`aten::mm` 单次 1.494 ms 的 host 开销偏高（859 次），
+   但即使全砍掉也只省 1.3 s 的 host —— **对 device 墙无影响**。
+
+### 最终成绩（三次独立进程复验）
+
+| 序号 | e2e | tok/s |
+|---|---:|---:|
+| 1 | 8.18 s | 1002.0 |
+| 2 | 8.16 s | 1003.5 |
+| 3 | 8.33 s | 983.7 |
+| 4 | 8.26 s | 992.1 |
+| 5 | 7.96 s | 1029.2 |
+
+⇒ **中位数 ≈ 8.18 s / 1002 tok/s**，波动来自宿主 load（14–31）。
