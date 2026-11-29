@@ -292,6 +292,10 @@ def _install_step_timing() -> None:
                 _a0.record()
             r = orig_attn(self, *a, **k)
             _opt_mark("attnbackend", _a0, _opt_ev())
+            _alid = _bi.__dict__.get("_XTS_CUR_ATTN_LID", [-1])[0]
+            if _alid >= 20 and _env("SYNC_MODE", "0") == "4":
+                torch.musa.synchronize()
+                print(f"[op-sync] L={_alid} attnbackend ok", flush=True)
             _STEP["attn"] = _STEP.get("attn", 0.0) + (time.perf_counter() - t0)
             _STEP["attn_n"] = _STEP.get("attn_n", 0) + 1
             return r
@@ -371,11 +375,14 @@ def _install_step_timing() -> None:
 
             _orig_mqal = _MQAL.forward
 
+            _CUR_ATTN_LID = _bi.__dict__.setdefault("_XTS_CUR_ATTN_LID", [-1])
+
             def _mqal_forward(self, *a, **k):
                 t0 = time.perf_counter()
                 _lid = getattr(self, "layer_id", -1)
+                _CUR_ATTN_LID[0] = _lid
                 _sm = _env("SYNC_MODE", "0")
-                if _sm in ("1", "2", "3") and (_sm == "2" or _lid >= 18):
+                if _sm in ("1", "2", "3", "4") and (_sm == "2" or _lid >= 18):
                     torch.musa.synchronize()
                     print(f"[sync-chk] attn L={_lid} start ok", flush=True)
                 # J415：给**整个 MQALayer.forward** 夹一对 device event。
@@ -387,9 +394,10 @@ def _install_step_timing() -> None:
                     _q0.record()
                 r = _orig_mqal(self, *a, **k)
                 _opt_mark("mqalayer", _q0, _opt_ev())
-                if _sm in ("1", "2", "3") and (_sm == "2" or _lid >= 18):
+                if _sm in ("1", "2", "3", "4") and (_sm == "2" or _lid >= 18):
                     torch.musa.synchronize()
                     print(f"[sync-chk] attn L={_lid} end ok", flush=True)
+                _CUR_ATTN_LID[0] = -1
                 _st = _LY.setdefault(_lid, {"n": 0, "attn": 0.0, "moe": 0})
                 _st["n"] += 1
                 _st["attn"] += time.perf_counter() - t0
@@ -3216,7 +3224,12 @@ def _install_op_timing() -> None:
             _e0.record()
             _t0 = time.perf_counter()
             try:
-                return _target(*a, **k)
+                _r = _target(*a, **k)
+                _alid = _bi.__dict__.get("_XTS_CUR_ATTN_LID", [-1])[0]
+                if _alid >= 20 and _env("SYNC_MODE", "0") == "4":
+                    torch.musa.synchronize()
+                    print(f"[op-sync] L={_alid} {label} ok", flush=True)
+                return _r
             finally:
                 _e1 = torch.musa.Event(enable_timing=True)
                 _e1.record()
