@@ -13504,3 +13504,21 @@ MoE 的 `moe_dmawait=1292 ms`（chunk=64 时）**目前没有办法消**：
 ### 当前最好
 
 **chunk=64：e2e 7.84 s / 1045.1 tok/s**（另有 7.96 s / 1028.9 一组，同配置重复测）。
+
+## J414（2026-11-29 12:23）`GPU_PREFILL_DEPTH=3` 在**新进程**里也崩 —— depth 必须 = 2
+
+怀疑上次 depth=3 崩是因为**运行中重建缓冲**（`_dbuf_state` 的 key 含 depth，改了就重新分配，
+而旧缓冲可能仍在 copy stream 上被引用）。这次改成**启动前**就把 `GPU_PREFILL_DEPTH=3` 写进热配置，
+让缓冲在进程启动后第一次用到时就按 3 分配，不存在重建。
+
+结果：**第一个请求能跑完**（cold 66.14 s，moe=61280 ms），**第二个请求又崩**（health=000 / `RemoteDisconnected`）。
+
+⇒ depth=3 **不是重建时序的问题**，而是这条流水本身在 depth≠2 时就有设备侧访存错误。
+**结论：`GPU_PREFILL_DEPTH` 只能 = 2，这条 1292 ms 的等待在 MoE 内部没有安全的消法。**
+（已两次验证：J396 运行时改崩、J414 启动前改也崩。）
+
+### 当前可用最好配置（不可再动的部分）
+
+`GPU_PREFILL_CHUNK=64`、`GPU_PREFILL_DEPTH=2`、`GPU_PREFILL_DOUBLE=1`、`MLA_HEAD_BLOCK=4`、
+band kernel `HB=64/BW=64/BD=64/warps=8/stages=1`、无整层预取。
+实测 **7.84 s / 1045.1 tok/s**（另一次 7.96 s / 1028.9）。
