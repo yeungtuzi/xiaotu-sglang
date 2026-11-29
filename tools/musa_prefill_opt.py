@@ -259,7 +259,7 @@ def install() -> None:
                 _get_env("MUSA_MHC", "1") == "1"
                 and x.dtype == torch.bfloat16
                 and hc.cfg.mult == 4
-                and x.shape[0] >= 32
+                and x.shape[0] >= int(_get_env("MUSA_MHC_MIN_T", "1"))
                 and hc.fn.ndim == 2
                 and hc.fn.shape[0] == 24
                 and hc.fn.dtype == torch.float32

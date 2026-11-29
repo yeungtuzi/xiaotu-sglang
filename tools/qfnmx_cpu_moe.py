@@ -506,6 +506,7 @@ _ENGINE_FAILED = set()
 
 
 _ENGINE_ARM_FILE = "/h/probe/arm_engine"
+_ENGINE_ARM_STATE = {"armed": False, "next_check": 0.0}
 
 
 def _engine_enabled() -> bool:
@@ -517,10 +518,15 @@ def _engine_enabled() -> bool:
     """
     if _env("CPU_ENGINE", "0") != "1":
         return False
+    now = time.monotonic()
+    if now < _ENGINE_ARM_STATE["next_check"]:
+        return _ENGINE_ARM_STATE["armed"]
+    _ENGINE_ARM_STATE["next_check"] = now + 1.0
     try:
-        return os.path.exists(_ENGINE_ARM_FILE)
+        _ENGINE_ARM_STATE["armed"] = os.path.exists(_ENGINE_ARM_FILE)
     except OSError:
-        return False
+        _ENGINE_ARM_STATE["armed"] = False
+    return _ENGINE_ARM_STATE["armed"]
 
 
 _ROWIDX = {"src": None, "dev": None, "n": 0, "key": None}
