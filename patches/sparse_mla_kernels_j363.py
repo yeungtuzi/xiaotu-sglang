@@ -1284,6 +1284,140 @@ def _banded_sparse_mla_kernel(
     tl.store(denom_ptr + st, dsum)
 
 
+# ---- 2026-11-29 2-Pass Zero-Spill Sparse MLA (T_CHUNK=2048, ~480 MiB scratch)
+# Splits Q@K^T (s_acc=[64,64]=16KB) and P@V (DV=128 -> o_acc=[64,128]=32KB) so
+# neither kernel spills 128KB o_acc[64,512] to local memory.
+# GPU2 bench: C=128 9.50->4.22ms, C=512 32.76->12.09ms, C=640 40.37->15.95ms (2.5-2.7x),
+# norm_out max_diff = 8.8e-5.
+@triton.jit
+def _mla_2p_qk_kernel(
+    q_ptr, kv_ptr, idx_ptr, lens_ptr, s_ptr,
+    t_off,
+    D: tl.constexpr, C: tl.constexpr, scale,
+    sqt, sqh, skt, sit,
+    HB: tl.constexpr, BW: tl.constexpr, BD: tl.constexpr,
+):
+    lt = tl.program_id(0)
+    wb = tl.program_id(1)
+    t = t_off + lt
+    L = tl.load(lens_ptr + t).to(tl.int32)
+    w0 = wb * BW
+    if w0 >= L:
+        return
+    heads = tl.arange(0, HB)
+    cols = w0 + tl.arange(0, BW)
+    valid = (cols < L) & (cols < C)
+    rows = tl.load(idx_ptr + t * sit + cols, mask=valid, other=0).to(tl.int64)
+    q_base = q_ptr + t * sqt + heads[:, None] * sqh
+    s_acc = tl.zeros((HB, BW), dtype=tl.float32)
+    for d0 in range(0, D, BD):
+        dd = d0 + tl.arange(0, BD)
+        q_tile = tl.load(q_base + dd[None, :]).to(tl.bfloat16)
+        k_tile = tl.load(
+            kv_ptr + rows[:, None] * skt + dd[None, :],
+            mask=valid[:, None], other=0.0,
+        ).to(tl.bfloat16)
+        s_acc += tl.dot(q_tile, tl.trans(k_tile))
+    s_acc = tl.where(valid[None, :], s_acc * scale, -1.0e30)
+    tl.store(
+        s_ptr + (lt * HB + heads[:, None]) * C + cols[None, :],
+        s_acc,
+        mask=(cols[None, :] < C),
+    )
+
+
+@triton.jit
+def _mla_2p_softmax_kernel(
+    s_ptr, lens_ptr, p_ptr, ms_ptr, dn_ptr,
+    t_off, sst, ssh,
+    H: tl.constexpr, C: tl.constexpr, BC: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    lt = pid // H
+    h = pid % H
+    t = t_off + lt
+    L = tl.load(lens_ptr + t).to(tl.int32)
+    base = pid * C
+    st = t * sst + h * ssh
+    if L <= 0:
+        tl.store(ms_ptr + st, float("-inf"))
+        tl.store(dn_ptr + st, 0.0)
+        return
+    m = -1.0e30
+    for c0 in range(0, C, BC):
+        offs = c0 + tl.arange(0, BC)
+        valid = (offs < L) & (offs < C)
+        s = tl.load(s_ptr + base + offs, mask=valid, other=-1.0e30)
+        m = tl.maximum(m, tl.max(s, axis=0))
+    dsum = 0.0
+    for c0 in range(0, C, BC):
+        offs = c0 + tl.arange(0, BC)
+        valid = (offs < L) & (offs < C)
+        s = tl.load(s_ptr + base + offs, mask=valid, other=-1.0e30)
+        p = tl.where(valid, tl.exp(s - m), 0.0)
+        dsum += tl.sum(p, axis=0)
+        tl.store(p_ptr + base + offs, p.to(tl.bfloat16), mask=(offs < C))
+    tl.store(ms_ptr + st, m)
+    tl.store(dn_ptr + st, dsum)
+
+
+@triton.jit
+def _mla_2p_pv_kernel(
+    p_ptr, kv_ptr, idx_ptr, lens_ptr, acc_ptr,
+    t_off,
+    H: tl.constexpr, D: tl.constexpr, C: tl.constexpr,
+    skt, sit, sat, sah,
+    HB: tl.constexpr, BW: tl.constexpr, DV: tl.constexpr,
+):
+    lt = tl.program_id(0)
+    dvb = tl.program_id(1)
+    t = t_off + lt
+    L = tl.load(lens_ptr + t).to(tl.int32)
+    heads = tl.arange(0, HB)
+    dv_offs = dvb * DV + tl.arange(0, DV)
+    o_acc = tl.zeros((HB, DV), dtype=tl.float32)
+    n_blk = (L + BW - 1) // BW
+    for bi in range(0, n_blk):
+        w0 = bi * BW
+        cols = w0 + tl.arange(0, BW)
+        valid = (cols < L) & (cols < C)
+        rows = tl.load(idx_ptr + t * sit + cols, mask=valid, other=0).to(tl.int64)
+        p_tile = tl.load(
+            p_ptr + (lt * HB + heads[:, None]) * C + cols[None, :],
+            mask=valid[None, :], other=0.0,
+        )
+        v_tile = tl.load(
+            kv_ptr + rows[:, None] * skt + dv_offs[None, :],
+            mask=valid[:, None], other=0.0,
+        ).to(tl.bfloat16)
+        o_acc += tl.dot(p_tile, v_tile)
+    tl.store(acc_ptr + t * sat + heads[:, None] * sah + dv_offs[None, :], o_acc)
+
+
+_MLA2P_BUF = {"dev": None, "cap": 0, "s": None, "p": None}
+
+
+def _mla_2p_enabled() -> bool:
+    try:
+        from sglang.srt.layers.moe.qfnmx_cpu_moe import _env as _qenv
+        return _qenv("MLA_2PASS", "1") == "1"
+    except Exception:
+        return os.environ.get("XTS_MLA_2PASS", "1") == "1"
+
+
+def _mla_2p_scratch(device, tc: int, H: int, C: int):
+    need = int(tc) * int(H) * int(C)
+    st = _MLA2P_BUF
+    key = str(device)
+    if st["dev"] != key or st["cap"] < need:
+        cap = max(need, int(st["cap"]) if st["dev"] == key else 0)
+        st["s"] = torch.empty(cap, dtype=torch.float32, device=device)
+        st["p"] = torch.empty(cap, dtype=torch.bfloat16, device=device)
+        st["dev"] = key
+        st["cap"] = cap
+    return st["s"][:need], st["p"][:need]
+
+
 def accumulate_indexed_sparse_mla_attention_chunk(
     q: torch.Tensor,
     kv_flat: torch.Tensor,
@@ -1320,6 +1454,45 @@ def accumulate_indexed_sparse_mla_attention_chunk(
     num_candidates = indices.shape[1]
     block_d = min(1024, next_power_of_2(head_dim))
     head_block = _PREFILL_INDEXED_HEAD_BLOCK
+
+    # 2026-11-29 2-Pass Zero-Spill Sparse MLA (hot-toggleable via MLA_2PASS=1 in xts_env)
+    if (
+        _mla_2p_enabled()
+        and head_dim == 512
+        and num_heads == 64
+        and candidate_offset == 0
+        and num_tokens >= 256
+        and 32 <= num_candidates <= 2048
+        and q.stride(2) == 1
+        and kv_flat.stride(1) == 1
+        and indices.stride(1) == 1
+        and acc.stride(2) == 1
+        and max_score.stride(1) == 1
+        and denom.stride(1) == 1
+    ):
+        tc_max = min(2048, num_tokens)
+        s_buf, p_buf = _mla_2p_scratch(q.device, tc_max, num_heads, num_candidates)
+        bc = min(256, next_power_of_2(num_candidates))
+        for t0 in range(0, num_tokens, tc_max):
+            tc = min(tc_max, num_tokens - t0)
+            _mla_2p_qk_kernel[(tc, triton.cdiv(num_candidates, 64))](
+                q, kv_flat, indices, lens, s_buf, t0,
+                head_dim, num_candidates, float(scale),
+                q.stride(0), q.stride(1), kv_flat.stride(0), indices.stride(0),
+                HB=64, BW=64, BD=128, num_warps=8, num_stages=1,
+            )
+            _mla_2p_softmax_kernel[(tc * num_heads,)](
+                s_buf, lens, p_buf, max_score, denom, t0,
+                max_score.stride(0), max_score.stride(1),
+                num_heads, num_candidates, bc, num_warps=4,
+            )
+            _mla_2p_pv_kernel[(tc, head_dim // 128)](
+                p_buf, kv_flat, indices, lens, acc, t0,
+                num_heads, head_dim, num_candidates,
+                kv_flat.stride(0), indices.stride(0), acc.stride(0), acc.stride(1),
+                HB=64, BW=64, DV=128, num_warps=8, num_stages=1,
+            )
+        return
 
     # J410：换成"按索引 gather + flash 分块"的通用版 —— 不再要求索引连续，
     # 也不再限制 C 的上限（共享内存只与 BW 有关）。实测 C=640 变体 3.77×、C=128 变体 3–4×。

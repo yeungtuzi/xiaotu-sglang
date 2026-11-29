@@ -949,6 +949,7 @@ def _try_get_resident(layer, layer_id: int, device, T: int):
         if s2 is not None:
             need += int(s2.numel() * s2.element_size())
         reserve_bytes = int(float(_env("RESIDENT_RESERVE_GB", "10.0")) * (1 << 30))
+        torch.musa.empty_cache()
         free_b, _tot_b = torch.musa.mem_get_info(device)
         if free_b - need < reserve_bytes:
             _RESIDENT_SKIP.add(layer_id)
@@ -1089,13 +1090,95 @@ def _bmm_buffers(device, n: int, H: int, I: int):
         if st["key"] is not None:
             # J322：重建前排空——旧缓冲可能仍被 copy 流/计算流排队使用
             torch.musa.synchronize()
+        # 2026-11-29：MOE_FP8=1 时不预分配 4.5 GiB 未使用的 bf16 w13/w2，留给显存常驻编码器层
         st.update(
             key=key, n=n,
-            w13=torch.empty((n, H, 2 * I), dtype=torch.bfloat16, device=device),
-            w2=torch.empty((n, I, H), dtype=torch.bfloat16, device=device),
+            w13=None,
+            w2=None,
             idx=torch.zeros((n, st["cap"]), dtype=torch.long, device=device),
         )
     return st
+
+
+@triton.jit
+def _fused_quant_rows_fp8_kernel(
+    X_ptr, Out8_ptr, Scale_ptr,
+    N_rows, H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0)
+    if row >= N_rows:
+        return
+    base = X_ptr + row * H
+    amax = 0.0
+    for h0 in range(0, H, BLOCK_H):
+        offs = h0 + tl.arange(0, BLOCK_H)
+        m = offs < H
+        x = tl.load(base + offs, mask=m, other=0.0).to(tl.float32)
+        amax = tl.maximum(amax, tl.max(tl.abs(x), axis=0))
+    sc = tl.maximum(amax / 448.0, 1e-6)
+    tl.store(Scale_ptr + row, sc)
+    out_base = Out8_ptr + row * H
+    for h0 in range(0, H, BLOCK_H):
+        offs = h0 + tl.arange(0, BLOCK_H)
+        m = offs < H
+        x = tl.load(base + offs, mask=m, other=0.0).to(tl.float32)
+        tl.store(out_base + offs, (x / sc).to(tl.float8e4nv), mask=m)
+
+
+@triton.jit
+def _fused_scale_silu_mul_quant_fp8_kernel(
+    GU_ptr, Sx_ptr, Out8_ptr, Scale_ptr,
+    N_rows, I: tl.constexpr,
+    BLOCK_I: tl.constexpr,
+):
+    row = tl.program_id(0)
+    if row >= N_rows:
+        return
+    sx = tl.load(Sx_ptr + row).to(tl.float32)
+    base = GU_ptr + row * (2 * I)
+    amax = 0.0
+    for i0 in range(0, I, BLOCK_I):
+        offs = i0 + tl.arange(0, BLOCK_I)
+        m = offs < I
+        g = tl.load(base + offs, mask=m, other=0.0).to(tl.float32) * sx
+        u = tl.load(base + I + offs, mask=m, other=0.0).to(tl.float32) * sx
+        a = (g * tl.sigmoid(g)) * u
+        amax = tl.maximum(amax, tl.max(tl.abs(a), axis=0))
+    sc = tl.maximum(amax / 448.0, 1e-6)
+    tl.store(Scale_ptr + row, sc)
+    out_base = Out8_ptr + row * I
+    for i0 in range(0, I, BLOCK_I):
+        offs = i0 + tl.arange(0, BLOCK_I)
+        m = offs < I
+        g = tl.load(base + offs, mask=m, other=0.0).to(tl.float32) * sx
+        u = tl.load(base + I + offs, mask=m, other=0.0).to(tl.float32) * sx
+        a = (g * tl.sigmoid(g)) * u
+        tl.store(out_base + offs, (a / sc).to(tl.float8e4nv), mask=m)
+
+
+def _quant_rows_fused(x: torch.Tensor):
+    orig = x.shape[:-1]
+    h = x.shape[-1]
+    nr = x.numel() // h
+    o8 = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
+    sc = torch.empty(orig, dtype=torch.float32, device=x.device)
+    _fused_quant_rows_fp8_kernel[(nr,)](
+        x.reshape(nr, h).contiguous(), o8.reshape(nr, h), sc.reshape(nr), nr, h, 1024, num_warps=4
+    )
+    return o8, sc
+
+
+def _scale_silu_mul_quant_fused(gu: torch.Tensor, sx: torch.Tensor, I: int):
+    orig = gu.shape[:-1]
+    nr = gu.numel() // (2 * I)
+    o8 = torch.empty((*orig, I), dtype=torch.float8_e4m3fn, device=gu.device)
+    sc = torch.empty(orig, dtype=torch.float32, device=gu.device)
+    _fused_scale_silu_mul_quant_fp8_kernel[(nr,)](
+        gu.reshape(nr, 2 * I).contiguous(), sx.reshape(nr).contiguous(),
+        o8.reshape(nr, I), sc.reshape(nr), nr, I, 1024, num_warps=4
+    )
+    return o8, sc
 
 
 # ---------------------------------------------- J277: qfn 式 fp8 MoE 通路
@@ -1344,7 +1427,7 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
     # 同时让下面的「连续视图」快路径失效（实测 gsel 从 ~0 涨到 58 ms/批）。
     tasks, big, big_full = [], [], []
     _big_mm = (
-        _env("BIG_EXPERT_MM", "1") == "1"
+        _env("BIG_EXPERT_MM", "0") == "1"
         and _env("MOE_FP8", "0") == "1"
         and s13_g is not None
         and s2_g is not None
@@ -1491,6 +1574,9 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
         if _acc is not None:
             _tk[0] = time.perf_counter()
         def _compute_bf16():
+            if st["w13"] is None:
+                st["w13"] = torch.empty((st["n"], H, 2 * I), dtype=torch.bfloat16, device=dev)
+                st["w2"] = torch.empty((st["n"], I, H), dtype=torch.bfloat16, device=dev)
             w13_flat = _materialize(g13s.reshape(gn * 2 * I, -1),
                                     s13s.reshape(gn * 2 * I, -1) if s13s is not None else None)
             st["w13"][:gn].copy_(w13_flat.view(gn, 2 * I, H).transpose(1, 2))
@@ -1521,11 +1607,16 @@ def _bmm_compute_chunk(layer, xb, out, flat_w, K, order, offs_l, counts_l,
             _q0 = _opt_ev()
             if _q0 is not None:
                 _q0.record()
-            xg8, sx = _quant_rows(xg)
-            _gu = _bmm_fp8(xg8, w13_f8, Mmax, 2 * I)
-            _gu = _gu * sx.unsqueeze(-1)
-            _act = torch.nn.functional.silu(_gu[..., :I]) * _gu[..., I:]
-            act8, sa = _quant_rows(_act)
+            if _env("MOE_FUSED_QUANT", "1") == "1":
+                xg8, sx = _quant_rows_fused(xg)
+                _gu = _bmm_fp8(xg8, w13_f8, Mmax, 2 * I)
+                act8, sa = _scale_silu_mul_quant_fused(_gu, sx, I)
+            else:
+                xg8, sx = _quant_rows(xg)
+                _gu = _bmm_fp8(xg8, w13_f8, Mmax, 2 * I)
+                _gu = _gu * sx.unsqueeze(-1)
+                _act = torch.nn.functional.silu(_gu[..., :I]) * _gu[..., I:]
+                act8, sa = _quant_rows(_act)
             _y = _bmm_fp8(act8, w2_f8, Mmax, H)
             _opt_mark("moe_gemm", _q0, _opt_ev())
             return _y * sa.unsqueeze(-1)
