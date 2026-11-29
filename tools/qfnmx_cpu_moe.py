@@ -2851,7 +2851,13 @@ def _get_engine(layer, layer_id: int):
     cfg.groupN = 1
     cfg.groupK = 32
     cfg.activation_type = 0
-    print(f"[qfnmx engine] arrays s13u={tuple(s13u.shape)} s2u={tuple(s2u.shape)} cfg H={cfg.hidden_size} I={cfg.intermediate_size}", flush=True)
+    if _env("SWIGLU_CLAMP", "1") == "1":
+        cfg.swiglu_limit = float(
+            getattr(layer, "swiglu_clamp_limit", None)
+            or getattr(layer, "swiglu_limit", None)
+            or 10.0
+        )
+    print(f"[qfnmx engine] arrays s13u={tuple(s13u.shape)} s2u={tuple(s2u.shape)} cfg H={cfg.hidden_size} I={cfg.intermediate_size} swiglu_limit={getattr(cfg, 'swiglu_limit', 0.0)}", flush=True)
     eng = xm.MOE_MXFP4(
         cfg,
         np.ascontiguousarray(w13.view(torch.uint8).numpy()),
@@ -2910,7 +2916,7 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
     eng.cpu_prefill(int(T), int(K), int(b["ids"].data_ptr()), int(b["wts"].data_ptr()),
                     int(b["x"].data_ptr()), int(b["out"].data_ptr()))
     _t2 = time.perf_counter()
-    b["out_gpu"].copy_(b["out"])
+    b["out_gpu"].copy_(b["out"], non_blocking=True)
     _r = b["out_gpu"].to(hidden_states.dtype)
     if _env("DECODE_TIMING") == "1":
         _TIMING["eng_pre"] = _TIMING.get("eng_pre", 0.0) + (_t1 - _t0)
@@ -3297,6 +3303,8 @@ def _install_op_timing() -> None:
 
     _wrap("sglang.kernels.ops.attention.dsv4.qfnmx_musa_ops",
           "flash_mla_sparse_fwd_musa", "sparse_mla", pre=_mla_tune)
+    _wrap("sglang.kernels.ops.attention.dsv4.qfnmx_musa_ops",
+          "flash_mla_with_kvcache_musa", "decode_mla")
     _wrap("sglang.kernels.ops.attention.dsv4.norm_rope",
           "fused_k_norm_rope_flashmla", "kstore_public")
     # J365：MQALayer 里 sparse_mla 只占 3272 ms，剩下 3.8 s 一直没归属。
