@@ -2933,8 +2933,8 @@ def _get_hot_pool(layer, layer_id: int, device: torch.device, H: int, I: int):
         )
         _HOT_POOLS[layer_id] = pool
         if layer_id == 0:
-            mb = min(n_slots, E) * (2 * I * (H // 2) + H * (I // 2)) / (1 << 20)
-            print(f"[hot-pool] enabled: slots={min(n_slots, E)}/layer (~{mb:.0f} MiB/layer, ~{mb*40/1024:.1f} GiB total), window={win}", flush=True)
+            mb = min(n_slots, E) * (2 * I * H + H * I + 2 * I * (H // 32) + H * (I // 32)) / (1 << 20)
+            print(f"[hot-pool] enabled: FP8+E8M0 slots={min(n_slots, E)}/layer (~{mb:.0f} MiB/layer, ~{mb*40/1024:.1f} GiB total), window={win}", flush=True)
         return pool
     except Exception as _he:
         print(f"[hot-pool] L{layer_id} init failed: {_he}", flush=True)
@@ -2977,17 +2977,29 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output, out: torch.T
     # Optional Full-40-Layer Hot-Expert GPU Residency + CPU/GPU Concurrent Split
     pool = _get_hot_pool(layer, layer_id, device, H, I) if T <= 16 else None
     out_gpu_res = None
+    hot_done_ev = None
     run_cpu = True
-    if pool is not None:
+    if pool is not None and _env("HOT_EXPERTS_ACTIVE", "1") == "1":
         from sglang.srt.layers.moe.hot_expert_pool import launch_gpu_hot_experts
+
+        _mg_raw = str(_env("HOT_EXPERTS_MAX_GPU", "0") or "0")
+        if ":" in _mg_raw:
+            _p1, _p4 = _mg_raw.split(":", 1)
+            _max_gpu = int(_p1) if T == 1 else int(_p4)
+        else:
+            _max_gpu = int(_mg_raw)
 
         ids_flat = b["ids"].reshape(-1).tolist()
         wts_flat = b["wts"].reshape(-1).tolist()
-        gpu_toks, gpu_slots, gpu_wts, hit_indices = pool.split_and_update(ids_flat, wts_flat, T, K)
+        gpu_toks, gpu_slots, gpu_wts, hit_indices = pool.split_and_update(
+            ids_flat, wts_flat, T, K, max_gpu_pairs=_max_gpu
+        )
         if gpu_toks:
             _lim = 10.0 if _env("SWIGLU_CLAMP", "1") == "1" else 0.0
-            # Launch GPU hot-expert fused MXFP4 GEMV ASYNCHRONOUSLY BEFORE CPU call!
-            out_gpu_res = launch_gpu_hot_experts(pool, x, gpu_toks, gpu_slots, gpu_wts, T, _lim)
+            # Launch GPU hot-expert coalesced FP8-blk32 GEMV ASYNCHRONOUSLY BEFORE CPU call!
+            out_gpu_res, hot_done_ev = launch_gpu_hot_experts(
+                pool, x, gpu_toks, gpu_slots, gpu_wts, T, _lim
+            )
             if len(hit_indices) == T * K:
                 run_cpu = False
             else:
@@ -3003,6 +3015,8 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output, out: torch.T
         eng.cpu_prefill(int(T), int(K), int(b["ids"].data_ptr()), int(b["wts"].data_ptr()),
                         int(b["x"].data_ptr()), int(b["out"].data_ptr()))
     _t2 = time.perf_counter()
+    if hot_done_ev is not None:
+        torch.musa.current_stream().wait_event(hot_done_ev)
     if run_cpu and out_gpu_res is not None:
         b["out_gpu"].copy_(b["out"], non_blocking=True)
         b["out_gpu"].add_(out_gpu_res)
