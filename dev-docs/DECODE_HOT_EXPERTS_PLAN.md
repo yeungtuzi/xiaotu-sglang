@@ -1,0 +1,88 @@
+# ds41f decode 新方向：热专家驻留 + 固定开销压缩（2026-11-30 用户定）
+
+> 用户 2026-11-30 指示（原话要点）：
+> 1. **暂时放弃 DSPARK**，转为提升**原始 decode** 性能；
+> 2. **取消层常驻，改为热专家常驻**（参考 `xiaotu-llm` 的热专家表；该项目在 A100 上
+>    **5% 专家驻留即 30%+ 命中率**，本项目显存更宽裕，可期待更高命中）；
+> 3. **压缩固有的固定开销**，尝试**更大的融合算子**。
+
+## 0. 起点与依据
+
+| 项 | 值 | 来源 |
+|---|---|---|
+| decode 基线（`dec10`，无 spec） | `bs=1` 56.5 ms/step（17.7 tok/s）、`bs=4` 46.26 tok/s | `实测`（HANDOFF §1） |
+| DSPARK 双图 | `bs=1` 9.89 tok/s、`bs=4` 20.50 tok/s ⇒ 更慢，暂停 | `实测`（`DECODE_P1_FINDINGS` §13） |
+| 每步 CPU MoE 计算量 | 40 层 × 178 µs ≈ 7.1 ms（T=1） | `实测`（`moe_variant_bench`） |
+| ⇒ 固定开销占每步大头 | 56.5 ms 步时里 MoE 计算仅 ~7 ms | `推断`（据上两行） |
+
+⇒ 结论：**瓶颈不在 CPU 算力，而在每步固定开销**（D2H + 同步 + 逐层调用/拷贝），
+热专家驻留的价值是**把一部分 MoE 算力搬到本来就空闲的 GPU 上并行**，同时减少 CPU 侧需要做的专家数；
+真正的收益上限取决于命中率与 H2D/D2H 固定成本的相对比例。
+
+## 1. 现状代码（已存在，勿重复实现）
+
+- `tools/qfnmx_cpu_moe.py::_get_hot_pool` / `_engine_decode`：GPU 热专家分流的接线已经存在，
+  开关 `HOT_EXPERTS_PER_LAYER`、`HOT_EXPERTS_ACTIVE`、`HOT_EXPERTS_MAX_GPU`（`T1:T4` 两个上限）、
+  `HOT_EXPERTS_WINDOW`。
+- `tools/hot_expert_pool.py::LayerHotPool`：每层 GPU 池（FP8 E4M3 + E8M0 block-32），
+  `split_and_update()` 分流，`_maybe_swap()` 按窗口/hyst 自适应换入换出；
+  **`_load_slot()` 已经在覆盖共享 staging 前 `stream.synchronize()`** ⇒ dec11 的 async DMA race 已消除，
+  但换入成本仍是「4 次 pinned 拷贝 + H2D(34.8 MiB) + 2 个 MXFP4→FP8 unpack kernel」。
+- ⚠️ 当前池是**先到先得填充**（`used_slots` 递增）再靠 swap 收敛 ⇒ 冷启动阶段命中率低；
+  新方案要**用离线画像表做种子**。
+
+## 2. 显存账（`源码`：`hot_expert_pool.py:225-228`）
+
+单槽 = `2I·H`(w13, uint8) + `2I·(H/32)`(s13) + `H·I`(w2) + `H·(I/32)`(s2)
+= 23,592,960 + 737,280 + 11,796,480 + 368,640 = **36,495,360 B ≈ 34.8 MiB**
+
+| 每层槽数 | 占 384 专家 | 全 40 层显存 | 备注 |
+|---:|---:|---:|---|
+| 8 | 2.1% | 11.1 GiB | 保守 |
+| 12 | 3.1% | 16.7 GiB | |
+| **16** | **4.2%** | **22.3 GiB** | ≈ xiaotu-llm 的 5% 量级，首选 |
+| 24 | 6.3% | 33.4 GiB | 需压 KV |
+| 32 | 8.3% | 44.6 GiB | 超过 `dec10` 的 44.31 GB 余量，不可行 |
+
+⇒ 目标区间 **12–24 槽/层**，具体由命中率曲线决定（见 §3）。KV 目标仍为 `4×512K`（2.097M token）。
+
+## 3. 离线画像工具（本轮已完成，纯 CPU）
+
+`probe/expert_profile.py`（从 `xiaotu-llm/scripts/expert_profile.py` 移植）：
+
+- `coverage()`：in-sample top-N 覆盖率（上界）；
+- `loo_hit_rate()`：**k 折留一**命中率（用其余折的 top-N 预测本折，防 in-sample 自欺）；
+- `lru_sweep()`：全局 `(layer, expert)` LRU 的会话级命中率曲线（含 `base_frac` 保护段，Strata 形状）；
+- `allocate_slots()`：**全局槽预算 → 各层槽数**的贪心边际收益分配（层间热度不均时优于均匀分配）；
+- `emit_table()`：导出 XTUP v0 钉选表（与 `expert_pool.load_pin_table` 对齐）。
+- `--selftest`：12 条机械用例（覆盖率/留一/LRU/分配），`ALL PASS`。
+
+## 4. 采集运行（需要一次启停，作里程碑）
+
+路由转储在 C++ 引擎里已实现且**默认零成本**（`binding.cpp xtu_rd`，`XIAOTU_ROUTING_DUMP=<file>`），
+本机全部 `_xiaotu_moe_C_*.so` 变体都带该符号（`实测` `strings | grep -c XIAOTU_ROUTING_DUMP` = 1）。
+
+计划：以 `dec10` 生产配置 + `XIAOTU_ROUTING_DUMP=/h/probe/route_ds41f.bin` 起一次实例，跑
+「bs=1 × 256 token + bs=4 × 128 token」标准载荷各若干条，落盘后即停；随后**全部离线**分析：
+
+1. `python3 probe/expert_profile.py route.bin --slots 4,8,12,16,24 --lru 320,480,640,960`
+2. 用 §2 的显存表把命中率换算成「每步省下的 CPU 专家数」；
+3. 若 held-out 命中率在小池（≤16/层）达不到 xiaotu-llm 的 30% 量级 ⇒ 先查 top-k 分布与层间差异，
+   再决定是否改用 `allocate_slots()` 的非均匀分配。
+
+## 5. 后续实施顺序（每步先离线验证，再里程碑）
+
+1. **种子表装载**：`LayerHotPool` 支持从 XTUP 表初始化（当前只支持先到先得）；
+2. **非均匀槽位**：按 `allocate_slots()` 结果给每层不同 `num_slots`（当前全部层强制相同）；
+3. **换入成本优化**：`_load_slot` 的 4 次 pinned 拷贝可合并为一次连续 staging（w13+w2+scales 一次 H2D），
+   并用 2~3 个 staging 环交替以避免同步等待；
+4. **固定开销压缩 / 更大融合算子**（用户第 3 点）：优先看每步 40 次的
+   `ids/wts/x` 三次 D2H + 一次同步 + `out_gpu` H2D 回写，能否合并成一次批量传输；
+   再评估把「attention + dense + shared-expert + routed-MoE 汇总」的相邻小算子做更大的融合。
+5. 里程碑判据：`bs=1` ≥ 60 tok/s（步时 ≤ 50 ms）或 `bs=4` ≥ 55 tok/s，且输出与基线一致（同 prompt 逐字比对）。
+
+## 6. 判据纪律
+
+- 任何命中率数字必须标 `in-sample` 还是 `held-out`；只用 held-out 做决策；
+- 任何加速结论必须给「基线 / 改动后 / 差异来源」三列，且注明是否改了 KV 或显存分数；
+- 未过离线验证的改动不进主代码（`AGENTS.md` §0.-1 第 5 条）。
