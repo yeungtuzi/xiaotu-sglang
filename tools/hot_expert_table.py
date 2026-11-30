@@ -76,32 +76,50 @@ def allocate_slots(
     n_layers: int,
     total_slots: int,
     min_slots: int = 1,
+    priority: Optional[Sequence[Tuple[int, int]]] = None,
 ) -> Dict[int, int]:
     """Distribute a global pool budget across layers by marginal cover gain.
 
-    Every extra slot in a layer covers that layer's next-ranked expert, so the
-    greedy order is "give the next slot to the layer whose marginal expert is
-    hottest globally". ``min_slots`` is honoured hottest-layer-first and inside
-    the budget: a 1-slot budget must not fund 40 layers one slot each.
+    ``priority`` is the global hotness order as ``(layer, expert)`` pairs (the
+    XTUP file order, i.e. descending frequency). Each extra slot in a layer
+    covers that layer's next-ranked expert, so the greedy step gives the next
+    slot to the layer whose marginal expert comes first in ``priority``.
+
+    Without ``priority`` the budget is split evenly: ranking layers against each
+    other needs a shared scale, and defaulting to per-layer iteration order would
+    silently starve every layer but the first (observed as 14% hit vs 44% for a
+    uniform 8-slot split on the real ds41f trace).
     """
     if total_slots <= 0:
         return {layer: 0 for layer in range(n_layers)}
 
     ranked = {layer: list(ranking.get(layer, ())) for layer in range(n_layers)}
     caps = {layer: len(ranked[layer]) for layer in range(n_layers)}
-    order: Dict[Tuple[int, int], int] = {}
-    pos = 0
-    for layer in sorted(ranked):
-        for expert in ranked[layer]:
-            order[(layer, expert)] = pos
-            pos += 1
-
     alloc = {layer: 0 for layer in range(n_layers)}
-    spent = 0
 
+    if priority is None:
+        # Even split, hottest-layer-first ordering does not apply without counts.
+        remaining = total_slots
+        for layer in range(n_layers):
+            if remaining <= 0:
+                break
+            give = min(caps[layer], max(min_slots, total_slots // n_layers), remaining)
+            alloc[layer] = give
+            remaining -= give
+        # hand out what rounding left over, round-robin over layers with room
+        layer = 0
+        while remaining > 0 and any(alloc[l] < caps[l] for l in range(n_layers)):
+            if alloc[layer] < caps[layer]:
+                alloc[layer] += 1
+                remaining -= 1
+            layer = (layer + 1) % n_layers
+        return alloc
+
+    order: Dict[Tuple[int, int], int] = {pair: i for i, pair in enumerate(priority)}
+    spent = 0
     if min_slots > 0:
         seedable = sorted(
-            (order[(layer, ranked[layer][0])], layer)
+            (order.get((layer, ranked[layer][0]), 1 << 30), layer)
             for layer in range(n_layers)
             if caps[layer] > 0
         )
@@ -112,20 +130,26 @@ def allocate_slots(
             alloc[layer] += give
             spent += give
 
-    heap = [
-        (order[(layer, ranked[layer][alloc[layer]])], layer)
-        for layer in range(n_layers)
-        if alloc[layer] < caps[layer]
-    ]
-    heapq.heapify(heap)
+    def next_pos(layer: int) -> Optional[int]:
+        if alloc[layer] >= caps[layer]:
+            return None
+        return order.get((layer, ranked[layer][alloc[layer]]), 1 << 30)
+
+    heap = []
+    for layer in range(n_layers):
+        pos = next_pos(layer)
+        if pos is not None:
+            heapq.heappush(heap, (pos, layer))
     while heap and spent < total_slots:
         _, layer = heapq.heappop(heap)
-        if alloc[layer] >= caps[layer]:
+        pos = next_pos(layer)
+        if pos is None:
             continue
         alloc[layer] += 1
         spent += 1
-        if alloc[layer] < caps[layer]:
-            heapq.heappush(heap, (order[(layer, ranked[layer][alloc[layer]])], layer))
+        pos = next_pos(layer)
+        if pos is not None:
+            heapq.heappush(heap, (pos, layer))
     return alloc
 
 
@@ -173,11 +197,12 @@ def plan_from_table(
     """
     table_layers, entries = read_table(path)
     ranking = per_layer_ranking(entries)
+    priority = list(entries)  # XTUP body order == descending global frequency
     if table_layers != n_layers:
         # A different layer count means the trace came from another depth; keep
         # only layers that exist on both sides.
         ranking = {l: v for l, v in ranking.items() if l < n_layers}
-    alloc = allocate_slots(ranking, n_layers, total_slots, min_slots)
+    alloc = allocate_slots(ranking, n_layers, total_slots, min_slots, priority=priority)
     seeds = {
         layer: plan_seed(ranking.get(layer), alloc[layer], num_experts_by_layer[layer])
         for layer in range(n_layers)

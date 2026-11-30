@@ -106,8 +106,24 @@ def main() -> int:
             all(alloc[l] <= len(synth[l]) for l in synth),
             alloc,
         )
-    hot = allocate_slots(synth, 4, 8, min_slots=1)
-    check("alloc favours hotter layer", hot[0] >= hot[1], hot)
+    # Without a global priority the budget must be split evenly; a per-layer
+    # iteration order would starve every layer but the first (measured 14% hit vs
+    # 44% on the real trace before this was fixed).
+    even = allocate_slots(synth, 4, 8, min_slots=1)
+    nonempty = [even[l] for l in synth if synth[l]]
+    check("no priority -> even split", max(nonempty) - min(nonempty) <= 1, even)
+
+    prio = [(0, e) for e in synth[0]] + [(1, e) for e in synth[1]] + [(3, e) for e in synth[3]]
+    greedy = allocate_slots(synth, 4, 8, min_slots=1, priority=prio)
+    check("greedy respects budget", sum(greedy.values()) <= 8, greedy)
+    check("greedy respects caps", all(greedy[l] <= len(synth[l]) for l in synth), greedy)
+    check("greedy gives the hottest layer the most slots", greedy[0] >= greedy[1], greedy)
+    check(
+        "greedy covers at least as much as even",
+        sum(min(greedy[l], len(synth[l])) for l in synth)
+        >= sum(min(even[l], len(synth[l])) for l in synth) - 1,
+        f"{greedy} vs {even}",
+    )
 
     # seed planning
     check("seed filters out-of-range", plan_seed([3, 999, -1, 4], 5, 5) == [3, 4])
