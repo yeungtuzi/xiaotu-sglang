@@ -108,3 +108,27 @@
 ⚠️ 环境变量前缀：引擎的 `_env()` 会给名字加 `XTS_` 前缀，所以运行时要写
 `XTS_HOT_EXPERTS_TABLE` / `XTS_HOT_EXPERTS_BUDGET` / `XTS_HOT_EXPERTS_MIN_PER_LAYER`
 （写进 `/h/probe/xts_env` 时同样带前缀）。
+
+## 7. 固定开销拆解（第 2 轮，纯 CPU micro bench）
+
+`probe/layer_overhead_bench.py`（容器内，CPU-only，T=1/K=6/H=5120 真实形状）：
+
+| 组成 | µs/层 | 折算 40 层 |
+|---|---:|---:|
+| `_env()` 查表（10 个键） | 9.11 | 0.36 ms |
+| `_conv_bufs()` 查表 | 0.16 | 0.01 ms |
+| `.tolist()`（ids+wts） | 0.49 | 0.02 ms |
+| `split_and_update`（槽 8/16/24） | 3.08 / 3.09 / 3.07 | 0.12 ms |
+| **wrapper 合计 @16 槽** | **12.85** | **0.51 ms** |
+
+⇒ 结论（`实测`）：**Python 侧每层固定开销只有 ~13 µs，全 40 层 0.5 ms，占 56.5 ms 步时的 <1%**。
+因此 `[eng-t]` 里看到的 `pre≈0.95 ms（sync≈0.93）` 与 `call≈0.78 ms` **不是 Python 开销**，
+而是 **`stream.synchronize()` 等 GPU 排空** 与 **C++ 引擎调用本身**（含线程交接/spin）。
+
+对第 (3) 项的指导（`推断`，据上表）：
+- 不要再去微优化 Python（`_env`、`tolist`、dict 查表）——天花板 0.5 ms/步；
+- 真正的固定开销在 **GPU↔CPU 串行**：每层「GPU 算完 → 同步 → CPU 算 → 回写」使 GPU 在 CPU 阶段空闲、
+  CPU 在 GPU 阶段空闲。要压缩它只能做**跨层流水**（层 L 的 MoE 与层 L+1 的 attention 并行）
+  或**更大融合**（把多层的 D2H/同步合并成一次）；
+- 引擎调用内部的 ~0.6 ms 非计算开销（0.78 ms call vs 0.178 ms 计算）需要下一步用
+  `XIAOTU_MOE_SPIN_IDLE_US` 与线程数做 micro bench 标定（纯 CPU，可离线）。
