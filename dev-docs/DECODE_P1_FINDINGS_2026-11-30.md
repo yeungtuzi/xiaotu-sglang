@@ -260,3 +260,61 @@ GPU2 隔离实例崩溃的同一秒（13:24:47），GPU1 生产实例也被 `kil
    说明 80 GiB 卡在「20 层 prefill 权重 + 全量 KV」下是宽裕的。
 3. DSPARK 剩下的真实阻塞只有两条：verify logits 行数缺陷（§10.2，调试中）与
    `spec_accept_length = 2.29`（§6）带来的吞吐上限。
+
+## 12. verify 行数缺陷（`Expected 6, got 1`）根因与修法（2026-11-30，静态定位 + 离线单测）
+
+### 12.1 现象与证据
+
+```
+dspark_verify.py:351 → dflash_utils.py:245
+ValueError: next_token_logits row count mismatch ... Expected 6, got 1.
+```
+
+`XTS_DSPARK_DIAG=1` 的两次打印把范围锁死（同一轮捕获 + 首次 verify）：
+
+| 打印点 | 内容 | 含义 |
+|---|---|---|
+| `_postprocess_output`（捕获 warmup） | `ForwardMode.TARGET_VERIFY ids (24,) hs [(24,5120),(24,20480)] ntr 6 bs 4` | **模型侧输出是 `bs*width=24` 行**，模型无罪 |
+| `run_non_compact`（replay 后） | `next_token_logits=(1, 129280)` | 图输出被截成 `bs=1` 行 |
+
+### 12.2 根因（`源码`）
+
+`breakable_cuda_graph_backend.capture_one`：
+
+```
+out = forward_fn()
+out_rows = self._output_rows(out, size)     # size = shape_key.size = 请求数
+self._copy_output_to_buffer(out, buffer, out_rows)
+stored = self._slice_output(buffer, out_rows)
+```
+
+`_output_rows` 对 `LogitsProcessorOutput` 这类 dataclass **落到兜底 `return cap`**，而 `cap` 是
+graph key（请求数 1），不是 token 行数 6；共享输出缓冲又按 `capacity_rows = size` 分配（1 行）。
+⇒ capture 只拷 1 行、replay 也只回 1 行。
+
+对照上游契约（`base_cuda_graph_runner.cuda_graph_output_rows` 的 docstring）：
+「默认 graph key 是请求数，也等于普通 decode 的输出行数；**返回逐 token hidden/logits 的图必须
+自己报实际行数**」——即本应由 runner 覆写该方法，本 fork 的 breakable 后端没接这条契约
+（`full` 后端因为复用静态输出张量、不切片，所以在 CUDA 上不暴露）。
+
+### 12.3 修法（两处，成对才有意义）
+
+1. `_output_rows`：dataclass 输出按**行主序字段的最大行数**返回（verify 同时填
+   `next_token_logits`/`hidden_states`；draft 图可能只填 hidden，固定字段优先会截断另一个）。
+2. 共享输出缓冲容量：`size` 之外再取 `max(capture_bs) * captured_req_width`，
+   否则 `bs=4` 的 24 行写不进 1 行缓冲（copy 里 `min()` 会静默截断）。
+
+单位置修复都不安全：只改 (1) 会让 copy 越界/静默截断，只改 (2) 行数仍是 1。
+
+### 12.4 离线验证（无服务）
+
+`probe/bcg_row_accounting_test.py`（容器内 `python3.10`，CPU 张量 + stub）覆盖 12 条：
+verify bs=1/2/4 → 6/12/24 行、普通 decode → 1 行、draft 5 行、`ntl=1 + hidden=5` → 5、
+纯 hidden → 4、tensor/tuple 路径保持旧语义、容量换算 24 / 不缩水。**全部 PASS**。
+
+### 12.5 过程记录（自省）
+
+本轮追求「改完即重启看效果」时，曾把幂等补丁脚本在**未跑 `--check`** 的情况下执行，
+把 `decode_cuda_graph_runner.py` 的 replay 包装套了两层（`IndentationError`），并从 `.bak_dspark_musa`
+恢复；模型侧 helper 也曾被重复插入（5 份），已去重为 1 份，`_xts_diag_on` 被一并删掉后已补回。
+⇒ 已写入 `AGENTS.md` §0.-1（禁止调参式开发、`--check` 必跑、算法改动先过 micro bench/单测）。
