@@ -298,3 +298,31 @@ python3 probe/hot_expert_table_test.py && python3 probe/hot_table_plan_test.py  
 `XTS_HOT_EXPERTS_TABLE=/h/probe/ds41f_16.tup` + `XTS_HOT_EXPERTS_BUDGET=640`。
 预期收益：每层 CPU MoE 专家对数 6 → 2.58（−57%），按每层 CPU 尾巴 0.40 ms 估约 **−0.10 ms/层 ≈ −4 ms/步（−7%）**；
 GPU 侧新增的热专家 GEMV 与 CPU 并行，不占关键路径（需下一次里程碑实测确认）。
+
+## 11. 结论（第 8 轮实测）：**当前 GPU 热专家内核比 CPU 更贵，默认关闭**
+
+`probe/hot_expert_pair_cost.py`（GPU2 空闲、无服务；`XIAOTU_MOE_THREADS=64`、`SPIN_IDLE_US=5000`）：
+
+| T | CPU 边际成本/(专家,该 T 全部 token) | GPU 边际成本/单 token-pair | 57% 命中时的净变化 |
+|---|---:|---:|---:|
+| 1（bs=1） | **19.0 µs**/pair | **34.1 µs**/pair | **−1.73 ms/步（亏）** |
+| 4（bs=4） | **101.2 µs**/专家（4 token） | **31.0 µs**/token-pair ⇒ 124 µs/专家 | **−2.59 ms/步（亏）** |
+
+原因（`源码`+`实测`）：单专家权重 `w13 23.6 MB + w2 11.8 MB ≈ 35 MB`，
+- GPU 侧按 1.0–1.3 TB/s 读 ⇒ ~34 µs/pair（与实测 34.1 吻合，**带宽受限**）；
+- CPU 侧 AVX-512 BF16 + 64 线程走主机 DDR，实测等效 **~1.8 TB/s** ⇒ 19 µs/pair。
+
+⇒ **在这台机器上，把 pair 从 CPU 搬到 GPU 是把便宜活换成贵活**。
+覆盖率高（57%）也救不回来：GPU 增量恒大于 CPU 节省。这与「层常驻」不同——层常驻是把整层权重常驻 GPU，
+减少了同步次数；热专家是把每个 pair 的处理位置搬走，带宽账直接对不上。
+
+### 11.1 决策
+
+1. **`HOT_EXPERTS_ACTIVE=0` 保持默认关闭**；`tools/xts_env_hot.sh` 仅用于实验，不进生产配置。
+2. 热专家要变成正收益，必须先让 GPU 单 pair 成本降到 **< 15 µs**，两条路（都属内核工程）：
+   - **MXFP4 原生 GEMV**（4 bit ⇒ 17.5 MB/pair ⇒ ~14 µs），替代现在的「H2D → FP8 unpack → FP8 GEMV」；
+   - **一次 launch 合并多 token/多层**，把 kernel launch 与固定开销摊薄。
+3. ⇒ 单卡 decode 的现实收益顺序改为：
+   **(a) 同步批量化**（实测 73.8 → 21.3 µs/层，−4.6 ms/步 ≈ −8%）＞
+   (b) GPU 侧 op 级融合（需先拿到 `[op-t]` 拆分）＞
+   (c) 热专家（当前为负）。
