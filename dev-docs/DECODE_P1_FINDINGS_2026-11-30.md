@@ -318,3 +318,36 @@ verify bs=1/2/4 → 6/12/24 行、普通 decode → 1 行、draft 5 行、`ntl=1
 把 `decode_cuda_graph_runner.py` 的 replay 包装套了两层（`IndentationError`），并从 `.bak_dspark_musa`
 恢复；模型侧 helper 也曾被重复插入（5 份），已去重为 1 份，`_xts_diag_on` 被一并删掉后已补回。
 ⇒ 已写入 `AGENTS.md` §0.-1（禁止调参式开发、`--check` 必跑、算法改动先过 micro bench/单测）。
+
+## 13. 里程碑验证（2026-11-30 15:27–15:47，GPU1/31010，target+draft 双图）
+
+### 13.1 结果：DSPARK 首次端到端跑通（`实测`）
+
+| 阶段 | 结果 |
+|---|---|
+| 目标 verify 图 | 捕获成功，`num_tokens_per_req=6`，23.30 s / 12.08 GB |
+| draft 图 | 捕获成功，`num_tokens_per_req=5`，1.39 s / 0.75 GB |
+| 首次 decode | **通过**（此前 `Expected 6, got 1` 已消失），文本正确 |
+| KV | `max_total_num_tokens = 3,720,960`（> 基线 3,153,664） |
+| GPU1 占用 | `43,406 MiB / 81,920`（余 ~37 GB） |
+
+### 13.2 过程中修掉的第二个 MUSA 缺陷
+
+首次 decode 在 **draft replay** 崩：`AttributeError: 'DeepseekV4ForCausalLMDSpark' object has no attribute 'layers'`。
+根因：replay 上下文解析写死 `model.model`，而 DSPARK draft 的块放在 `.stages` 且没有 `.model`。
+修法：`_xts_resolve_layers_owner()` 逐层解析（`.layers` → `.stages` → `.model`），并按 runner 分桶缓存
+（target 与 draft 的 layer bundle 不同，不能用单一全局变量）。
+离线单测 `probe/replay_ctx_resolver_test.py`（target 解 `.model`、draft 解 `.stages`、None/opaque 回退）全部 PASS。
+
+### 13.3 吞吐：跑通但**低于基线**（`实测`，与 §8 的预判一致）
+
+| 配置 | bs=1 | bs=4 |
+|---|---:|---:|
+| `dec10` 基线（无 spec） | **17.7 tok/s**（56.5 ms/step） | **46.26 tok/s** |
+| DSPARK 双图（本轮） | **9.89 tok/s**（3.237 s / 32 tok） | **20.50 tok/s**（6.244 s / 128 tok） |
+| 接受长度 | `accept len 2.25–2.50` | `accept len 1.74` |
+
+原因与 §4/§6 一致：每步 verify 要让 6 个 token 过 40 层（GPU attention/dense + **CPU routed MoE**），
+CPU MoE 在 bs=4 时 `moe40 ≈ 71–74 ms`，而只换回 ~1.7–2.5 个 token，摊薄后不如直接 decode。
+⇒ **DSPARK 不能作为生产配置**，本轮价值在于「MUSA 上 spec 链路（含双图）已打通」，
+后续若要用，必须先解决 CPU MoE 的 verify 成本或提高接受率。
