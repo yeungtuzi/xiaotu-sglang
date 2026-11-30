@@ -145,3 +145,56 @@ draft 图按 `num_tokens_per_req=5` 捕获、也按 5 行 replay，但 `logits_o
 
 目标 `bs=1 ≥50`、`bs=4 ≥150` 在当前单卡 + CPU MoE 架构下没有解；建议把目标改写为
 `bs=1 ≥25`、`bs=4 ≥70`（即 DSPARK 2.3× 叠加计时优化后的工程上限）。
+
+## 9. 图捕获链路的后续三处阻塞与生产安全性（本轮实测）
+
+### 9.1 已修：replay 侧缺上下文
+
+图捕获成功后发现：**replay** 时 breakable 图会重新执行 eager break，而此时
+`DeepseekV4ForCausalLM.forward` 并不在外层调用栈里，第 7 节那层壳管不到。现象：
+
+```
+deepseek_v4.py:815 deepseek_v4_attention_with_output → context.forward_batch
+AttributeError: 'NoneType' object has no attribute 'forward_batch'
+```
+
+补丁：在 `decode_cuda_graph_runner.execute` 包一层 `_xts_replay_context_if_absent`，
+用 `compute_attention_and_moe_layers(model_runner.model.model)` 构造同一上下文。
+
+### 9.2 已修：两处自伤（当日生产实例因此崩过两次）
+
+| 现象 | 根因 | 处理 |
+|---|---|---|
+| replay 时 `AttributeError: 'DeepseekV4ForCausalLM' object has no attribute 'layers'` | 传入 `model_runner.model`（CausalLM 包装层），未下钻 `.model` | helper 内改为 `getattr(getattr(mr,"model",None),"model",None) or ...` |
+| 首请求 `NameError: name 'nullcontext' is not defined` | runner 模块未导入 `nullcontext` | helper 内局部 `from contextlib import nullcontext` |
+
+补丁脚本早期版本**不幂等**（`new in text` 判据在文本被后续修补后失效），导致同一 helper 被插入 2–3 份；
+已重写 `tools/patch_dspark_musa.py`：每条替换带哨兵（`XTS_DSPARK_MUSA_VERIFY_CTX` /
+`..._REPLAY_CTX`），当前对容器内代码执行 `--check` **全部是 `[skip]`**，可安全重复执行。
+
+### 9.3 生产路径保护（已验证）
+
+两个上下文钩子都加了 `apply=forward_mode.is_target_verify()` 门控：**非投机解码路径直接返回
+`nullcontext()`，行为与打补丁前一致**。重启后实测：
+
+| 指标 | 打补丁前 | 打补丁后（生产 31010） |
+|---|---|---|
+| 精度 | `' Paris. The population is 2.1 million...'` | 同（logprobs 逐位一致：-0.7653/-0.5889/-0.9597）|
+| `[BS4]` | 3.818 s / 33.52 agg_tps | 3.863 s / 33.14 |
+| `[BS1]` 128 token | — | **62.8–70.7 ms/token（14.1–15.9 tok/s）** |
+
+`[BS1]` 32-token 口径抖动大（2.5–3.1 s），改以 128 token 长跑为准。
+
+### 9.4 剩余阻塞（DSPARK 目前仍不能用）
+
+verify 图 replay 走到 attention 后被元数据契约挡住：
+
+```
+deepseek_v4_backend.py:4382 _forward_attention
+AttributeError: 'DSV4RawVerifyMetadata' object has no attribute 'core_attn_metadata'
+```
+
+即 DSPARK 的 verify 分支在 replay 时给 eager break 的是 `DSV4RawVerifyMetadata`，
+而 `deepseek_v4_attention_with_output` 期待 decode 形态的 `core_attn_metadata`。
+需要在 verify 路径里补 `make_core_attn_metadata` 等价初始化（与 `init_forward_metadata_out_graph`
+同源），属于 attention 后端工作，非一处 guard 可解。

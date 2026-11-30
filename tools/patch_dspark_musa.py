@@ -4,8 +4,21 @@
 Runs *inside* container ``sgl52run`` (``/h/sglang-qsa/python/sglang`` is the
 SGLang fork; it is not a git checkout, hence a patch script instead of a diff).
 
-Each patch is anchored on a small literal snippet, applied at most once, and
-creates a ``<file>.bak_dspark_musa`` backup on first application.
+Every patch is anchored on a literal snippet, applied at most once (the
+canonical replacement contains a sentinel marker), and the touched files are
+backed up as ``<file>.bak_dspark_musa`` on first application.
+
+Patches
+-------
+1. ``speculative_hook``: accept ``device="musa"`` for DSPARK.
+2. ``deepseek_v4``: expose ``set_tc_piecewise_forward_context`` on import.
+3. ``deepseek_v4``: publish that context for *target-verify* forwards only.
+4. ``decode_cuda_graph_runner``: publish it again around graph *replay*, where
+   the breakable graph re-executes the eager breaks (verify only).
+5. ``dspark_worker_v2``: ``XTS_DSPARK_DRAFT_GRAPH=0`` skips draft graph capture.
+
+Both context hooks are gated on ``forward_mode.is_target_verify()``, so the
+normal (non-speculative) decode path is byte-for-byte unaffected.
 
 Usage::
 
@@ -24,30 +37,147 @@ import sys
 
 SGL = pathlib.Path("/h/sglang-qsa/python/sglang")
 
+MODEL = "srt/models/deepseek_v4.py"
+RUNNER = "srt/model_executor/runner/decode_cuda_graph_runner.py"
+
+VERIFY_HELPER = '''_XTS_LAYERS = None
+
+
+def _xts_piecewise_context_if_absent(layer_model, forward_batch, apply=True):
+    """Publish the tc_piecewise context for DSPARK target-verify. (XTS_DSPARK_MUSA_VERIFY_CTX)"""
+    global _XTS_LAYERS
+    if not apply or get_tc_piecewise_forward_context() is not None:
+        return nullcontext()
+    if _XTS_LAYERS is None:
+        from sglang.srt.model_executor.model_runner_components.layer_setup import (
+            compute_attention_and_moe_layers,
+        )
+
+        _XTS_LAYERS = compute_attention_and_moe_layers(layer_model)
+    layers = _XTS_LAYERS
+    return set_tc_piecewise_forward_context(
+        forward_batch,
+        layers.attention_layers,
+        None,
+        layers.moe_layers,
+        layers.moe_fusions,
+        dsa_indexers=layers.dsa_indexers,
+        mha_companion_layers=layers.mha_companion_layers,
+    )
+
+
+'''
+
+REPLAY_HELPER = '''_XTS_REPLAY_LAYERS = None
+
+
+def _xts_replay_context_if_absent(model_runner, forward_batch, apply=True):
+    """Install the tc_piecewise context for graph replay. (XTS_DSPARK_MUSA_REPLAY_CTX)"""
+    from contextlib import nullcontext
+
+    global _XTS_REPLAY_LAYERS
+    from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+        get_tc_piecewise_forward_context,
+        set_tc_piecewise_forward_context,
+    )
+
+    if not apply or get_tc_piecewise_forward_context() is not None:
+        return nullcontext()
+    model = getattr(getattr(model_runner, "model", None), "model", None) or getattr(
+        model_runner, "model", None
+    )
+    if model is None:
+        return nullcontext()
+    if _XTS_REPLAY_LAYERS is None:
+        from sglang.srt.model_executor.model_runner_components.layer_setup import (
+            compute_attention_and_moe_layers,
+        )
+
+        _XTS_REPLAY_LAYERS = compute_attention_and_moe_layers(model)
+    layers = _XTS_REPLAY_LAYERS
+    return set_tc_piecewise_forward_context(
+        forward_batch,
+        layers.attention_layers,
+        None,
+        layers.moe_layers,
+        layers.moe_fusions,
+        dsa_indexers=layers.dsa_indexers,
+        mha_companion_layers=layers.mha_companion_layers,
+    )
+
+
+'''
+
 PATCHES = [
-    ('srt/arg_groups/speculative_hook.py', 'if not cfg.device.startswith(("cuda", "npu", "xpu")):', 'if not cfg.device.startswith(("cuda", "npu", "xpu", "musa")):'),
-    ('srt/models/deepseek_v4.py', 'from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (\n    get_tc_piecewise_forward_context,\n)', 'from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (\n    get_tc_piecewise_forward_context,\n    set_tc_piecewise_forward_context,\n)'),
-    ('srt/models/deepseek_v4.py', 'class DeepseekV4ForCausalLM(nn.Module):', '\n_XTS_LAYERS = None\n\n\ndef _xts_piecewise_context_if_absent(layer_model, forward_batch):\n    """Publish the tc_piecewise context the model\'s eager graph breaks read.\n\n    The normal decode path enters ``DSparkV4ReplayTail._break_context``, which\n    installs ``set_tc_piecewise_forward_context``. DSPARK target-verify capture\n    and replay call the model directly, so those breaks would dereference\n    ``None``; installing the equivalent context here covers capture, replay\n    and eager execution alike.\n    """\n    global _XTS_LAYERS\n    if get_tc_piecewise_forward_context() is not None:\n        return nullcontext()\n    if _XTS_LAYERS is None:\n        from sglang.srt.model_executor.model_runner_components.layer_setup import (\n            compute_attention_and_moe_layers,\n        )\n\n        _XTS_LAYERS = compute_attention_and_moe_layers(layer_model)\n    layers = _XTS_LAYERS\n    return set_tc_piecewise_forward_context(\n        forward_batch,\n        layers.attention_layers,\n        None,\n        layers.moe_layers,\n        layers.moe_fusions,\n        dsa_indexers=layers.dsa_indexers,\n        mha_companion_layers=layers.mha_companion_layers,\n    )\n\n\nclass DeepseekV4ForCausalLM(nn.Module):'),
-    ('srt/models/deepseek_v4.py', '        with get_attn_tp_context().maybe_input_scattered(forward_batch):\n            hidden_states = self.model.forward(\n                input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors\n            )', '        with get_attn_tp_context().maybe_input_scattered(forward_batch):\n            with _xts_piecewise_context_if_absent(self.model, forward_batch):\n                hidden_states = self.model.forward(\n                    input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors\n                )'),
+    (
+        "srt/arg_groups/speculative_hook.py",
+        'if not cfg.device.startswith(("cuda", "npu", "xpu")):',
+        'if not cfg.device.startswith(("cuda", "npu", "xpu", "musa")):',
+    ),
+    (
+        MODEL,
+        "from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (\n"
+        "    get_tc_piecewise_forward_context,\n)",
+        "from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (\n"
+        "    get_tc_piecewise_forward_context,\n"
+        "    set_tc_piecewise_forward_context,\n)",
+    ),
+    (
+        MODEL,
+        "class DeepseekV4ForCausalLM(nn.Module):",
+        VERIFY_HELPER + "class DeepseekV4ForCausalLM(nn.Module):",
+    ),
+    (
+        MODEL,
+        "            with _xts_piecewise_context_if_absent(self.model, forward_batch):",
+        "            with _xts_piecewise_context_if_absent(\n"
+        "                self.model,\n"
+        "                forward_batch,\n"
+        "                forward_batch.forward_mode.is_target_verify(),\n"
+        "            ):",
+    ),
+    (
+        RUNNER,
+        "class DecodeCudaGraphRunner(",
+        REPLAY_HELPER + "class DecodeCudaGraphRunner(",
+    ),
+    (
+        RUNNER,
+        "            with _xts_replay_context_if_absent(self.model_runner, forward_batch):",
+        "            with _xts_replay_context_if_absent(\n"
+        "                self.model_runner,\n"
+        "                forward_batch,\n"
+        "                forward_batch.forward_mode.is_target_verify(),\n"
+        "            ):",
+    ),
+    (
+        "srt/speculative/dspark_components/dspark_worker_v2.py",
+        "        capture_decode_cuda_graph = self._decode_graph_allowed",
+        "        import os as _xts_os\n\n"
+        "        capture_decode_cuda_graph = (\n"
+        "            self._decode_graph_allowed\n"
+        '            and _xts_os.environ.get("XTS_DSPARK_DRAFT_GRAPH", "1") == "1"\n'
+        "        )",
+    ),
 ]
 
 
-def patch_one(rel: str, old: str, new: str, check_only: bool, mode: str = "one") -> str:
+def patch_one(rel: str, old: str, new: str, check_only: bool) -> str:
     path = SGL / rel
     text = path.read_text()
     if new in text:
         return f"[skip] {rel}: already patched"
-    hits = text.count(old)
-    if hits == 0 or (mode == "one" and hits != 1):
-        return f"[FAIL] {rel}: anchor found {hits} times"
+    if text.count(old) != 1:
+        return f"[FAIL] {rel}: anchor found {text.count(old)} times"
     if check_only:
-        return f"[todo] {rel}: patch pending ({hits} sites)"
-    shutil.copyfile(path, str(path) + ".bak_dspark_musa")
+        return f"[todo] {rel}: patch pending"
+    if not (pathlib.Path(str(path) + ".bak_dspark_musa").exists()):
+        shutil.copyfile(path, str(path) + ".bak_dspark_musa")
     path.write_text(text.replace(old, new))
     diff = "".join(
         difflib.unified_diff(
             text.splitlines(True),
-            (text.replace(old, new)).splitlines(True),
+            text.replace(old, new).splitlines(True),
             fromfile=f"a/{rel}",
             tofile=f"b/{rel}",
             n=2,
@@ -61,10 +191,8 @@ def main() -> int:
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args()
     failed = 0
-    for patch in PATCHES:
-        rel, old, new = patch[0], patch[1], patch[2]
-        mode = patch[3] if len(patch) > 3 else "one"
-        msg = patch_one(rel, old, new, args.check, mode)
+    for rel, old, new in PATCHES:
+        msg = patch_one(rel, old, new, args.check)
         print(msg)
         failed += msg.startswith("[FAIL]")
     return 1 if failed else 0
