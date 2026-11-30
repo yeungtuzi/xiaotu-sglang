@@ -187,7 +187,7 @@ notes/                   零散记录
 | 线 | prefill | decode |
 |---|---|---|
 | `qfn-mxfp4`（TP=2，全驻留 GPU） | **3,731.8 tok/s**（16K 载荷，目标 4,000，达成 93%） | 单流 **31.0**（MTP）/ 18.5（非 MTP）；并发 **695.6**（bs=192） |
-| `ds41f`（TP=1，单卡） | **1,682 tok/s**（`T=8192` 冷 prefill，真实基线 908.5 → +85%；峰值 1,739） | 尚未测（下一步） |
+| `ds41f`（TP=1，单卡） | **1,682 tok/s**（`T=8192` 冷 prefill，真实基线 908.5 → +85%；峰值 1,739） | 基线 `dec10`：`bs=4` **46.26 tok/s**、`bs=1` **56.5 ms/step**（KV 3.15M tokens）；DSPARK 探测受阻，见 `dev-docs/DECODE_DSPARK_MUSA_FINDINGS.md` |
 
 - **已达成**（11-18 起累计）：QSA prefill MUSA 化（190→66 ms/层）、QSA 空批次崩溃修复、
   容量断言改 readback、MUSA **零分配图捕获** PoC（48 层算子链 2.90×）、MXFP4→FP8 无损 LUT 展开、
