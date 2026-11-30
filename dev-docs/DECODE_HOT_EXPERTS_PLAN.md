@@ -105,9 +105,12 @@
 | `tools/run_dec10_prod.sh` | 生产启动脚本入仓（此前只存在于容器 `/h/probe/run_dec12.sh`） |
 | `tools/run_collect_routes.sh` | 采集用：生产配置 + `XIAOTU_ROUTING_DUMP=/h/probe/route_ds41f.bin` |
 
-⚠️ 环境变量前缀：引擎的 `_env()` 会给名字加 `XTS_` 前缀，所以运行时要写
-`XTS_HOT_EXPERTS_TABLE` / `XTS_HOT_EXPERTS_BUDGET` / `XTS_HOT_EXPERTS_MIN_PER_LAYER`
-（写进 `/h/probe/xts_env` 时同样带前缀）。
+⚠️ 两种写法不一样（**这里踩过坑**）：
+- **shell 环境变量**要带前缀：`XTS_HOT_EXPERTS_TABLE` / `XTS_HOT_EXPERTS_BUDGET`；
+- **`/h/probe/xts_env` 热配置文件里的键不带前缀**（`HOT_EXPERTS_TABLE=...`），
+  因为 `_env()` 先按原始名字查热文件，查不到才去看 `os.environ["XTS_" + name]`。
+  里程碑 1 曾把 `XTS_OP_TIMING=1` 写进启动脚本而热文件里是 `OP_TIMING=0`，结果 `[op-t]` 没输出。
+- 开关脚本：`bash /h/probe/xts_env_hot.sh on [slots]` / `off`（会留 `xts_env.bak_hot`）。
 
 ## 7. 固定开销拆解（第 2 轮，纯 CPU micro bench）
 
