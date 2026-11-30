@@ -2941,7 +2941,7 @@ def _get_hot_pool(layer, layer_id: int, device: torch.device, H: int, I: int):
         return None
 
 
-def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
+def _engine_decode(layer, hidden_states: torch.Tensor, topk_output, out: torch.Tensor = None):
     import numpy as np
 
     device = hidden_states.device
@@ -3005,12 +3005,25 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
     _t2 = time.perf_counter()
     if run_cpu and out_gpu_res is not None:
         b["out_gpu"].copy_(b["out"], non_blocking=True)
-        _r = (b["out_gpu"] + out_gpu_res).to(hidden_states.dtype)
+        b["out_gpu"].add_(out_gpu_res)
+        if out is not None and out.dtype == hidden_states.dtype:
+            out.copy_(b["out_gpu"])
+            _r = out
+        else:
+            _r = b["out_gpu"].to(hidden_states.dtype)
     elif out_gpu_res is not None:
-        _r = out_gpu_res.to(hidden_states.dtype)
+        if out is not None and out.dtype == hidden_states.dtype:
+            out.copy_(out_gpu_res)
+            _r = out
+        else:
+            _r = out_gpu_res.to(hidden_states.dtype)
     else:
         b["out_gpu"].copy_(b["out"], non_blocking=True)
-        _r = b["out_gpu"].to(hidden_states.dtype)
+        if out is not None and out.dtype == hidden_states.dtype:
+            out.copy_(b["out_gpu"])
+            _r = out
+        else:
+            _r = b["out_gpu"].to(hidden_states.dtype)
     if _env("ENG_VERIFY", "0") == "1" and layer_id == 0:
         try:
             _ids_c = topk_output.topk_ids.detach().cpu().long()
@@ -3091,9 +3104,10 @@ def _make_graph_break_moe():
             pass_output=True,
         )
         def _run(layer, hidden_states: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor, out=None):
-            res = _cpu_moe_forward_body(layer, hidden_states, _SimpleTopK(topk_ids, topk_weights))
+            res = _cpu_moe_forward_body(layer, hidden_states, _SimpleTopK(topk_ids, topk_weights), out=out)
             if out is not None:
-                out.copy_(res)
+                if res is not out:
+                    out.copy_(res)
                 return out
             return res
 
@@ -3116,7 +3130,7 @@ def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
     return _cpu_moe_forward_body(layer, hidden_states, topk_output)
 
 
-def _cpu_moe_forward_body(layer, hidden_states: torch.Tensor, topk_output):
+def _cpu_moe_forward_body(layer, hidden_states: torch.Tensor, topk_output, out: torch.Tensor = None):
     _PROGRESS["n"] += 1
     if _env("SAMPLER_PRINT", "0") == "1" and _PROGRESS["n"] % 40 == 0:
         _samp_report()
@@ -3135,7 +3149,7 @@ def _cpu_moe_forward_body(layer, hidden_states: torch.Tensor, topk_output):
         # ⚠️ 数值必然错，绝不可用于正确性结论。
         return torch.zeros_like(hidden_states)
     try:
-        return _cpu_moe_forward_inner(layer, hidden_states, topk_output)
+        return _cpu_moe_forward_inner(layer, hidden_states, topk_output, out=out)
     finally:
         _dt = time.perf_counter() - _t_moe
         _WALL["moe"] += _dt
@@ -3149,7 +3163,7 @@ def _cpu_moe_forward_body(layer, hidden_states: torch.Tensor, topk_output):
                   f"n={_WALL['n']}", flush=True)
 
 
-def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
+def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output, out: torch.Tensor = None):
     device = hidden_states.device
     mode = _env("MOE_MODE", "decode_cpu")
     if mode.startswith("prefill_gpu") and hidden_states.numel() // hidden_states.shape[-1] >= int(
@@ -3168,7 +3182,7 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
     layer_id = _layer_key(layer)
     if _engine_enabled() and layer_id not in _ENGINE_FAILED:
         try:
-            return _engine_decode(layer, hidden_states, topk_output)
+            return _engine_decode(layer, hidden_states, topk_output, out=out)
         except Exception as _e:  # 引擎失败则退化到 torch CPU 路径，避免整服务不可用
             _ENGINE_FAILED.add(layer_id)
             print(f"[qfnmx engine] layer={layer_id} 失败，回退 torch CPU: {_e}", flush=True)

@@ -12,6 +12,13 @@ import torch
 import triton
 import triton.language as tl
 
+try:
+    from sglang.srt.layers.moe import musa_prefill_opt as _xts_mpo
+
+    _xts_mpo.install()
+except Exception:
+    pass
+
 
 @triton.jit
 def _e4m3_to_f32(x):
