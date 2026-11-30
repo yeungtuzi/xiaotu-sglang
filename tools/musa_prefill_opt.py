@@ -1234,3 +1234,85 @@ def install() -> None:
         print("[musa-opt] installed FAST_VISION_TOPK single-kernel hook", flush=True)
     except Exception as _e:
         print(f"[musa-opt] FAST_VISION_TOPK install skipped: {type(_e).__name__}: {_e}", flush=True)
+
+    # ------------------------------------------------------------------
+    # 7. Overlap shared_experts GPU GEMMs with blocking CPU xiaotu_moe
+    # ------------------------------------------------------------------
+    try:
+        from sglang.srt.models import deepseek_v2 as _dv2_mod
+        from sglang.srt.layers.moe import qfnmx_cpu_moe as _moe_mod
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+            is_in_breakable_cuda_graph,
+        )
+
+        _orig_dv2_forward_normal = _dv2_mod.DeepseekV2MoE.forward_normal
+        _SPECIAL_SCALE_QMETHODS = (
+            "Mxfp4FlashinferTrtllmMoEMethod",
+            "Mxfp4FlashinferCutlassMoEMethod",
+            "Mxfp4MarlinMoEMethod",
+            "ExpertPackMoEMethod",
+            "KTEPWrapperMethod",
+        )
+
+        def _overlapped_forward_normal(
+            self,
+            hidden_states: torch.Tensor,
+            gemm_output_zero_allocator=None,
+            input_ids=None,
+            input_ids_global=None,
+            skip_shared_experts: bool = False,
+            use_vision_topk: bool = False,
+            return_moe_output: bool = False,
+            leave_output_sum: bool = False,
+        ):
+            if (
+                _get_env("OVERLAP_SHARED_EXPERTS", "0") == "1"
+                and os.environ.get("QFNMX_CPU_EXPERTS") == "1"
+                and is_in_breakable_cuda_graph()
+                and gemm_output_zero_allocator is None
+                and not skip_shared_experts
+                and not return_moe_output
+                and not leave_output_sum
+                and hidden_states.shape[0] > 0
+                and self.shared_experts is not None
+                and self.num_fused_shared_experts == 0
+                and not getattr(self, "_fuse_shared_experts_inside_sbo", False)
+                and not getattr(self, "_shared_expert_tp1", False)
+                and getattr(self, "tp_size", 1) == 1
+                and not getattr(self, "is_hash", False)
+                and (_dv2_mod._is_musa or _dv2_mod._is_cuda)
+                and not _dv2_mod._is_hip
+                and not _dv2_mod.use_intel_amx_backend(self.shared_experts.gate_up_proj)
+                and getattr(
+                    getattr(self.experts, "quant_method", None), "__class__", object
+                ).__name__
+                not in _SPECIAL_SCALE_QMETHODS
+                and self._maybe_quant_moe_input_once(hidden_states) is None
+            ):
+                router_logits = self.gate(hidden_states, None)
+                if use_vision_topk:
+                    topk_output = _dv2_mod.vision_topk(
+                        self, router_logits, input_ids_global
+                    )
+                else:
+                    topk_output = self.topk(hidden_states, router_logits)
+                return _moe_mod.cpu_moe_forward_with_shared(
+                    self.experts, self, hidden_states, topk_output
+                )
+
+            return _orig_dv2_forward_normal(
+                self,
+                hidden_states,
+                gemm_output_zero_allocator=gemm_output_zero_allocator,
+                input_ids=input_ids,
+                input_ids_global=input_ids_global,
+                skip_shared_experts=skip_shared_experts,
+                use_vision_topk=use_vision_topk,
+                return_moe_output=return_moe_output,
+                leave_output_sum=leave_output_sum,
+            )
+
+        _dv2_mod.DeepseekV2MoE.forward_normal = _overlapped_forward_normal
+        print("[musa-opt] installed OVERLAP_SHARED_EXPERTS decode hook", flush=True)
+    except Exception as _e:
+        print(f"[musa-opt] OVERLAP_SHARED_EXPERTS install skipped: {type(_e).__name__}: {_e}", flush=True)

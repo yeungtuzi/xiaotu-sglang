@@ -2941,7 +2941,13 @@ def _get_hot_pool(layer, layer_id: int, device: torch.device, H: int, I: int):
         return None
 
 
-def _engine_decode(layer, hidden_states: torch.Tensor, topk_output, out: torch.Tensor = None):
+def _engine_decode(
+    layer,
+    hidden_states: torch.Tensor,
+    topk_output,
+    out: torch.Tensor = None,
+    shared_fn=None,
+):
     import numpy as np
 
     device = hidden_states.device
@@ -2973,6 +2979,10 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output, out: torch.T
             print("[lsync] " + " ".join(f"L{lid}={ms:.2f}" for lid, ms in _ls), flush=True)
             _ls.clear()
     _t1 = _ts
+
+    # Enqueue GPU shared_experts ASYNCHRONOUSLY before blocking CPU routed GEMM
+    # so shared_experts (~185 us/layer) runs in parallel inside the CPU shadow.
+    shared_out = shared_fn(hidden_states) if shared_fn is not None else None
 
     # Optional Full-40-Layer Hot-Expert GPU Residency + CPU/GPU Concurrent Split
     pool = _get_hot_pool(layer, layer_id, device, H, I) if T <= 16 else None
@@ -3017,27 +3027,30 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output, out: torch.T
     _t2 = time.perf_counter()
     if hot_done_ev is not None:
         torch.musa.current_stream().wait_event(hot_done_ev)
-    if run_cpu and out_gpu_res is not None:
+    if run_cpu:
         b["out_gpu"].copy_(b["out"], non_blocking=True)
-        b["out_gpu"].add_(out_gpu_res)
-        if out is not None and out.dtype == hidden_states.dtype:
-            out.copy_(b["out_gpu"])
-            _r = out
-        else:
-            _r = b["out_gpu"].to(hidden_states.dtype)
+        if out_gpu_res is not None:
+            b["out_gpu"].add_(out_gpu_res)
+        if shared_out is not None:
+            b["out_gpu"].add_(shared_out.reshape(T, H))
+        _src = b["out_gpu"]
     elif out_gpu_res is not None:
-        if out is not None and out.dtype == hidden_states.dtype:
-            out.copy_(out_gpu_res)
-            _r = out
+        if shared_out is not None:
+            b["out_gpu"].copy_(out_gpu_res)
+            b["out_gpu"].add_(shared_out.reshape(T, H))
+            _src = b["out_gpu"]
         else:
-            _r = out_gpu_res.to(hidden_states.dtype)
+            _src = out_gpu_res
     else:
-        b["out_gpu"].copy_(b["out"], non_blocking=True)
-        if out is not None and out.dtype == hidden_states.dtype:
-            out.copy_(b["out_gpu"])
-            _r = out
+        _src = shared_out.reshape(T, H) if shared_out is not None else hidden_states.new_zeros((T, H))
+    if out is not None and out.dtype == hidden_states.dtype:
+        if out.shape == _src.shape:
+            out.copy_(_src)
         else:
-            _r = b["out_gpu"].to(hidden_states.dtype)
+            out.reshape(T, H).copy_(_src)
+        _r = out
+    else:
+        _r = _src.to(hidden_states.dtype).reshape(hidden_states.shape)
     if _env("ENG_VERIFY", "0") == "1" and layer_id == 0:
         try:
             _ids_c = topk_output.topk_ids.detach().cpu().long()
@@ -3144,7 +3157,63 @@ def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
     return _cpu_moe_forward_body(layer, hidden_states, topk_output)
 
 
-def _cpu_moe_forward_body(layer, hidden_states: torch.Tensor, topk_output, out: torch.Tensor = None):
+def _make_graph_break_moe_shared():
+    try:
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+            eager_on_graph,
+        )
+
+        @eager_on_graph(
+            output_factory=lambda layer, moe_obj, hidden_states, topk_ids, topk_weights: torch.empty_like(hidden_states),
+            pass_output=True,
+        )
+        def _run(layer, moe_obj, hidden_states: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor, out=None):
+            res = _cpu_moe_forward_body(
+                layer,
+                hidden_states,
+                _SimpleTopK(topk_ids, topk_weights),
+                out=out,
+                shared_fn=lambda hs: moe_obj._forward_shared_experts(hs, None),
+            )
+            if out is not None:
+                if res is not out:
+                    out.copy_(res)
+                return out
+            return res
+
+        return _run
+    except Exception:
+        return None
+
+
+_GRAPH_BREAK_MOE_SHARED = None
+_GRAPH_BREAK_SHARED_INIT = False
+
+
+def cpu_moe_forward_with_shared(layer, moe_obj, hidden_states: torch.Tensor, topk_output):
+    global _GRAPH_BREAK_MOE_SHARED, _GRAPH_BREAK_SHARED_INIT
+    if not _GRAPH_BREAK_SHARED_INIT:
+        _GRAPH_BREAK_SHARED_INIT = True
+        _GRAPH_BREAK_MOE_SHARED = _make_graph_break_moe_shared()
+    if _GRAPH_BREAK_MOE_SHARED is not None:
+        return _GRAPH_BREAK_MOE_SHARED(
+            layer, moe_obj, hidden_states, topk_output.topk_ids, topk_output.topk_weights
+        )
+    return _cpu_moe_forward_body(
+        layer,
+        hidden_states,
+        topk_output,
+        shared_fn=lambda hs: moe_obj._forward_shared_experts(hs, None),
+    )
+
+
+def _cpu_moe_forward_body(
+    layer,
+    hidden_states: torch.Tensor,
+    topk_output,
+    out: torch.Tensor = None,
+    shared_fn=None,
+):
     _PROGRESS["n"] += 1
     if _env("SAMPLER_PRINT", "0") == "1" and _PROGRESS["n"] % 40 == 0:
         _samp_report()
@@ -3163,7 +3232,9 @@ def _cpu_moe_forward_body(layer, hidden_states: torch.Tensor, topk_output, out: 
         # ⚠️ 数值必然错，绝不可用于正确性结论。
         return torch.zeros_like(hidden_states)
     try:
-        return _cpu_moe_forward_inner(layer, hidden_states, topk_output, out=out)
+        return _cpu_moe_forward_inner(
+            layer, hidden_states, topk_output, out=out, shared_fn=shared_fn
+        )
     finally:
         _dt = time.perf_counter() - _t_moe
         _WALL["moe"] += _dt
@@ -3177,26 +3248,40 @@ def _cpu_moe_forward_body(layer, hidden_states: torch.Tensor, topk_output, out: 
                   f"n={_WALL['n']}", flush=True)
 
 
-def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output, out: torch.Tensor = None):
+def _cpu_moe_forward_inner(
+    layer,
+    hidden_states: torch.Tensor,
+    topk_output,
+    out: torch.Tensor = None,
+    shared_fn=None,
+):
     device = hidden_states.device
     mode = _env("MOE_MODE", "decode_cpu")
     if mode.startswith("prefill_gpu") and hidden_states.numel() // hidden_states.shape[-1] >= int(
         _env("PREFILL_GPU_MIN_TOKENS", "64")
     ):
         if _env("GPU_PREFILL_PIPE", "0") == "1":
-            return gpu_moe_forward_pipelined(layer, hidden_states, topk_output)
-        if _env("MOE_KERNEL", "").lower() == "fused":
+            _r = gpu_moe_forward_pipelined(layer, hidden_states, topk_output)
+        elif _env("MOE_KERNEL", "").lower() == "fused":
             # J191：融合 dequant+GEMM 内核（78.2 ms/层 vs 逐专家 393 ms，数值 rel=4.3e-3）
-            return gpu_moe_forward_fused(layer, hidden_states, topk_output)
-        if _env("GPU_PREFILL_BULK", "1") == "1":
-            return gpu_moe_forward_bulk(layer, hidden_states, topk_output)
-        return gpu_moe_forward(layer, hidden_states, topk_output)
+            _r = gpu_moe_forward_fused(layer, hidden_states, topk_output)
+        elif _env("GPU_PREFILL_BULK", "1") == "1":
+            _r = gpu_moe_forward_bulk(layer, hidden_states, topk_output)
+        else:
+            _r = gpu_moe_forward(layer, hidden_states, topk_output)
+        if shared_fn is not None:
+            _so = shared_fn(hidden_states)
+            if _so is not None:
+                _r = _r + _so
+        return _r
     _DT = _env("DECODE_TIMING") == "1"
     _t_all = time.perf_counter() if _DT else 0.0
     layer_id = _layer_key(layer)
     if _engine_enabled() and layer_id not in _ENGINE_FAILED:
         try:
-            return _engine_decode(layer, hidden_states, topk_output, out=out)
+            return _engine_decode(
+                layer, hidden_states, topk_output, out=out, shared_fn=shared_fn
+            )
         except Exception as _e:  # 引擎失败则退化到 torch CPU 路径，避免整服务不可用
             _ENGINE_FAILED.add(layer_id)
             print(f"[qfnmx engine] layer={layer_id} 失败，回退 torch CPU: {_e}", flush=True)
@@ -3207,6 +3292,7 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output, out:
     x = hidden_states.reshape(-1, hidden_states.shape[-1])
     T, H = x.shape
     _t_stage = time.perf_counter() if _DT else 0.0
+    shared_out = shared_fn(hidden_states) if shared_fn is not None else None
     ids = topk_ids.to("cpu", non_blocking=False).to(torch.long)
     wts = topk_w.to("cpu", non_blocking=False).to(torch.float32)
     xc = x.to("cpu", non_blocking=False).to(torch.bfloat16)
@@ -3254,6 +3340,9 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output, out:
             )
     _t_h2d = time.perf_counter() if _DT else 0.0
     _r = out.to(device, non_blocking=False).to(hidden_states.dtype)
+    if shared_out is not None:
+        _r = _r.reshape(T, H) + shared_out.reshape(T, H)
+        _r = _r.reshape(hidden_states.shape)
     if _DT:
         _TIMING["h2d"] = _TIMING.get("h2d", 0.0) + (time.perf_counter() - _t_h2d)
         _TIMING["tot"] = _TIMING.get("tot", 0.0) + (time.perf_counter() - _t_all)

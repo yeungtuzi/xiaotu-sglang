@@ -244,6 +244,9 @@ class LayerHotPool:
         stream = st["stream"]
         lut = st["lut_fp8_u8"]
 
+        # Wait for any previous async H2D copy / unpack using the shared
+        # pinned staging buffers before overwriting them on CPU.
+        stream.synchronize()
         st["stage_w13_cpu"].copy_(self.w13_cpu[expert_id])
         st["stage_w2_cpu"].copy_(self.w2_cpu[expert_id])
         st["stage_s13_cpu"].copy_(self.s13_cpu[expert_id])
