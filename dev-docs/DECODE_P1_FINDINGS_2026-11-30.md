@@ -198,3 +198,43 @@ AttributeError: 'DSV4RawVerifyMetadata' object has no attribute 'core_attn_metad
 而 `deepseek_v4_attention_with_output` 期待 decode 形态的 `core_attn_metadata`。
 需要在 verify 路径里补 `make_core_attn_metadata` 等价初始化（与 `init_forward_metadata_out_graph`
 同源），属于 attention 后端工作，非一处 guard 可解。
+
+## 10. verify attention 元数据升级（已修）与下一个阻塞（logits 行数）
+
+### 10.1 已修：eager verify break 读不到 `core_attn_metadata`
+
+`init_forward_metadata_in_graph` 在**图内**把 `DSV4RawVerifyMetadata` 升级为完整
+`DSV4Metadata`；而 replay 时 eager break 在**图外**执行，读到的是尚未升级的 raw 元数据：
+
+```
+deepseek_v4_backend.py:4382 _forward_attention
+AttributeError: 'DSV4RawVerifyMetadata' object has no attribute 'core_attn_metadata'
+```
+
+补丁（`tools/patch_dspark_musa.py` 第 8 条，标记 `XTS_DSPARK_MUSA_VERIFY_ATTN`）：
+在 `_forward_attention` 取 `core_attn_metadata` 前，若 `self.forward_metadata` 仍是
+`DSV4RawVerifyMetadata`，就调用同一 `make_forward_metadata_from_raw_verify(...)` 现场升级，
+并清空 `tail_forward_metadata`——与图内路径语义一致，只是改成图外执行。
+
+### 10.2 下一个阻塞：verify logits 只回 1 行
+
+补丁生效后崩溃点后移一条链：
+
+```
+dspark_verify.py:351 → dflash_utils.py:245 apply_dflash_verify_logits_adjustments
+ValueError: next_token_logits row count mismatch for DFlash verify adjustments. Expected 6, got 1.
+```
+
+`resolve_num_tokens_per_req(phase="target_verify", DSPARK)` 返回 `speculative_num_draft_tokens = 6`，
+捕获日志也确认 `num_tokens_per_req=6`，但 replay 后 `next_token_logits` 只有 1 行
+（`raw_num_token = raw_bs × captured_req_width` 本应为 6）。怀疑点：
+图内 `_postprocess_output` 按 `batch_size` 而非 `batch_size × width` 截断，或 verify 走的是
+分片 logits 输出而 `_verify_logits_processor` 未按 6 行写回。需要在下一次启动时打印
+`raw_num_token / captured_req_width / output.next_token_logits.shape` 三点定位。
+
+### 10.3 运维教训：同一容器内不能并行跑两个 ds41f 实例
+
+GPU2 隔离实例崩溃的同一秒（13:24:47），GPU1 生产实例也被 `kill_process_tree` 带走
+（两实例共享 `/h/probe/arm_engine`、engram hugepage 表与 torch 扩展缓存）。
+**结论**：spec 实验必须与生产串行，或换独立容器；本轮之后所有 GPU2 实验都改为
+「先停生产 → 再跑实验 → 恢复生产」。

@@ -110,6 +110,25 @@ def _xts_replay_context_if_absent(model_runner, forward_batch, apply=True):
 
 PATCHES = [
     (
+        "srt/layers/attention/deepseek_v4_backend.py",
+        "        layer_id = layer.layer_id\n"
+        "        metadata = self.forward_metadata\n"
+        "        core_attn_metadata = metadata.core_attn_metadata",
+        "        layer_id = layer.layer_id\n"
+        "        metadata = self.forward_metadata\n"
+        "        # XTS_DSPARK_MUSA_VERIFY_ATTN: the eager verify break runs outside the\n"
+        "        # captured segment, where init_forward_metadata_in_graph has already\n"
+        "        # upgraded Raw->Full; do the same upgrade here before reading fields.\n"
+        "        if type(metadata).__name__ == \"DSV4RawVerifyMetadata\":\n"
+        "            metadata = self.make_forward_metadata_from_raw_verify(\n"
+        "                raw_metadata=metadata,\n"
+        "                online_c128_state_slot_offset=self.online_c128_mtp.state_slot_offset(),\n"
+        "            )\n"
+        "            self.forward_metadata = metadata\n"
+        "            self.tail_forward_metadata = None\n"
+        "        core_attn_metadata = metadata.core_attn_metadata",
+    ),
+    (
         "srt/arg_groups/speculative_hook.py",
         'if not cfg.device.startswith(("cuda", "npu", "xpu")):',
         'if not cfg.device.startswith(("cuda", "npu", "xpu", "musa")):',
