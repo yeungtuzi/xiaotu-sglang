@@ -19,7 +19,7 @@ Design:
 """
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 import triton
@@ -206,6 +206,8 @@ class LayerHotPool:
         window: int = 64,
         hyst: float = 0.25,
         max_swap: int = 2,
+        seed_experts: Optional[Sequence[int]] = None,
+        seed_prior: int = 1,
     ):
         self.layer_id = layer_id
         self.E = num_experts
@@ -235,6 +237,22 @@ class LayerHotPool:
         self.hits: int = 0
         self.total: int = 0
         self.swaps: int = 0
+        self.seeded: int = 0
+
+        # Pin the offline hotness table's experts into the pool up front: the
+        # previous first-come-first-served fill needed a whole warmup stream and
+        # a swap window before it converged. `seed_prior` keeps seeded experts
+        # from being the coldest candidate on the very first swap pass.
+        if seed_experts:
+            for slot, expert in enumerate(seed_experts):
+                if slot >= num_slots:
+                    break
+                if expert < 0 or expert >= num_experts or self.slot_of_expert[expert] >= 0:
+                    continue
+                self._load_slot(slot, expert)
+                self.counts[expert] += seed_prior
+                self.seeded += 1
+            self.used_slots = self.seeded
 
     def _load_slot(self, slot: int, expert_id: int) -> None:
         old_e = self.expert_of_slot[slot]

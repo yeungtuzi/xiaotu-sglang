@@ -2894,11 +2894,59 @@ def _conv_bufs(T: int, H: int, K: int):
 
 
 _HOT_POOLS: dict = {}
+# Per-layer hot-expert plan from HOT_EXPERTS_TABLE: {layer: (num_slots, seed)}.
+# None = not computed yet, {} = no table configured (uniform fallback).
+_HOT_TABLE_PLAN = None
+
+
+def _hot_table_plan() -> dict:
+    """Load the XTUP pin table once and split a global slot budget per layer.
+
+    Falls back to an empty plan (uniform ``HOT_EXPERTS_PER_LAYER``, no seeds)
+    when no table is configured or the file is unusable, so a missing/stale
+    table degrades to the old behaviour instead of failing the server.
+    """
+    global _HOT_TABLE_PLAN
+    if _HOT_TABLE_PLAN is not None:
+        return _HOT_TABLE_PLAN
+    path = str(_env("HOT_EXPERTS_TABLE", "") or "")
+    if not path:
+        _HOT_TABLE_PLAN = {}
+        return _HOT_TABLE_PLAN
+    budget = int(_env("HOT_EXPERTS_BUDGET", "0") or 0)
+    min_slots = int(_env("HOT_EXPERTS_MIN_PER_LAYER", "1") or 1)
+    try:
+        from sglang.srt.layers.moe.hot_expert_table import (
+            allocate_slots,
+            per_layer_ranking,
+            read_table,
+        )
+
+        n_layers, entries = read_table(path)
+        ranking = per_layer_ranking(entries)
+        total = budget if budget > 0 else sum(len(v) for v in ranking.values())
+        slots = allocate_slots(ranking, n_layers, total, min_slots)
+        _HOT_TABLE_PLAN = {
+            layer: (slots[layer], list(ranking.get(layer, ()))[: slots[layer]])
+            for layer in range(n_layers)
+        }
+    except Exception as exc:  # noqa: BLE001 - never fail the server on a bad table
+        _HOT_TABLE_PLAN = {}
+        print(f"[qfnmx hot] WARN: pin table {path!r} unusable: {type(exc).__name__}: {exc}")
+    return _HOT_TABLE_PLAN
 
 
 def _get_hot_pool(layer, layer_id: int, device: torch.device, H: int, I: int):
-    """Lazily allocate per-layer GPU hot-expert pool when HOT_EXPERTS_PER_LAYER > 0."""
-    n_slots = int(_env("HOT_EXPERTS_PER_LAYER", "0") or 0)
+    """Lazily allocate the per-layer GPU hot-expert pool.
+
+    Slot count comes from the XTUP pin table when `HOT_EXPERTS_TABLE` is set
+    (per-layer, budget-split) and falls back to the uniform
+    `HOT_EXPERTS_PER_LAYER`. The table also seeds which experts occupy the pool
+    from step 0, instead of filling it first-come-first-served.
+    """
+    plan = _hot_table_plan().get(layer_id)
+    seed = plan[1] if plan else None
+    n_slots = plan[0] if plan else int(_env("HOT_EXPERTS_PER_LAYER", "0") or 0)
     if n_slots <= 0:
         return None
     pool = _HOT_POOLS.get(layer_id)
@@ -2922,6 +2970,7 @@ def _get_hot_pool(layer, layer_id: int, device: torch.device, H: int, I: int):
             layer_id=layer_id,
             num_experts=E,
             num_slots=min(n_slots, E),
+            seed_experts=seed,
             H=H,
             I=I,
             device=device,

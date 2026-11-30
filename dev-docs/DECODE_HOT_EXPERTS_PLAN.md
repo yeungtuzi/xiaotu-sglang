@@ -72,8 +72,12 @@
 
 ## 5. 后续实施顺序（每步先离线验证，再里程碑）
 
-1. **种子表装载**：`LayerHotPool` 支持从 XTUP 表初始化（当前只支持先到先得）；
-2. **非均匀槽位**：按 `allocate_slots()` 结果给每层不同 `num_slots`（当前全部层强制相同）；
+> **进度（2026-11-30 第 1 轮）**：第 1、2 步已完成并通过离线单测（见 §5.1），代码已部署进容器
+> 并 `py_compile` 通过；第 3、4 步待做。
+
+1. ✅ **种子表装载**：`LayerHotPool(seed_experts=...)` + `seed_prior`（避免种子在首次 swap 就被判为最冷）；
+2. ✅ **非均匀槽位**：`XTS_HOT_EXPERTS_TABLE` / `XTS_HOT_EXPERTS_BUDGET` / `XTS_HOT_EXPERTS_MIN_PER_LAYER`
+   驱动 `_hot_table_plan()`，按 §3 的贪心边际收益给每层不同 `num_slots`；
 3. **换入成本优化**：`_load_slot` 的 4 次 pinned 拷贝可合并为一次连续 staging（w13+w2+scales 一次 H2D），
    并用 2~3 个 staging 环交替以避免同步等待；
 4. **固定开销压缩 / 更大融合算子**（用户第 3 点）：优先看每步 40 次的
@@ -86,3 +90,21 @@
 - 任何命中率数字必须标 `in-sample` 还是 `held-out`；只用 held-out 做决策；
 - 任何加速结论必须给「基线 / 改动后 / 差异来源」三列，且注明是否改了 KV 或显存分数；
 - 未过离线验证的改动不进主代码（`AGENTS.md` §0.-1 第 5 条）。
+
+
+## 5.1 本轮落地的代码与验证（2026-11-30，全离线）
+
+| 文件 | 作用 |
+|---|---|
+| `tools/hot_expert_table.py` | XTUP v0 读取（魔数/版本/截断/越界校验）、`per_layer_ranking`、`allocate_slots`（全局预算→每层槽数）、`plan_seed`（种子清洗） |
+| `tools/hot_expert_pool.py` | `LayerHotPool(seed_experts, seed_prior)`：初始化即按表钉选，`used_slots/seeded` 记账 |
+| `tools/qfnmx_cpu_moe.py` | `_hot_table_plan()`（带缓存、坏表降级为空计划）+ `_get_hot_pool` 按层取槽数与种子 |
+| `probe/hot_expert_table_test.py` | 读取/校验/分配/种子 28 项断言（`ALL PASS`，纯 CPU） |
+| `probe/hot_pool_seed_test.py` | 池记账 12 项（容器内，`_load_slot` 打桩，`ALL PASS`） |
+| `probe/hot_table_plan_test.py` | 表→每层计划的集成 8 项，含坏表/无表降级（容器内 `ALL PASS`） |
+| `tools/run_dec10_prod.sh` | 生产启动脚本入仓（此前只存在于容器 `/h/probe/run_dec12.sh`） |
+| `tools/run_collect_routes.sh` | 采集用：生产配置 + `XIAOTU_ROUTING_DUMP=/h/probe/route_ds41f.bin` |
+
+⚠️ 环境变量前缀：引擎的 `_env()` 会给名字加 `XTS_` 前缀，所以运行时要写
+`XTS_HOT_EXPERTS_TABLE` / `XTS_HOT_EXPERTS_BUDGET` / `XTS_HOT_EXPERTS_MIN_PER_LAYER`
+（写进 `/h/probe/xts_env` 时同样带前缀）。
