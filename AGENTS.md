@@ -72,6 +72,21 @@
    `text_config.model_type=deepseek_v41_text`，含 `kv_source_layer_ids/index_source_layer_ids/
    candidate_source_layer_id/engram_layer_ids/dspark_target_layer_ids`。
 
+## 0.0.1 decode 机制验证顺序（2026-11-30 用户定，禁止跳步）
+
+热专家不是"一个开关"，而是三步机制，每步独立判据（台账 #458）：
+
+1. **GPU decode 速度非常高**：用 1–2 层常驻权重做 microbench（**不加载真实 KV、不起全量服务**），
+   GPU 侧 per-layer × 40 层必须远快于 CPU 基线（25 tok/s ⇒ 40 ms/步）；
+2. **命中热专家时速度接近第 1 步**：只走命中路径，确认命中不引入额外固定延迟；
+3. **未命中专家由 CPU 算，且不搬专家**：只搬 10 KB 级激活；CPU 成本随命中率线性下降。
+
+若机制没生效，按固定归因树排查，**不许先调参数**：
+① GPU 计算有问题 ② CPU 读取显存中的 KV 有问题 ③ 链条中存在固定延迟。
+
+速度若没到"几百 tok/s"量级，必须给出 GPU 占用分析（bf16/fp8 计算利用率、空转时间、显存占用）。
+
+
 ## 0.0 纠错台账（必读）
 
 用户纠正过的条目统一记在**workspace 级台账**：`/root/lvllm/USER_QA_LEDGER.md`（原 xiaotu-llm 台账已迁入，append-only）
