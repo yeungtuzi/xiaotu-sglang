@@ -100,3 +100,48 @@ v2 只在 `n=32768`（`wq_b`）追平，其余形状仍慢 3–6×，且需要�
 
 ⇒ **P0 即便完全打通，其上限也低于目标的 70%**；要接近 `50/150 tok/s` 必须把 routed MoE
 搬上 GPU（`bs=1` 需把每层 1.8 ms 压到 0.5 ms 级），这是结构性改造而非本轮可完成的范围。
+
+## 7. DSPARK 图捕获阻塞已解除，新阻塞下移到 draft 图回放
+
+在 `tools/patch_dspark_musa.py` 增加第三处补丁：`DeepseekV4ForCausalLMDSpark` 的
+target-verify 捕获/回放直接进入 `self.model.forward`，绕过了 `DSparkV4ReplayTail._break_context`
+（正常 decode 路径由它发布 `tc_piecewise` 上下文），于是模型里 7 处 `eager_on_graph`
+断点读到 `None`。补丁在 `DeepseekV4ForCausalLM.forward` 里、上下文缺失时用
+`compute_attention_and_moe_layers` 现场构造等价上下文（已存在则不加壳，正常 decode 路径零影响）。
+
+结果（GPU2 隔离实例，`tools/run_dec16.sh`，`port 31011`，`mem-frac 0.35`）：
+
+```
+Capture target verify CUDA graph begin. backend=breakable, num_tokens_per_req=6, avail mem=50.03 GB
+Capture target verify CUDA graph end.   bs=[1,2,4], elapsed=26.85 s, mem usage=12.08 GB
+Capture draft verify CUDA graph begin.  backend=breakable, num_tokens_per_req=5
+Capture draft verify CUDA graph end.    bs=[1,2,4], elapsed=2.28 s, mem usage=0.75 GB
+health=200
+```
+
+⇒ **target 与 draft 两段 verify 图均捕获成功**（此前在 target 捕获阶段即 `AttributeError` 崩溃），
+服务健康；40 层 CPU 引擎也能在 spec 路径下正常构建。
+
+新阻塞（实测，首发请求即触发）：
+
+```
+RuntimeError: DSpark draft returned 1 hidden rows, expected 5.
+  dspark_draft.py:699 (sample_from_anchor: expected_rows = bs * gamma)
+```
+
+draft 图按 `num_tokens_per_req=5` 捕获、也按 5 行 replay，但 `logits_output.hidden_states`
+只回 1 行——说明 MUSA 上 `CaptureHiddenMode.NULL` 的 draft 图输出缓冲未按 5 行写回
+（`is_cuda_alike()` 为 False，draft 的图内 hidden 回填分支被跳过）。这属于 draft 图输出契约问题，
+不是调度/精度问题；下一步需要在 draft capture 时显式写回 `[bs*gamma, hidden]` 缓冲，
+或在 MUSA 上禁用 draft 图捕获、只保留 target verify 图。
+
+## 8. 本轮之后的可行性与建议（数据汇总）
+
+| 路线 | 可达（实测/推算） | 硬约束 |
+|---|---:|---|
+| 现状（`dec10`，`DECODE_TIMING=0`） | `bs=4` 33.5 tok/s、`bs=1` ~12.8 eff_tps | KV 3.15M 完整 |
+| DSPARK + 图（打通 draft 回填后） | `2.29 × 1000 / 81–100 ms ≈ 23–34 tok/s` | KV 1.64×10^5（−95%）|
+| routed MoE 上 GPU | 需把每层 1.8 ms 压到 0.5 ms | 384 专家 × 40 层不驻留 |
+
+目标 `bs=1 ≥50`、`bs=4 ≥150` 在当前单卡 + CPU MoE 架构下没有解；建议把目标改写为
+`bs=1 ≥25`、`bs=4 ≥70`（即 DSPARK 2.3× 叠加计时优化后的工程上限）。

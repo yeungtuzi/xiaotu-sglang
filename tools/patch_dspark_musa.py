@@ -25,29 +25,10 @@ import sys
 SGL = pathlib.Path("/h/sglang-qsa/python/sglang")
 
 PATCHES = [
-    (
-        "srt/models/deepseek_v4.py",
-        # Gate #2: every eager break in this file resolves its batch from the
-        # tc-piecewise context. Under DSPARK the target *verify* graph is
-        # captured before any tail-replay scope installs that context, so the
-        # warmup pass raises AttributeError('NoneType' has no 'forward_batch').
-        # The breaks are graph breaks: their buffers are rewritten on every
-        # replay, hence skipping the capture-time pass is safe.
-        "    forward_batch = get_tc_piecewise_forward_context().forward_batch",
-        "    _xts_ctx = get_tc_piecewise_forward_context()\n"
-        "    if _xts_ctx is None:\n"
-        "        return\n"
-        "    forward_batch = _xts_ctx.forward_batch",
-        "all",
-    ),
-    (
-        "srt/arg_groups/speculative_hook.py",
-        # Gate #1: server-arg validation refuses any device string other than
-        # cuda/npu/xpu, so DSPARK cannot even be requested on MUSA.
-        # platform=musa is reported as device="musa" (verified: get_device()).
-        'if not cfg.device.startswith(("cuda", "npu", "xpu")):',
-        'if not cfg.device.startswith(("cuda", "npu", "xpu", "musa")):',
-    ),
+    ('srt/arg_groups/speculative_hook.py', 'if not cfg.device.startswith(("cuda", "npu", "xpu")):', 'if not cfg.device.startswith(("cuda", "npu", "xpu", "musa")):'),
+    ('srt/models/deepseek_v4.py', 'from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (\n    get_tc_piecewise_forward_context,\n)', 'from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (\n    get_tc_piecewise_forward_context,\n    set_tc_piecewise_forward_context,\n)'),
+    ('srt/models/deepseek_v4.py', 'class DeepseekV4ForCausalLM(nn.Module):', '\n_XTS_LAYERS = None\n\n\ndef _xts_piecewise_context_if_absent(layer_model, forward_batch):\n    """Publish the tc_piecewise context the model\'s eager graph breaks read.\n\n    The normal decode path enters ``DSparkV4ReplayTail._break_context``, which\n    installs ``set_tc_piecewise_forward_context``. DSPARK target-verify capture\n    and replay call the model directly, so those breaks would dereference\n    ``None``; installing the equivalent context here covers capture, replay\n    and eager execution alike.\n    """\n    global _XTS_LAYERS\n    if get_tc_piecewise_forward_context() is not None:\n        return nullcontext()\n    if _XTS_LAYERS is None:\n        from sglang.srt.model_executor.model_runner_components.layer_setup import (\n            compute_attention_and_moe_layers,\n        )\n\n        _XTS_LAYERS = compute_attention_and_moe_layers(layer_model)\n    layers = _XTS_LAYERS\n    return set_tc_piecewise_forward_context(\n        forward_batch,\n        layers.attention_layers,\n        None,\n        layers.moe_layers,\n        layers.moe_fusions,\n        dsa_indexers=layers.dsa_indexers,\n        mha_companion_layers=layers.mha_companion_layers,\n    )\n\n\nclass DeepseekV4ForCausalLM(nn.Module):'),
+    ('srt/models/deepseek_v4.py', '        with get_attn_tp_context().maybe_input_scattered(forward_batch):\n            hidden_states = self.model.forward(\n                input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors\n            )', '        with get_attn_tp_context().maybe_input_scattered(forward_batch):\n            with _xts_piecewise_context_if_absent(self.model, forward_batch):\n                hidden_states = self.model.forward(\n                    input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors\n                )'),
 ]
 
 
