@@ -211,3 +211,36 @@
    实际可做的是**把 sync 从「等整条流」换成「只等拷贝事件」**，需先证明等的是拷贝而非计算（9.3 已证明不是）。
 3. **主战场是 GPU 侧那 33 ms**（attention/dense/shared-expert）：FP8 block-32 GEMV 已验证 M=1 无收益，
    剩下是算子融合与 attention 路径；这也解释了为什么 DSPARK 每步 6 行的 GPU 放大会把步时推到 330 ms。
+
+## 10. 里程碑 1 打包（第 5 轮，离线就绪，等一次启停）
+
+一次启停同时回答三个问题，避免反复重启（`AGENTS.md` §0.-1）：
+
+| 产出 | 由谁产生 | 用途 |
+|---|---|---|
+| 真实路由轨迹 | `XIAOTU_ROUTING_DUMP=/h/probe/route_ds41f.bin` | 算「槽数 vs held-out 命中率」曲线 → 定 12/16/24 槽 |
+| 逐算子耗时 | `XTS_OP_TIMING=1` | 拆开 GPU 那 33 ms/步（58%），找融合点 |
+| 基线复测 | `probe/bench_milestone1.py` | 同二进制下重测 bs=1 / bs=4，确认与 56.5 ms / 46.26 tok/s 可比 |
+| 引擎调优 | `XIAOTU_MOE_THREADS=64`、`SPIN_IDLE_US=5000` | 离线实测 −1.8 ms/步（约 3%） |
+
+- 启动：`bash /h/probe/run_milestone1.sh`（= `tools/run_milestone1.sh`，生产配置 + 上面四项）
+- 测量：`python3 /h/probe/bench_milestone1.py --rounds 3 --tokens 64`
+  （首请求含引擎构建约 3 分钟，属正常；之后每轮才是稳态）
+- 完成判据：`health=200`、`[eng-t]`/`[op-t]` 有输出、`route_ds41f.bin.pid*` 非空、
+  `[SUMMARY]` 落在基线带内（bs=1 10–30 tok/s，bs=4 25–70 tok/s）
+
+### 之后的离线分析（不再启停）
+
+```
+python3 probe/expert_profile.py /h/probe/route_ds41f.bin --slots 4,8,12,16,24 --lru 320,480,640,960
+python3 probe/expert_profile.py /h/probe/route_ds41f.bin --emit-table /h/probe/ds41f.tup --slots 640
+python3 probe/hot_expert_table_test.py && python3 probe/hot_table_plan_test.py   # 表可解析、可分配
+```
+
+决策表（拿到轨迹后直接套）：
+
+| held-out 命中率 @16 槽/层（640 槽，22.3 GiB） | 结论 |
+|---|---|
+| ≥ 35% | 直接按 16 槽方案上机（预期每层 CPU 尾巴 0.40→0.26 ms，−11%） |
+| 25–35% | 上机，但先做 §9.3 的 sync 批量化（再省 ~4%）叠加 |
+| < 25% | 说明路由比 xiaotu-llm 更分散；改用 `allocate_slots` 非均匀分配，或把预算降到 12 槽并把省下的显存给 KV |
