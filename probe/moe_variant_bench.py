@@ -49,7 +49,7 @@ def make_arrays():
     return w13, w2, s13, s2
 
 
-def bench_variant(name: str, iters: int = 200) -> dict:
+def bench_variant(name: str, iters: int = 200, ts=(1, 4, 16)) -> dict:
     import importlib
 
     import xiaotu_moe.loader as loader
@@ -82,7 +82,7 @@ def bench_variant(name: str, iters: int = 200) -> dict:
     build_s = time.perf_counter() - t0
 
     res = {"variant": name, "build_s": build_s}
-    for T in (1, 4, 16):
+    for T in ts:
         ids = np.zeros((T, K), dtype=np.int32)
         wts = np.full((T, K), 1.0 / K, dtype=np.float32)
         x = np.random.randn(T, H).astype(np.float16).view(np.uint16)
@@ -104,24 +104,35 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--iters", type=int, default=200)
     ap.add_argument("--variants", nargs="*", default=None)
+    ap.add_argument(
+        "--ts",
+        default="1,4,16",
+        help="comma separated token counts; verify widths are bs*(gamma+1)",
+    )
     args = ap.parse_args()
     names = args.variants or VARIANTS
-    print(f"{'variant':<26}{'build_s':>9}{'T1_us':>9}{'T4_us':>9}{'T16_us':>9}")
+    ts = tuple(int(v) for v in args.ts.split(","))
+    head = "".join(f"{f'T{t}_us':>9}" for t in ts)
+    print(f"{'variant':<26}{'build_s':>9}{head}")
     rows = []
     for name in names:
         try:
-            r = bench_variant(name, args.iters)
+            r = bench_variant(name, args.iters, ts)
         except Exception as exc:  # noqa: BLE001
             print(f"{name:<26} FAILED: {type(exc).__name__}: {exc}")
             continue
         rows.append(r)
-        print(f"{r['variant']:<26}{r['build_s']:>9.1f}{r['T1_us']:>9.0f}"
-              f"{r['T4_us']:>9.0f}{r['T16_us']:>9.0f}", flush=True)
+        cols = "".join(f"{r[f'T{t}_us']:>9.0f}" for t in ts)
+        print(f"{r['variant']:<26}{r['build_s']:>9.1f}{cols}", flush=True)
     if rows:
         best = min(rows, key=lambda r: r["T1_us"])
         print(f"\nbest T1: {best['variant']} {best['T1_us']:.0f} us")
-        best4 = min(rows, key=lambda r: r["T4_us"])
-        print(f"best T4: {best4['variant']} {best4['T4_us']:.0f} us")
+        if ts[0] == 1 and 4 in ts:
+            best4 = min(rows, key=lambda r: r["T4_us"])
+            print(f"best T4: {best4['variant']} {best4['T4_us']:.0f} us")
+        for t in ts:
+            bt = min(rows, key=lambda r: r[f"T{t}_us"])
+            print(f"best T{t}: {bt['variant']} {bt[f'T{t}_us']:.0f} us")
     return 0
 
 

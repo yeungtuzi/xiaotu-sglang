@@ -351,3 +351,37 @@ verify bs=1/2/4 → 6/12/24 行、普通 decode → 1 行、draft 5 行、`ntl=1
 CPU MoE 在 bs=4 时 `moe40 ≈ 71–74 ms`，而只换回 ~1.7–2.5 个 token，摊薄后不如直接 decode。
 ⇒ **DSPARK 不能作为生产配置**，本轮价值在于「MUSA 上 spec 链路（含双图）已打通」，
 后续若要用，必须先解决 CPU MoE 的 verify 成本或提高接受率。
+
+## 14. DSPARK 为什么比基线慢：成本拆解（2026-11-30，micro bench 实测 + 账算）
+
+### 14.1 实测：`xiaotu_moe` 单层耗时随 verify 宽度放大（生产变体 `avx512_bf16_vbmi_mr4nr4`）
+
+`probe/moe_variant_bench.py --ts 1,6,24`（容器内，纯 CPU，无服务）：
+
+| T（每层行数） | 单层耗时 | 相对 T=1 | 对应场景 |
+|---|---:|---:|---|
+| 1 | **178 µs** | 1.0× | 普通 decode（每请求 1 token） |
+| 6 | **745 µs** | 4.2× | spec verify，bs=1（gamma+1=6） |
+| 24 | **2,649 µs** | 14.9× | spec verify，bs=4 |
+
+### 14.2 每步账算（bs=1，40 层目标 + 3 层 draft）
+
+| 项 | 计算 | 耗时 |
+|---|---|---:|
+| verify 的 CPU MoE | 40 × 745 µs | **29.8 ms** |
+| draft 的 CPU MoE | 5 次 × 3 层 × 178 µs | **2.7 ms** |
+| 小计（仅 MoE 计算） | | **~33 ms** |
+| 实测每步 | 101 ms/token × 3.25–3.5 token/步 | **330–350 ms** |
+
+⇒ **CPU MoE 计算只占每步的约 10%**；大头是每步固定开销与 GPU 侧 6 行工作。
+
+### 14.3 四个候选因素的实际权重
+
+| 候选 | 判断 | 依据 |
+|---|---|---|
+| ① 生成慢 | **次要** | draft 只有 3 层，CPU MoE 仅 2.7 ms/步；但它把每步的「层链数量」从 1 条变成 6 条（5 draft + 1 verify） |
+| ② 验证慢 | **算术后果** | verify 固定 6 行：MoE 29.8 ms（4.2× 单行），GPU dense/attention 行数同样 6× |
+| ③ 接受率低 | **放大器** | `accept len` 2.25–2.50（bs=1）、1.74（bs=4）⇒ 6 行的验证只换回 3.3 / 2.7 个 token，摊销 1.8× / 2.2× |
+| ④ 破坏原 decode 性能 | **主因** | spec 模式下只捕获 `target verify` + `draft verify` 两张图（dec19 日志：**不再有 1-token decode 图**）；每步必然走 5+1 条层链与 DSPARK worker/planner 的 Python 路径，基线 56.5 ms/步的整图直通被替换 |
+
+结论：**主因是 ④ 结构性替换（原整图 1-token decode 被 6 行 verify + 5 次 draft 取代），③ 决定摊销比，② 是它带来的算术放大，① 只是把链条数从 1 条推到 6 条。**
