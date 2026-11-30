@@ -76,3 +76,27 @@ v2 只在 `n=32768`（`wq_b`）追平，其余形状仍慢 3–6×，且需要�
 
 复现脚本：`probe/fp8_gemv_bench.py`、`probe/fp8_gemv_v2.py`、`probe/moe_variant_bench.py`
 （均在 `GPU2`，`MUSA_VISIBLE_DEVICES=2`，GPU0 全程未触碰）。
+
+## 6. DSPARK 验收率实测（决定 P0 上限的关键数据）
+
+为避免影响生产实例，DSPARK 在**独立实例**上跑：`GPU2`、端口 `31011`、
+`--mem-fraction-static 0.35`、`--cuda-graph-backend-decode=disabled`（eager，绕开图捕获阻塞）、
+其余与 `dec13` 相同（`tools/run_dec15.sh`）。`health=200`，精度正常
+（`' Paris. The population is 2.1 million. The Eiffel Tower'`）。
+
+单请求 16 token（greedy）的 `meta_info`：
+
+| 指标 | 实测 |
+|---|---:|
+| `spec_accept_length` | **2.29 token / verify** |
+| `spec_accept_rate` | 0.229 |
+| `spec_num_proposed_drafts` / `correct_drafts` | 35 / 8 |
+| `spec_verify_ct` | 7 次 / 16 token |
+
+**推论（把实测带进预算）**：MTP 的收益是「每步产出 ~2.3 token」，不是 5 token。
+若图捕获打通且步时维持 `dec10` 的 `bs=4` 水平（81 ms/步，verify 窗口 T≈6 只会更贵），
+单流上限约 `2.29 × 1000 / 81–100 ms ≈ 23–34 tok/s`；对照目标 `≥50 tok/s` 仍差 1.5–2×。
+同时 `0.28` 显存分数下 KV 从 `3,153,664` 掉到 `164,352` token，违反 `4×512K` 约束。
+
+⇒ **P0 即便完全打通，其上限也低于目标的 70%**；要接近 `50/150 tok/s` 必须把 routed MoE
+搬上 GPU（`bs=1` 需把每层 1.8 ms 压到 0.5 ms 级），这是结构性改造而非本轮可完成的范围。
