@@ -2983,6 +2983,9 @@ def _get_hot_pool(layer, layer_id: int, device: torch.device, H: int, I: int):
             s13_u8_cpu=s13,
             s2_u8_cpu=s2,
             window=win,
+            # HOT_EXPERTS_SWAP=1 restores the dynamic warmup-style pool; the default
+            # static pool is what a routing-table seed wants (see LayerHotPool).
+            static=_env("HOT_EXPERTS_SWAP", "0") != "1",
         )
         _HOT_POOLS[layer_id] = pool
         if layer_id == 0:

@@ -208,6 +208,7 @@ class LayerHotPool:
         max_swap: int = 2,
         seed_experts: Optional[Sequence[int]] = None,
         seed_prior: int = 1,
+        static: bool = True,
     ):
         self.layer_id = layer_id
         self.E = num_experts
@@ -238,6 +239,11 @@ class LayerHotPool:
         self.total: int = 0
         self.swaps: int = 0
         self.seeded: int = 0
+        # A table-seeded pool is static by default: rewriting slots costs a 35.4 MB
+        # copy plus a stream sync per swap, which is worth orders of magnitude more
+        # than the ~18 us/pair the GPU path saves. Set static=False (or
+        # HOT_EXPERTS_SWAP=1) only for the warmup-style dynamic pool.
+        self.static: bool = bool(static)
 
         # Pin the offline hotness table's experts into the pool up front: the
         # previous first-come-first-served fill needed a whole warmup stream and
@@ -334,14 +340,20 @@ class LayerHotPool:
                 if e not in new_to_fill:
                     new_to_fill.append(e)
 
-        for e in new_to_fill:
-            if self.used_slots < self.S and slot_map[e] < 0:
-                self._load_slot(self.used_slots, e)
-                self.used_slots += 1
+        # Static mode: the pool is seeded from the routing table and never rewritten.
+        # Every fill/swap is a 35.4 MB H2D copy plus a stream.synchronize(), i.e. far
+        # more expensive than the ~18 us a GPU pair saves over a CPU pair, so a
+        # table-seeded pool must not touch the slots at runtime.
+        if not self.static:
+            for e in new_to_fill:
+                if self.used_slots < self.S and slot_map[e] < 0:
+                    self._load_slot(self.used_slots, e)
+                    self.used_slots += 1
+
+            if self.window > 0 and self.used_slots == self.S and (self.step_count % self.window == 0):
+                self._maybe_swap()
 
         self.step_count += 1
-        if self.window > 0 and self.used_slots == self.S and (self.step_count % self.window == 0):
-            self._maybe_swap()
 
         return gpu_toks, gpu_slots, gpu_wts, hit_indices
 

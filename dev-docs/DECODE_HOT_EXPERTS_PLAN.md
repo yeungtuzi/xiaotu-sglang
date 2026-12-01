@@ -1310,3 +1310,34 @@ CPU 仍要算 3.4 个（且是最热的被挑走后的冷专家 ⇒ 单 pair 从
 
 按 1+2 修完的理论值：每层 `0.90 + max(0.20, 0.10) + 0.04 ≈ 1.14 ms` ⇒ 步时 ≈ **53 ms（≈19 tok/s）**，
 比基线 56.5 ms 好 ~6%，比"池建了但不生效"的 67 ms 好 20%；bs=4 收益更大（CPU 每 pair 101 µs）。
+
+## 36. 静态表落地（2026-12-01，离线，已过单测与部署）
+
+### 36.1 改动
+
+| 位置 | 改动 |
+|---|---|
+| `tools/hot_expert_pool.py` | 新增 `static: bool = True`；`split_and_update` 在 `static` 时**跳过填槽与换入**（`_load_slot` / `_maybe_swap` 都不进） |
+| `tools/qfnmx_cpu_moe.py` | `_get_hot_pool` 传 `static=_env("HOT_EXPERTS_SWAP", "0") != "1"`（默认静态；`HOT_EXPERTS_SWAP=1` 恢复旧的动态池） |
+| 部署 | 两个文件已同步到 fork（`hot_expert_pool.py` 先备份为 `.bak_static`，16 280 B） |
+
+### 36.2 单测（`probe/hot_pool_static_test.py`，容器内跑，7 项 ALL PASS）
+
+```
+[OK ] static: no runtime _load_slot :: loads=0
+[OK ] static: no swaps :: swaps=0
+[OK ] static: hits still served :: served=90
+[OK ] static: hit counter tracks :: hits=90 served=90
+[OK ] static: misses counted :: total=180 hits=90
+[OK ] dynamic: fills and/or swaps happen :: loads=3
+[OK ] unseeded static: refuses to fill :: loads=0 served=0
+```
+
+最后一项是**前提断言**：静态池必须配表（未播种的静态池不会兜底填槽），
+这条防止"忘了给表还以为池在工作"。
+
+### 36.3 预期（对照 §35 的账）
+
+- 换入同步与 PCIe 搬运归零（`swaps=0`）⇒ `call` 应从 0.76 ms 回落到 ≈0.20–0.25 ms（只剩真在算的 pair）；
+- 配合 `MAX_GPU ≥ K`（`HOT_EXPERTS_MAX_GPU=6`），命中 43%→ 表上界的 90%+ 才真正把 pair 移出 CPU；
+- 每层 ≈ `0.90 + max(0.20, 0.10) + 0.04 = 1.14 ms` ⇒ 步时 ≈ **53 ms（≈19 tok/s）**。
