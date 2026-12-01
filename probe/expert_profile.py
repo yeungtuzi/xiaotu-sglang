@@ -175,13 +175,27 @@ def allocate_slots(per_layer_counts, total_slots, min_slots=0):
     return alloc
 
 
-def emit_table(recs, n_layers, path, slots=None):
-    """Write a XTUP v0 table: header <4sIIII + (layer u16, expert u16) entries."""
+def emit_table(recs, n_layers, path, slots=None, per_layer=0):
+    """Write a XTUP v0 table: header <4sIIII + (layer u16, expert u16) entries.
+
+    ``slots`` caps the total number of entries; ``per_layer`` instead takes the
+    top-N experts *of each layer*, which is what a fixed-size per-layer pool needs
+    (a global ranking would overflow some layers' pools and leave others idle).
+    """
     cnt = collections.Counter()
     for (l, _, ids) in recs:
         for e in ids:
             cnt[(l, e)] += 1
-    entries = sorted(cnt.items(), key=lambda kv: -kv[1])
+    if per_layer:
+        by_layer = {}
+        for (l, e), c in cnt.items():
+            by_layer.setdefault(l, []).append((c, e))
+        entries = []
+        for l in sorted(by_layer):
+            top = sorted(by_layer[l], key=lambda ce: (-ce[0], ce[1]))[:per_layer]
+            entries.extend(((l, e), c) for c, e in top)
+    else:
+        entries = sorted(cnt.items(), key=lambda kv: -kv[1])
     if slots:
         entries = entries[:slots]
     with open(path + ".tmp", "wb") as f:
@@ -276,6 +290,8 @@ def main() -> int:
     ap.add_argument("--folds", type=int, default=10)
     ap.add_argument("--lru", default="", help="global LRU capacities, e.g. 256,512,768")
     ap.add_argument("--base-frac", type=float, default=0.0)
+    ap.add_argument("--table-slots", type=int, default=0,
+                    help="per-layer quota for --emit-table (0 = global ranking)")
     ap.add_argument("--emit-table", default="")
     ap.add_argument("--layers", type=int, default=40)
     args = ap.parse_args()
@@ -296,7 +312,8 @@ def main() -> int:
         print("\nsession LRU sweep (global (layer,expert) cache):")
         lru_sweep(recs, caps, base_frac=args.base_frac)
     if args.emit_table:
-        n = emit_table(recs, args.layers, args.emit_table, slots=None)
+        n = emit_table(recs, args.layers, args.emit_table, slots=None,
+                       per_layer=args.table_slots)
         print(f"\nwrote {n} entries to {args.emit_table}")
     return 0
 
