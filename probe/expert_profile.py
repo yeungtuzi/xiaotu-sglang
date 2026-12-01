@@ -175,7 +175,21 @@ def allocate_slots(per_layer_counts, total_slots, min_slots=0):
     return alloc
 
 
-def emit_table(recs, n_layers, path, slots=None, per_layer=0):
+def read_layer_map(path):
+    """Parse '[xtu-map] idx=N layer_id=M' lines -> {idx: layer_id}."""
+    import re
+
+    pat = re.compile(r"\[xtu-map\] idx=(\d+) layer_id=(\d+)")
+    out = {}
+    with open(path, "r", errors="ignore") as fh:
+        for line in fh:
+            m = pat.search(line)
+            if m:
+                out[int(m.group(1))] = int(m.group(2))
+    return out
+
+
+def emit_table(recs, n_layers, path, slots=None, per_layer=0, layer_map=None):
     """Write a XTUP v0 table: header <4sIIII + (layer u16, expert u16) entries.
 
     ``slots`` caps the total number of entries; ``per_layer`` instead takes the
@@ -198,10 +212,14 @@ def emit_table(recs, n_layers, path, slots=None, per_layer=0):
         entries = sorted(cnt.items(), key=lambda kv: -kv[1])
     if slots:
         entries = entries[:slots]
+    def _lid(l):
+        # the dump indexes layers by discovery order; the pool needs real layer ids
+        return int(layer_map.get(l, l)) if layer_map else int(l)
+
     with open(path + ".tmp", "wb") as f:
         f.write(struct.pack("<4sIIII", b"XTUP", 1, n_layers, 1024, len(entries)))
         for (l, e), _ in entries:
-            f.write(struct.pack("<HH", l, e))
+            f.write(struct.pack("<HH", _lid(l), e))
     import os
 
     os.replace(path + ".tmp", path)
@@ -293,6 +311,10 @@ def main() -> int:
     ap.add_argument("--table-slots", type=int, default=0,
                     help="per-layer quota for --emit-table (0 = global ranking)")
     ap.add_argument("--emit-table", default="")
+    ap.add_argument("--map-log", default="",
+                    help="server log with '[xtu-map] idx=N layer_id=M' lines; the "
+                         "dump tags records with the engine pointer and this maps the "
+                         "discovery order back to real model layer ids")
     ap.add_argument("--layers", type=int, default=40)
     args = ap.parse_args()
 
@@ -312,8 +334,11 @@ def main() -> int:
         print("\nsession LRU sweep (global (layer,expert) cache):")
         lru_sweep(recs, caps, base_frac=args.base_frac)
     if args.emit_table:
+        _map = read_layer_map(args.map_log) if args.map_log else None
         n = emit_table(recs, args.layers, args.emit_table, slots=None,
-                       per_layer=args.table_slots)
+                       per_layer=args.table_slots, layer_map=_map)
+        if _map:
+            print(f"layer map applied: {len(_map)} entries from {args.map_log}")
         print(f"\nwrote {n} entries to {args.emit_table}")
     return 0
 

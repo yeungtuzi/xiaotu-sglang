@@ -503,6 +503,8 @@ def _install_step_timing() -> None:
 # ---- CPU 引擎（xiaotu_moe，AVX-512 packed4）——J230：decode 的 CPU MoE 直接复用
 _ENGINES = {}
 _ENGINE_FAILED = set()
+_XT_DISPATCH_N = [0]
+_ENGINE_ORDER = []  # build order -> layer_id; removes the dump pointer ambiguity
 
 
 _ENGINE_ARM_FILE = "/h/probe/arm_engine"
@@ -2824,6 +2826,8 @@ def _get_engine(layer, layer_id: int):
 
     if "/h/xtu" not in sys.path:
         sys.path.insert(0, "/h/xtu")
+    print(f"[xtu-map] idx={len(_ENGINE_ORDER)} layer_id={layer_id}", flush=True)
+    _ENGINE_ORDER.append(int(layer_id))
     print(f"[qfnmx engine] building layer={layer_id} shapes w13={tuple(layer.w13_weight.shape)} dtype={layer.w13_weight.dtype}", flush=True)
     import xiaotu_moe as xm
     print(f"[qfnmx engine] imported variant={xm.__variant__}", flush=True)
@@ -3126,7 +3130,17 @@ def _engine_decode(
                   f"shape={tuple(hidden_states.shape)} cos={_cos:.6f} rel={_rel:.6f} got_max={_got.abs().max().item():.2f} ref_max={_ref.abs().max().item():.2f}", flush=True)
         except Exception as _ve:
             print(f"[eng-verify] err: {_ve}", flush=True)
-    if _env("DECODE_TIMING") == "1":
+    _dt_on = _env("DECODE_TIMING") == "1"
+    _TIMING["eng_seen"] = _TIMING.get("eng_seen", 0) + 1
+    if not _dt_on and _TIMING["eng_seen"] <= 3:
+        import os as _os
+        print(
+            f"[eng-t] gate=off seen={_TIMING['eng_seen']} "
+            f"env={_os.environ.get('XTS_DECODE_TIMING', '<unset>')!r} "
+            f"rt={_rt_env().get('DECODE_TIMING', '<none>')!r}",
+            flush=True,
+        )
+    if _dt_on:
         _TIMING["eng_pre"] = _TIMING.get("eng_pre", 0.0) + (_t1 - _t0)
         _TIMING["eng_call"] = _TIMING.get("eng_call", 0.0) + (_t2 - _t1)
         _TIMING["eng_post"] = _TIMING.get("eng_post", 0.0) + (time.perf_counter() - _t2)
@@ -3326,6 +3340,12 @@ def _cpu_moe_forward_inner(
     _DT = _env("DECODE_TIMING") == "1"
     _t_all = time.perf_counter() if _DT else 0.0
     layer_id = _layer_key(layer)
+    if _XT_DISPATCH_N[0] < 3:
+        _XT_DISPATCH_N[0] += 1
+        print(f"[xt-dispatch] n={_XT_DISPATCH_N[0]} layer={layer_id} "
+              f"engine_enabled={_engine_enabled()} T={int(hidden_states.shape[0])} "
+              f"failed={layer_id in _ENGINE_FAILED} hot={_env('HOT_EXPERTS_TABLE', '-')} "
+              f"DT={_DT} rt_dt={_rt_env().get('DECODE_TIMING', '<none>')!r}", flush=True)
     if _engine_enabled() and layer_id not in _ENGINE_FAILED:
         try:
             return _engine_decode(

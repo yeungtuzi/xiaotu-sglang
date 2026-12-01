@@ -1184,3 +1184,28 @@ python3 expert_profile.py route_ds41f.bin.pid43138 --table-slots 20 --emit-table
 1. 解开 `_DT` 门控：`[xt-dispatch]` 无条件打印前 3 次、`[eng-t]` 每 40 次无条件打印，并把 `hot=` 统计一并输出；
 2. dump 增加「指针 → layer_id」映射（或让引擎在 capture 时带真实 layer_id），消除表的层序歧义；
 3. 两项修完再跑一次 bs=1/4，目标：看到 `hot=...` 命中率 >50%，且吞吐不低于基线。
+
+## 33. 仪器修复完成（离线，2026-12-01）
+
+针对 §32 的「三个打印全无」，做了两处修复并都过测：
+
+### 33.1 不再让 `_DT` 门控把证据一起吞掉
+
+| 位置 | 修法 |
+|---|---|
+| `_cpu_moe_forward_inner` 入口 | `[xt-dispatch]` 标记**去掉 `_DT` 条件**，前 3 次无条件打印，并额外输出 `DT=` 与 `rt_dt=`（能直接看到 env 与热配置文件的判定结果） |
+| `qfnmx_cpu_moe.py:3129` 的 `[eng-t]` | 保留原 env 门控，但**门控为假时也打印前 3 次** `[eng-t] gate=off seen=… env=… rt=…`，从此不会再出现"什么都没打印" |
+
+### 33.2 消除表的层序歧义（`[xtu-map]`）
+
+- 引擎构建时打印 `[xtu-map] idx=<n> layer_id=<L>`（`_ENGINE_ORDER` 记录构建顺序）；
+- `probe/expert_profile.py` 新增 `--map-log <server.log>`：把 dump 的"发现顺序"映射回真实 layer_id 再写表；
+- 单测 `probe/expert_profile_map_test.py`（CPU、无 GPU）：**9 项 ALL PASS**，覆盖
+  映射解析、发现顺序、重映射（idx0→layer2 等）、以及"不给 map 时保持向后兼容"。
+
+### 33.3 顺带验证：现有表其实是安全的
+
+`ds41f_hot.log` 里引擎构建顺序是 **0 1 2 … 39 严格单调**（40 条），
+而 dump 的发现顺序 = 首次调用顺序 = 前向层序 ⇒ **两者一致**，
+所以 §31 生成的 `hot_ds41f_20s.xtup` 层 id 是正确的，不需要重抓。
+`[xtu-map]` 只是把这个假设**固化成证据**，防止将来构建顺序变化时静默出错。
