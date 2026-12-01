@@ -1782,3 +1782,42 @@ D 修好后若 ≥600 GB/s 再切换默认。
 目标：读 17.7 MB/槽、≥600 GB/s（≤280 µs，即比 fp8 槽快 1.5×、显存减半）。
 若 TileLang 版达到 985 GB/s 量级（同 fp8 骨架），则每槽约 **18 µs**，
 比 fp8 槽的 31.5 µs 快 1.75×，三条要求同时满足。
+
+## 50. TileLang 版 MXFP4 GEMV：编译通过、映射逐位正确，但**撞上已知的 MUSA 部分写缺陷**（2026-12-01）
+
+### 50.1 写出来了（`tools/mxfp4_gemv_tl.py`）
+
+- 结构照搬 `tools/fp8_gemv_tl.py`（已验证 985–1135 GB/s）：`BN=64`、`BKB=32` 字节（=64 k）、
+  `THREADS=128`、`T.Pipelined(num_stages=3)`、`T.copy` 把 packed 字节与 e8m0 拷进 shared；
+- **解包不用查表**：`mag = (1 + (m&1)/2) · 2^(m/2 − 1)`，`m=0→0`、`m=1→0.5`，符号取 bit3，
+  再乘 `2^(s−127)`；全程整数/浮点 ALU，无全局 gather；
+- 踩了三个 TileLang 约束（都记下来）：
+  1. 同一个 Parallel 里对同一 buffer 写两个不同下标（`acc[i,2j]`/`acc[i,2j+1]`）⇒
+     `Check failed: StructuralEqual()`；
+  2. 换成一个 `T.Parallel(BN,BK)` + `j%2` 选 nibble ⇒ 向量化失败 `!need_scalarize_`；
+  3. 改成 `T.serial(2)` 内层、`acc[i,2j+t]` ⇒ 布局推导失败 `CanProveEqual(|scale|,1)`。
+  **最终可行写法**：两个累加器 `accA`（低频 nibble）+ `accB`（高频 nibble），各一条语句，
+  每个 buffer 在 Parallel 内只有一个仿射下标模式。
+
+### 50.2 数值验证：映射全对
+
+单点探针（`probe/tl4_diag3.py`）逐项验证：字节 2/17/33/47、低/高 nibble、跨 chunk、scale 块 0/1/2 ——
+`got == want` 全部精确（1.000 / 2.000 / -6.0 等）。均匀值整行也对（0x21 → 384.0，0x1F → −1408.0 精确）。
+
+### 50.3 随机值失败：**行级部分写**（已知缺陷复现）
+
+```
+bad row count: 98 of 64      # 注意：bad 里出现重复 index，说明 reduce 出来的行不可信
+row 0..7 : out [-120.0, -900.0, -764.0, 96.0, ...]  ref [-99.63, -899.05, -762.07, 85.8, ...]
+row 32..35: out [-203.0, -612.0, -576.0, 724.0]     ref [-648.14, 645.9, -255.77, -519.07]
+```
+
+前 8 行接近（误差来自 bf16/scale），**第 0 行与第 32 行之后全错**——这正是
+`tools/fp8_gemv_tl.py` 里记录的 MUSA 缺陷：`fragment 累加器 + T.reduce_sum` 只写回部分行。
+该模块因此默认用 `mma` 后端，而 SIMT 后端「2.3× 提速」的说法早已被撤回（速度真、数值假）。
+
+### 50.4 下一步
+
+把 `tools/fp8_gemv_tl.py::_mma_kernel` 的写法搬过来：`x` 复制到 `m_pad=16` 行、
+`T.gemm` 代替「累加器 + reduce_sum」，解包仍用本模块的位构造，输出取第 0 行。
+这是该模块里**唯一被验证数值正确**的 formulation，也是最可能同时拿到带宽的。
