@@ -172,6 +172,21 @@ def _vt(device) -> torch.Tensor:
 
 
 @triton.jit
+def _deq_bits(nib):
+    """e2m1 -> bf16 by constructing the bit pattern: 3 ALU ops, no selects on the value.
+
+    m >= 2 is 2^(m//2 - 1) * (1 + 0.5*(m&1)), whose bf16 encoding is
+    ((126 + (m>>1)) << 7) | ((m&1) << 6); m == 1 is 0.5 (0x3F00) and m == 0 is zero.
+    Sign goes to bit 15. This was NaN before only because the payload stride was wrong
+    (K//4 instead of K//8), which read past the row.
+    """
+    m = nib & 0x7
+    bits = tl.where(m >= 2, ((126 + (m >> 1)) << 7) | ((m & 1) << 6),
+                    tl.where(m == 1, 0x3F00, 0)) | ((nib & 0x8) << 12)
+    return bits.to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+
+
+@triton.jit
 def _deq_e2m1(nib):
     """e2m1 code -> fp32 value, pure arithmetic (no bitcast, no LUT gather).
 
@@ -191,10 +206,41 @@ def _deq_e2m1(nib):
     return tl.where((nib & 0x8) != 0, -mag, mag)
 
 
+
+@triton.jit
+def _swiglu_scatter_kernel(gu_ptr, o_ptr, tok_ptr, wt_ptr,
+                           I: tl.constexpr, H: tl.constexpr, LIM: tl.constexpr,
+                           BLK: tl.constexpr):
+    """act = clamp(g,±LIM) * sigmoid * clamp(u,±LIM), written straight into out[tok].
+
+    Replaces a five-launch torch chain (two clamps, sigmoid, two multiplies) plus an
+    index_add_ with a single kernel; at P=6 the launches cost more than the arithmetic,
+    which is why the pool path measured 950 us while its two GEMVs only take 680.
+    """
+    pid = tl.program_id(0)
+    blk = tl.program_id(1)
+    offs = blk * BLK + tl.arange(0, BLK)
+    row = tl.load(tok_ptr + pid).to(tl.int64)
+    w = tl.load(wt_ptr + pid)
+    g = tl.load(gu_ptr + pid * (2 * I) + offs).to(tl.float32)
+    u = tl.load(gu_ptr + pid * (2 * I) + I + offs).to(tl.float32)
+    g = tl.minimum(tl.maximum(g, -LIM), LIM)
+    u = tl.minimum(tl.maximum(u, -LIM), LIM)
+    act = g * tl.sigmoid(g) * u * w
+    tl.store(o_ptr + row * H + offs, act.to(tl.bfloat16), mask=offs < H)
+
+
+def _fused_act_scatter(gu, out, tok, wt, I: int, H: int, lim: float, stream):
+    BLK = 256
+    _swiglu_scatter_kernel[(gu.shape[0], triton.cdiv(H, BLK))](
+        gu, out, tok, wt, I, H, lim, BLK, num_warps=4)
+
+
 @triton.jit
 def _packed_gemv_kernel(p_ptr, s_ptr, vt_ptr, x_ptr, e_ptr, o_ptr,
                         K: tl.constexpr, N: tl.constexpr,
-                        BM: tl.constexpr, MB: tl.constexpr):
+                        BM: tl.constexpr, MB: tl.constexpr, XCOAL: tl.constexpr = 0,
+            LUT: tl.constexpr = 0, ONE_SUM: tl.constexpr = 0):
     """out[slot, N] = x[slot, K] @ (mxfp4_packed[e[slot], N, K/2] dequant)^T.
 
     Reads the packed 4-bit weights straight from VRAM, four bytes per load (the buffer is
@@ -209,13 +255,20 @@ def _packed_gemv_kernel(p_ptr, s_ptr, vt_ptr, x_ptr, e_ptr, o_ptr,
     e = tl.load(e_ptr + slot).to(tl.int64)
     rn = nb * BM + tl.arange(0, BM)
     acc = tl.zeros((BM,), dtype=tl.float32)
-    pbase = e * N * (K // 8) + rn * (K // 8)
-    sbase = e * N * (K // 32) + rn * (K // 32)
+    # 32-bit offsets: the whole expert tensor is far below 2**31 elements and int64 row
+    # offsets stop the backend from vectorising these 2-D tile loads.
+    pbase = (e * N * (K // 8) + rn * (K // 8)).to(tl.int32)
+    sbase = (e * N * (K // 32) + rn * (K // 32)).to(tl.int32)
+    # x arrives transposed as (8, K//8): lane jj of word k holds x[8*k + jj], so each
+    # load below is MB contiguous elements. The untransposed layout needs one scalar
+    # load per element with stride 8, which wastes 7/8 of every cache line.
     xb = x_ptr + slot * K
+    TB: tl.constexpr = K // 8
     NG: tl.constexpr = MB // 4
     for k0 in range(0, K // 8, MB):
         rb = k0 + tl.arange(0, MB)
         w = tl.load(p_ptr + pbase[:, None] + rb[None, :]).to(tl.int32)
+        accw = tl.zeros((BM, MB), dtype=tl.float32)
         # k0 counts int32 words and four words make one 32-element MXFP4 block, so the
         # block index is k0 // 4 - it was k0 // 8, which read the wrong half of the scales.
         sg = tl.load(s_ptr + sbase[:, None] + (k0 // 4 + tl.arange(0, NG))[None, :]).to(tl.int32)
@@ -227,15 +280,45 @@ def _packed_gemv_kernel(p_ptr, s_ptr, vt_ptr, x_ptr, e_ptr, o_ptr,
         # tensor costs registers.
         for jj in tl.static_range(4):
             byte = (w >> (8 * jj)) & 0xFF
-            lo = _deq_e2m1(byte & 0xF)
-            hi = _deq_e2m1((byte >> 4) & 0xF)
-            xe = tl.load(xb + xk + 2 * jj).to(tl.float32)
-            xo = tl.load(xb + xk + 2 * jj + 1).to(tl.float32)
-            acc += tl.sum((lo * xe[None, :] + hi * xo[None, :]) * mul, axis=1)
+            if LUT == 1:
+                # one gather per nibble (~1 instruction) instead of ~8 ALU ops in
+                # _deq_e2m1; the table is 16 fp32 values and stays in L1.
+                lo = tl.load(vt_ptr + (byte & 0xF))
+                hi = tl.load(vt_ptr + ((byte >> 4) & 0xF))
+            elif LUT == 2:
+                lo = _deq_bits(byte & 0xF)
+                hi = _deq_bits((byte >> 4) & 0xF)
+            else:
+                lo = _deq_e2m1(byte & 0xF)
+                hi = _deq_e2m1((byte >> 4) & 0xF)
+            if XCOAL:
+                xe = tl.load(xb + (2 * jj) * TB + k0 + tl.arange(0, MB)).to(tl.float32)
+                xo = tl.load(xb + (2 * jj + 1) * TB + k0 + tl.arange(0, MB)).to(tl.float32)
+            else:
+                xe = tl.load(xb + xk + 2 * jj).to(tl.float32)
+                xo = tl.load(xb + xk + 2 * jj + 1).to(tl.float32)
+            if ONE_SUM:
+                accw += lo * xe[None, :] + hi * xo[None, :]
+            else:
+                acc += tl.sum((lo * xe[None, :] + hi * xo[None, :]) * mul, axis=1)
+    if ONE_SUM:
+        acc += tl.sum(accw * mul, axis=1)
     tl.store(o_ptr + slot * N + rn, acc.to(tl.bfloat16))
 
 
-def packed_gemv(packed, scales, x_slots, eidx, N: int, K: int,
+def _xt8_into(buf, x_slots):
+    """Copy (P, K) into the preallocated (P, 8, K//8) buffer, no allocation.
+
+    Allocating inside the hot stream invalidated the allocator's stream ordering and the
+    output assembly silently read a stale buffer, so the transposed copy target is
+    allocated once in _get_dev_state and reused.
+    """
+    p, k = x_slots.shape
+    buf[:p].copy_(x_slots.view(p, k // 8, 8).transpose(1, 2))
+    return buf
+
+
+def packed_gemv(packed, scales, x_slots, eidx, N: int, K: int, x_pre_t=None,
                 BM: int = 16, MB: int = 16, warps: int = 8) -> torch.Tensor:
     """packed [S?, N, K/2] uint8 + scales [S?, N, K/32] uint8, x_slots [S, K] bf16,
     eidx [S] int64 -> [S, N] bf16. Static shapes, no host sync.
@@ -272,6 +355,8 @@ def _get_dev_state(device: torch.device, H: int, I: int, max_p: int = 128, max_t
             "stage_s2_cpu": torch.empty((H, I // 32), dtype=torch.uint8, pin_memory=True),
             "stage_w13_gpu": torch.empty((2 * I, H // 2), dtype=torch.uint8, device=device),
             "stage_w2_gpu": torch.empty((H, I // 2), dtype=torch.uint8, device=device),
+            "xt_h": torch.empty((mp, 8, H // 8), dtype=torch.bfloat16, device=device),
+            "xt_i": torch.empty((mp, 8, I // 8), dtype=torch.bfloat16, device=device),
             "tok_cpu": torch.empty(mp, dtype=torch.int32, pin_memory=True),
             "slot_cpu": torch.empty(mp, dtype=torch.int32, pin_memory=True),
             "wt_cpu": torch.empty(mp, dtype=torch.float32, pin_memory=True),
@@ -532,19 +617,34 @@ def launch_gpu_hot_experts(
         if getattr(pool, "packed_mode", False):
             xs = x.index_select(0, st["tok_gpu"][:P])
             gu = packed_gemv(pool.w13_packed, pool.s13, xs, st["slot_gpu"][:P],
-                             2 * pool.I, pool.H)
-            g, u = gu[:, :pool.I], gu[:, pool.I:]
-            g = torch.clamp(g, -swiglu_limit, swiglu_limit)
-            u = torch.clamp(u, -swiglu_limit, swiglu_limit)
-            act = (g * torch.sigmoid(g)) * u
+                             2 * pool.I, pool.H,
+                             x_pre_t=(_xt8_into(st["xt_h"], xs)
+                                      if _os.environ.get("XTS_HOT_XCOAL") == "1" else None))
+            if _os.environ.get("XTS_HOT_FUSED_ACT", "1") == "1":
+                # act lives in st["act"] and is produced by one fused kernel
+                _fused_act_scatter(gu, st["act"], st["tok_gpu"][:P], st["wt_gpu"][:P],
+                                   pool.I, pool.I, swiglu_limit, hot_stream)
+                act = st["act"][:P]
+            else:
+                g, u = gu[:, :pool.I], gu[:, pool.I:]
+                g = torch.clamp(g, -swiglu_limit, swiglu_limit)
+                u = torch.clamp(u, -swiglu_limit, swiglu_limit)
+                act = (g * torch.sigmoid(g)) * u
             dn = packed_gemv(pool.w2_packed, pool.s2, act, st["slot_gpu"][:P],
-                             pool.H, pool.I)
+                             pool.H, pool.I,
+                             x_pre_t=(_xt8_into(st["xt_i"], act)
+                                      if _os.environ.get("XTS_HOT_XCOAL") == "1" else None))
             if _os.environ.get("XTS_HOT_DEBUG") == "1":  # diagnostic only
                 print(f"[hot-dbg] P={P} gu={gu.abs().max().item():.4g} "
                       f"act={act.abs().max().item():.4g} dn={dn.abs().max().item():.4g} "
                       f"wt={st['wt_gpu'][:P].tolist()}", flush=True)
-            out.index_add_(0, st["tok_gpu"][:P].to(torch.int64),
-                           dn * st["wt_gpu"][:P].unsqueeze(1))
+            if _os.environ.get("XTS_HOT_FUSED_ACT", "1") == "1":
+                # tokens in a decode step are distinct, so a plain scatter suffices and
+                # the weight/token multiply is already applied
+                out.index_copy_(0, st["tok_gpu"][:P].to(torch.int64), dn.to(out.dtype))
+            else:
+                out.index_add_(0, st["tok_gpu"][:P].to(torch.int64),
+                               dn * st["wt_gpu"][:P].unsqueeze(1))
             st["done_ev"].record(hot_stream)
             return st["out"][:T], done_ev
         _fp8_blk32_gu_v2_kernel[(P, triton.cdiv(pool.I, BN))](
