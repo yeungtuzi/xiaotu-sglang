@@ -1,7 +1,24 @@
 #!/usr/bin/env python3
 """FP8 (e4m3, block-32) decode GEMV kernels in TileLang — an opt-in path.
 
-Status (2026-12-01): **NOT validated — do not use the SIMT path.**
+Status (2026-12-01): **replaces the old sglang-musa FP8 GEMV path; SIMT backend
+still unvalidated.**
+
+This module supersedes the Triton block-[32,32] fp8 GEMV that ships in
+``tools/musa_prefill_opt.py`` / ``probe/fp8_gemv_v2.py``. On the same shapes at
+M=1 the old path reached 13-860 GB/s (3-7x slower than bf16); the TileLang
+implementation reaches bf16 parity or better, e.g. sh_w2 69.7 -> 18.1 us (3.85x),
+sh_w1 148.6 -> 29.2 us (5.09x), wq_b 49.3 -> 41.7 us (1.18x). Gains come from
+4-wide fp8 packing (``cvt_fp8e4m3_to_float_x4``), a 32-of-128 register
+accumulator budget, folding the expert dimension into the grid (36 -> 216 CTAs on
+small N), and per-shape tile configs.
+
+Known defect: the ``simt`` backend writes only part of the output on MUSA (rows
+0-1 correct, the rest stale) in three different formulations - see
+``probe/fp8_gemv_tl_test.py``. Its earlier "2.3x vs bf16" measurement is
+retracted: the speed was real, the values were not. Use ``mma`` (validated,
+2.4-3.4% vs fp32 reference) until that is fixed, and never enable ``simt`` in
+production.
 
 `probe/fp8_gemv_tl_test.py` shows the SIMT / batched kernels write only part of the
 output on MUSA (rows 0-1 correct, the rest stale) across three formulations
