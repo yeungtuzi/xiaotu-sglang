@@ -1140,3 +1140,47 @@ python3 expert_profile.py route_ds41f.bin.pid43138 --table-slots 20 --emit-table
 而计时打印只在 `_engine_decode` 内部；若 `_engine_enabled()` 为假或 `_engine_decode` 抛异常，
 就会走另一条没有该计时的路径（且异常分支会打印「失败，回退 torch CPU」，本轮日志里没有）。
 ⇒ 需要在 dispatcher 入口加一次性标记（`engine_enabled / layer / T / run_cpu`），一次短跑即可确认。
+
+## 32. 热专家池首跑：池建起来了，但**没有任何命中统计**，且总吞吐更差（2026-12-01）
+
+### 32.1 本轮配置与结果
+
+- 启动：`tools/run_hot_pool.sh` = 生产配置 + `XTS_HOT_EXPERTS_TABLE=/h/probe/hot_ds41f_20s.xtup`
+  + `XTS_HOT_EXPERTS_BUDGET=800` + `XTS_HOT_EXPERTS_MIN_PER_LAYER=4`，**路由 dump 关闭**；
+- 池初始化成功（日志）：`[hot-pool] enabled: FP8+E8M0 slots=16/layer (~557 MiB/layer, ~21.8 GiB total), window=64`；
+- 负载：bs=1/4，64 token prompt + 48 新 token。
+
+| bs | **本轮（热池开）** | 基线（无池无 dump） |
+|---:|---:|---:|
+| 1 | **3.6** tok/s | 14.5 |
+| 4 | **10.9** | 37.0 |
+
+### 32.2 三个硬事实
+
+1. **`[xt-dispatch]` 标记一次都没打印**（我在 `_cpu_moe_forward_inner` 入口加了前三调用的标记）；
+2. **`[eng-t]` 仍然一次都没打印**；
+3. **没有任何 `hot=` / `hits` / `swaps` 统计**（池已创建，但命中路径从未执行）。
+
+同时：引擎构建 40 次成功、无"回退 torch CPU"、模块确实是打过补丁的那个文件（离线 `import` 验证：
+`file: /h/sglang-qsa/.../qfnmx_cpu_moe.py`、`has marker: True`）。
+
+⇒ 结论只能是二选一：
+- (a) decode 的 MoE 根本不经过 `_cpu_moe_forward_inner`（另有一条入口，`cpu_prefill` 只有一个调用点却从未执行）；
+- (b) 该函数被调用，但 `_DT` 判为假（`_env("DECODE_TIMING")` 在该进程里没读到 1），于是标记与计时都被跳过
+  ——这与"过一遍但打印全无"吻合，且能解释为什么连 `hot=` 统计也没有（同一 `if` 分支）。
+
+**优先按 (b) 排查**：把标记与统计从 `_DT` 门控里拿出来（无条件打印前 3 次 + 每 40 次打一次），一次短跑即可判定。
+
+### 32.3 顺带发现的两个隐患
+
+1. **dump 的 layer id 不可靠**：路由记录的 tag 是**引擎对象指针**，profiler 按"首次出现顺序"编号；
+   若引擎构建顺序 ≠ 模型层序（现在是 0..39 顺序构建，可能恰好一致），表就会把种子装到错误的层上
+   ⇒ 命中率会是 0。需要在抓取时同时落一份「指针 → layer_id」映射消除歧义；
+2. **热池开启后吞吐反而掉 4×**（14.5 → 3.6）：若命中率确实是 0，则每条 pair 都白跑一次 GPU 池逻辑，
+   属于"最坏情况叠加"。这从侧面说明池路径确实被执行了（但统计没打出来）⇒ 更支持 (b)。
+
+### 32.4 下一步（离线优先）
+
+1. 解开 `_DT` 门控：`[xt-dispatch]` 无条件打印前 3 次、`[eng-t]` 每 40 次无条件打印，并把 `hot=` 统计一并输出；
+2. dump 增加「指针 → layer_id」映射（或让引擎在 capture 时带真实 layer_id），消除表的层序歧义；
+3. 两项修完再跑一次 bs=1/4，目标：看到 `hot=...` 命中率 >50%，且吞吐不低于基线。
