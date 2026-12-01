@@ -3041,11 +3041,16 @@ def _engine_decode(
     shared_out = shared_fn(hidden_states) if shared_fn is not None else None
 
     # Optional Full-40-Layer Hot-Expert GPU Residency + CPU/GPU Concurrent Split
-    pool = _get_hot_pool(layer, layer_id, device, H, I) if T <= 16 else None
+    pool = _get_hot_pool(layer, layer_id, device, H, I) if T <= 32 else None
     out_gpu_res = None
     hot_done_ev = None
     run_cpu = True
-    if pool is not None and _env("HOT_EXPERTS_ACTIVE", "1") == "1":
+    # Hot residency only pays off at decode widths: prefill is thousands of pairs per
+    # layer and the split/hit bookkeeping is a Python loop per pair (measured: an 8K
+    # chunk went from 1600 to 477 tok/s with the pool active during prefill).
+    _t_hot = hidden_states.reshape(-1, hidden_states.shape[-1]).shape[0]
+    if (pool is not None and _env("HOT_EXPERTS_ACTIVE", "1") == "1"
+            and _t_hot <= int(_env("HOT_EXPERTS_MAX_T", "32"))):
         from sglang.srt.layers.moe.hot_expert_pool import launch_gpu_hot_experts
 
         _mg_raw = str(_env("HOT_EXPERTS_MAX_GPU", "0") or "0")
