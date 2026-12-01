@@ -2320,17 +2320,18 @@ python3 musa_stress.py --devices all --size 8192 --workers-per-device 1 --second
 ⇒ §63 把 prefill/decode 变慢归因于该压测进程**是错的**，撤回。容器内 `mthreads-gmi`
 只看到 0/1/2 三张（可见设备过滤），也印证我们从未与被压测的卡争用。
 
-### 64.1 那么真实原因是什么：**两次测量的负载不同**
+### 64.1 ~~那么真实原因是什么：两次测量的负载不同~~ ⇒ **本节结论已撤回，见 §65**
 
-| 指标 | 历史基线 | 今天 |
+~~| 指标 | 历史基线 | 今天 |
 |---|---|---|
 | benchmark | `bench_decode_bs.py --tokens 48 --prompt 64`（64 token prompt） | `bench_stream8k.py`（2 987 token 上下文） |
 | decode | 14.5 tok/s | 11.8 tok/s |
-| prefill | 1,600 tok/s（短 prompt 口径） | 487 tok/s（8K 口径） |
+| prefill | 1,600 tok/s（短 prompt 口径） | 487 tok/s（8K 口径） |~~
 
-解码一步的成本随 KV 长度增长（注意力部分与上下文成正比），**3K 上下文当然比 64 token 慢**；
-prefill 的 1,600 tok/s 也不是 8K 长序列的口径。⇒ **两个数字本来就不可比**，
-"退化"是我拿不同负载的读数硬比出来的。
+⛔ **撤回理由（2026-12-02）**：上表"1,600 tok/s 是 64 token prompt 口径"是我**编的**。
+`README.md` §2.1 与 `dev-docs/DS41F_PREFILL_RESULT_V2.md` 都写明该数字的口径是
+**`T=8192` 冷 prefill**（`--disable-radix-cache`、`cached_tokens==0`），
+不是短 prompt。§65 已按那份配置原样复测。
 
 ### 64.2 正确的做法
 
@@ -2339,3 +2340,97 @@ prefill 的 1,600 tok/s 也不是 8K 长序列的口径。⇒ **两个数字本�
 2. 8K 源码负载单独建立它自己的基线（487 tok/s prefill、11.8 tok/s decode @3K 上下文），
    后续热专家收益只能与**这个**基线比；
 3. 命中率必须用**在该负载上重新抓的轨迹**统计。
+
+## 65. 按 README 声明 1,600 tok/s 的**原配置**原样复测：**2,449 tok/s**（2026-12-02）
+
+### 65.1 复测用的就是当时那一份配置（逐项核对，不是"差不多"）
+
+| 项 | 当时（`DS41F_PREFILL_RESULT_V2` §4） | 本次复测 |
+|---|---|---|
+| 启动 | `CED_REPLAY=1 PINW=600 MEMFRAC=0.28 bash /h/launch_pf1.sh` | 同（`TAG=pf1682`，之后换 `pf1682b` 复跑一次） |
+| 热配置 | `/h/probe/xts_env` 27 项（`MOE_FP8=1 / FAST_BLK32=1 / MLA_2PASS=1 / MOE_FUSED_QUANT=1 / BIG_EXPERT_MM=1 / RESIDENT_LAYERS=2 / RESIDENT_RESERVE_GB=6.0 / …`） | **逐字照抄**这 27 项（旧文件备份为 `xts_env.bak_20261202`） |
+| 缓存 | `--disable-radix-cache`（在 `run_qsa_ds41f.sh:17` 里自带） | 同，日志每条请求 `#cached-token: 0` |
+| CED | `--enable-decoder-swa-bounded-replay`（`CED_REPLAY=1` 带入） | 同，日志 `enable_decoder_swa_bounded_replay: True` |
+| 显存/KV | `full_token = 3,036,160`、`[resident] L=0, L=10` | **完全一致**（日志 `full_token=3036160`、`[resident] cached encoder L=0/L=10`） |
+
+⇒ 连 KV 预算都逐字节一致，**可以判定复测就是当时那台/那份口径**。
+
+### 65.2 结果：**没有退化，反而快 1.46×**
+
+`python3.10 /h/bench_prefill.py --ids /h/ids_20k.json --len 8192 --repeat 3 --port 31010`
+（`max_new_tokens=1`、`ignore_eos`、`/generate`、wall clock 端到端）：
+
+| 次数 | 配置 | cold（首请求，含 Triton 编译） | warm 中位 | tok/s |
+|---|---|---:|---:|---:|
+| 第 1 次启动 | `pf1682` | 61.00 s | **3.38 s** | **2,426** |
+| 第 2 次启动 | `pf1682b` | 63.09 s | **3.35 s** | **2,449** |
+
+⇒ 结案报告记的是 `4.84 s / 1,682 tok/s`（`RES=2`）与 `5.05 s / 1,617`（`RES=0`）；
+本次同配置 **3.35 s / 2,449 tok/s**。**prefill 没有退化**，比当时快 1.46×。
+（可能是 tag 之后落地的 `FAST_BLK32_CACHE_BF16` 缓存 bf16 稠密权重 + `FAST_FP8_GEMV` 等
+decode 侧改动顺带加速了 prefill 的稠密 GEMM；GPU1 占用 61.7 GiB vs 当时 50.75 GiB，+11 GiB 与之相符。）
+
+### 65.3 顺带测出来的**真问题：tok/s 被"固定项"压死，长度口径不可互换**
+
+同一配置、同一 warm 状态，换 `--len`：
+
+| prompt tokens | e2e | tok/s |
+|---:|---:|---:|
+| 2,048 | 3.22 s | 636 |
+| 2,987 | 2.38 s | 1,252 |
+| 4,096 | 2.93 s | 1,400 |
+| 8,192 | 3.35 s | 2,449 |
+
+**非单调**（2,048 比 2,987 还慢）⇒ 单请求成本 ≈ **固定项 ~2.2–3.0 s** + 每 token ~0.10 ms。
+固定项就是「20 层专家权重全量物化」的 H2D（日志 `[xfer] calls=480 bytes=218.72 GiB`，
+218.72 GiB ÷ 3.35 s ≈ 65 GB/s，与 GPU 预填的 pinned 带宽相符），**与 prompt 长度基本无关**。
+⇒ 用短 prompt 测出的 tok/s 一定被固定项压低；反过来，**8,192 token 的 tok/s 不能外推到 3K**。
+
+### 65.4 同一长度、不同负载：源码负载比随机 ids 慢 1.7×
+
+`/h/probe/bench_code1.py`（**同一段 2,987 token 源码** + 中文总结指令，`max_new_tokens=1`，流式测 TTFT）：
+
+| 负载 | tokens | TTFT | tok/s |
+|---|---:|---:|---:|
+| `ids_20k.json` 前 2,987 | 2,987 | 2.38 s | 1,252 |
+| 源码 8K（`/h/probe/code8k.txt`） | 2,987 | **4.05 s** | **738** |
+
+⇒ 同长度纯文本负载差 **1.70×**。可解释项：路由不同 → `BIG_EXPERT_MM=1`（大专家整块 2D FP8 展开）
+命中的"大专家"个数不同；ids 池是真实语料随机切片，代码是另一套分布。
+**这解释了为什么我此前拿 487 tok/s 和 1,600 tok/s 对比毫无意义：不仅 prompt 长度不同，负载类型也不同。**
+⇒ 8K 源码负载的 prefill 基线从此记为 **~740 tok/s**（2,987 token / 4.05 s），decode 另记。
+
+### 65.5 数值同批复核（与计时同一次运行）
+
+`/h/probe/acc_check.py`：`prompt_tokens=46`、`cached_tokens=0`、
+输入 `Geography facts: … The capital of France is` → 输出 `' Paris'`，`logprob=-0.0105`。
+（`/h/bench_prefill.py` 只测时间，所以额外补了这一条，避免"快是因为算错了"。）
+
+### 65.6 复测中我自己造成的两个坑（记录以免再犯）
+
+1. **换 `xts_env` 时丢了 `CPU_ENGINE=1`** ⇒ `_engine_enabled()` 直接返回 False
+   （`tools/qfnmx_cpu_moe.py:521`，且还要求 `/h/probe/arm_engine` 存在），
+   decode 退回慢路径：日志 `[xt-dispatch] … engine_enabled=False`，步时 **4.5 → 10.6 s**，
+   并行 3 路时更到 **24.8 s/步**，`health` 一度跌到 000。
+   补回 `CPU_ENGINE=1` 后引擎重建 40 层（`[qfnmx engine] building layer=…` 40 条），
+   8 token 生成 `TTFT=4.05 s / wall=5.04 s` ⇒ **~141 ms/步（7 tok/s）**。
+   ⇒ 报告 §4 那份 27 项热配置**只够跑 prefill**；跑 decode 必须再加 `CPU_ENGINE=1`。
+2. **三次并发 bench 叠加**：第一次 30.9 s 的 TTFT 是排在两个未退出的客户端后面的排队时间，
+   不是 prefill 变慢。以后 bench 必须单条、确认无残留客户端（`ps -eo pid,args | grep bench_`）。
+
+### 65.7 顺带发现的运维风险（未解决，留给下一轮）
+
+- `PINW=600` 会 pin 约 **600 GiB**；加上 engram host table（96 GiB/层表）与权重，
+  主机 `used` 从启动时 569 GiB 涨到 **1,418 GiB**（`available` 830 GiB），
+  `majflt` **12.7 万次**（启动期丢掉 475 GiB checkpoint 页缓存后重读）。
+- 即"prefill 推荐配置"在同一台机器上跑 decode 余量只剩 800 GiB 左右，且实测 141 ms/步
+  比历史 88 ms/步慢 1.6×。**若要让 31010 同时服务 decode，应重新验 `PINW`**（0/200/600 三档），
+  这一轮没有做（需要再起服务，按纪律先离线算好预期再动）。
+
+### 65.8 结论
+
+1. **README 的 1,600 tok/s 没有退化**：原配置复测 **2,449 tok/s（T=8192）**；
+2. 我此前报的 **487 tok/s** 既有**配置差异**（当时是 pool-off 的 base 配置，无 `PINW`/`RESIDENT`），
+   也有**负载差异**（源码 > 随机 ids）；两者都不构成"退化"；
+3. **真正需要修正的是口径**：ds41f prefill 的 tok/s 强依赖 prompt 长度（固定 H2D 项 ~2.2–3 s）
+   与负载类型（路由 → 大专家展开），此后**必须同时报 `prompt_tokens` 与负载名**。
