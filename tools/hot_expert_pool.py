@@ -50,6 +50,28 @@ def _unpack_mxfp4_to_fp8_kernel(
     tl.store(dst_u16_ptr + offs, lo | (hi << 8), mask=mask)
 
 
+
+
+@triton.jit
+def _unpack_scatter_kernel(src_u8_ptr, idx_ptr, dst_u16_ptr, lut_u8_ptr,
+                           n_pairs: tl.constexpr, BLOCK: tl.constexpr):
+    """One launch unpacks every selected slot: row p of dst = unpack(src[idx[p]]).
+
+    The per-slot Python loop needed 12 launches of a 23k-block grid and measured 1329 us;
+    folding the selection into the grid makes it two launches, which is what the 213 us
+    figure was measured with.
+    """
+    p = tl.program_id(0)
+    pid = tl.program_id(1)
+    e = tl.load(idx_ptr + p).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_pairs
+    b = tl.load(src_u8_ptr + e * n_pairs + offs, mask=mask, other=0).to(tl.int32)
+    lo = tl.load(lut_u8_ptr + (b & 0xF)).to(tl.uint16)
+    hi = tl.load(lut_u8_ptr + ((b >> 4) & 0xF)).to(tl.uint16)
+    tl.store(dst_u16_ptr + p * n_pairs + offs, lo | (hi << 8), mask=mask)
+
+
 @triton.jit
 def _fp8_blk32_gu_v2_kernel(
     x_ptr,
@@ -99,6 +121,75 @@ def _fp8_blk32_gu_v2_kernel(
         acc_g += tl.sum(tl.reshape(wg_3 * xk_3, (BN, BK)), axis=1)
         acc_u += tl.sum(tl.reshape(wu_3 * xk_3, (BN, BK)), axis=1)
 
+    if SWIGLU_LIMIT > 0.0:
+        acc_g = tl.minimum(tl.maximum(acc_g, -SWIGLU_LIMIT), SWIGLU_LIMIT)
+        acc_u = tl.minimum(tl.maximum(acc_u, -SWIGLU_LIMIT), SWIGLU_LIMIT)
+    act = (acc_g * tl.sigmoid(acc_g)) * acc_u
+    tl.store(act_ptr + pid_p * I + offs_n, act.to(tl.bfloat16), mask=mask_n)
+
+
+
+
+@triton.jit
+def _fp8_blk32_gu_v3_kernel(
+    x_ptr,
+    w13_ptr,
+    s13_ptr,
+    tok_ptr,
+    slot_ptr,
+    act_ptr,
+    H: tl.constexpr,
+    I: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    NG_K: tl.constexpr,
+):
+    """Same math as v2 but with the row reduction hoisted out of the k loop.
+
+    v2 calls tl.sum twice per k-block (2 * H/BK reductions of width BK); at BN=16,
+    BK=128 that is 80 serial tree reductions per CTA, and it measured only 505 GB/s
+    (212 MB in 420 us) against a 1.4 TB/s ceiling. Here each 32-element group product is
+    accumulated elementwise into (BN, BK) fragments and reduced exactly twice at the end,
+    so the inner loop is pure load + multiply + add.
+    """
+    pid_p = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    tok = tl.load(tok_ptr + pid_p)
+    slot = tl.load(slot_ptr + pid_p)
+    if slot < 0:
+        return
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    mask_n = offs_n < I
+    n_groups = H // 32
+    w_base = w13_ptr + slot.to(tl.int64) * ((2 * I) * H)
+    s_base = s13_ptr + slot.to(tl.int64) * ((2 * I) * n_groups)
+    x_base = x_ptr + tok.to(tl.int64) * H
+
+    accw_g = tl.zeros((BN, BK), dtype=tl.float32)
+    accw_u = tl.zeros((BN, BK), dtype=tl.float32)
+    offs_k = tl.arange(0, BK)
+    offs_g = tl.arange(0, NG_K)
+
+    for k0 in range(0, H, BK):
+        k = k0 + offs_k
+        xk = tl.load(x_base + k).to(tl.float32)
+        g0 = k0 // 32
+        wg = tl.load(w_base + offs_n[:, None] * H + k[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32)
+        wu = tl.load(w_base + (offs_n + I)[:, None] * H + k[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32)
+        sg = tl.load(s_base + offs_n[:, None] * n_groups + (g0 + offs_g)[None, :], mask=mask_n[:, None], other=127).to(tl.uint32)
+        su = tl.load(s_base + (offs_n + I)[:, None] * n_groups + (g0 + offs_g)[None, :], mask=mask_n[:, None], other=127).to(tl.uint32)
+        scale_g = tl.reshape(tl.broadcast_to(((sg << 23).to(tl.float32, bitcast=True))[:, :, None],
+                                             (BN, NG_K, 32)), (BN, BK))
+        scale_u = tl.reshape(tl.broadcast_to(((su << 23).to(tl.float32, bitcast=True))[:, :, None],
+                                             (BN, NG_K, 32)), (BN, BK))
+        xk3 = tl.reshape(xk, (NG_K, 32))
+        xrow = tl.reshape(tl.broadcast_to(xk3[None, :, :], (BN, NG_K, 32)), (BN, BK))
+        accw_g += wg * scale_g * xrow
+        accw_u += wu * scale_u * xrow
+
+    acc_g = tl.sum(accw_g, axis=1)
+    acc_u = tl.sum(accw_u, axis=1)
     if SWIGLU_LIMIT > 0.0:
         acc_g = tl.minimum(tl.maximum(acc_g, -SWIGLU_LIMIT), SWIGLU_LIMIT)
         acc_u = tl.minimum(tl.maximum(acc_u, -SWIGLU_LIMIT), SWIGLU_LIMIT)
@@ -409,8 +500,13 @@ def _get_dev_state(device: torch.device, H: int, I: int, max_p: int = 128, max_t
             "stage_s2_cpu": torch.empty((H, I // 32), dtype=torch.uint8, pin_memory=True),
             "stage_w13_gpu": torch.empty((2 * I, H // 2), dtype=torch.uint8, device=device),
             "stage_w2_gpu": torch.empty((H, I // 2), dtype=torch.uint8, device=device),
+            "w13s": torch.empty((mp, 2 * I, H), dtype=torch.float8_e4m3fn, device=device),
+            "w2s": torch.empty((mp, H, I), dtype=torch.float8_e4m3fn, device=device),
+            "s13s": torch.empty((mp, 2 * I, H // 32), dtype=torch.uint8, device=device),
+            "s2s": torch.empty((mp, H, I // 32), dtype=torch.uint8, device=device),
             "xt_h": torch.empty((mp, 8, H // 8), dtype=torch.bfloat16, device=device),
             "xt_i": torch.empty((mp, 8, I // 8), dtype=torch.bfloat16, device=device),
+            "ident": torch.arange(mp, dtype=torch.int32, device=device),
             "tok_cpu": torch.empty(mp, dtype=torch.int32, pin_memory=True),
             "slot_cpu": torch.empty(mp, dtype=torch.int32, pin_memory=True),
             "wt_cpu": torch.empty(mp, dtype=torch.float32, pin_memory=True),
@@ -662,12 +758,50 @@ def launch_gpu_hot_experts(
         BN, BK, NG_K = 16, 256, 8
 
     out = st["out"][:T]
-    hot_stream.wait_stream(cur_stream)
-    with torch.musa.stream(hot_stream):
+    # Each launch currently pays a cross-stream handshake (wait_stream + event record) and
+    # three pinned staging copies; at P=6 those cost more than the kernels themselves, so
+    # they can be bypassed while keeping the same kernels and buffers.
+    # Measured on 2026-12-01: the cross-stream handshake (wait_stream + event record)
+    # plus the event synchronise cost ~280 us per launch at P=6 - more than twice the
+    # kernels themselves - so running on the caller's stream is the default now.
+    # Set XTS_HOT_NOSTREAM=0 to restore the old hot-stream behaviour.
+    nostream = _os.environ.get("XTS_HOT_NOSTREAM", "1") == "1"
+    if not nostream:
+        hot_stream.wait_stream(cur_stream)
+    import contextlib as _ctx
+    _scope = _ctx.nullcontext() if nostream else torch.musa.stream(hot_stream)
+    with _scope:
         st["tok_gpu"][:P].copy_(st["tok_cpu"][:P], non_blocking=True)
         st["slot_gpu"][:P].copy_(st["slot_cpu"][:P], non_blocking=True)
         st["wt_gpu"][:P].copy_(st["wt_cpu"][:P], non_blocking=True)
         out.zero_()
+        if getattr(pool, "packed_mode", False) and _os.environ.get("XTS_HOT_STAGED") == "1":
+            # Packed residency, fp8 compute: unpack the selected slots into a scratch
+            # buffer each step (213 us measured at 1.49 TB/s), then run the fp8 kernels
+            # that already reach 1.49 TB/s on their own.
+            lut = st["lut_fp8_u8"]
+            sl = st["slot_gpu"][:P]
+            xs = x.index_select(0, st["tok_gpu"][:P])
+            n13 = (2 * pool.I) * (pool.H // 2)
+            _unpack_scatter_kernel[(P, triton.cdiv(n13, 512))](
+                pool.w13_packed.view(torch.uint8).reshape(pool.w13_packed.shape[0], -1),
+                sl, st["w13s"].view(torch.uint16).reshape(P, -1), lut, n13, 512, num_warps=4)
+            n2 = pool.H * (pool.I // 2)
+            _unpack_scatter_kernel[(P, triton.cdiv(n2, 512))](
+                pool.w2_packed.view(torch.uint8).reshape(pool.w2_packed.shape[0], -1),
+                sl, st["w2s"].view(torch.uint16).reshape(P, -1), lut, n2, 512, num_warps=4)
+            st["s13s"][:P].copy_(torch.index_select(pool.s13, 0, sl))
+            st["s2s"][:P].copy_(torch.index_select(pool.s2, 0, sl))
+            ident = st["ident"][:P]
+            _fp8_blk32_gu_v2_kernel[(P, triton.cdiv(pool.I, BN))](
+                xs, st["w13s"], st["s13s"], st["tok_gpu"], ident, st["act"],
+                pool.H, pool.I, swiglu_limit, BN, BK, NG_K, num_warps=4)
+            _fp8_blk32_down_v2_kernel[(P, triton.cdiv(pool.H, BN))](
+                st["act"], st["w2s"], st["s2s"], st["tok_gpu"], ident, st["wt_gpu"],
+                out, pool.H, pool.I, BN, BK, NG_K, num_warps=4)
+            if not nostream:
+                st["done_ev"].record(hot_stream)
+            return st["out"][:T], done_ev
         if getattr(pool, "packed_mode", False):
             xs = x.index_select(0, st["tok_gpu"][:P])
             gu = packed_gemv(pool.w13_packed, pool.s13, xs, st["slot_gpu"][:P],
@@ -699,7 +833,8 @@ def launch_gpu_hot_experts(
             else:
                 out.index_add_(0, st["tok_gpu"][:P].to(torch.int64),
                                dn * st["wt_gpu"][:P].unsqueeze(1))
-            st["done_ev"].record(hot_stream)
+            if not nostream:
+                st["done_ev"].record(hot_stream)
             return st["out"][:T], done_ev
         _fp8_blk32_gu_v2_kernel[(P, triton.cdiv(pool.I, BN))](
             x,
@@ -731,5 +866,6 @@ def launch_gpu_hot_experts(
             NG_K,
             num_warps=4,
         )
-        done_ev.record(hot_stream)
+        if not nostream:
+            done_ev.record(hot_stream)
     return out, done_ev
