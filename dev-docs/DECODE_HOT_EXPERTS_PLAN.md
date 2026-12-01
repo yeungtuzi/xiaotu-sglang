@@ -1419,3 +1419,38 @@ CPU 仍要算 3.4 个（且是最热的被挑走后的冷专家 ⇒ 单 pair 从
 2. 槽数：20 → **40 槽/层**（1600 槽 ≈ 27 GiB）或先 32 槽/层（14 GiB）压低风险；
 3. 仍沿用静态表（§36）+ `MAX_GPU ≥ K`；
 4. 验收改为"复用现有内核 + 池内集成"：`swaps=0`、`call` ≈0.2 ms、命中率 ≥ 表上界、步时 ≤56.5 ms。
+
+## 39. packed 槽实现完成，但**在 ds41f 形状上比 FP8 槽慢 2.2×**（2026-12-01，离线实测）
+
+### 39.1 实现
+
+`LayerHotPool(packed=...)` 两套槽并行存在（默认 FP8）：
+- packed 槽：`w13_packed (S,2I,H/2) uint8` + `w2_packed (S,H,I/2) uint8`，加载时**直接 H2D 4-bit 负载**（无解包）；
+- 计算：`packed_gemv`（LUT 解码在寄存器内，移植自 `patches/mxfp4_decode_gemv.py`）+ torch swiglu + `index_add_` 回填；
+- 全部仍在 `hot_stream` 上异步，静态表下零换入。
+
+### 39.2 正确性（`probe/hot_pool_packed_test.py`，GPU2，无服务）
+
+```
+pool packed_mode=True used_slots=2
+rel_err(max)=3.00e-03  rel_err(L2)=2.15e-03   |ref|max=2.99e+04   ALL PASS
+```
+
+### 39.3 性能（`probe/packed_vs_fp8.py`，P=6，T=1，同形状）
+
+| 模式 | 每次调用 | 字节 | 等效带宽 |
+|---|---:|---:|---:|
+| **FP8 槽（现有）** | **421.9 µs** | 212 MB | **503 GB/s** |
+| packed 槽（新） | 940.0 µs | 106 MB | **113 GB/s** |
+
+⇒ **packed 慢 2.2×**。原因不是搬运，而是 **LUT+FMA 的 ALU 密集路径**：
+每字节要查两次表（lo/hi）+ 两次 FMA + 一次 `exp2` 广播，
+在 `I=2304 / H=5120` 这种"每行很长"的形状上算力先耗尽（旧 patch 的 151 µs 是 qfn 的
+`N=1280,K=2560` 小形状，不能直接外推）。
+
+### 39.4 结论
+
+1. **热池继续用 FP8 槽**（1,122 GB/s/pair 已接近带宽地板），默认 `packed=False`；
+2. packed 槽保留为**显存受限时的备选**（17.7 MB/slot），要用就必须先做参数扫描
+   （BM/MB/warps、去掉 `exp2` 广播）把它拉到 ≥500 GB/s；
+3. 显存账：16 槽/层 = 22.7 GiB，启动后余量 39.4 GiB，**够用**，不需要为省显存牺牲速度。

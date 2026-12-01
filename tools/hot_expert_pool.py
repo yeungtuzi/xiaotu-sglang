@@ -154,6 +154,63 @@ def _fp8_blk32_down_v2_kernel(
 _DEV_STATE: Dict[str, dict] = {}
 
 
+
+_NIB_VALS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+             0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+_VT_CACHE: dict = {}
+
+
+def _vt(device) -> torch.Tensor:
+    key = str(device)
+    t = _VT_CACHE.get(key)
+    if t is None:
+        t = torch.tensor(_NIB_VALS, dtype=torch.float32, device=device)
+        _VT_CACHE[key] = t
+    return t
+
+
+@triton.jit
+def _packed_gemv_kernel(p_ptr, s_ptr, vt_ptr, x_ptr, e_ptr, o_ptr,
+                        K: tl.constexpr, N: tl.constexpr,
+                        BM: tl.constexpr, MB: tl.constexpr):
+    """out[slot, N] = x[slot, K] @ (mxfp4_packed[e[slot], N, K/2] dequant)^T.
+
+    Reads the packed 4-bit weights straight from VRAM and decodes them in registers
+    via a 16-entry LUT scaled by exp2(scale-127); no unpack pass, no global buffer.
+    """
+    slot = tl.program_id(0)
+    nb = tl.program_id(1)
+    e = tl.load(e_ptr + slot).to(tl.int64)
+    rn = nb * BM + tl.arange(0, BM)
+    acc = tl.zeros((BM,), dtype=tl.float32)
+    pbase = e * N * (K // 2) + rn * (K // 2)
+    sbase = e * N * (K // 32) + rn * (K // 32)
+    xb = x_ptr + slot * K
+    NG: tl.constexpr = MB // 16
+    for k0 in range(0, K // 2, MB):
+        rb = k0 + tl.arange(0, MB)
+        b = tl.load(p_ptr + pbase[:, None] + rb[None, :]).to(tl.int32)
+        sg = tl.load(s_ptr + sbase[:, None] + (k0 // 16 + tl.arange(0, NG))[None, :]).to(tl.int32)
+        mul_g = tl.exp2((sg - 127).to(tl.float32))
+        mul = tl.reshape(tl.broadcast_to(mul_g[:, :, None], (BM, NG, 16)), (BM, MB))
+        lo = tl.load(vt_ptr + (b & 0xF)) * mul
+        hi = tl.load(vt_ptr + ((b >> 4) & 0xF)) * mul
+        xe = tl.load(xb + 2 * rb).to(tl.float32)
+        xo = tl.load(xb + 2 * rb + 1).to(tl.float32)
+        acc += tl.sum(lo * xe[None, :] + hi * xo[None, :], axis=1)
+    tl.store(o_ptr + slot * N + rn, acc.to(tl.bfloat16))
+
+
+def packed_gemv(packed, scales, x_slots, eidx, N: int, K: int,
+                BM: int = 16, MB: int = 128) -> torch.Tensor:
+    """packed [S?, N, K/2] uint8 + scales [S?, N, K/32] uint8, x_slots [S, K] bf16,
+    eidx [S] int64 -> [S, N] bf16. Static shapes, no host sync."""
+    S = x_slots.shape[0]
+    o = torch.empty((S, N), dtype=torch.bfloat16, device=packed.device)
+    _packed_gemv_kernel[(S, triton.cdiv(N, BM))](
+        packed, scales, _vt(packed.device), x_slots, eidx, o, K, N, BM, MB, num_warps=4)
+    return o
+
 def _get_dev_state(device: torch.device, H: int, I: int, max_p: int = 128, max_t: int = 16) -> dict:
     k = str(device)
     st = _DEV_STATE.get(k)
@@ -208,6 +265,7 @@ class LayerHotPool:
         max_swap: int = 2,
         seed_experts: Optional[Sequence[int]] = None,
         seed_prior: int = 1,
+        packed: bool = False,  # measured 2.2x slower than fp8 slots at ds41f shapes
         static: bool = True,
     ):
         self.layer_id = layer_id
@@ -228,6 +286,10 @@ class LayerHotPool:
         self.w13_fp8 = torch.empty((num_slots, 2 * I, H), dtype=torch.float8_e4m3fn, device=device)
         self.s13 = torch.empty((num_slots, 2 * I, H // 32), dtype=torch.uint8, device=device)
         self.w2_fp8 = torch.empty((num_slots, H, I), dtype=torch.float8_e4m3fn, device=device)
+        # packed (4-bit) residency: half the VRAM of fp8 slots, decoded in-kernel
+        self.packed_mode: bool = bool(packed)
+        self.w13_packed = torch.empty((num_slots, 2 * I, H // 2), dtype=torch.uint8, device=device)
+        self.w2_packed = torch.empty((num_slots, H, I // 2), dtype=torch.uint8, device=device)
         self.s2 = torch.empty((num_slots, H, I // 32), dtype=torch.uint8, device=device)
 
         self.slot_of_expert: List[int] = [-1] * num_experts
@@ -270,6 +332,16 @@ class LayerHotPool:
 
         # Wait for any previous async H2D copy / unpack using the shared
         # pinned staging buffers before overwriting them on CPU.
+        if self.packed_mode:
+            # packed residency: straight H2D of the 4-bit payload + its e8m0 scales,
+            # no unpack pass and no fp8 slot buffer
+            self.w13_packed[slot].copy_(self.w13_cpu[expert_id], non_blocking=True)
+            self.w2_packed[slot].copy_(self.w2_cpu[expert_id], non_blocking=True)
+            self.s13[slot].copy_(self.s13_cpu[expert_id], non_blocking=True)
+            self.s2[slot].copy_(self.s2_cpu[expert_id], non_blocking=True)
+            self.expert_of_slot[slot] = expert_id
+            self.slot_of_expert[expert_id] = slot
+            return
         stream.synchronize()
         st["stage_w13_cpu"].copy_(self.w13_cpu[expert_id])
         st["stage_w2_cpu"].copy_(self.w2_cpu[expert_id])
@@ -383,7 +455,16 @@ def launch_gpu_hot_experts(
     T: int,
     swiglu_limit: float = 10.0,
 ) -> Tuple[torch.Tensor, torch.musa.Event]:
-    """Asynchronously enqueue coalesced FP8-blk32 GEMV on dedicated hot_stream."""
+    """Asynchronously enqueue the hot-expert GEMV on the dedicated hot_stream.
+
+    Two implementations share this entry point:
+      * fp8 slots (default): weights unpacked once at load, 35.4 MB/slot, measured
+        1,122 GB/s per pair at ds41f shapes;
+      * packed slots (``pool.packed_mode``): 4-bit payload decoded inside the kernel via
+        a 16-entry LUT, 17.7 MB/slot, but measured only 113 GB/s here - the LUT+FMA path
+        is ALU-bound at I=2304/H=5120, 2.2x slower than fp8. Kept for shapes where VRAM,
+        not time, is the binding constraint.
+    """
     P = len(gpu_toks)
     st = _get_dev_state(pool.device, pool.H, pool.I, max_p=P, max_t=T)
     cur_stream = torch.musa.current_stream()
@@ -408,6 +489,20 @@ def launch_gpu_hot_experts(
         st["slot_gpu"][:P].copy_(st["slot_cpu"][:P], non_blocking=True)
         st["wt_gpu"][:P].copy_(st["wt_cpu"][:P], non_blocking=True)
         out.zero_()
+        if getattr(pool, "packed_mode", False):
+            xs = x.index_select(0, st["tok_gpu"][:P])
+            gu = packed_gemv(pool.w13_packed, pool.s13, xs, st["slot_gpu"][:P],
+                             2 * pool.I, pool.H)
+            g, u = gu[:, :pool.I], gu[:, pool.I:]
+            g = torch.clamp(g, -swiglu_limit, swiglu_limit)
+            u = torch.clamp(u, -swiglu_limit, swiglu_limit)
+            act = (g * torch.sigmoid(g)) * u
+            dn = packed_gemv(pool.w2_packed, pool.s2, act, st["slot_gpu"][:P],
+                             pool.H, pool.I)
+            out.index_add_(0, st["tok_gpu"][:P].to(torch.int64),
+                           dn * st["wt_gpu"][:P].unsqueeze(1))
+            st["done_ev"].record(hot_stream)
+            return st["out"][:T], done_ev
         _fp8_blk32_gu_v2_kernel[(P, triton.cdiv(pool.I, BN))](
             x,
             pool.w13_fp8,
