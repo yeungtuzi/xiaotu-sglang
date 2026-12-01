@@ -265,7 +265,7 @@ class LayerHotPool:
         max_swap: int = 2,
         seed_experts: Optional[Sequence[int]] = None,
         seed_prior: int = 1,
-        packed: bool = False,  # measured 2.2x slower than fp8 slots at ds41f shapes
+        packed: bool = True,  # mxfp4 residency: half the VRAM, so 2x the slots per GiB
         static: bool = True,
     ):
         self.layer_id = layer_id
