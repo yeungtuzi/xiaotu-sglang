@@ -237,6 +237,46 @@ def _fused_act_scatter(gu, out, tok, wt, I: int, H: int, lim: float, stream):
 
 
 @triton.jit
+def _packed_gemv_join_kernel(p_ptr, s_ptr, x_ptr, e_ptr, o_ptr,
+                             K: tl.constexpr, N: tl.constexpr, BM: tl.constexpr,
+                             NB: tl.constexpr):
+    """Join-tree variant: assemble all eight nibbles of a word into one vector.
+
+    NB words are processed per iteration (NB*8 elements = 32 when NB=4, exactly one MXFP4
+    scale block), so the multiply and the reduction happen once per 32 elements instead of
+    four times per word. x must be laid out as (K/8, 8) with the last axis permuted by
+    _JOIN_PERM so that it lines up with the order nested tl.join produces.
+    """
+    slot = tl.program_id(0)
+    nb = tl.program_id(1)
+    e = tl.load(e_ptr + slot).to(tl.int64)
+    rn = nb * BM + tl.arange(0, BM)
+    acc = tl.zeros((BM,), dtype=tl.float32)
+    pbase = (e * N * (K // 8) + rn * (K // 8)).to(tl.int32)
+    sbase = (e * N * (K // 32) + rn * (K // 32)).to(tl.int32)
+    TB: tl.constexpr = K // 8
+    xb = x_ptr + slot * (8 * TB)
+    for k0 in range(0, K // 8, NB):
+        w = tl.load(p_ptr + pbase[:, None] + (k0 + tl.arange(0, NB))[None, :]).to(tl.int32)
+        t0 = _deq_e2m1(w & 0xF)
+        t1 = _deq_e2m1((w >> 4) & 0xF)
+        t2 = _deq_e2m1((w >> 8) & 0xF)
+        t3 = _deq_e2m1((w >> 12) & 0xF)
+        t4 = _deq_e2m1((w >> 16) & 0xF)
+        t5 = _deq_e2m1((w >> 20) & 0xF)
+        t6 = _deq_e2m1((w >> 24) & 0xF)
+        t7 = _deq_e2m1((w >> 28) & 0xF)
+        j = tl.join(tl.join(tl.join(t0, t1), tl.join(t2, t3)),
+                    tl.join(tl.join(t4, t5), tl.join(t6, t7)))
+        nib = tl.reshape(j, (BM, NB * 8))
+        # x tile for the same 32 elements, already in the join order
+        xt = tl.load(xb + k0 * 8 + tl.arange(0, NB * 8)).to(tl.float32)
+        mul = tl.load(s_ptr + sbase + (k0 // 4))
+        acc += tl.sum(nib * xt[None, :], axis=1) * mul
+    tl.store(o_ptr + slot * N + rn, acc.to(tl.bfloat16))
+
+
+@triton.jit
 def _packed_gemv_kernel(p_ptr, s_ptr, vt_ptr, x_ptr, e_ptr, o_ptr,
                         K: tl.constexpr, N: tl.constexpr,
                         BM: tl.constexpr, MB: tl.constexpr, XCOAL: tl.constexpr = 0,
@@ -306,6 +346,9 @@ def _packed_gemv_kernel(p_ptr, s_ptr, vt_ptr, x_ptr, e_ptr, o_ptr,
     tl.store(o_ptr + slot * N + rn, acc.to(tl.bfloat16))
 
 
+_JOIN_PERM = [0, 4, 2, 6, 1, 5, 3, 7]
+
+
 def _xt8_into(buf, x_slots):
     """Copy (P, K) into the preallocated (P, 8, K//8) buffer, no allocation.
 
@@ -314,7 +357,8 @@ def _xt8_into(buf, x_slots):
     allocated once in _get_dev_state and reused.
     """
     p, k = x_slots.shape
-    buf[:p].copy_(x_slots.view(p, k // 8, 8).transpose(1, 2))
+    perm = torch.tensor(_JOIN_PERM, device=x_slots.device)
+    buf[:p].copy_(x_slots.view(p, k // 8, 8).index_select(2, perm).transpose(1, 2))
     return buf
 
 
@@ -328,6 +372,16 @@ def packed_gemv(packed, scales, x_slots, eidx, N: int, K: int, x_pre_t=None,
     """
     S = x_slots.shape[0]
     o = torch.empty((S, N), dtype=torch.bfloat16, device=packed.device)
+    mode = _os.environ.get("XTS_HOT_GEMV", "v1")
+    if mode == "join":
+        # x must be in the join order: (S, 8, K//8) with the last 8 permuted
+        if x_pre_t is None:
+            x_pre_t = _xt8_into(torch.empty((S, 8, K // 8), dtype=torch.bfloat16,
+                                            device=packed.device), x_slots)
+        _packed_gemv_join_kernel[(S, triton.cdiv(N, BM))](
+            packed.view(torch.int32), scales, x_pre_t, eidx, o, K, N, BM, 4,
+            num_warps=warps)
+        return o
     _packed_gemv_kernel[(S, triton.cdiv(N, BM))](
         packed.view(torch.int32), scales, _vt(packed.device), x_slots, eidx, o,
         K, N, BM, MB, num_warps=warps)
