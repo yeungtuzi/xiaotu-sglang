@@ -1989,3 +1989,38 @@ fp16 位构造那版在 Triton 内仍返回 NaN（同样的位型在 torch 里�
 现在的解包是"每元素：取字节 → 取 nibble → 4 次 where 选 2 的幂 → 乘 scale → FMA"，约 10 条指令/元素。
 按 `K//8` 正确索引后每个 int32 承载 8 个元素，可以做到 **1 条 load 出 8 个、8 个元素共用 1 次
 scale**，理论指令数降到 1/8 ⇒ 984 µs → 约 150–200 µs，即真正快于 fp8 槽。这是下一阶段的攻坚点。
+
+## 55. 用解析测试发现两个真 bug（2026-12-01）
+
+### 55.1 新的验证工具：解析式测试（比随机参考强得多）
+
+`probe/packed_gemv_analytic_test.py`：
+- payload 全填 `0x22`（低/高 nibble 都解出 **恰好 1.0**）⇒ 期望值 = `Σ_k scale(k)·x[k]`，无解包误差；
+- scale 在 32 元素块内恒等、**块间取 2^(b mod 5)** ⇒ 任何块索引错误都会暴露
+  （之前 `hot_pool_packed_test.py` 用常数 scale，**看不见** scale 索引 bug）。
+
+### 55.2 修掉的 bug ①：scale 块索引少了一半
+
+```python
+sg = tl.load(s_ptr + sbase[:,None] + (k0 // 8 + arange(NG))[None,:])   # ← 错
+```
+`k0` 是 **int32 字**索引，4 个字 = 32 个元素 = 一个 MXFP4 块 ⇒ 应为 `k0 // 4`。
+改成 `k0//4` 后单行结果从 `175.0`（错）变成 `212.0`（参考 212.49，bf16 舍入）⇒ 修复确认。
+
+### 55.3 未解决但已定位：Triton 的 fragment 累加 + reduce **只写部分输出**
+
+解析测试显示 NaN/inf 呈"部分行/列未写入"分布（`torch.empty` 的垃圾值），
+例如 w13：`per-slot bad: [0, 726, 806, 532, 971, 0]`，首个坏点 `(slot=1, col=2091)`。
+
+这正是 `tools/fp8_gemv_tl.py` 记录过的 MUSA 缺陷（fragment 累加器 + `T.reduce_sum` 只写回部分行），
+**现在在 packed 路径上同样复现**。⇒ 之前"packed 内核 rel 3.0e-3 已验证"的结论
+**只在 2 个 slot、常数 scale 的测试下成立**，不能算通过。
+
+### 55.4 结论与下一步
+
+1. Triton 的 reduce formulation 在此平台不可靠 ⇒ **packed 必须走 TileLang 的 mma formulation**
+   （已验数值 rel 1.9e-3，不依赖 reduce）；
+2. TileLang 版当前的 1,180 µs 来自逐元素解码；下一轮把解码改成
+   **kb=32（一个 scale 块）+ (k,n) 转置 shared 拷贝**，让解码循环的 lane 沿 n 连续，
+   并把 scale 乘法提到累加器；
+3. 所有结论必须同时过"解析测试 + 随机测试"，只有时间没有数值的结果一律不采纳。

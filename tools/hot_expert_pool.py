@@ -216,7 +216,9 @@ def _packed_gemv_kernel(p_ptr, s_ptr, vt_ptr, x_ptr, e_ptr, o_ptr,
     for k0 in range(0, K // 8, MB):
         rb = k0 + tl.arange(0, MB)
         w = tl.load(p_ptr + pbase[:, None] + rb[None, :]).to(tl.int32)
-        sg = tl.load(s_ptr + sbase[:, None] + (k0 // 8 + tl.arange(0, NG))[None, :]).to(tl.int32)
+        # k0 counts int32 words and four words make one 32-element MXFP4 block, so the
+        # block index is k0 // 4 - it was k0 // 8, which read the wrong half of the scales.
+        sg = tl.load(s_ptr + sbase[:, None] + (k0 // 4 + tl.arange(0, NG))[None, :]).to(tl.int32)
         mul_g = tl.exp2((sg - 127).to(tl.float32))
         mul = tl.reshape(tl.broadcast_to(mul_g[:, :, None], (BM, NG, 4)), (BM, MB))
         xk = 8 * (k0 + tl.arange(0, MB))
