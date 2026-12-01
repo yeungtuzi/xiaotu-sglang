@@ -2237,3 +2237,30 @@ GPU 0 has a total capacity of 79.91 GiB of which 200.60 MiB is free.
 `--mem-fraction-static 0.18`（≈14.4 GiB KV），`--chunked-prefill-size 4096`，
 热池 budget 保持 800（16 槽/层）；若仍 OOM 则降到 640（13–17 槽/层，10.9 GiB→仍 fp8 为 21.8 GiB… 实为 21.8→17.5 GiB）。
 目标数据：`[hot-stats]` 的命中率、prefill 的 TTFT、decode 的 tok/s。
+
+## 61. 8K 源码负载首测：命中率只有 5%，表与工作负载不匹配（2026-12-01）
+
+### 61.1 真实数据（decode-only 池已生效，T=1）
+
+```
+[hot-stats] calls=1800 pairs=12720 hits=708 (5.6%) gpu_pairs_last=1 T=1 swaps=0
+```
+
+- **命中率 3.8% → 5.6%**（累积），与"表里 20 槽 / 384 专家 ≈ 5.2%"几乎相等
+  ⇒ 命中来自随机重合，**不是真命中**；
+- `gpu_pairs_last` 多数为 0–1（6 对里只搬 0–1 个上 GPU）；
+- decode **10.8–11.2 tok/s**（≈90 ms/step），TTFT **40.3 s**（2987 token ⇒ 74 tok/s）。
+
+### 61.2 结论
+
+1. **`hot20b.xtup` 不能用于这条负载**：它是从早先"6 个请求、同一批 prompt、约 289 token"
+   的 dump 上统计出来的（用户早已指出不可信）。8K 源码总结是完全不同的路由分布，
+   表里的热专家几乎不出现在这条负载里。
+2. **decode 11 tok/s 不能说明热专家方案的好坏**——它主要是"5% 命中 + 大量 Python 簿记"的结果。
+3. **prefill 40 s 是新的退化**（此前同配置 6.27 s、更早 1.87 s），必须在池关闭下复测才能定位。
+
+### 61.3 下一步（顺序固定）
+
+1. **在池关闭下复测**同一条 8K 负载 ⇒ 拿到 prefill 与 decode 的干净基线（此前 1,600 tok/s / 69 ms）；
+2. **针对这条负载重新抓路由**（`XIAOTU_ROUTING_DUMP`，跑同一批 8K 源码请求）⇒ 用新 dump 生成表；
+3. 用新表复测命中率与 decode 速度，判据：命中率 >50%、decode ≈100 tok/s（带宽比 3× CPU）。
