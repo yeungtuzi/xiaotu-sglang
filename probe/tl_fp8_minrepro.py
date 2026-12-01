@@ -63,6 +63,44 @@ def dequant_gemm(n: int, k: int, bn: int = 64, kb: int = 32):
     return factory()
 
 
+def dequant_gemm_global(n: int, k: int, bn: int = 64, kb: int = 32):
+    """Same maths, but the fp8 tile is read straight from global memory into the
+    dequant loop - no fp8 shared buffer (the fp8 shared layout emitted an
+    "unknown matrix layout for swizzle" warning, so it is the prime suspect)."""
+    nkb = k // kb
+
+    @tilelang.jit(out_idx=[-1])
+    def factory():
+        @T.prim_func
+        def main(
+            X: T.Tensor((M_PAD, k), "bfloat16"),
+            W: T.Tensor((n, k), "float8_e4m3"),
+            S: T.Tensor((n // 32, nkb), "float32"),
+            Out: T.Tensor((M_PAD, n), "bfloat16"),
+        ):
+            with T.Kernel(T.ceildiv(n, bn), threads=THREADS) as bx:
+                acc = T.alloc_fragment((M_PAD, bn), "float32")
+                x_s = T.alloc_shared((M_PAD, kb), "bfloat16")
+                w_d = T.alloc_shared((bn, kb), "bfloat16")
+                s_s = T.alloc_shared((bn // 32,), "float32")
+                T.clear(acc)
+                for ko in T.Pipelined(nkb, num_stages=2):
+                    T.copy(X[0:M_PAD, ko * kb:ko * kb + kb], x_s)
+                    for _j in T.Parallel(bn // 32):
+                        s_s[_j] = S[bx * bn // 32 + _j, ko]
+                    for i, j in T.Parallel(bn, kb):
+                        w_d[i, j] = (
+                            W[bx * bn + i, ko * kb + j].astype("float32") * s_s[i // 32]
+                        ).astype("bfloat16")
+                    T.gemm(x_s, w_d, acc, transpose_B=True)
+                for i, j in T.Parallel(M_PAD, bn):
+                    Out[i, bx * bn + j] = acc[i, j].astype("bfloat16")
+
+        return main
+
+    return factory()
+
+
 def run_case(name, kern, xs, wq, sk, refs, dev):
     xp = [torch.zeros(M_PAD, xs[0].shape[1], dtype=torch.bfloat16) for _ in range(2)]
     for i in range(2):
@@ -96,6 +134,7 @@ def main() -> int:
     refs = [(x.double() @ w64.t()).float() for x in xs]
 
     run_case("dequant+bf16gemm", dequant_gemm(N, k), xs, wq, sk.float(), refs, dev)
+    run_case("dequant-global", dequant_gemm_global(N, k), xs, wq, sk.float(), refs, dev)
     return 0
 
 
