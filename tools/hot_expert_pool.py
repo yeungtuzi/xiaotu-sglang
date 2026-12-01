@@ -19,6 +19,8 @@ Design:
 """
 from __future__ import annotations
 
+import os as _os
+
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -535,6 +537,10 @@ def launch_gpu_hot_experts(
             act = (g * torch.sigmoid(g)) * u
             dn = packed_gemv(pool.w2_packed, pool.s2, act, st["slot_gpu"][:P],
                              pool.H, pool.I)
+            if _os.environ.get("XTS_HOT_DEBUG") == "1":  # diagnostic only
+                print(f"[hot-dbg] P={P} gu={gu.abs().max().item():.4g} "
+                      f"act={act.abs().max().item():.4g} dn={dn.abs().max().item():.4g} "
+                      f"wt={st['wt_gpu'][:P].tolist()}", flush=True)
             out.index_add_(0, st["tok_gpu"][:P].to(torch.int64),
                            dn * st["wt_gpu"][:P].unsqueeze(1))
             st["done_ev"].record(hot_stream)

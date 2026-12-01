@@ -51,6 +51,9 @@ def diag(pool, xp, P=6):
           "s13 absmax", pool.s13.abs().max().item(), flush=True)
     gu = hep.packed_gemv(pool.w13_packed, pool.s13, xp[:P], eidx, 2 * pool.I, pool.H)
     g, u = gu[:, :pool.I], gu[:, pool.I:]
+    LIM = 10.0  # swiglu_limit, as the pool path applies it
+    g = torch.clamp(g, -LIM, LIM)
+    u = torch.clamp(u, -LIM, LIM)
     act = (g * torch.sigmoid(g)) * u
     dn = hep.packed_gemv(pool.w2_packed, pool.s2, act, eidx, pool.H, pool.I)
     ref_out(pool, "packed", xp, P)
