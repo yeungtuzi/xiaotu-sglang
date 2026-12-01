@@ -129,3 +129,80 @@ def mxfp4_gemv_batched(x: torch.Tensor, packed: torch.Tensor, scales: torch.Tens
         out.copy_(out_t)
         return out
     return out_t
+
+
+# ---------------------------------------------------------------------------
+# MMA formulation (the only one validated as numerically sound on MUSA)
+# ---------------------------------------------------------------------------
+def _mma_kernel(n: int, k: int, bn: int, kb: int = 64, m_pad: int = 16,
+                threads: int = 128, stages: int = 3):
+    """out[0, n] = x[0, k] @ W[n, k].T with W stored as mxfp4 (packed uint8 + e8m0).
+
+    Same skeleton as tools/fp8_gemv_tl.py::_mma_kernel, which is the only formulation
+    in that module that writes back every row on MUSA - a fragment accumulator with
+    T.reduce_sum silently drops rows (row 0 and everything past the first warp came
+    back wrong in probe/tl4_diag4.py). Here the packed bytes are decoded straight into
+    a bf16 shared tile and handed to T.gemm; x is padded to m_pad rows so the MMA has a
+    legal shape and row 0 carries the answer.
+    """
+    nkb = k // kb
+    nb_byte = kb // 2
+    nblk_s = kb // 32
+
+    @tilelang.jit(out_idx=[-1])
+    def build():
+        @T.prim_func
+        def main(
+            X: T.Tensor((m_pad, k), "bfloat16"),
+            P: T.Tensor((n, k // 2), "uint8"),
+            S: T.Tensor((n // 32, k // 32), "uint8"),
+            Out: T.Tensor((1, n), "bfloat16"),
+        ):
+            with T.Kernel(T.ceildiv(n, bn), threads=threads) as bx:
+                acc = T.alloc_fragment((m_pad, bn), "float32")
+                part = T.alloc_fragment((m_pad, bn), "float32")
+                x_s = T.alloc_shared((m_pad, kb), "bfloat16")
+                w_s = T.alloc_shared((kb, bn), "bfloat16")
+                p_s = T.alloc_shared((bn, nb_byte), "uint8")
+                sg_s = T.alloc_shared((bn // 32, nblk_s), "uint8")
+                T.clear(acc)
+                for kk in T.Pipelined(nkb, num_stages=stages):
+                    T.copy(X[0, kk * kb], x_s)
+                    # bulk, vectorisable copies first: one contiguous 32-byte row per
+                    # output row. Decoding straight from global (the previous version)
+                    # was 41 ms/launch because the i//2 index defeats vectorisation.
+                    T.copy(P[bx * bn, kk * nb_byte], p_s)
+                    T.copy(S[bx * bn // 32, kk * nblk_s], sg_s)
+                    for i, j in T.Parallel(kb, bn):
+                        by = p_s[j, i // 2].astype("int32")
+                        nib = (by >> ((i % 2) * 4)) & 0xF
+                        m = nib & 0x7
+                        mag = T.if_then_else(
+                            m == 0, T.float32(0.0),
+                            T.if_then_else(
+                                m == 1, T.float32(0.5),
+                                (T.float32(1.0) + T.float32(0.5) * (m & 1).astype("float32"))
+                                * T.exp2((m >> 1).astype("float32") - T.float32(1.0))))
+                        sgn = T.if_then_else((nib & 0x8) != 0, T.float32(-1.0), T.float32(1.0))
+                        e = sg_s[j // 32, i // 32]
+                        w_s[i, j] = (mag * sgn * T.exp2(e.astype("float32") - T.float32(127.0))).astype("bfloat16")
+                    T.clear(part)
+                    T.gemm(x_s, w_s, part)
+                    for i, j in T.Parallel(m_pad, bn):
+                        acc[i, j] += part[i, j]
+                for j in T.Parallel(bn):
+                    Out[0, bx * bn + j] = acc[0, j].astype("bfloat16")
+
+        return main
+
+    return build()
+
+
+def mxfp4_gemv_mma(x_bf16: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor,
+                   bn: int = 128, kb: int = 64, stages: int = 3) -> torch.Tensor:
+    """x [1, k] bf16, packed [n, k//2] uint8, scales [n//32, k//32] uint8 -> [1, n] bf16."""
+    n = packed.shape[0]
+    k = x_bf16.shape[1]
+    x_pad = torch.zeros(16, k, dtype=x_bf16.dtype, device=x_bf16.device)
+    x_pad[0] = x_bf16[0]
+    return _mma_kernel(n, k, bn, kb, stages=stages)(x_pad, packed.contiguous(), scales.contiguous())

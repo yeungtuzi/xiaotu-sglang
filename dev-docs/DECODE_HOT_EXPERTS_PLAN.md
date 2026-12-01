@@ -1821,3 +1821,45 @@ row 32..35: out [-203.0, -612.0, -576.0, 724.0]     ref [-648.14, 645.9, -255.77
 把 `tools/fp8_gemv_tl.py::_mma_kernel` 的写法搬过来：`x` 复制到 `m_pad=16` 行、
 `T.gemm` 代替「累加器 + reduce_sum」，解包仍用本模块的位构造，输出取第 0 行。
 这是该模块里**唯一被验证数值正确**的 formulation，也是最可能同时拿到带宽的。
+
+## 51. TileLang MMA 版：**数值已验证通过**，性能被"解包循环向量化"卡住（2026-12-01）
+
+### 51.1 数值：通过
+
+`probe/mxfp4_tl_mma_test.py`（随机 payload + 随机 scale，对比 fp32 参考）：
+
+```
+n=  128 k=  512 bn=128 kb=64 st=1: rel_max=1.88e-03  rel_L2=1.57e-03  OK
+n=  128 k=  512 bn=128 kb=64 st=3: rel_max=1.87e-03  rel_L2=1.51e-03  OK
+n= 4608 k= 5120 bn=128 kb=64 st=1: rel_max=1.83e-03  rel_L2=1.65e-03  OK
+n= 4608 k= 5120 bn=128 kb=64 st=3: rel_max=3.72e-03  rel_L2=1.68e-03  OK
+ALL PASS
+```
+
+误差量级 = bf16 舍入，**与 SIMT 版的全错完全不同**：`T.gemm` formulation 绕开了 MUSA 的
+"fragment 累加器 + reduce_sum 只写部分行"缺陷。
+
+顺带纠正：此前 `mxfp4_tl_mma_test.py` 报的 rel≈1.0 是**测试自身的 bug**（`out[:, 0]` 取成了标量，
+再与整行广播比较），不是内核错；单点探针、均匀值、逐行、scale 块、累加完整性五项独立验证全部精确。
+
+### 51.2 性能：40 ms/launch（比 Triton 版还慢 70×）
+
+| 布局 | w13 (4608×5120) | w2 (5120×2304) |
+|---|---:|---:|
+| 直接从 global 解包 | 41.6 ms | 41.7 ms |
+| 先 `T.copy` 到 shared 再解包 | 44.7 ms | 45.0 ms |
+
+⇒ 瓶颈**不在读显存**（106 MB 应在 76 µs 内读完，实测慢 500×），而在
+`for i, j in T.Parallel(kb, bn)` 这段**逐元素解包循环**：
+
+1. `p_s[j, i // 2]` 的访问步长是 32 字节 ⇒ **32 路 bank conflict**；
+2. `if_then_else` 嵌套 + 每元素一次 `T.exp2` ⇒ 全 warp 分歧、无向量化。
+
+### 51.3 下一步（三条，按优先级）
+
+1. **改变 shared 布局**：`p_s` 存成 `(nb_byte, bn)`（转置拷贝），解包时按 `p_s[i//2, j]` 读，
+   `j` 连续 ⇒ 无 bank conflict；
+2. **去掉每元素 `exp2`**：把 `2^(s−127)` 提前算成 `(bn//32, nblk_s)` 的 float 表（每 block 一次），
+   再在解包循环里查表乘；
+3. **去掉 if_then_else 链**：`mag` 用查表（16 项）或纯算术 `m>=2` 的无分支写法，
+   并让 `T.Parallel` 覆盖连续 `(i, j)` 使写入 `w_s[i,j]` 向量化。
