@@ -3068,6 +3068,10 @@ def _engine_decode(
             )
             if len(hit_indices) == T * K:
                 run_cpu = False
+            elif _env("HOT_GPU_ONLY", "1") == "1":
+                # measurement mode: compute only the resident experts on the GPU and skip
+                # the CPU engine entirely (numbers are intentionally incomplete).
+                run_cpu = False
             else:
                 # Mask out GPU hits so xiaotu_moe skips them with zero memory reads
                 w_flat = b["wts"].reshape(-1)

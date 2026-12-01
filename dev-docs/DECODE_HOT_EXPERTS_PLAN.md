@@ -2203,3 +2203,37 @@ fp8 模式读 212 MB / 137 µs = **1.55 TB/s**（峰值 1.4 TB/s 的 110%…即�
 fp8 单层 GPU 段 257.7 µs（bs=1）比服务里观测的 0.82 ms/层小得多 ⇒
 服务里的每层 0.82 ms 主要是**同步/调度**而非 GPU 计算，与早期拆解一致
 （sync 0.82 ms vs call 0.35 ms 的量级关系仍成立，但 GPU 段实际只占 0.26 ms）。
+
+## 60. 决定接受 fp8 路径；8K 代码总结验证首跑撞上 prefill OOM（2026-12-01）
+
+用户裁定：packed 不再追平 fp8，**接受 fp8 路径**；接下来验证真实负载下的
+**热专家命中率**与 **GPU decode 速度**（8K 量级源码 + 总结请求，暂不进 CPU 解码段）。
+
+### 60.1 本轮做了什么
+
+- 新增 `XTS_HOT_GPU_ONLY=1`（`qfnmx_cpu_moe.py`）：命中集之外的对全部 mask，直接跳过 CPU 引擎
+  ⇒ 解码只走 GPU 热专家 + shared（数值不完整，仅用于测速）；
+- 新增 `XTS_HOT_STATS=1`（`hot_expert_pool.py`）：每 200 次调用打印
+  `[hot-stats] calls=… pool hits=h/t (x%) swaps=… used=…`；
+- 启动脚本 `run_gpu_only.sh`：生产配置 + fp8 热池（`hot20b.xtup`, budget 800 ⇒ 16 槽/层、21.8 GiB）
+  + `MAX_GPU=6:24` + GPU_ONLY + STATS，端口 31011，模型 `/data/models/deepseek-ai/DeepSeek-V4.1-Flash-1017`；
+- 8K 源码 prompt 由 `tools/hot_expert_pool.py` + `tools/qfnmx_cpu_moe.py` + 本计划文档拼接（24 034 字符）。
+
+### 60.2 结果：服务起来了，但 8K prefill OOM
+
+```
+[hot-pool] enabled: FP8+E8M0 slots=16/layer (~557 MiB/layer, ~21.8 GiB total), window=1024
+health: h=200
+Scheduler hit an exception ... deepseek_v4.py:4644 _forward_impl -> mhc.py:1905 hc_broadcast
+torch.OutOfMemoryError: MUSA out of memory. Tried to allocate 320.00 MiB.
+GPU 0 has a total capacity of 79.91 GiB of which 200.60 MiB is free.
+```
+
+⇒ `mem-fraction-static 0.28`（22.4 GiB KV）+ 21.8 GiB 热池 + 权重，把 8K 分块的 prefill 缓冲挤爆了。
+服务已按 PID 停干净（三卡 0 MiB）。
+
+### 60.3 下一跑的参数（已确定，未执行）
+
+`--mem-fraction-static 0.18`（≈14.4 GiB KV），`--chunked-prefill-size 4096`，
+热池 budget 保持 800（16 槽/层）；若仍 OOM 则降到 640（13–17 槽/层，10.9 GiB→仍 fp8 为 21.8 GiB… 实为 21.8→17.5 GiB）。
+目标数据：`[hot-stats]` 的命中率、prefill 的 TTFT、decode 的 tok/s。
