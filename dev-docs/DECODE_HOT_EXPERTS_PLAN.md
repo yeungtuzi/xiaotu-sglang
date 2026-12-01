@@ -812,3 +812,42 @@ bf16 之所以快，是因为 `torch.mm` 本身就是**厂商优化过的内核*
 ⇒ **真正的目标确定了**：写一个 **block-scale fp8 GEMM**（DeepGEMM 类），
 验收门槛 = 厂商 fp8 的水平（**≥500 TFLOPS @ prefill 形状**，bf16 兜底 316–402 TF），
 用在 prefill（算力受限），而不是 decode（带宽受限、FP8 无收益，见 §21）。
+
+## 23. prefill 上试验 fp8（厂商内核）：**1.82× 提速，但精度差一档**（2026-12-01）
+
+### 23.1 厂商 `_scaled_mm` 的接口事实（实测踩坑）
+
+- **scale 必须是 ndim-2 且 float32**：`scale_a=(M,1)`、`scale_b=(1,N)` 可用；
+  一维张量直接报 `Invalid scale tensor ndim 1`（muDNN `RunLt` 拒绝）；
+  bf16 的 scale 也会被 shim 拒（报 `must be float scalar or float tensor ... but got <numel>`）。
+- 即：**它支持"每行一个 scale"**（per-token 激活 / per-row 权重），不支持 per-tensor 以外的更细粒度。
+
+### 23.2 整层 GEMM 对照（M=2048，dense6 + shared3 + routed 6×3）
+
+| 路径 | 时间 | 算力 |
+|---|---:|---:|
+| bf16（当前生产路径） | **4.86 ms** | 287 TFLOPS |
+| **fp8 厂商内核（per-row scale）** | **2.68 ms** | **522 TFLOPS** |
+| 加速比 | **1.82×** | — |
+
+### 23.3 但精度差一档
+
+`probe/prefill_fp8_accuracy.py`（每算子与 bf16 路径对比，M=2048）：
+
+| op | rel_err | cos |
+|---|---:|---:|
+| wq_a / wq_b | 3.84e-2 / 3.12e-2 | 0.99929 |
+| wkv / wo_a / wo_b | 3.80e-2 / 3.67e-2 / 3.70e-2 | 0.99929 |
+| gate / shared_w1 / shared_w2 | 3.95e-2 / 3.92e-2 / 3.93e-2 | 0.99929 |
+
+⇒ 误差 **3.1–4.0e-2**，超过我方 2e-2 的门槛；cos 0.99929 说明方向对、幅度有偏。
+原因明确：**`_scaled_mm` 只给"每行一个 scale"**，而 DeepSeek 类模型用的是
+**per-token per-128-block** 的激活 scale（细 40 倍），所以误差被放大了约 3–4 倍。
+
+### 23.4 结论与两条路
+
+1. **算力收益真实**：1.82×（522 vs 287 TF），且权重以 fp8 常驻、字节也减半；
+2. **精度门槛不达标**（4e-2 vs 2e-2）：要么接受 4e-2 并做端到端质量验证（风险高，
+   因为 prefill 误差会沿 20 层累积），要么实现 **per-128-block 激活 scale 的 fp8 GEMM**
+   （DeepGEMM 类；厂商内核不给这个粒度）；
+3. 后者正是"自定义 kernel"的正当理由：目标 ≥500 TFLOPS 且误差 ≤1e-2。
