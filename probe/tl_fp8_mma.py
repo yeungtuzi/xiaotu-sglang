@@ -87,7 +87,8 @@ def build(n: int, k: int):
                     T.copy(WT[kb * KB, bx * BN], w_s)
                     for _i in T.Parallel(M_PAD):
                         xs_s[_i] = XS[_i, kb]
-                    T.copy(S[bx * BN // 32, kb], s_s)
+                    for _j in T.Parallel(BN // 32):
+                        s_s[_j] = S[bx * BN // 32 + _j, kb]
                     T.clear(part)
                     T.gemm(x_s, w_s, part)
                     for i, j in T.Parallel(M_PAD, BN):
