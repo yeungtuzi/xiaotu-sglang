@@ -2264,3 +2264,30 @@ GPU 0 has a total capacity of 79.91 GiB of which 200.60 MiB is free.
 1. **在池关闭下复测**同一条 8K 负载 ⇒ 拿到 prefill 与 decode 的干净基线（此前 1,600 tok/s / 69 ms）；
 2. **针对这条负载重新抓路由**（`XIAOTU_ROUTING_DUMP`，跑同一批 8K 源码请求）⇒ 用新 dump 生成表；
 3. 用新表复测命中率与 decode 速度，判据：命中率 >50%、decode ≈100 tok/s（带宽比 3× CPU）。
+
+## 62. 基线复测（池关闭）：decode 11.8 tok/s、TTFT 6.14 s —— 与开池的 11.2 几乎相同（2026-12-01）
+
+用**生产脚本**（`run_dec10_prod.sh` 派生，`XTS_HOT_EXPERTS_ACTIVE=0`、无 GPU_ONLY/STATS/DUMP、
+port 31012、mem-fraction 0.28）跑同一条 8K 源码负载，两次：
+
+| 轮次 | TTFT | 首个请求说明 | decode |
+|---|---:|---|---:|
+| 1 | 53.45 s | 含首次请求预热（cuda graph capture） | 11.1–11.9 tok/s |
+| 2 | **6.14 s** | 稳态 | **11.4–11.9 tok/s** |
+
+### 62.1 结论
+
+1. **热池不是 decode 变慢的原因**：开池 11.2 tok/s vs 关池 11.8 tok/s，差异在噪声内。
+   我上一轮"热路径吃掉 70 ms/step"的推断**撤回**。
+2. **prefill 与 decode 都低于历史基线**：历史 1,600 tok/s prefill（≈1.87 s）与 14.5 tok/s decode
+   （69 ms/step），现在分别是 **487 tok/s（6.14 s）** 与 **11.8 tok/s**。
+   prefill 慢 3.3×、decode 慢 1.23×，**与热池无关**，是环境/配置漂移。
+3. 三次独立测量（开池、关池、含预热）decode 都落在 11–12 tok/s ⇒ 当前机器状态就是这么慢，
+   在环境问题查清之前，**任何热专家命中率-性能对比都不可信**。
+
+### 62.2 待查的环境因素（按嫌疑排序）
+
+1. `XIAOTU_MOE_SPIN_IDLE_US=20000`（每层 spin 20 ms）与 `XIAOTU_MOE_THREADS=128`：
+   历史基线用的是 60 线程与不同 spin；40 层 × 固定延迟可直接吃掉几十 ms/step；
+2. CPU 侧：是否有其他进程占核/降频（对比历史时的 `nproc`/频率/负载）；
+3. `mem-fraction-static 0.28` 的 KV 池大小与当时的差异（影响 prefill 分块）。
