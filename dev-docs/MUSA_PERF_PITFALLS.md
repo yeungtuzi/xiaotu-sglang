@@ -471,3 +471,16 @@ ip -br addr show tun0                           # 应出现 200.125.x.x
 
 - **GPU2 实测**：1 字节小表 `v1`（16.5 KB L1 常驻）展开 64 专家 `w13` 耗时 **`3.72 ms`（605 GB/s，已打满 HBM 写墙）**；2 字节大表 `LUT2`（8.6 MB）因冲刷 L2 退化至 **`16.79 ms`（4.5× 更慢）**；纯位运算零表 `v6_arith` 因指令吞吐限制为 `5.37 ms`。⇒ 保持 `MOE_EXPAND=1`。
 - **常驻层显存帕累托前沿**：开启 `MOE_CHUNK_PF=1` + `TAIL_DENSE_MIN_HITS=256` 后，纯算法（`RES=0`）已达 **`1,617 tok/s`**（仅占 `33.9 GiB`）；`RES=2`（`+13.4 GiB`）达 **`1,665 tok/s`** 且保留 **`~30 GiB`** 给 `4×512K` KV + decode；`RES=6` 天花板为 **`1,739.5 tok/s`**（`74.4 GiB`，仅剩 `5.6 GiB`）；`RES=7`（`reserve=2.0 GiB`）会 OOM（`75.04 GiB` 分配后缺 `640 MiB`）。⇒ 生产保留 `RESIDENT_RESERVE_GB >= 6.0`，工程推荐 `MEMFRAC=0.28` + `RESIDENT_LAYERS=2`。
+
+## 29. `torch._scaled_mm` 的 scale 张量必须 contiguous（非连续切片会静默算错 29%）
+
+- **现象（实测 2026-12-01）**：把 K 按 128 分块、逐块调用 `_scaled_mm` 做累加，
+  结果与"同一批量化张量的精确反量化参考"差 **29%**（rel 0.29），但单独调用（整块 K）只差 1e-5。
+- **根因**：分块时传的是 `scale_a=xs[:, b:b+1]`（`xs` 形状 `(M, 40)`），
+  这是一个**行 stride = 40 的非连续视图**；muDNN 不报错，直接按连续内存解释 ⇒ scale 全错位。
+- **修法**：`scale_a=xs[:, b:b+1].contiguous()`（或事先把 scale 排成 `(nb, M)` 再逐块取）。
+  修完后同一路径 rel = **7.3e-6**。
+- **判据**：任何 `_scaled_mm` 的分块/多段调用，**先与"精确反量化参考"对拍**，
+  误差应 ≈1e-5；一旦看到 1e-1 量级，先查 scale 是否非连续（`.is_contiguous()`）。
+- 相关：`_scaled_mm` 只接受 **ndim-2、float32** 的 scale（1 维报 `Invalid scale tensor ndim 1`，
+  bf16 报 `must be float scalar or float tensor ... but got <numel>`）。

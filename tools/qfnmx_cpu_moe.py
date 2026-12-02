@@ -503,9 +503,12 @@ def _install_step_timing() -> None:
 # ---- CPU 引擎（xiaotu_moe，AVX-512 packed4）——J230：decode 的 CPU MoE 直接复用
 _ENGINES = {}
 _ENGINE_FAILED = set()
+_XT_DISPATCH_N = [0]
+_ENGINE_ORDER = []  # build order -> layer_id; removes the dump pointer ambiguity
 
 
 _ENGINE_ARM_FILE = "/h/probe/arm_engine"
+_ENGINE_ARM_STATE = {"armed": False, "next_check": 0.0}
 
 
 def _engine_enabled() -> bool:
@@ -517,10 +520,15 @@ def _engine_enabled() -> bool:
     """
     if _env("CPU_ENGINE", "0") != "1":
         return False
+    now = time.monotonic()
+    if now < _ENGINE_ARM_STATE["next_check"]:
+        return _ENGINE_ARM_STATE["armed"]
+    _ENGINE_ARM_STATE["next_check"] = now + 1.0
     try:
-        return os.path.exists(_ENGINE_ARM_FILE)
+        _ENGINE_ARM_STATE["armed"] = os.path.exists(_ENGINE_ARM_FILE)
     except OSError:
-        return False
+        _ENGINE_ARM_STATE["armed"] = False
+    return _ENGINE_ARM_STATE["armed"]
 
 
 _ROWIDX = {"src": None, "dev": None, "n": 0, "key": None}
@@ -551,10 +559,18 @@ def _row_index(rows, dev):
     return st["dev"][:n]
 
 
+def _is_target_moe_layer(layer) -> bool:
+    """True for target 40-layer ds41f routed MoE (E=384); False for draft/MTP stages (e.g. E=128)."""
+    w = getattr(layer, "w13_weight", None)
+    return w is not None and int(w.shape[0]) == 384
+
+
 def _layer_key(layer) -> int:
-    """稳定的层标识：优先 layer_id，否则用模块实例 id（每层一个 FusedMoE 实例）。"""
+    """稳定的层标识：target 层 (E=384) 保持 0..39；draft/其他层用 10000+layer_id 隔离。"""
     lid = getattr(layer, "layer_id", None)
-    return int(lid) if isinstance(lid, int) and lid >= 0 else id(layer)
+    if isinstance(lid, int) and lid >= 0:
+        return int(lid) if _is_target_moe_layer(layer) else (10000 + int(lid))
+    return id(layer)
 
 
 def _cache_limit() -> int:
@@ -2818,6 +2834,8 @@ def _get_engine(layer, layer_id: int):
 
     if "/h/xtu" not in sys.path:
         sys.path.insert(0, "/h/xtu")
+    print(f"[xtu-map] idx={len(_ENGINE_ORDER)} layer_id={layer_id}", flush=True)
+    _ENGINE_ORDER.append(int(layer_id))
     print(f"[qfnmx engine] building layer={layer_id} shapes w13={tuple(layer.w13_weight.shape)} dtype={layer.w13_weight.dtype}", flush=True)
     import xiaotu_moe as xm
     print(f"[qfnmx engine] imported variant={xm.__variant__}", flush=True)
@@ -2843,7 +2861,7 @@ def _get_engine(layer, layer_id: int):
     cfg.top_k = int(layer.top_k) if hasattr(layer, "top_k") else 6
     cfg.hidden_size = int(hidden)
     cfg.intermediate_size = int(inter)
-    cfg.max_batch_size = int(_env("ENGINE_MAX_BS", "32"))   # J234：decode 专用，scratch 越小越热
+    cfg.max_batch_size = int(_env("ENGINE_MAX_BS", "64"))   # J234：decode 专用，scratch 越小越热
     cfg.max_num_seqs = 256
     cfg.stride = 32
     cfg.group_min_len = 10
@@ -2851,7 +2869,13 @@ def _get_engine(layer, layer_id: int):
     cfg.groupN = 1
     cfg.groupK = 32
     cfg.activation_type = 0
-    print(f"[qfnmx engine] arrays s13u={tuple(s13u.shape)} s2u={tuple(s2u.shape)} cfg H={cfg.hidden_size} I={cfg.intermediate_size}", flush=True)
+    if _env("SWIGLU_CLAMP", "1") == "1":
+        cfg.swiglu_limit = float(
+            getattr(layer, "swiglu_clamp_limit", None)
+            or getattr(layer, "swiglu_limit", None)
+            or 10.0
+        )
+    print(f"[qfnmx engine] arrays s13u={tuple(s13u.shape)} s2u={tuple(s2u.shape)} cfg H={cfg.hidden_size} I={cfg.intermediate_size} swiglu_limit={getattr(cfg, 'swiglu_limit', 0.0)}", flush=True)
     eng = xm.MOE_MXFP4(
         cfg,
         np.ascontiguousarray(w13.view(torch.uint8).numpy()),
@@ -2881,7 +2905,164 @@ def _conv_bufs(T: int, H: int, K: int):
     return b
 
 
-def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
+_HOT_POOLS: dict = {}
+_HS = {"calls": 0, "pairs": 0, "hits": 0, "slots": 0}
+# Per-layer hot-expert plan from HOT_EXPERTS_TABLE: {layer: (num_slots, seed)}.
+# None = not computed yet, {} = no table configured (uniform fallback).
+_HOT_TABLE_PLAN = None
+
+
+def _hot_table_plan() -> dict:
+    """Load the XTUP pin table once and split a global slot budget per layer.
+
+    Falls back to an empty plan (uniform ``HOT_EXPERTS_PER_LAYER``, no seeds)
+    when no table is configured or the file is unusable, so a missing/stale
+    table degrades to the old behaviour instead of failing the server.
+    """
+    global _HOT_TABLE_PLAN
+    if _HOT_TABLE_PLAN is not None:
+        return _HOT_TABLE_PLAN
+    path = str(_env("HOT_EXPERTS_TABLE", "") or "")
+    if not path:
+        _HOT_TABLE_PLAN = {}
+        return _HOT_TABLE_PLAN
+    budget = int(_env("HOT_EXPERTS_BUDGET", "0") or 0)
+    min_slots = int(_env("HOT_EXPERTS_MIN_PER_LAYER", "1") or 1)
+    try:
+        from sglang.srt.layers.moe.hot_expert_table import (
+            allocate_slots,
+            per_layer_ranking,
+            read_table,
+        )
+
+        n_layers, entries = read_table(path)
+        ranking = per_layer_ranking(entries)
+        total = budget if budget > 0 else sum(len(v) for v in ranking.values())
+        slots = allocate_slots(ranking, n_layers, total, min_slots, priority=entries)
+        _HOT_TABLE_PLAN = {
+            layer: (slots[layer], list(ranking.get(layer, ()))[: slots[layer]])
+            for layer in range(n_layers)
+        }
+    except Exception as exc:  # noqa: BLE001 - never fail the server on a bad table
+        _HOT_TABLE_PLAN = {}
+        print(f"[qfnmx hot] WARN: pin table {path!r} unusable: {type(exc).__name__}: {exc}")
+    return _HOT_TABLE_PLAN
+
+
+def _get_hot_pool(layer, layer_id: int, device: torch.device, H: int, I: int):
+    """Lazily allocate the per-layer GPU hot-expert pool.
+
+    Slot count comes from the XTUP pin table when `HOT_EXPERTS_TABLE` is set
+    (per-layer, budget-split) and falls back to the uniform
+    `HOT_EXPERTS_PER_LAYER`. The table also seeds which experts occupy the pool
+    from step 0, instead of filling it first-come-first-served.
+    """
+    if not _is_target_moe_layer(layer):
+        return None
+    plan = _hot_table_plan().get(layer_id)
+    seed = plan[1] if plan else None
+    n_slots = plan[0] if plan else int(_env("HOT_EXPERTS_PER_LAYER", "0") or 0)
+    if n_slots <= 0:
+        return None
+    pool = _HOT_POOLS.get(layer_id)
+    if pool is not None:
+        return pool
+    try:
+        from sglang.srt.layers.moe.hot_expert_pool import LayerHotPool
+
+        w13 = layer.w13_weight.detach()
+        w2 = layer.w2_weight.detach()
+        E = int(w13.shape[0])
+        s13 = _pinned_scale_u8(layer, "w13")
+        s2 = _pinned_scale_u8(layer, "w2")
+        if s13 is None or s2 is None:
+            s13_raw = getattr(layer, "w13_weight_scale_inv", None)
+            s2_raw = getattr(layer, "w2_weight_scale_inv", None)
+            s13 = _scale_to_u8(w13.reshape(-1, w13.shape[-1]), s13_raw.reshape(-1, s13_raw.shape[-1])).reshape(E, 2 * I, -1)
+            s2 = _scale_to_u8(w2.reshape(-1, w2.shape[-1]), s2_raw.reshape(-1, s2_raw.shape[-1])).reshape(E, H, -1)
+        win = int(_env("HOT_EXPERTS_WINDOW", "64") or 64)
+        use_mx4 = _env("HOT_POOL_MXFP4", "1") == "1"
+        pool = LayerHotPool(
+            layer_id=layer_id,
+            num_experts=E,
+            num_slots=min(n_slots, E),
+            seed_experts=seed,
+            H=H,
+            I=I,
+            device=device,
+            w13_cpu=w13,
+            w2_cpu=w2,
+            s13_u8_cpu=s13,
+            s2_u8_cpu=s2,
+            window=win,
+            packed=use_mx4,
+            # HOT_EXPERTS_SWAP=1 restores the dynamic warmup-style pool; the default
+            # static pool is what a routing-table seed wants (see LayerHotPool).
+            static=_env("HOT_EXPERTS_SWAP", "0") != "1",
+        )
+        _HOT_POOLS[layer_id] = pool
+        if layer_id == 0:
+            w_bytes = (I * H + H * (I // 2)) if use_mx4 else (2 * I * H + H * I)
+            mb = min(n_slots, E) * (w_bytes + 2 * I * (H // 32) + H * (I // 32)) / (1 << 20)
+            fmt = "MXFP4" if use_mx4 else "FP8"
+            print(f"[hot-pool] enabled: {fmt}+E8M0 slots={min(n_slots, E)}/layer (~{mb:.0f} MiB/layer), window={win}", flush=True)
+        return pool
+    except Exception as _he:
+        print(f"[hot-pool] L{layer_id} init failed: {_he}", flush=True)
+        return None
+
+
+_CAP_BUF = bytearray()
+_CAP_PATH = [""]
+_CAP_STRUCT = None
+
+
+def _capture_route(layer_id: int, T: int, K: int, ids_cpu: torch.Tensor, path: str) -> None:
+    """Zero-overhead buffered binary capture of (layer_id, T, K, ts_ns, ids[T*K]) into XTU-RDUMP format."""
+    global _CAP_STRUCT
+    if _CAP_STRUCT is None:
+        import struct
+        _CAP_STRUCT = struct.Struct("<QIIQ")
+    if _CAP_PATH[0] and _CAP_PATH[0] != path and _CAP_BUF:
+        with open(_CAP_PATH[0], "ab") as f:
+            f.write(_CAP_BUF)
+        _CAP_BUF.clear()
+    _CAP_PATH[0] = path
+    if path:
+        _CAP_BUF.extend(_CAP_STRUCT.pack(int(layer_id), int(T), int(K), time.monotonic_ns()))
+        _CAP_BUF.extend(ids_cpu[:T, :K].contiguous().view(torch.int32).numpy().tobytes())
+    if len(_CAP_BUF) >= 65536 or (_CAP_BUF and _env("HOT_CAPTURE_FLUSH", "0") == "1"):
+        target = path or _CAP_PATH[0]
+        if target:
+            with open(target, "ab") as f:
+                f.write(_CAP_BUF)
+            _CAP_BUF.clear()
+
+
+def _record_hot_stats(pool, T: int, K: int, n_hit: int):
+    if _env("HOT_STATS", "0") != "1":
+        return
+    _HS["calls"] += 1
+    _HS["pairs"] += T * K
+    _HS["hits"] += n_hit
+    _HS["slots"] = int(pool.S)
+    if _HS["calls"] % 200 == 0:
+        _hp = 100.0 * _HS["hits"] / max(1, _HS["pairs"])
+        print(
+            f"[hot-stats] calls={_HS['calls']} pairs={_HS['pairs']} "
+            f"hits={_HS['hits']} ({_hp:.1f}%) gpu_pairs_last={n_hit} "
+            f"T={T} slots={_HS['slots']} swaps={pool.swaps}",
+            flush=True,
+        )
+
+
+def _engine_decode(
+    layer,
+    hidden_states: torch.Tensor,
+    topk_output,
+    out: torch.Tensor = None,
+    shared_fn=None,
+):
     import numpy as np
 
     device = hidden_states.device
@@ -2889,6 +3070,7 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
     T = x.shape[0]
     K = topk_output.topk_ids.shape[-1]
     H = x.shape[-1]
+    I = int(layer.w2_weight.shape[-1]) * 2
     layer_id = _layer_key(layer)
     eng = _ENGINES.get(layer_id)
     if eng is None:
@@ -2896,23 +3078,197 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
         _ENGINES[layer_id] = eng
     b = _conv_bufs(T, H, K)
     _t0 = time.perf_counter()
-    # J233：复用 pinned 缓冲，把「逐层 D2H + numpy 转换」从 ~1.7 ms 压到接近纯拷贝
-    b["ids"].copy_(topk_output.topk_ids, non_blocking=True)
-    b["wts"].copy_(topk_output.topk_weights, non_blocking=True)
-    b["x"].view(torch.bfloat16).copy_(x, non_blocking=True)
-    _tc = time.perf_counter()
-    torch.musa.current_stream().synchronize()   # 三次 D2H 只等一次（J234）
-    _ts = time.perf_counter()
-    _TIMING["cp"] = _TIMING.get("cp", 0.0) + (_tc - _t0)
-    _TIMING["sy"] = _TIMING.get("sy", 0.0) + (_ts - _tc)
-    _t1 = _ts
+    _cap_path = _env("HOT_CAPTURE_PATH", "")
+    _cap_active = bool((_cap_path or (_CAP_BUF and _env("HOT_CAPTURE_FLUSH", "0") == "1")) and T <= 32 and _is_target_moe_layer(layer))
+    pool = _get_hot_pool(layer, layer_id, device, H, I) if T <= 32 else None
+    _mg_raw_cfg = str(_env("HOT_EXPERTS_MAX_GPU", "6:0") or "")
+    _max_gpu_cfg = -1
+    if _mg_raw_cfg:
+        try:
+            if ":" in _mg_raw_cfg:
+                _p1, _p4 = _mg_raw_cfg.split(":", 1)
+                _max_gpu_cfg = int(_p1) if T == 1 else int(_p4)
+            else:
+                _max_gpu_cfg = int(_mg_raw_cfg)
+        except Exception:
+            _max_gpu_cfg = -1
+    _use_v3 = (
+        pool is not None
+        and _env("HOT_EXPERTS_ACTIVE", "1") == "1"
+        and _env("HOT_POOL_V3", "1") == "1"
+        and T <= int(_env("HOT_EXPERTS_MAX_T", "32"))
+        and _max_gpu_cfg != 0
+        and not _cap_active
+    )
+
+    out_gpu_res = None
+    hot_done_ev = None
+    run_cpu = True
+    n_hit = 0
+    shared_out = None
+
+    if _use_v3:
+        from sglang.srt.layers.moe.hot_expert_pool import (
+            split_hot_cold_and_d2h,
+            launch_gpu_hot_experts_direct,
+        )
+        x_c = x if x.is_contiguous() else x.contiguous()
+        st, _p, _blk, wts_flat = split_hot_cold_and_d2h(
+            pool, x_c, topk_output.topk_ids, topk_output.topk_weights,
+            T, K, b["ids"], b["wts"], b["x"], max_gpu=_max_gpu_cfg,
+        )
+        d2h_ev = st.get("d2h_ev")
+        if d2h_ev is None:
+            d2h_ev = torch.musa.Event()
+            st["d2h_ev"] = d2h_ev
+        d2h_ev.record(torch.musa.current_stream(device))
+
+        # Enqueue shared_experts & GPU hot-expert hits async BEFORE waiting on d2h_ev
+        # so GPU hits execute concurrently with host D2H wait + cold CPU execution.
+        shared_out = shared_fn(hidden_states) if shared_fn is not None else None
+        _lim = 10.0 if _env("SWIGLU_CLAMP", "1") == "1" else 0.0
+        out_gpu_res = launch_gpu_hot_experts_direct(
+            pool, st, x_c, wts_flat, T, K, swiglu_limit=_lim
+        )
+        _tc = time.perf_counter()
+        d2h_ev.synchronize()
+        _ts = time.perf_counter()
+        _TIMING["cp"] = _TIMING.get("cp", 0.0) + (_tc - _t0)
+        _TIMING["sy"] = _TIMING.get("sy", 0.0) + (_ts - _tc)
+        _t1 = _ts
+
+        counts_cpu = st["counts_cpu"]
+        n_miss = int(counts_cpu[0])
+        n_hit = int(counts_cpu[1])
+        _record_hot_stats(pool, T, K, n_hit)
+        if _env("HOT_GPU_ONLY", "0") == "1" or n_miss == 0:
+            run_cpu = False
+    else:
+        # J233：复用 pinned 缓冲，把「逐层 D2H + numpy 转换」从 ~1.7 ms 压到接近纯拷贝
+        b["ids"].copy_(topk_output.topk_ids, non_blocking=True)
+        b["wts"].copy_(topk_output.topk_weights, non_blocking=True)
+        b["x"].view(torch.bfloat16).copy_(x, non_blocking=True)
+        _tc = time.perf_counter()
+        torch.musa.current_stream().synchronize()   # 三次 D2H 只等一次（J234）
+        _ts = time.perf_counter()
+        _TIMING["cp"] = _TIMING.get("cp", 0.0) + (_tc - _t0)
+        _TIMING["sy"] = _TIMING.get("sy", 0.0) + (_ts - _tc)
+        if _env("DECODE_LAYER_SYNC", "0") == "1":
+            _ls = _TIMING.setdefault("lsync", [])
+            _ls.append((layer_id, (_ts - _tc) * 1000.0))
+            if len(_ls) >= 40:
+                print("[lsync] " + " ".join(f"L{lid}={ms:.2f}" for lid, ms in _ls), flush=True)
+                _ls.clear()
+        _t1 = _ts
+
+        if _cap_active:
+            _capture_route(layer_id, T, K, b["ids"], _cap_path)
+
+        # Enqueue GPU shared_experts ASYNCHRONOUSLY before blocking CPU routed GEMM
+        # so shared_experts (~185 us/layer) runs in parallel inside the CPU shadow.
+        shared_out = shared_fn(hidden_states) if shared_fn is not None else None
+
+        # Optional Full-40-Layer Hot-Expert GPU Residency + CPU/GPU Concurrent Split
+        _t_hot = hidden_states.reshape(-1, hidden_states.shape[-1]).shape[0]
+        if (pool is not None and _env("HOT_EXPERTS_ACTIVE", "1") == "1"
+                and _max_gpu_cfg != 0
+                and _t_hot <= int(_env("HOT_EXPERTS_MAX_T", "32"))):
+            from sglang.srt.layers.moe.hot_expert_pool import launch_gpu_hot_experts
+
+            _max_gpu = max(0, _max_gpu_cfg)
+
+            ids_flat = b["ids"].reshape(-1).tolist()
+            wts_flat = b["wts"].reshape(-1).tolist()
+            gpu_toks, gpu_slots, gpu_wts, hit_indices = pool.split_and_update(
+                ids_flat, wts_flat, T, K, max_gpu_pairs=_max_gpu
+            )
+            n_hit = len(hit_indices)
+            _record_hot_stats(pool, T, K, n_hit)
+            if gpu_toks:
+                _lim = 10.0 if _env("SWIGLU_CLAMP", "1") == "1" else 0.0
+                # Launch GPU hot-expert coalesced FP8-blk32 GEMV ASYNCHRONOUSLY BEFORE CPU call!
+                out_gpu_res, hot_done_ev = launch_gpu_hot_experts(
+                    pool, x, gpu_toks, gpu_slots, gpu_wts, T, _lim
+                )
+                if len(hit_indices) == T * K:
+                    run_cpu = False
+                elif _env("HOT_GPU_ONLY", "0") == "1":
+                    run_cpu = False
+                else:
+                    w_flat = b["wts"].reshape(-1)
+                    i_flat = b["ids"].reshape(-1)
+                    for hi in hit_indices:
+                        w_flat[hi] = 0.0
+                        i_flat[hi] = -1
+
     # J234：binding 同时接受裸指针与 numpy；这里传 data_ptr，避免每层构造 numpy 视图
-    eng.cpu_prefill(int(T), int(K), int(b["ids"].data_ptr()), int(b["wts"].data_ptr()),
-                    int(b["x"].data_ptr()), int(b["out"].data_ptr()))
+    if run_cpu:
+        eng.cpu_prefill(int(T), int(K), int(b["ids"].data_ptr()), int(b["wts"].data_ptr()),
+                        int(b["x"].data_ptr()), int(b["out"].data_ptr()))
     _t2 = time.perf_counter()
-    b["out_gpu"].copy_(b["out"])
-    _r = b["out_gpu"].to(hidden_states.dtype)
-    if _env("DECODE_TIMING") == "1":
+    if hot_done_ev is not None:
+        torch.musa.current_stream().wait_event(hot_done_ev)
+    if run_cpu:
+        b["out_gpu"].copy_(b["out"], non_blocking=True)
+        if out_gpu_res is not None and n_hit > 0:
+            b["out_gpu"].add_(out_gpu_res)
+        if shared_out is not None:
+            b["out_gpu"].add_(shared_out.reshape(T, H))
+        _src = b["out_gpu"]
+    elif out_gpu_res is not None:
+        if shared_out is not None:
+            b["out_gpu"].copy_(out_gpu_res)
+            b["out_gpu"].add_(shared_out.reshape(T, H))
+            _src = b["out_gpu"]
+        else:
+            _src = out_gpu_res
+    else:
+        _src = shared_out.reshape(T, H) if shared_out is not None else hidden_states.new_zeros((T, H))
+    if out is not None and out.dtype == hidden_states.dtype:
+        if out.shape == _src.shape:
+            out.copy_(_src)
+        else:
+            out.reshape(T, H).copy_(_src)
+        _r = out
+    else:
+        _r = _src.to(hidden_states.dtype).reshape(hidden_states.shape)
+    if _env("ENG_VERIFY", "0") == "1" and layer_id == 0:
+        try:
+            _ids_c = topk_output.topk_ids.detach().cpu().long()
+            _wts_c = topk_output.topk_weights.detach().cpu().float()
+            _x_c = x.detach().cpu().bfloat16()
+            _ref = torch.zeros((T, H), dtype=torch.float32)
+            _lim = float(getattr(layer, "swiglu_clamp_limit", None) or getattr(layer, "swiglu_limit", None) or 10.0)
+            for _t in range(T):
+                for _k in range(K):
+                    _e = int(_ids_c[_t, _k])
+                    if _e < 0:
+                        continue
+                    _w13 = _materialize(layer.w13_weight[_e].detach(), getattr(layer, "w13_weight_scale_inv", None)[_e].detach()).float()
+                    _w2 = _materialize(layer.w2_weight[_e].detach(), getattr(layer, "w2_weight_scale_inv", None)[_e].detach()).float()
+                    _gu = _x_c[_t].float() @ _w13.t()
+                    _I = _w13.shape[0] // 2
+                    _g = _gu[:_I].clamp(-_lim, _lim)
+                    _u = _gu[_I:].clamp(-_lim, _lim)
+                    _ref[_t] += float(_wts_c[_t, _k]) * ((torch.nn.functional.silu(_g) * _u) @ _w2.t())
+            _got = b["out"].float()
+            _cos = torch.nn.functional.cosine_similarity(_got.flatten(), _ref.flatten(), dim=0).item()
+            _rel = (_got - _ref).norm().item() / max(_ref.norm().item(), 1e-8)
+            print(f"[eng-verify] L0 T={T} x_dtype={x.dtype} ids_dtype={topk_output.topk_ids.dtype} wts_dtype={topk_output.topk_weights.dtype} "
+                  f"shape={tuple(hidden_states.shape)} cos={_cos:.6f} rel={_rel:.6f} got_max={_got.abs().max().item():.2f} ref_max={_ref.abs().max().item():.2f}", flush=True)
+        except Exception as _ve:
+            print(f"[eng-verify] err: {_ve}", flush=True)
+    _dt_on = _env("DECODE_TIMING") == "1"
+    _TIMING["eng_seen"] = _TIMING.get("eng_seen", 0) + 1
+    if not _dt_on and _TIMING["eng_seen"] <= 3:
+        import os as _os
+        print(
+            f"[eng-t] gate=off seen={_TIMING['eng_seen']} "
+            f"env={_os.environ.get('XTS_DECODE_TIMING', '<unset>')!r} "
+            f"rt={_rt_env().get('DECODE_TIMING', '<none>')!r}",
+            flush=True,
+        )
+    if _dt_on:
         _TIMING["eng_pre"] = _TIMING.get("eng_pre", 0.0) + (_t1 - _t0)
         _TIMING["eng_call"] = _TIMING.get("eng_call", 0.0) + (_t2 - _t1)
         _TIMING["eng_post"] = _TIMING.get("eng_post", 0.0) + (time.perf_counter() - _t2)
@@ -2925,18 +3281,234 @@ def _engine_decode(layer, hidden_states: torch.Tensor, topk_output):
             _moe_ms = (_TIMING["eng_pre"] + _TIMING["eng_call"] + _TIMING["eng_post"]) * 1000.0
             _nl = max(1, _n - _TIMING.get("n_prev", 0))
             _TIMING["n_prev"] = _n
+            _hp_str = ""
+            if _HOT_POOLS:
+                _hh = sum(p.hits for p in _HOT_POOLS.values())
+                _ht = sum(p.total for p in _HOT_POOLS.values())
+                _hs = sum(p.swaps for p in _HOT_POOLS.values())
+                _hu = sum(p.used_slots for p in _HOT_POOLS.values())
+                _hp_str = f" | hot={_hh}/{_ht}({100.0*_hh/max(1,_ht):.1f}%) used={_hu} swaps={_hs}"
             print(f"[eng-t] pre={_TIMING['eng_pre']/_nl*1000:.2f} "
                   f"(copy={_TIMING.get('cp',0.0)/_nl*1000:.2f} sync={_TIMING.get('sy',0.0)/_nl*1000:.2f}) "
                   f"call={_TIMING['eng_call']/_nl*1000:.2f} post={_TIMING['eng_post']/_nl*1000:.2f} ms/layer "
-                  f"| step={_step_ms:.1f}ms moe40={_moe_ms:.1f}ms rest={_step_ms-_moe_ms:.1f}ms",
+                  f"| step={_step_ms:.1f}ms moe40={_moe_ms:.1f}ms rest={_step_ms-_moe_ms:.1f}ms{_hp_str}",
                   flush=True)
             _TIMING["cp"] = 0.0
             _TIMING["sy"] = 0.0
+            if _env("STEP_TIMING", "0") != "1":
+                _TIMING["eng_pre"] = 0.0
+                _TIMING["eng_call"] = 0.0
+                _TIMING["eng_post"] = 0.0
             _TIMING["tok_t"] = _now
     return _r
 
 
+class _SimpleTopK:
+    __slots__ = ("topk_ids", "topk_weights")
+
+    def __init__(self, topk_ids: torch.Tensor, topk_weights: torch.Tensor):
+        self.topk_ids = topk_ids
+        self.topk_weights = topk_weights
+
+
+def _make_graph_break_moe():
+    try:
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+            eager_on_graph,
+        )
+
+        @eager_on_graph(
+            output_factory=lambda layer, hidden_states, topk_ids, topk_weights: torch.empty_like(hidden_states),
+            pass_output=True,
+        )
+        def _run(layer, hidden_states: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor, out=None):
+            res = _cpu_moe_forward_body(layer, hidden_states, _SimpleTopK(topk_ids, topk_weights), out=out)
+            if out is not None:
+                if res is not out:
+                    out.copy_(res)
+                return out
+            return res
+
+        return _run
+    except Exception:
+        return None
+
+
+_GRAPH_BREAK_MOE = None
+_GRAPH_BREAK_INIT = False
+
+
+_DRAFT_GPU_POOLS: dict = {}
+
+
+def _get_draft_gpu_pool(layer, layer_id: int, device: torch.device, H: int, I: int):
+    """Lazily allocate a 100%-resident FP8 GPU pool for a DSPARK draft MoE layer (E=128).
+
+    Never allocates while a MUSA/CUDA graph is actively capturing; SGLang's eager
+    warmup pass initializes the pool and its scratch buffers before capture.
+    """
+    pool = _DRAFT_GPU_POOLS.get(layer_id)
+    if pool is not None:
+        return pool
+    if torch.musa.is_current_stream_capturing():
+        return None
+    try:
+        from sglang.srt.layers.moe.hot_expert_pool import LayerHotPool, _get_dev_state
+
+        w13 = layer.w13_weight.detach()
+        w2 = layer.w2_weight.detach()
+        E = int(w13.shape[0])
+        s13 = _pinned_scale_u8(layer, "w13")
+        s2 = _pinned_scale_u8(layer, "w2")
+        if s13 is None or s2 is None:
+            s13_raw = getattr(layer, "w13_weight_scale_inv", None)
+            s2_raw = getattr(layer, "w2_weight_scale_inv", None)
+            s13 = _scale_to_u8(w13.reshape(-1, w13.shape[-1]), s13_raw.reshape(-1, s13_raw.shape[-1])).reshape(E, 2 * I, -1)
+            s2 = _scale_to_u8(w2.reshape(-1, w2.shape[-1]), s2_raw.reshape(-1, s2_raw.shape[-1])).reshape(E, H, -1)
+        use_mx4 = _env("HOT_POOL_MXFP4", "1") == "1"
+        pool = LayerHotPool(
+            layer_id=layer_id,
+            num_experts=E,
+            num_slots=E,
+            seed_experts=list(range(E)),
+            H=H,
+            I=I,
+            device=device,
+            w13_cpu=w13,
+            w2_cpu=w2,
+            s13_u8_cpu=s13,
+            s2_u8_cpu=s2,
+            window=0,
+            packed=use_mx4,
+            static=True,
+        )
+        # Pre-allocate scratch buffers up to T=32, P=192 before any MUSA graph capture.
+        _get_dev_state(device, H, I, max_p=192, max_t=32)
+        _DRAFT_GPU_POOLS[layer_id] = pool
+        w_bytes = (I * H + H * (I // 2)) if use_mx4 else (2 * I * H + H * I)
+        mb = E * (w_bytes + 2 * I * (H // 32) + H * (I // 32)) / (1 << 20)
+        fmt = "MXFP4" if use_mx4 else "FP8"
+        print(
+            f"[dspark-gpu-moe] L{layer_id} all-resident {fmt} pool ready: "
+            f"E={E} H={H} I={I} (~{mb:.0f} MiB)",
+            flush=True,
+        )
+        return pool
+    except Exception as _de:
+        print(f"[dspark-gpu-moe] L{layer_id} init failed: {_de}", flush=True)
+        return None
+
+
+def _maybe_draft_gpu_moe(layer, hidden_states: torch.Tensor, topk_output, shared_fn=None):
+    """Run DSPARK draft MoE entirely on GPU inside the draft MUSA Graph (zero graph breaks)."""
+    if _is_target_moe_layer(layer):
+        return None
+    if _env("DSPARK_DRAFT_GPU_MOE", "0") != "1":
+        return None
+    H = int(hidden_states.shape[-1])
+    T = hidden_states.numel() // H
+    if T <= 0 or T > 32:
+        return None
+    I = int(layer.w2_weight.shape[-1]) * 2
+    layer_id = _layer_key(layer)
+    pool = _get_draft_gpu_pool(layer, layer_id, hidden_states.device, H, I)
+    if pool is None:
+        return None
+    from sglang.srt.layers.moe.hot_expert_pool import forward_gpu_all_resident_fp8
+
+    _lim = 10.0 if _env("SWIGLU_CLAMP", "1") == "1" else 0.0
+    out = forward_gpu_all_resident_fp8(
+        pool,
+        hidden_states,
+        topk_output.topk_ids,
+        topk_output.topk_weights,
+        swiglu_limit=_lim,
+    )
+    if shared_fn is not None:
+        so = shared_fn(hidden_states)
+        if so is not None:
+            out = out + so
+    return out
+
+
 def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
+    global _GRAPH_BREAK_MOE, _GRAPH_BREAK_INIT
+    _draft_out = _maybe_draft_gpu_moe(layer, hidden_states, topk_output)
+    if _draft_out is not None:
+        return _draft_out
+    if not _GRAPH_BREAK_INIT:
+        _GRAPH_BREAK_INIT = True
+        _GRAPH_BREAK_MOE = _make_graph_break_moe()
+    if _GRAPH_BREAK_MOE is not None:
+        return _GRAPH_BREAK_MOE(layer, hidden_states, topk_output.topk_ids, topk_output.topk_weights)
+    return _cpu_moe_forward_body(layer, hidden_states, topk_output)
+
+
+def _make_graph_break_moe_shared():
+    try:
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+            eager_on_graph,
+        )
+
+        @eager_on_graph(
+            output_factory=lambda layer, moe_obj, hidden_states, topk_ids, topk_weights: torch.empty_like(hidden_states),
+            pass_output=True,
+        )
+        def _run(layer, moe_obj, hidden_states: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor, out=None):
+            res = _cpu_moe_forward_body(
+                layer,
+                hidden_states,
+                _SimpleTopK(topk_ids, topk_weights),
+                out=out,
+                shared_fn=lambda hs: moe_obj._forward_shared_experts(hs, None),
+            )
+            if out is not None:
+                if res is not out:
+                    out.copy_(res)
+                return out
+            return res
+
+        return _run
+    except Exception:
+        return None
+
+
+_GRAPH_BREAK_MOE_SHARED = None
+_GRAPH_BREAK_SHARED_INIT = False
+
+
+def cpu_moe_forward_with_shared(layer, moe_obj, hidden_states: torch.Tensor, topk_output):
+    global _GRAPH_BREAK_MOE_SHARED, _GRAPH_BREAK_SHARED_INIT
+    _draft_out = _maybe_draft_gpu_moe(
+        layer,
+        hidden_states,
+        topk_output,
+        shared_fn=lambda hs: moe_obj._forward_shared_experts(hs, None),
+    )
+    if _draft_out is not None:
+        return _draft_out
+    if not _GRAPH_BREAK_SHARED_INIT:
+        _GRAPH_BREAK_SHARED_INIT = True
+        _GRAPH_BREAK_MOE_SHARED = _make_graph_break_moe_shared()
+    if _GRAPH_BREAK_MOE_SHARED is not None:
+        return _GRAPH_BREAK_MOE_SHARED(
+            layer, moe_obj, hidden_states, topk_output.topk_ids, topk_output.topk_weights
+        )
+    return _cpu_moe_forward_body(
+        layer,
+        hidden_states,
+        topk_output,
+        shared_fn=lambda hs: moe_obj._forward_shared_experts(hs, None),
+    )
+
+
+def _cpu_moe_forward_body(
+    layer,
+    hidden_states: torch.Tensor,
+    topk_output,
+    out: torch.Tensor = None,
+    shared_fn=None,
+):
     _PROGRESS["n"] += 1
     if _env("SAMPLER_PRINT", "0") == "1" and _PROGRESS["n"] % 40 == 0:
         _samp_report()
@@ -2955,7 +3527,9 @@ def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
         # ⚠️ 数值必然错，绝不可用于正确性结论。
         return torch.zeros_like(hidden_states)
     try:
-        return _cpu_moe_forward_inner(layer, hidden_states, topk_output)
+        return _cpu_moe_forward_inner(
+            layer, hidden_states, topk_output, out=out, shared_fn=shared_fn
+        )
     finally:
         _dt = time.perf_counter() - _t_moe
         _WALL["moe"] += _dt
@@ -2969,26 +3543,46 @@ def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
                   f"n={_WALL['n']}", flush=True)
 
 
-def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
+def _cpu_moe_forward_inner(
+    layer,
+    hidden_states: torch.Tensor,
+    topk_output,
+    out: torch.Tensor = None,
+    shared_fn=None,
+):
     device = hidden_states.device
     mode = _env("MOE_MODE", "decode_cpu")
     if mode.startswith("prefill_gpu") and hidden_states.numel() // hidden_states.shape[-1] >= int(
         _env("PREFILL_GPU_MIN_TOKENS", "64")
     ):
         if _env("GPU_PREFILL_PIPE", "0") == "1":
-            return gpu_moe_forward_pipelined(layer, hidden_states, topk_output)
-        if _env("MOE_KERNEL", "").lower() == "fused":
+            _r = gpu_moe_forward_pipelined(layer, hidden_states, topk_output)
+        elif _env("MOE_KERNEL", "").lower() == "fused":
             # J191：融合 dequant+GEMM 内核（78.2 ms/层 vs 逐专家 393 ms，数值 rel=4.3e-3）
-            return gpu_moe_forward_fused(layer, hidden_states, topk_output)
-        if _env("GPU_PREFILL_BULK", "1") == "1":
-            return gpu_moe_forward_bulk(layer, hidden_states, topk_output)
-        return gpu_moe_forward(layer, hidden_states, topk_output)
+            _r = gpu_moe_forward_fused(layer, hidden_states, topk_output)
+        elif _env("GPU_PREFILL_BULK", "1") == "1":
+            _r = gpu_moe_forward_bulk(layer, hidden_states, topk_output)
+        else:
+            _r = gpu_moe_forward(layer, hidden_states, topk_output)
+        if shared_fn is not None:
+            _so = shared_fn(hidden_states)
+            if _so is not None:
+                _r = _r + _so
+        return _r
     _DT = _env("DECODE_TIMING") == "1"
     _t_all = time.perf_counter() if _DT else 0.0
     layer_id = _layer_key(layer)
+    if _XT_DISPATCH_N[0] < 3:
+        _XT_DISPATCH_N[0] += 1
+        print(f"[xt-dispatch] n={_XT_DISPATCH_N[0]} layer={layer_id} "
+              f"engine_enabled={_engine_enabled()} T={int(hidden_states.shape[0])} "
+              f"failed={layer_id in _ENGINE_FAILED} hot={_env('HOT_EXPERTS_TABLE', '-')} "
+              f"DT={_DT} rt_dt={_rt_env().get('DECODE_TIMING', '<none>')!r}", flush=True)
     if _engine_enabled() and layer_id not in _ENGINE_FAILED:
         try:
-            return _engine_decode(layer, hidden_states, topk_output)
+            return _engine_decode(
+                layer, hidden_states, topk_output, out=out, shared_fn=shared_fn
+            )
         except Exception as _e:  # 引擎失败则退化到 torch CPU 路径，避免整服务不可用
             _ENGINE_FAILED.add(layer_id)
             print(f"[qfnmx engine] layer={layer_id} 失败，回退 torch CPU: {_e}", flush=True)
@@ -2999,6 +3593,7 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
     x = hidden_states.reshape(-1, hidden_states.shape[-1])
     T, H = x.shape
     _t_stage = time.perf_counter() if _DT else 0.0
+    shared_out = shared_fn(hidden_states) if shared_fn is not None else None
     ids = topk_ids.to("cpu", non_blocking=False).to(torch.long)
     wts = topk_w.to("cpu", non_blocking=False).to(torch.float32)
     xc = x.to("cpu", non_blocking=False).to(torch.bfloat16)
@@ -3046,6 +3641,9 @@ def _cpu_moe_forward_inner(layer, hidden_states: torch.Tensor, topk_output):
             )
     _t_h2d = time.perf_counter() if _DT else 0.0
     _r = out.to(device, non_blocking=False).to(hidden_states.dtype)
+    if shared_out is not None:
+        _r = _r.reshape(T, H) + shared_out.reshape(T, H)
+        _r = _r.reshape(hidden_states.shape)
     if _DT:
         _TIMING["h2d"] = _TIMING.get("h2d", 0.0) + (time.perf_counter() - _t_h2d)
         _TIMING["tot"] = _TIMING.get("tot", 0.0) + (time.perf_counter() - _t_all)
@@ -3297,6 +3895,8 @@ def _install_op_timing() -> None:
 
     _wrap("sglang.kernels.ops.attention.dsv4.qfnmx_musa_ops",
           "flash_mla_sparse_fwd_musa", "sparse_mla", pre=_mla_tune)
+    _wrap("sglang.kernels.ops.attention.dsv4.qfnmx_musa_ops",
+          "flash_mla_with_kvcache_musa", "decode_mla")
     _wrap("sglang.kernels.ops.attention.dsv4.norm_rope",
           "fused_k_norm_rope_flashmla", "kstore_public")
     # J365：MQALayer 里 sparse_mla 只占 3272 ms，剩下 3.8 s 一直没归属。
