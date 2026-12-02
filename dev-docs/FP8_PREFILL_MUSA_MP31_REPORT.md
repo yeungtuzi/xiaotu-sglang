@@ -62,5 +62,19 @@
 
 - 单算子峰值 (`M=8192`)：`wq_b` **`603.3 TFLOPS`** (`1,144 us`)、`wo_b` **`447.7 TFLOPS`** (`1,519 us`)、`wo_a` **`435.0 TFLOPS`** (`1,258 us`)、`sh_w13` **`400.6 TFLOPS`** (`958 us`)；对比原版 Triton `w8a8_block_fp8` (`wo_a, M=2048`: `5,337 us / 25.75 TFLOPS`) 提升 **`12.7×`**（`420.8 us / 323.8 TFLOPS`）。
 
-## 4. 在线端到端验证（待 Milestone B 实测后补齐）
-- 目标检查项：`FAST_BLK32_CACHE_BF16=0 FAST_BLK32_PREFILL_FP8=1` 下基线显存释放（预计 `-10.9 GiB`）、`full_token >= 3,153,664`、`warm_acc.py`、`T=8192` 消除 Radix Cache 且无越界 token 的冷 Prefill 吞吐（对比基线 `1,275.8 tok/s`）。
+## 4. 在线端到端验证（Milestone B 实测，`GPU1`，`DeepSeek-V4.1-Flash-1017`）
+
+在实机在线服务（`MUSA_VISIBLE_DEVICES=1`，`--disable-radix-cache`，`RESIDENT_LAYERS=0`，`FAST_BLK32_CACHE_BF16=0`，`FAST_BLK32_PREFILL_FP8=1`，`FAST_FP8_GEMV_NATIVE=1`，叠加 `HOT_EXPERTS_BUDGET=640` + `HOT_POOL_V3=1` + NUMA 本地 CPU MoE）下完成端到端复测：
+
+| 指标 | Milestone A（`BF16 Cache=1`） | Milestone B（`FP8 Prefill+GEMV, Cache=0`） | 对比变化 |
+|---|---:|---:|---|
+| 图捕获后 `available_gpu_mem` | 44.31 GB | **54.83 GB** | **实测释放 `+10.52 GB` 显存** |
+| KV Cache `full_token` | 3,153,664 | **3,153,664** | 完整保留 `4×512K` 上下文容量 |
+| 640-slot 热池加载后显存 | 49,909 MiB（无热池） | **47,330 MiB（含 22.5 GiB 热池）** | 含热池仍比基线低 `2.58 GiB` |
+| `warm_acc.py` 精度检验 | PASS | **PASS**（`' Paris. The population is 2.1 million...'`） | 文本与对数概率正常 |
+| 清洗后 `T=8192` 冷 Prefill（`cached=0`） | 6.421 s (`1,275.8 tok/s`) | **6.233 s (`1,314.4 tok/s`)** / 复测 6.385 s (`1,283.1 tok/s`) | **快 `0.6%–3.0%`**，输出首 token `')'` 完全一致 |
+| 热切换 `FAST_BLK32_PREFILL_FP8=0`（BF16 OTF 兜底） | — | 6.147–6.270 s (`1,306.6–1,332.8 tok/s`) | 兜底路径可用，输出首 token `')'` 一致 |
+| Decode `BS=1`（`bench_decode_e2e.py`, 128 tok） | 16.25 tok/s (`61.5 ms/tok`) | **18.43 tok/s (`54.3 ms/tok`)** | **`+13.4%`**（`-7.2 ms/tok`，实时命中率 `41.5%`） |
+| Decode `BS=4` 聚合（`bench_decode_e2e.py`, 4×128 tok） | 44.24 tok/s | **43.74 tok/s**（trial 1 `44.37 tok/s`） | 与有 Cache 基线持平，零 OOM |
+
+- **结论**：自研 MP31 FP8 Prefill（`MUTLASS` + 原生单遍量化 + `wq_b _scaled_mm`）+ 原生 `M=1..8` FP8 Decode GEMV 完整消除了 `10.52 GB` 的 BF16 权重缓存占用；在 `M=8192` 孤立 40 层密集投影上较缓存 BF16 快 `15%`（`-37.3 ms`），在在线全模型 `T=8192` 冷 Prefill 中（总耗时 `~6.2s` 主要由 CPU→GPU 路由专家传输主导）较基线持平略优（`1,283–1,314 tok/s` vs `1,275.8 tok/s`），同时保留了 `FAST_BLK32_PREFILL_FP8=0`（BF16 OTF）与 `FAST_BLK32_CACHE_BF16=1` 双级回退开关。

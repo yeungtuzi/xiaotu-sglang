@@ -3334,8 +3334,100 @@ _GRAPH_BREAK_MOE = None
 _GRAPH_BREAK_INIT = False
 
 
+_DRAFT_GPU_POOLS: dict = {}
+
+
+def _get_draft_gpu_pool(layer, layer_id: int, device: torch.device, H: int, I: int):
+    """Lazily allocate a 100%-resident FP8 GPU pool for a DSPARK draft MoE layer (E=128).
+
+    Never allocates while a MUSA/CUDA graph is actively capturing; SGLang's eager
+    warmup pass initializes the pool and its scratch buffers before capture.
+    """
+    pool = _DRAFT_GPU_POOLS.get(layer_id)
+    if pool is not None:
+        return pool
+    if torch.musa.is_current_stream_capturing():
+        return None
+    try:
+        from sglang.srt.layers.moe.hot_expert_pool import LayerHotPool, _get_dev_state
+
+        w13 = layer.w13_weight.detach()
+        w2 = layer.w2_weight.detach()
+        E = int(w13.shape[0])
+        s13 = _pinned_scale_u8(layer, "w13")
+        s2 = _pinned_scale_u8(layer, "w2")
+        if s13 is None or s2 is None:
+            s13_raw = getattr(layer, "w13_weight_scale_inv", None)
+            s2_raw = getattr(layer, "w2_weight_scale_inv", None)
+            s13 = _scale_to_u8(w13.reshape(-1, w13.shape[-1]), s13_raw.reshape(-1, s13_raw.shape[-1])).reshape(E, 2 * I, -1)
+            s2 = _scale_to_u8(w2.reshape(-1, w2.shape[-1]), s2_raw.reshape(-1, s2_raw.shape[-1])).reshape(E, H, -1)
+        pool = LayerHotPool(
+            layer_id=layer_id,
+            num_experts=E,
+            num_slots=E,
+            seed_experts=list(range(E)),
+            H=H,
+            I=I,
+            device=device,
+            w13_cpu=w13,
+            w2_cpu=w2,
+            s13_u8_cpu=s13,
+            s2_u8_cpu=s2,
+            window=0,
+            static=True,
+        )
+        # Pre-allocate scratch buffers up to T=32, P=192 before any MUSA graph capture.
+        _get_dev_state(device, H, I, max_p=192, max_t=32)
+        _DRAFT_GPU_POOLS[layer_id] = pool
+        mb = E * (2 * I * H + H * I + 2 * I * (H // 32) + H * (I // 32)) / (1 << 20)
+        print(
+            f"[dspark-gpu-moe] L{layer_id} all-resident FP8 pool ready: "
+            f"E={E} H={H} I={I} (~{mb:.0f} MiB)",
+            flush=True,
+        )
+        return pool
+    except Exception as _de:
+        print(f"[dspark-gpu-moe] L{layer_id} init failed: {_de}", flush=True)
+        return None
+
+
+def _maybe_draft_gpu_moe(layer, hidden_states: torch.Tensor, topk_output, shared_fn=None):
+    """Run DSPARK draft MoE entirely on GPU inside the draft MUSA Graph (zero graph breaks)."""
+    if _is_target_moe_layer(layer):
+        return None
+    if _env("DSPARK_DRAFT_GPU_MOE", "0") != "1":
+        return None
+    H = int(hidden_states.shape[-1])
+    T = hidden_states.numel() // H
+    if T <= 0 or T > 32:
+        return None
+    I = int(layer.w2_weight.shape[-1]) * 2
+    layer_id = _layer_key(layer)
+    pool = _get_draft_gpu_pool(layer, layer_id, hidden_states.device, H, I)
+    if pool is None:
+        return None
+    from sglang.srt.layers.moe.hot_expert_pool import forward_gpu_all_resident_fp8
+
+    _lim = 10.0 if _env("SWIGLU_CLAMP", "1") == "1" else 0.0
+    out = forward_gpu_all_resident_fp8(
+        pool,
+        hidden_states,
+        topk_output.topk_ids,
+        topk_output.topk_weights,
+        swiglu_limit=_lim,
+    )
+    if shared_fn is not None:
+        so = shared_fn(hidden_states)
+        if so is not None:
+            out = out + so
+    return out
+
+
 def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
     global _GRAPH_BREAK_MOE, _GRAPH_BREAK_INIT
+    _draft_out = _maybe_draft_gpu_moe(layer, hidden_states, topk_output)
+    if _draft_out is not None:
+        return _draft_out
     if not _GRAPH_BREAK_INIT:
         _GRAPH_BREAK_INIT = True
         _GRAPH_BREAK_MOE = _make_graph_break_moe()
@@ -3379,6 +3471,14 @@ _GRAPH_BREAK_SHARED_INIT = False
 
 def cpu_moe_forward_with_shared(layer, moe_obj, hidden_states: torch.Tensor, topk_output):
     global _GRAPH_BREAK_MOE_SHARED, _GRAPH_BREAK_SHARED_INIT
+    _draft_out = _maybe_draft_gpu_moe(
+        layer,
+        hidden_states,
+        topk_output,
+        shared_fn=lambda hs: moe_obj._forward_shared_experts(hs, None),
+    )
+    if _draft_out is not None:
+        return _draft_out
     if not _GRAPH_BREAK_SHARED_INIT:
         _GRAPH_BREAK_SHARED_INIT = True
         _GRAPH_BREAK_MOE_SHARED = _make_graph_break_moe_shared()

@@ -942,7 +942,8 @@ def install() -> None:
                     slc = getattr(forward_batch, "seq_lens_cpu", None)
                     if slc is not None and slc.numel() > 0:
                         bs_live = min(int(forward_batch.batch_size), int(slc.shape[0]))
-                        _LIVE_DECODE_MAX_SEQ[0] = int(slc[:bs_live].max().item())
+                        _slack = 8 if actual_mode.is_target_verify() else 0
+                        _LIVE_DECODE_MAX_SEQ[0] = int(slc[:bs_live].max().item()) + _slack
                     else:
                         _LIVE_DECODE_MAX_SEQ[0] = None
             return _orig_init_out_graph(self, forward_batch, in_capture=in_capture)
@@ -954,6 +955,7 @@ def install() -> None:
             backend, layer, x, q_lora, req, pos,
             out_page_indices, page_table, c_seq_lens, cand_blocks_buf,
             orig_pg_meta, is_source: bool, is_consumer: bool,
+            is_verify: bool = False,
         ):
             ratio = int(layer.compress_ratio)
             topk = int(layer.indexer.index_topk)
@@ -988,7 +990,7 @@ def install() -> None:
                 positions=pos,
                 req_rows=req,
                 paged_metadata=pg_meta,
-                is_verify=False,
+                is_verify=is_verify,
                 out_page_indices=out_page_indices,
             )
             if is_source:
@@ -1020,7 +1022,7 @@ def install() -> None:
             mode = forward_batch.forward_mode
             if (
                 _get_env("FAST_DECODE_INDEXER", "1") == "1"
-                and mode.is_decode()
+                and (mode.is_decode() or mode.is_target_verify())
                 and _is_in_bcg()
             ):
                 from sglang.srt.model_executor.runner_utils.capture_mode import (
@@ -1054,6 +1056,7 @@ def install() -> None:
                     self, layer, x, q_lora, req, pos,
                     out_pi, pg_meta.page_table, pg_meta.compressed_seq_lens, cand_buf,
                     pg_meta, is_source, is_consumer,
+                    is_verify=mode.is_target_verify(),
                 )
                 return
             return _orig_low_ratio_index_topk(
