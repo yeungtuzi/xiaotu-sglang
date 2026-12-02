@@ -250,8 +250,9 @@ def _fast_blk32_dequant_linear(
     mode: str,
     layer=None,
 ) -> torch.Tensor:
-    """On-the-fly BF16 dequant of [N, K] block-[32,32] FP8 weight + vendor F.linear,
-    or cached BF16 weight (1,595 GB/s native torch.mm!) when FAST_BLK32_CACHE_BF16=1."""
+    """Block-[32,32] FP8 dispatch: cached BF16 (when FAST_BLK32_CACHE_BF16=1), custom
+    MP31 FP8 prefill (when FAST_BLK32_PREFILL_FP8=1), native FP8 small-M GEMV (M=1..8),
+    or on-the-fly BF16 dequant + F.linear fallback."""
     m = input_2d.shape[0]
     n, k = weight.shape
     if (
@@ -269,34 +270,91 @@ def _fast_blk32_dequant_linear(
         return F.linear(input_2d, w_bf16, bias)
     if (
         mode == "1"
-        and 1 <= m <= 4
+        and layer is not None
+        and _get_env("FAST_BLK32_PREFILL_FP8", "1") == "1"
+        and m >= int(_get_env("FAST_BLK32_FP8_MIN_M", "128"))
+        and n >= int(_get_env("FAST_BLK32_FP8_MIN_N", "2048"))
+        and not torch.musa.is_current_stream_capturing()
+    ):
+        prep = getattr(layer, "_xts_mp31_fp8", None)
+        if prep is None and not getattr(layer, "_xts_mp31_fp8_skip", False):
+            try:
+                from sglang.srt.layers.moe.fp8_prefill_gemm import (
+                    is_available as _fp8_avail,
+                    prepare_fp8_weight as _fp8_prep,
+                    select_mode as _fp8_sel,
+                )
+
+                sel = _fp8_sel(n, k) if _fp8_avail() else None
+                if (
+                    sel is not None
+                    and weight_scale.dtype == torch.float32
+                    and weight_scale.shape == (n // 32, k // 32)
+                ):
+                    mode_id, bm, bn, gn, gk = sel
+                    w_fp8, sb_col, meta = _fp8_prep(
+                        weight, weight_scale, bm, bn, gn, gk, mode_id, inplace=True
+                    )
+                    prep = (w_fp8, sb_col, mode_id, bm, gk, meta)
+                    layer._xts_mp31_fp8 = prep
+                else:
+                    layer._xts_mp31_fp8_skip = True
+            except Exception as _exc:
+                layer._xts_mp31_fp8_skip = True
+                print(f"[mp31-fp8] prep fallback ({n}x{k}): {_exc}", flush=True)
+        if prep is not None:
+            try:
+                from sglang.srt.layers.moe.fp8_prefill_gemm import (
+                    mp31_fp8_linear as _fp8_lin,
+                )
+
+                w_fp8, sb_col, mode_id, bm, gk, meta = prep
+                x_c = input_2d if input_2d.is_contiguous() else input_2d.contiguous()
+                return _fp8_lin(x_c, w_fp8, sb_col, mode_id, bm, gk, bias=bias, meta=meta)
+            except Exception as _exc:
+                print(f"[mp31-fp8] forward fallback ({m}x{n}x{k}): {_exc}", flush=True)
+    if (
+        mode == "1"
+        and 1 <= m <= 8
         and _get_env("FAST_FP8_GEMV", "1") == "1"
     ):
         x_c = input_2d if input_2d.is_contiguous() else input_2d.contiguous()
-        out = torch.empty((m, n), dtype=torch.bfloat16, device=x_c.device)
-        BN = 16 if n >= 4096 else 8
-        BK = 128
-        if m == 1:
-            _fp8_blk32_gemv_m1_kernel[(triton.cdiv(n, BN),)](
-                x_c, weight, weight_scale, out,
-                n, k,
-                weight.stride(0), weight.stride(1),
-                weight_scale.stride(0), weight_scale.stride(1),
-                BN, BK, num_warps=4,
-            )
-        else:
-            _fp8_blk32_gemv_smallm_kernel[(triton.cdiv(n, BN),)](
-                x_c, weight, weight_scale, out,
-                m, n, k,
-                x_c.stride(0),
-                weight.stride(0), weight.stride(1),
-                weight_scale.stride(0), weight_scale.stride(1),
-                out.stride(0),
-                BN, BK, num_warps=4,
-            )
-        if bias is not None:
-            out.add_(bias)
-        return out
+        if _get_env("FAST_FP8_GEMV_NATIVE", "1") == "1":
+            try:
+                from sglang.srt.layers.moe.fp8_prefill_gemm import (
+                    mp31_fp8_blk32_smallm as _fp8_smallm,
+                )
+
+                out_sm = _fp8_smallm(x_c, weight, weight_scale, bias=bias)
+                if out_sm is not None:
+                    return out_sm
+            except Exception:
+                pass
+        if m <= 4:
+            out = torch.empty((m, n), dtype=torch.bfloat16, device=x_c.device)
+            BN = 16 if n >= 4096 else 8
+            BK = 128
+            if m == 1:
+                _fp8_blk32_gemv_m1_kernel[(triton.cdiv(n, BN),)](
+                    x_c, weight, weight_scale, out,
+                    n, k,
+                    weight.stride(0), weight.stride(1),
+                    weight_scale.stride(0), weight_scale.stride(1),
+                    BN, BK, num_warps=4,
+                )
+            else:
+                _fp8_blk32_gemv_smallm_kernel[(triton.cdiv(n, BN),)](
+                    x_c, weight, weight_scale, out,
+                    m, n, k,
+                    x_c.stride(0),
+                    weight.stride(0), weight.stride(1),
+                    weight_scale.stride(0), weight_scale.stride(1),
+                    out.stride(0),
+                    BN, BK, num_warps=4,
+                )
+            if bias is not None:
+                out.add_(bias)
+            return out
     w_bf16 = (
         weight.to(torch.bfloat16).view(n // 32, 32, k // 32, 32)
         * weight_scale.to(torch.bfloat16)[:, None, :, None]

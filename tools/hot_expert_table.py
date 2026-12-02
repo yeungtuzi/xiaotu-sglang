@@ -19,7 +19,10 @@ order, which is what the allocator needs.
 
 from __future__ import annotations
 
+import argparse
+import collections
 import heapq
+import os
 import struct
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -27,6 +30,8 @@ MAGIC = b"XTUP"
 VERSION = 1
 HEADER = struct.Struct("<4sIIII")
 ENTRY = struct.Struct("<HH")
+CAP_HEADER = struct.Struct("<QIIQ")
+FP8_SLOT_MIB = 35.4375  # [2*I*H + H*I + scales]: 35.4 MiB/slot at H=5120, I=2304
 
 
 def read_table(path: str) -> Tuple[int, List[Tuple[int, int]]]:
@@ -209,3 +214,175 @@ def plan_from_table(
         if alloc[layer] > 0 and layer in num_experts_by_layer
     }
     return alloc, seeds
+
+
+def read_capture_bin(
+    paths: Sequence[str],
+    n_layers: int = 40,
+    max_experts: int = 384,
+    max_t: int = 32,
+) -> List[Tuple[int, int, List[int]]]:
+    """Read XTU-RDUMP / HOT_CAPTURE_PATH binary stream(s) into ``[(layer_id, ts_ns, ids), ...]``."""
+    recs: List[Tuple[int, int, List[int]]] = []
+    for path in paths:
+        with open(path, "rb") as f:
+            raw = f.read()
+        tag_map: Dict[int, int] = {}
+        off = 0
+        mv = memoryview(raw)
+        while off + CAP_HEADER.size <= len(raw):
+            tag, T, K, ts_ns = CAP_HEADER.unpack_from(mv, off)
+            n = int(T) * int(K)
+            if T == 0 or K == 0 or n <= 0 or T > 1_000_000 or K > 64:
+                break
+            need = CAP_HEADER.size + 4 * n
+            if off + need > len(raw):
+                break
+            if int(T) <= max_t:
+                if 0 <= tag < n_layers:
+                    lid = int(tag)
+                else:
+                    lid = tag_map.setdefault(int(tag), len(tag_map))
+                if 0 <= lid < n_layers:
+                    raw_ids = struct.unpack_from(f"<{n}i", mv, off + CAP_HEADER.size)
+                    valid = [eid for eid in raw_ids if 0 <= eid < max_experts]
+                    if valid:
+                        recs.append((lid, int(ts_ns), valid))
+            off += need
+    return recs
+
+
+def write_table(
+    out_path: str,
+    n_layers: int,
+    entries: Sequence[Tuple[int, int]],
+    group: int = 1024,
+) -> None:
+    """Write XTUP v1 binary pin table ordered by global descending hotness."""
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(HEADER.pack(MAGIC, VERSION, int(n_layers), int(group), len(entries)))
+        for layer_id, expert_id in entries:
+            f.write(ENTRY.pack(int(layer_id), int(expert_id)))
+
+
+def eval_heldout_hit_rate(
+    recs: Sequence[Tuple[int, int, List[int]]],
+    n_layers: int,
+    budgets: Sequence[int],
+    folds: int = 5,
+    min_slots: int = 1,
+) -> Dict[int, Tuple[float, Dict[int, int]]]:
+    """K-fold held-out hit rate by splitting per-layer records before counting."""
+    by_layer: Dict[int, List[List[int]]] = {l: [] for l in range(n_layers)}
+    for lid, _ts, ids in recs:
+        if 0 <= lid < n_layers:
+            by_layer[lid].append(ids)
+
+    results: Dict[int, Tuple[float, Dict[int, int]]] = {}
+    fold_train_entries: List[List[Tuple[int, int]]] = []
+    fold_test_recs: List[Dict[int, List[List[int]]]] = []
+    for fold in range(folds):
+        cnt: collections.Counter = collections.Counter()
+        test_map: Dict[int, List[List[int]]] = {}
+        for lid, steps in by_layer.items():
+            for idx, ids in enumerate(steps):
+                if idx % folds == fold:
+                    test_map.setdefault(lid, []).append(ids)
+                else:
+                    for eid in ids:
+                        cnt[(lid, eid)] += 1
+        fold_train_entries.append([pair for pair, _ in cnt.most_common()])
+        fold_test_recs.append(test_map)
+
+    for budget in budgets:
+        hits = 0
+        total = 0
+        last_alloc: Dict[int, int] = {}
+        for fold in range(folds):
+            entries = fold_train_entries[fold]
+            ranking = per_layer_ranking(entries)
+            alloc = allocate_slots(ranking, n_layers, budget, min_slots, priority=entries)
+            pinned = {
+                lid: set(ranking.get(lid, [])[: alloc.get(lid, 0)])
+                for lid in range(n_layers)
+            }
+            for lid, steps in fold_test_recs[fold].items():
+                pset = pinned.get(lid, ())
+                for ids in steps:
+                    for eid in ids:
+                        total += 1
+                        if eid in pset:
+                            hits += 1
+            last_alloc = alloc
+        results[budget] = (hits / total if total else 0.0, last_alloc)
+    return results
+
+
+def build_table_from_capture(
+    paths: Sequence[str],
+    out_path: str,
+    n_layers: int = 40,
+    max_experts: int = 384,
+    max_t: int = 32,
+    max_entries: int = 4096,
+    budgets: Sequence[int] = (400, 640, 800, 960),
+    folds: int = 5,
+) -> Dict[int, Tuple[float, Dict[int, int]]]:
+    """Parse capture dump(s), evaluate held-out hit rates, and write XTUP table."""
+    recs = read_capture_bin(paths, n_layers=n_layers, max_experts=max_experts, max_t=max_t)
+    if not recs:
+        raise ValueError(f"No valid decode routing records found in {paths!r}")
+    cnt: collections.Counter = collections.Counter()
+    seen_layers = set()
+    for lid, _ts, ids in recs:
+        seen_layers.add(lid)
+        for eid in ids:
+            cnt[(lid, eid)] += 1
+    entries = [pair for pair, _ in cnt.most_common(max_entries)]
+    write_table(out_path, n_layers=n_layers, entries=entries)
+    print(
+        f"[xtup-build] recs={len(recs)} pairs={sum(cnt.values())} layers={len(seen_layers)}/{n_layers} "
+        f"unique={len(cnt)} wrote={len(entries)} -> {out_path}",
+        flush=True,
+    )
+    res = eval_heldout_hit_rate(recs, n_layers=n_layers, budgets=budgets, folds=folds)
+    for b in budgets:
+        hr, alloc = res[b]
+        vals = [alloc.get(l, 0) for l in range(n_layers)]
+        gib = b * FP8_SLOT_MIB / 1024.0
+        print(
+            f"[xtup-eval] budget={b:4d} (~{gib:5.2f} GiB FP8) "
+            f"{folds}-fold_hit={100.0 * hr:5.2f}% slots_min/med/max={min(vals)}/{sorted(vals)[len(vals)//2]}/{max(vals)}",
+            flush=True,
+        )
+    return res
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Build & evaluate XTUP hot-expert pin table from capture dump(s)")
+    ap.add_argument("captures", nargs="+", help="Input capture .bin file(s)")
+    ap.add_argument("--out", required=True, help="Output .xtup file path")
+    ap.add_argument("--layers", type=int, default=40)
+    ap.add_argument("--experts", type=int, default=384)
+    ap.add_argument("--max-t", type=int, default=32)
+    ap.add_argument("--max-entries", type=int, default=4096)
+    ap.add_argument("--budgets", default="400,640,800,960")
+    ap.add_argument("--folds", type=int, default=5)
+    args = ap.parse_args()
+    budgets = [int(x) for x in args.budgets.split(",") if x.strip()]
+    build_table_from_capture(
+        args.captures,
+        args.out,
+        n_layers=args.layers,
+        max_experts=args.experts,
+        max_t=args.max_t,
+        max_entries=args.max_entries,
+        budgets=budgets,
+        folds=args.folds,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

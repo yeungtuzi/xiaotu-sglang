@@ -559,10 +559,18 @@ def _row_index(rows, dev):
     return st["dev"][:n]
 
 
+def _is_target_moe_layer(layer) -> bool:
+    """True for target 40-layer ds41f routed MoE (E=384); False for draft/MTP stages (e.g. E=128)."""
+    w = getattr(layer, "w13_weight", None)
+    return w is not None and int(w.shape[0]) == 384
+
+
 def _layer_key(layer) -> int:
-    """稳定的层标识：优先 layer_id，否则用模块实例 id（每层一个 FusedMoE 实例）。"""
+    """稳定的层标识：target 层 (E=384) 保持 0..39；draft/其他层用 10000+layer_id 隔离。"""
     lid = getattr(layer, "layer_id", None)
-    return int(lid) if isinstance(lid, int) and lid >= 0 else id(layer)
+    if isinstance(lid, int) and lid >= 0:
+        return int(lid) if _is_target_moe_layer(layer) else (10000 + int(lid))
+    return id(layer)
 
 
 def _cache_limit() -> int:
@@ -2898,6 +2906,7 @@ def _conv_bufs(T: int, H: int, K: int):
 
 
 _HOT_POOLS: dict = {}
+_HS = {"calls": 0, "pairs": 0, "hits": 0, "slots": 0}
 # Per-layer hot-expert plan from HOT_EXPERTS_TABLE: {layer: (num_slots, seed)}.
 # None = not computed yet, {} = no table configured (uniform fallback).
 _HOT_TABLE_PLAN = None
@@ -2929,7 +2938,7 @@ def _hot_table_plan() -> dict:
         n_layers, entries = read_table(path)
         ranking = per_layer_ranking(entries)
         total = budget if budget > 0 else sum(len(v) for v in ranking.values())
-        slots = allocate_slots(ranking, n_layers, total, min_slots)
+        slots = allocate_slots(ranking, n_layers, total, min_slots, priority=entries)
         _HOT_TABLE_PLAN = {
             layer: (slots[layer], list(ranking.get(layer, ()))[: slots[layer]])
             for layer in range(n_layers)
@@ -2948,6 +2957,8 @@ def _get_hot_pool(layer, layer_id: int, device: torch.device, H: int, I: int):
     `HOT_EXPERTS_PER_LAYER`. The table also seeds which experts occupy the pool
     from step 0, instead of filling it first-come-first-served.
     """
+    if not _is_target_moe_layer(layer):
+        return None
     plan = _hot_table_plan().get(layer_id)
     seed = plan[1] if plan else None
     n_slots = plan[0] if plan else int(_env("HOT_EXPERTS_PER_LAYER", "0") or 0)
@@ -2997,6 +3008,50 @@ def _get_hot_pool(layer, layer_id: int, device: torch.device, H: int, I: int):
         return None
 
 
+_CAP_BUF = bytearray()
+_CAP_PATH = [""]
+_CAP_STRUCT = None
+
+
+def _capture_route(layer_id: int, T: int, K: int, ids_cpu: torch.Tensor, path: str) -> None:
+    """Zero-overhead buffered binary capture of (layer_id, T, K, ts_ns, ids[T*K]) into XTU-RDUMP format."""
+    global _CAP_STRUCT
+    if _CAP_STRUCT is None:
+        import struct
+        _CAP_STRUCT = struct.Struct("<QIIQ")
+    if _CAP_PATH[0] and _CAP_PATH[0] != path and _CAP_BUF:
+        with open(_CAP_PATH[0], "ab") as f:
+            f.write(_CAP_BUF)
+        _CAP_BUF.clear()
+    _CAP_PATH[0] = path
+    if path:
+        _CAP_BUF.extend(_CAP_STRUCT.pack(int(layer_id), int(T), int(K), time.monotonic_ns()))
+        _CAP_BUF.extend(ids_cpu[:T, :K].contiguous().view(torch.int32).numpy().tobytes())
+    if len(_CAP_BUF) >= 65536 or (_CAP_BUF and _env("HOT_CAPTURE_FLUSH", "0") == "1"):
+        target = path or _CAP_PATH[0]
+        if target:
+            with open(target, "ab") as f:
+                f.write(_CAP_BUF)
+            _CAP_BUF.clear()
+
+
+def _record_hot_stats(pool, T: int, K: int, n_hit: int):
+    if _env("HOT_STATS", "0") != "1":
+        return
+    _HS["calls"] += 1
+    _HS["pairs"] += T * K
+    _HS["hits"] += n_hit
+    _HS["slots"] = int(pool.S)
+    if _HS["calls"] % 200 == 0:
+        _hp = 100.0 * _HS["hits"] / max(1, _HS["pairs"])
+        print(
+            f"[hot-stats] calls={_HS['calls']} pairs={_HS['pairs']} "
+            f"hits={_HS['hits']} ({_hp:.1f}%) gpu_pairs_last={n_hit} "
+            f"T={T} slots={_HS['slots']} swaps={pool.swaps}",
+            flush=True,
+        )
+
+
 def _engine_decode(
     layer,
     hidden_states: torch.Tensor,
@@ -3019,71 +3074,128 @@ def _engine_decode(
         _ENGINES[layer_id] = eng
     b = _conv_bufs(T, H, K)
     _t0 = time.perf_counter()
-    # J233：复用 pinned 缓冲，把「逐层 D2H + numpy 转换」从 ~1.7 ms 压到接近纯拷贝
-    b["ids"].copy_(topk_output.topk_ids, non_blocking=True)
-    b["wts"].copy_(topk_output.topk_weights, non_blocking=True)
-    b["x"].view(torch.bfloat16).copy_(x, non_blocking=True)
-    _tc = time.perf_counter()
-    torch.musa.current_stream().synchronize()   # 三次 D2H 只等一次（J234）
-    _ts = time.perf_counter()
-    _TIMING["cp"] = _TIMING.get("cp", 0.0) + (_tc - _t0)
-    _TIMING["sy"] = _TIMING.get("sy", 0.0) + (_ts - _tc)
-    if _env("DECODE_LAYER_SYNC", "0") == "1":
-        _ls = _TIMING.setdefault("lsync", [])
-        _ls.append((layer_id, (_ts - _tc) * 1000.0))
-        if len(_ls) >= 40:
-            print("[lsync] " + " ".join(f"L{lid}={ms:.2f}" for lid, ms in _ls), flush=True)
-            _ls.clear()
-    _t1 = _ts
-
-    # Enqueue GPU shared_experts ASYNCHRONOUSLY before blocking CPU routed GEMM
-    # so shared_experts (~185 us/layer) runs in parallel inside the CPU shadow.
-    shared_out = shared_fn(hidden_states) if shared_fn is not None else None
-
-    # Optional Full-40-Layer Hot-Expert GPU Residency + CPU/GPU Concurrent Split
+    _cap_path = _env("HOT_CAPTURE_PATH", "")
+    _cap_active = bool((_cap_path or (_CAP_BUF and _env("HOT_CAPTURE_FLUSH", "0") == "1")) and T <= 32 and _is_target_moe_layer(layer))
     pool = _get_hot_pool(layer, layer_id, device, H, I) if T <= 32 else None
+    _mg_raw_cfg = str(_env("HOT_EXPERTS_MAX_GPU", "6:0") or "")
+    _max_gpu_cfg = -1
+    if _mg_raw_cfg:
+        try:
+            if ":" in _mg_raw_cfg:
+                _p1, _p4 = _mg_raw_cfg.split(":", 1)
+                _max_gpu_cfg = int(_p1) if T == 1 else int(_p4)
+            else:
+                _max_gpu_cfg = int(_mg_raw_cfg)
+        except Exception:
+            _max_gpu_cfg = -1
+    _use_v3 = (
+        pool is not None
+        and _env("HOT_EXPERTS_ACTIVE", "1") == "1"
+        and _env("HOT_POOL_V3", "1") == "1"
+        and T <= int(_env("HOT_EXPERTS_MAX_T", "32"))
+        and _max_gpu_cfg != 0
+        and not _cap_active
+    )
+
     out_gpu_res = None
     hot_done_ev = None
     run_cpu = True
-    # Hot residency only pays off at decode widths: prefill is thousands of pairs per
-    # layer and the split/hit bookkeeping is a Python loop per pair (measured: an 8K
-    # chunk went from 1600 to 477 tok/s with the pool active during prefill).
-    _t_hot = hidden_states.reshape(-1, hidden_states.shape[-1]).shape[0]
-    if (pool is not None and _env("HOT_EXPERTS_ACTIVE", "1") == "1"
-            and _t_hot <= int(_env("HOT_EXPERTS_MAX_T", "32"))):
-        from sglang.srt.layers.moe.hot_expert_pool import launch_gpu_hot_experts
+    n_hit = 0
+    shared_out = None
 
-        _mg_raw = str(_env("HOT_EXPERTS_MAX_GPU", "0") or "0")
-        if ":" in _mg_raw:
-            _p1, _p4 = _mg_raw.split(":", 1)
-            _max_gpu = int(_p1) if T == 1 else int(_p4)
-        else:
-            _max_gpu = int(_mg_raw)
-
-        ids_flat = b["ids"].reshape(-1).tolist()
-        wts_flat = b["wts"].reshape(-1).tolist()
-        gpu_toks, gpu_slots, gpu_wts, hit_indices = pool.split_and_update(
-            ids_flat, wts_flat, T, K, max_gpu_pairs=_max_gpu
+    if _use_v3:
+        from sglang.srt.layers.moe.hot_expert_pool import (
+            split_hot_cold_and_d2h,
+            launch_gpu_hot_experts_direct,
         )
-        if gpu_toks:
-            _lim = 10.0 if _env("SWIGLU_CLAMP", "1") == "1" else 0.0
-            # Launch GPU hot-expert coalesced FP8-blk32 GEMV ASYNCHRONOUSLY BEFORE CPU call!
-            out_gpu_res, hot_done_ev = launch_gpu_hot_experts(
-                pool, x, gpu_toks, gpu_slots, gpu_wts, T, _lim
+        x_c = x if x.is_contiguous() else x.contiguous()
+        st, _p, _blk, wts_flat = split_hot_cold_and_d2h(
+            pool, x_c, topk_output.topk_ids, topk_output.topk_weights,
+            T, K, b["ids"], b["wts"], b["x"], max_gpu=_max_gpu_cfg,
+        )
+        d2h_ev = st.get("d2h_ev")
+        if d2h_ev is None:
+            d2h_ev = torch.musa.Event()
+            st["d2h_ev"] = d2h_ev
+        d2h_ev.record(torch.musa.current_stream(device))
+
+        # Enqueue shared_experts & GPU hot-expert hits async BEFORE waiting on d2h_ev
+        # so GPU hits execute concurrently with host D2H wait + cold CPU execution.
+        shared_out = shared_fn(hidden_states) if shared_fn is not None else None
+        _lim = 10.0 if _env("SWIGLU_CLAMP", "1") == "1" else 0.0
+        out_gpu_res = launch_gpu_hot_experts_direct(
+            pool, st, x_c, wts_flat, T, K, swiglu_limit=_lim
+        )
+        _tc = time.perf_counter()
+        d2h_ev.synchronize()
+        _ts = time.perf_counter()
+        _TIMING["cp"] = _TIMING.get("cp", 0.0) + (_tc - _t0)
+        _TIMING["sy"] = _TIMING.get("sy", 0.0) + (_ts - _tc)
+        _t1 = _ts
+
+        counts_cpu = st["counts_cpu"]
+        n_miss = int(counts_cpu[0])
+        n_hit = int(counts_cpu[1])
+        _record_hot_stats(pool, T, K, n_hit)
+        if _env("HOT_GPU_ONLY", "0") == "1" or n_miss == 0:
+            run_cpu = False
+    else:
+        # J233：复用 pinned 缓冲，把「逐层 D2H + numpy 转换」从 ~1.7 ms 压到接近纯拷贝
+        b["ids"].copy_(topk_output.topk_ids, non_blocking=True)
+        b["wts"].copy_(topk_output.topk_weights, non_blocking=True)
+        b["x"].view(torch.bfloat16).copy_(x, non_blocking=True)
+        _tc = time.perf_counter()
+        torch.musa.current_stream().synchronize()   # 三次 D2H 只等一次（J234）
+        _ts = time.perf_counter()
+        _TIMING["cp"] = _TIMING.get("cp", 0.0) + (_tc - _t0)
+        _TIMING["sy"] = _TIMING.get("sy", 0.0) + (_ts - _tc)
+        if _env("DECODE_LAYER_SYNC", "0") == "1":
+            _ls = _TIMING.setdefault("lsync", [])
+            _ls.append((layer_id, (_ts - _tc) * 1000.0))
+            if len(_ls) >= 40:
+                print("[lsync] " + " ".join(f"L{lid}={ms:.2f}" for lid, ms in _ls), flush=True)
+                _ls.clear()
+        _t1 = _ts
+
+        if _cap_active:
+            _capture_route(layer_id, T, K, b["ids"], _cap_path)
+
+        # Enqueue GPU shared_experts ASYNCHRONOUSLY before blocking CPU routed GEMM
+        # so shared_experts (~185 us/layer) runs in parallel inside the CPU shadow.
+        shared_out = shared_fn(hidden_states) if shared_fn is not None else None
+
+        # Optional Full-40-Layer Hot-Expert GPU Residency + CPU/GPU Concurrent Split
+        _t_hot = hidden_states.reshape(-1, hidden_states.shape[-1]).shape[0]
+        if (pool is not None and _env("HOT_EXPERTS_ACTIVE", "1") == "1"
+                and _max_gpu_cfg != 0
+                and _t_hot <= int(_env("HOT_EXPERTS_MAX_T", "32"))):
+            from sglang.srt.layers.moe.hot_expert_pool import launch_gpu_hot_experts
+
+            _max_gpu = max(0, _max_gpu_cfg)
+
+            ids_flat = b["ids"].reshape(-1).tolist()
+            wts_flat = b["wts"].reshape(-1).tolist()
+            gpu_toks, gpu_slots, gpu_wts, hit_indices = pool.split_and_update(
+                ids_flat, wts_flat, T, K, max_gpu_pairs=_max_gpu
             )
-            if len(hit_indices) == T * K:
-                run_cpu = False
-            elif _env("HOT_GPU_ONLY", "1") == "1":
-                # measurement mode: compute only the resident experts on the GPU and skip
-                # the CPU engine entirely (numbers are intentionally incomplete).
-                run_cpu = False
-            else:
-                # Mask out GPU hits so xiaotu_moe skips them with zero memory reads
-                w_flat = b["wts"].reshape(-1)
-                i_flat = b["ids"].reshape(-1)
-                for hi in hit_indices:
-                    w_flat[hi] = 0.0
-                    i_flat[hi] = -1
+            n_hit = len(hit_indices)
+            _record_hot_stats(pool, T, K, n_hit)
+            if gpu_toks:
+                _lim = 10.0 if _env("SWIGLU_CLAMP", "1") == "1" else 0.0
+                # Launch GPU hot-expert coalesced FP8-blk32 GEMV ASYNCHRONOUSLY BEFORE CPU call!
+                out_gpu_res, hot_done_ev = launch_gpu_hot_experts(
+                    pool, x, gpu_toks, gpu_slots, gpu_wts, T, _lim
+                )
+                if len(hit_indices) == T * K:
+                    run_cpu = False
+                elif _env("HOT_GPU_ONLY", "0") == "1":
+                    run_cpu = False
+                else:
+                    w_flat = b["wts"].reshape(-1)
+                    i_flat = b["ids"].reshape(-1)
+                    for hi in hit_indices:
+                        w_flat[hi] = 0.0
+                        i_flat[hi] = -1
 
     # J234：binding 同时接受裸指针与 numpy；这里传 data_ptr，避免每层构造 numpy 视图
     if run_cpu:
@@ -3094,7 +3206,7 @@ def _engine_decode(
         torch.musa.current_stream().wait_event(hot_done_ev)
     if run_cpu:
         b["out_gpu"].copy_(b["out"], non_blocking=True)
-        if out_gpu_res is not None:
+        if out_gpu_res is not None and n_hit > 0:
             b["out_gpu"].add_(out_gpu_res)
         if shared_out is not None:
             b["out_gpu"].add_(shared_out.reshape(T, H))

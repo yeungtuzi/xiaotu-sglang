@@ -122,7 +122,7 @@ def _fp8_blk32_gu_v2_kernel(
         acc_u += tl.sum(tl.reshape(wu_3 * xk_3, (BN, BK)), axis=1)
 
     if SWIGLU_LIMIT > 0.0:
-        acc_g = tl.minimum(tl.maximum(acc_g, -SWIGLU_LIMIT), SWIGLU_LIMIT)
+        acc_g = tl.minimum(acc_g, SWIGLU_LIMIT)
         acc_u = tl.minimum(tl.maximum(acc_u, -SWIGLU_LIMIT), SWIGLU_LIMIT)
     act = (acc_g * tl.sigmoid(acc_g)) * acc_u
     tl.store(act_ptr + pid_p * I + offs_n, act.to(tl.bfloat16), mask=mask_n)
@@ -191,10 +191,157 @@ def _fp8_blk32_gu_v3_kernel(
     acc_g = tl.sum(accw_g, axis=1)
     acc_u = tl.sum(accw_u, axis=1)
     if SWIGLU_LIMIT > 0.0:
-        acc_g = tl.minimum(tl.maximum(acc_g, -SWIGLU_LIMIT), SWIGLU_LIMIT)
+        acc_g = tl.minimum(acc_g, SWIGLU_LIMIT)
         acc_u = tl.minimum(tl.maximum(acc_u, -SWIGLU_LIMIT), SWIGLU_LIMIT)
     act = (acc_g * tl.sigmoid(acc_g)) * acc_u
     tl.store(act_ptr + pid_p * I + offs_n, act.to(tl.bfloat16), mask=mask_n)
+
+
+@triton.jit
+def _split_hot_cold_kernel(
+    topk_ids_ptr,
+    topk_wts_ptr,
+    slot_map_ptr,
+    gpu_slots_ptr,
+    cpu_ids_ptr,
+    cpu_wts_ptr,
+    counts_ptr,
+    max_gpu,
+    P: tl.constexpr,
+    E: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Partition P=(T*K) assignments entirely on GPU with zero host sync.
+
+    Writes:
+      gpu_slots[p] = slot (>=0) for resident hits (capped to max_gpu if >0), else -1
+      cpu_ids[p]   = -1 for GPU hits, else original expert id
+      cpu_wts[p]   = 0.0 for GPU hits, else original weight
+      counts[0]    = miss count, counts[1] = hit count
+    """
+    idx = tl.arange(0, BLOCK)
+    m = idx < P
+    eid = tl.load(topk_ids_ptr + idx, mask=m, other=-1).to(tl.int32)
+    wt = tl.load(topk_wts_ptr + idx, mask=m, other=0.0).to(tl.float32)
+    in_range = m & (eid >= 0) & (eid < E)
+    slot = tl.load(slot_map_ptr + tl.maximum(eid, 0), mask=in_range, other=-1).to(tl.int32)
+    is_hit = in_range & (slot >= 0)
+    if max_gpu > 0:
+        hit_rank = tl.cumsum(is_hit.to(tl.int32), axis=0)
+        is_hit = is_hit & (hit_rank <= max_gpu)
+    elif max_gpu == 0:
+        is_hit = is_hit & False
+    is_miss = in_range & (~is_hit) & (wt != 0.0)
+    tl.store(gpu_slots_ptr + idx, tl.where(is_hit, slot, -1), mask=m)
+    tl.store(cpu_ids_ptr + idx, tl.where(is_hit, -1, tl.where(in_range, eid, -1)), mask=m)
+    tl.store(cpu_wts_ptr + idx, tl.where(is_hit, 0.0, tl.where(in_range, wt, 0.0)), mask=m)
+    n_miss = tl.sum(is_miss.to(tl.int32), axis=0)
+    n_hit = tl.sum(is_hit.to(tl.int32), axis=0)
+    tl.store(counts_ptr, n_miss)
+    tl.store(counts_ptr + 1, n_hit)
+
+
+@triton.jit
+def _fp8_blk32_gu_direct_kernel(
+    x_ptr,
+    w13_ptr,
+    s13_ptr,
+    slot_ptr,
+    act_ptr,
+    H: tl.constexpr,
+    I: tl.constexpr,
+    K_TOPK: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    NG_K: tl.constexpr,
+):
+    pid_p = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    slot = tl.load(slot_ptr + pid_p)
+    if slot < 0:
+        return
+    tok = pid_p // K_TOPK
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    mask_n = offs_n < I
+    n_groups = H // 32
+    w_base = w13_ptr + slot.to(tl.int64) * ((2 * I) * H)
+    s_base = s13_ptr + slot.to(tl.int64) * ((2 * I) * n_groups)
+    x_base = x_ptr + tok * H
+
+    acc_g = tl.zeros((BN,), dtype=tl.float32)
+    acc_u = tl.zeros((BN,), dtype=tl.float32)
+    offs_k = tl.arange(0, BK)
+    offs_g = tl.arange(0, NG_K)
+
+    for k0 in range(0, H, BK):
+        k = k0 + offs_k
+        xk = tl.load(x_base + k).to(tl.float32)
+        g0 = k0 // 32
+        wg = tl.load(w_base + offs_n[:, None] * H + k[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32)
+        wu = tl.load(w_base + (offs_n + I)[:, None] * H + k[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32)
+        sg = tl.load(s_base + offs_n[:, None] * n_groups + (g0 + offs_g)[None, :], mask=mask_n[:, None], other=127).to(tl.uint32)
+        su = tl.load(s_base + (offs_n + I)[:, None] * n_groups + (g0 + offs_g)[None, :], mask=mask_n[:, None], other=127).to(tl.uint32)
+        scale_g = ((sg << 23).to(tl.float32, bitcast=True))[:, :, None]
+        scale_u = ((su << 23).to(tl.float32, bitcast=True))[:, :, None]
+        wg_3 = tl.reshape(wg, (BN, NG_K, 32)) * scale_g
+        wu_3 = tl.reshape(wu, (BN, NG_K, 32)) * scale_u
+        xk_3 = tl.reshape(xk, (NG_K, 32))[None, :, :]
+        acc_g += tl.sum(tl.reshape(wg_3 * xk_3, (BN, BK)), axis=1)
+        acc_u += tl.sum(tl.reshape(wu_3 * xk_3, (BN, BK)), axis=1)
+
+    if SWIGLU_LIMIT > 0.0:
+        acc_g = tl.minimum(acc_g, SWIGLU_LIMIT)
+        acc_u = tl.minimum(tl.maximum(acc_u, -SWIGLU_LIMIT), SWIGLU_LIMIT)
+    act = (acc_g * tl.sigmoid(acc_g)) * acc_u
+    tl.store(act_ptr + pid_p * I + offs_n, act.to(tl.bfloat16), mask=mask_n)
+
+
+@triton.jit
+def _fp8_blk32_down_direct_kernel(
+    act_ptr,
+    w2_ptr,
+    s2_ptr,
+    slot_ptr,
+    wts_ptr,
+    out_ptr,
+    H: tl.constexpr,
+    I: tl.constexpr,
+    K_TOPK: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    NG_K: tl.constexpr,
+):
+    pid_p = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    slot = tl.load(slot_ptr + pid_p)
+    if slot < 0:
+        return
+    tok = pid_p // K_TOPK
+    wt = tl.load(wts_ptr + pid_p).to(tl.float32)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    mask_n = offs_n < H
+    n_groups = I // 32
+    w_base = w2_ptr + slot.to(tl.int64) * (H * I)
+    s_base = s2_ptr + slot.to(tl.int64) * (H * n_groups)
+    a_base = act_ptr + pid_p * I
+
+    acc = tl.zeros((BN,), dtype=tl.float32)
+    offs_k = tl.arange(0, BK)
+    offs_g = tl.arange(0, NG_K)
+
+    for k0 in range(0, I, BK):
+        k = k0 + offs_k
+        ak = tl.load(a_base + k).to(tl.float32)
+        g0 = k0 // 32
+        w = tl.load(w_base + offs_n[:, None] * I + k[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32)
+        s = tl.load(s_base + offs_n[:, None] * n_groups + (g0 + offs_g)[None, :], mask=mask_n[:, None], other=127).to(tl.uint32)
+        scale = ((s << 23).to(tl.float32, bitcast=True))[:, :, None]
+        w_3 = tl.reshape(w, (BN, NG_K, 32)) * scale
+        ak_3 = tl.reshape(ak, (NG_K, 32))[None, :, :]
+        acc += tl.sum(tl.reshape(w_3 * ak_3, (BN, BK)), axis=1)
+
+    tl.atomic_add(out_ptr + tok * H + offs_n, acc * wt, mask=mask_n)
 
 
 @triton.jit
@@ -479,12 +626,12 @@ def packed_gemv(packed, scales, x_slots, eidx, N: int, K: int, x_pre_t=None,
     return o
 
 
-def _get_dev_state(device: torch.device, H: int, I: int, max_p: int = 128, max_t: int = 16) -> dict:
+def _get_dev_state(device: torch.device, H: int, I: int, max_p: int = 256, max_t: int = 32) -> dict:
     k = str(device)
     st = _DEV_STATE.get(k)
     if st is None or st["max_p"] < max_p or st["max_t"] < max_t or st["H"] != H or st["I"] != I:
-        mp = max(max_p, 128)
-        mt = max(max_t, 16)
+        mp = max(max_p, 256)
+        mt = max(max_t, 32)
         lut_u8 = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=device).to(torch.float8_e4m3fn).view(torch.uint8)
         st = {
             "H": H,
@@ -492,7 +639,9 @@ def _get_dev_state(device: torch.device, H: int, I: int, max_p: int = 128, max_t
             "max_p": mp,
             "max_t": mt,
             "stream": torch.musa.Stream(device=device),
+            "d2h_stream": torch.musa.Stream(device=device),
             "done_ev": torch.musa.Event(enable_timing=False),
+            "d2h_ev": torch.musa.Event(enable_timing=False),
             "lut_fp8_u8": lut_u8,
             "stage_w13_cpu": torch.empty((2 * I, H // 2), dtype=torch.uint8, pin_memory=True),
             "stage_w2_cpu": torch.empty((H, I // 2), dtype=torch.uint8, pin_memory=True),
@@ -500,24 +649,41 @@ def _get_dev_state(device: torch.device, H: int, I: int, max_p: int = 128, max_t
             "stage_s2_cpu": torch.empty((H, I // 32), dtype=torch.uint8, pin_memory=True),
             "stage_w13_gpu": torch.empty((2 * I, H // 2), dtype=torch.uint8, device=device),
             "stage_w2_gpu": torch.empty((H, I // 2), dtype=torch.uint8, device=device),
-            "w13s": torch.empty((mp, 2 * I, H), dtype=torch.float8_e4m3fn, device=device),
-            "w2s": torch.empty((mp, H, I), dtype=torch.float8_e4m3fn, device=device),
-            "s13s": torch.empty((mp, 2 * I, H // 32), dtype=torch.uint8, device=device),
-            "s2s": torch.empty((mp, H, I // 32), dtype=torch.uint8, device=device),
-            "xt_h": torch.empty((mp, 8, H // 8), dtype=torch.bfloat16, device=device),
-            "xt_i": torch.empty((mp, 8, I // 8), dtype=torch.bfloat16, device=device),
-            "ident": torch.arange(mp, dtype=torch.int32, device=device),
             "tok_cpu": torch.empty(mp, dtype=torch.int32, pin_memory=True),
             "slot_cpu": torch.empty(mp, dtype=torch.int32, pin_memory=True),
             "wt_cpu": torch.empty(mp, dtype=torch.float32, pin_memory=True),
             "tok_gpu": torch.empty(mp, dtype=torch.int32, device=device),
             "slot_gpu": torch.empty(mp, dtype=torch.int32, device=device),
             "wt_gpu": torch.empty(mp, dtype=torch.float32, device=device),
+            "cpu_ids_gpu": torch.empty(mp, dtype=torch.int32, device=device),
+            "cpu_wts_gpu": torch.empty(mp, dtype=torch.float32, device=device),
+            "wts_f32_gpu": torch.empty(mp, dtype=torch.float32, device=device),
+            "group_slots": torch.empty(mp, dtype=torch.int32, device=device),
+            "group_off": torch.empty(mp, dtype=torch.int32, device=device),
+            "group_len": torch.empty(mp, dtype=torch.int32, device=device),
+            "group_pairs": torch.empty(mp, dtype=torch.int32, device=device),
+            "counts_gpu": torch.empty(3, dtype=torch.int32, device=device),
+            "counts_cpu": torch.empty(2, dtype=torch.int32, pin_memory=True),
             "act": torch.empty((mp, I), dtype=torch.bfloat16, device=device),
             "out": torch.empty((mt, H), dtype=torch.float32, device=device),
+            "native_grouped": False,
         }
         _DEV_STATE[k] = st
     return st
+
+
+def _ensure_packed_scratch(st: dict, device: torch.device) -> None:
+    """Lazily allocate staged/xcoal scratch buffers only when packed mode uses them."""
+    if "w13s" in st:
+        return
+    mp, H, I = st["max_p"], st["H"], st["I"]
+    st["w13s"] = torch.empty((mp, 2 * I, H), dtype=torch.float8_e4m3fn, device=device)
+    st["w2s"] = torch.empty((mp, H, I), dtype=torch.float8_e4m3fn, device=device)
+    st["s13s"] = torch.empty((mp, 2 * I, H // 32), dtype=torch.uint8, device=device)
+    st["s2s"] = torch.empty((mp, H, I // 32), dtype=torch.uint8, device=device)
+    st["xt_h"] = torch.empty((mp, 8, H // 8), dtype=torch.bfloat16, device=device)
+    st["xt_i"] = torch.empty((mp, 8, I // 8), dtype=torch.bfloat16, device=device)
+    st["ident"] = torch.arange(mp, dtype=torch.int32, device=device)
 
 
 class LayerHotPool:
@@ -540,7 +706,7 @@ class LayerHotPool:
         max_swap: int = 2,
         seed_experts: Optional[Sequence[int]] = None,
         seed_prior: int = 1,
-        packed: bool = True,  # mxfp4 residency: half the VRAM, so 2x the slots per GiB
+        packed: bool = False,
         static: bool = True,
     ):
         self.layer_id = layer_id
@@ -557,17 +723,25 @@ class LayerHotPool:
         self.hyst = hyst
         self.max_swap = max_swap
 
-        # Preallocated GPU pool tensors in FP8 E4M3 row-major layout + E8M0 block-32 scales
-        self.w13_fp8 = torch.empty((num_slots, 2 * I, H), dtype=torch.float8_e4m3fn, device=device)
-        self.s13 = torch.empty((num_slots, 2 * I, H // 32), dtype=torch.uint8, device=device)
-        self.w2_fp8 = torch.empty((num_slots, H, I), dtype=torch.float8_e4m3fn, device=device)
-        # packed (4-bit) residency: half the VRAM of fp8 slots, decoded in-kernel
+        # Allocate ONLY the storage matching packed_mode (never double-allocate FP8 + packed).
         self.packed_mode: bool = bool(packed)
-        self.w13_packed = torch.empty((num_slots, 2 * I, H // 2), dtype=torch.uint8, device=device)
-        self.w2_packed = torch.empty((num_slots, H, I // 2), dtype=torch.uint8, device=device)
+        self.s13 = torch.empty((num_slots, 2 * I, H // 32), dtype=torch.uint8, device=device)
         self.s2 = torch.empty((num_slots, H, I // 32), dtype=torch.uint8, device=device)
+        if self.packed_mode:
+            self.w13_fp8 = None
+            self.w2_fp8 = None
+            self.w13_packed = torch.empty((num_slots, 2 * I, H // 2), dtype=torch.uint8, device=device)
+            self.w2_packed = torch.empty((num_slots, H, I // 2), dtype=torch.uint8, device=device)
+        else:
+            self.w13_fp8 = torch.empty((num_slots, 2 * I, H), dtype=torch.float8_e4m3fn, device=device)
+            self.w2_fp8 = torch.empty((num_slots, H, I), dtype=torch.float8_e4m3fn, device=device)
+            self.w13_packed = None
+            self.w2_packed = None
 
         self.slot_of_expert: List[int] = [-1] * num_experts
+        self.slot_of_expert_gpu: torch.Tensor = torch.full(
+            (num_experts,), -1, dtype=torch.int32, device=device
+        )
         self.expert_of_slot: List[int] = [-1] * num_slots
         self.used_slots: int = 0
         self.counts: List[int] = [0] * num_experts
@@ -576,28 +750,29 @@ class LayerHotPool:
         self.total: int = 0
         self.swaps: int = 0
         self.seeded: int = 0
-        # A table-seeded pool is static by default: rewriting slots costs a 35.4 MB
-        # copy plus a stream sync per swap, which is worth orders of magnitude more
-        # than the ~18 us/pair the GPU path saves. Set static=False (or
-        # HOT_EXPERTS_SWAP=1) only for the warmup-style dynamic pool.
         self.static: bool = bool(static)
 
-        # Pin the offline hotness table's experts into the pool up front: the
-        # previous first-come-first-served fill needed a whole warmup stream and
-        # a swap window before it converged. `seed_prior` keeps seeded experts
-        # from being the coldest candidate on the very first swap pass.
         if seed_experts:
             for slot, expert in enumerate(seed_experts):
                 if slot >= num_slots:
                     break
                 if expert < 0 or expert >= num_experts or self.slot_of_expert[expert] >= 0:
                     continue
-                self._load_slot(slot, expert)
+                self._load_slot(slot, expert, sync_gpu_map=False)
                 self.counts[expert] += seed_prior
                 self.seeded += 1
             self.used_slots = self.seeded
+            _st = _get_dev_state(self.device, self.H, self.I)
+            _st["stream"].synchronize()
+            self.sync_gpu_slot_map()
 
-    def _load_slot(self, slot: int, expert_id: int) -> None:
+    def sync_gpu_slot_map(self) -> None:
+        """Upload host ``slot_of_expert`` table to device int32 lookup vector."""
+        self.slot_of_expert_gpu.copy_(
+            torch.tensor(self.slot_of_expert, dtype=torch.int32), non_blocking=False
+        )
+
+    def _load_slot(self, slot: int, expert_id: int, sync_gpu_map: bool = True) -> None:
         old_e = self.expert_of_slot[slot]
         if old_e >= 0:
             self.slot_of_expert[old_e] = -1
@@ -605,18 +780,20 @@ class LayerHotPool:
         stream = st["stream"]
         lut = st["lut_fp8_u8"]
 
-        # Wait for any previous async H2D copy / unpack using the shared
-        # pinned staging buffers before overwriting them on CPU.
         if self.packed_mode:
-            # packed residency: straight H2D of the 4-bit payload + its e8m0 scales,
-            # no unpack pass and no fp8 slot buffer
             self.w13_packed[slot].copy_(self.w13_cpu[expert_id], non_blocking=True)
             self.w2_packed[slot].copy_(self.w2_cpu[expert_id], non_blocking=True)
             self.s13[slot].copy_(self.s13_cpu[expert_id], non_blocking=True)
             self.s2[slot].copy_(self.s2_cpu[expert_id], non_blocking=True)
             self.expert_of_slot[slot] = expert_id
             self.slot_of_expert[expert_id] = slot
+            if sync_gpu_map:
+                if old_e >= 0:
+                    self.slot_of_expert_gpu[old_e] = -1
+                self.slot_of_expert_gpu[expert_id] = slot
             return
+        # Wait for any previous async H2D copy / unpack using the shared
+        # pinned staging buffers before overwriting them on CPU.
         stream.synchronize()
         st["stage_w13_cpu"].copy_(self.w13_cpu[expert_id])
         st["stage_w2_cpu"].copy_(self.w2_cpu[expert_id])
@@ -649,6 +826,10 @@ class LayerHotPool:
 
         self.expert_of_slot[slot] = expert_id
         self.slot_of_expert[expert_id] = slot
+        if sync_gpu_map:
+            if old_e >= 0:
+                self.slot_of_expert_gpu[old_e] = -1
+            self.slot_of_expert_gpu[expert_id] = slot
 
     def split_and_update(
         self,
@@ -742,6 +923,8 @@ def launch_gpu_hot_experts(
     """
     P = len(gpu_toks)
     st = _get_dev_state(pool.device, pool.H, pool.I, max_p=P, max_t=T)
+    if getattr(pool, "packed_mode", False):
+        _ensure_packed_scratch(st, pool.device)
     cur_stream = torch.musa.current_stream()
     hot_stream = st["stream"]
     done_ev = st["done_ev"]
@@ -869,3 +1052,169 @@ def launch_gpu_hot_experts(
         if not nostream:
             done_ev.record(hot_stream)
     return out, done_ev
+
+
+def _pick_direct_tile(P: int):
+    if P <= 4 or P >= 10:
+        return 8, 256, 8
+    if P <= 7:
+        return 16, 128, 4
+    return 16, 256, 8
+
+
+def split_hot_cold_and_d2h(
+    pool: LayerHotPool,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    T: int,
+    K: int,
+    ids_cpu: torch.Tensor,
+    wts_cpu: torch.Tensor,
+    x_cpu: torch.Tensor,
+    max_gpu: int = -1,
+) -> Tuple[dict, int, int, torch.Tensor]:
+    """GPU split + async D2H of cold ids/wts, inputs, and hit/miss counts.
+
+    ``max_gpu < 0`` means unlimited GPU hits; ``max_gpu > 0`` caps resident GPU hits
+    to at most ``max_gpu`` pairs (sending overflow to concurrent CPU MoE);
+    ``max_gpu == 0`` disables GPU hits.
+    """
+    P = T * K
+    st = _get_dev_state(pool.device, pool.H, pool.I, max_p=P, max_t=T)
+    block = 1 << (max(1, P) - 1).bit_length()
+    if block < 16:
+        block = 16
+    ids_flat = topk_ids.reshape(-1)
+    wts_flat = topk_weights.reshape(-1)
+    st["eff_p"] = min(P, max_gpu) if max_gpu > 0 else P
+    _split_hot_cold_kernel[(1,)](
+        ids_flat,
+        wts_flat,
+        pool.slot_of_expert_gpu,
+        st["slot_gpu"][:P],
+        st["cpu_ids_gpu"][:P],
+        st["cpu_wts_gpu"][:P],
+        st["counts_gpu"][:2],
+        int(max_gpu),
+        P,
+        pool.E,
+        block,
+        num_warps=4 if block >= 64 else 1,
+    )
+    ids_cpu.reshape(-1)[:P].copy_(st["cpu_ids_gpu"][:P], non_blocking=True)
+    wts_cpu.reshape(-1)[:P].copy_(st["cpu_wts_gpu"][:P], non_blocking=True)
+    x_cpu.view(torch.bfloat16).reshape(T, -1).copy_(x, non_blocking=True)
+    st["counts_cpu"].copy_(st["counts_gpu"][:2], non_blocking=True)
+    return st, P, block, wts_flat
+
+
+def launch_gpu_hot_experts_direct(
+    pool: LayerHotPool,
+    st: dict,
+    x: torch.Tensor,
+    wts_flat: torch.Tensor,
+    T: int,
+    K: int,
+    swiglu_limit: float = 10.0,
+) -> torch.Tensor:
+    """Launch GPU hot-expert Triton direct GEMVs on ``current_stream`` using ``st['slot_gpu'][:P]``."""
+    P = T * K
+    eff_p = int(st.get("eff_p", P))
+    BN, BK, NG_K = _pick_direct_tile(eff_p)
+    out = st["out"][:T]
+    out.zero_()
+    _fp8_blk32_gu_direct_kernel[(P, triton.cdiv(pool.I, BN))](
+        x,
+        pool.w13_fp8,
+        pool.s13,
+        st["slot_gpu"],
+        st["act"],
+        pool.H,
+        pool.I,
+        K,
+        swiglu_limit,
+        BN,
+        BK,
+        NG_K,
+        num_warps=4,
+    )
+    _fp8_blk32_down_direct_kernel[(P, triton.cdiv(pool.H, BN))](
+        st["act"],
+        pool.w2_fp8,
+        pool.s2,
+        st["slot_gpu"],
+        wts_flat,
+        out,
+        pool.H,
+        pool.I,
+        K,
+        BN,
+        BK,
+        NG_K,
+        num_warps=4,
+    )
+    return out
+
+
+def forward_gpu_all_resident_fp8(
+    pool: LayerHotPool,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    swiglu_limit: float = 10.0,
+    out_buf: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """100%-resident FP8 MoE forward safe for direct capture inside CUDA/MUSA Graph.
+
+    Intended for small all-resident layers (e.g. DSPARK 3-layer draft stages with
+    E=128) where every expert lives on GPU: zero host sync, zero graph breaks,
+    zero CPU engine calls.
+    """
+    orig_shape = x.shape
+    x2 = x.reshape(-1, orig_shape[-1])
+    T, H = x2.shape
+    K = topk_ids.shape[-1]
+    P = T * K
+    st = _get_dev_state(pool.device, H, pool.I, max_p=P, max_t=T)
+    ids_flat = topk_ids.reshape(-1).to(torch.int64)
+    slots = pool.slot_of_expert_gpu.index_select(0, ids_flat.clamp(0, pool.E - 1))
+    slots = torch.where((ids_flat >= 0) & (ids_flat < pool.E), slots, -1)
+    BN, BK, NG_K = _pick_direct_tile(P)
+    out_f32 = st["out"][:T]
+    out_f32.zero_()
+    act = st["act"][:P]
+    _fp8_blk32_gu_direct_kernel[(P, triton.cdiv(pool.I, BN))](
+        x2,
+        pool.w13_fp8,
+        pool.s13,
+        slots,
+        act,
+        pool.H,
+        pool.I,
+        K,
+        swiglu_limit,
+        BN,
+        BK,
+        NG_K,
+        num_warps=4,
+    )
+    _fp8_blk32_down_direct_kernel[(P, triton.cdiv(pool.H, BN))](
+        act,
+        pool.w2_fp8,
+        pool.s2,
+        slots,
+        topk_weights.reshape(-1),
+        out_f32,
+        pool.H,
+        pool.I,
+        K,
+        BN,
+        BK,
+        NG_K,
+        num_warps=4,
+    )
+    if out_buf is not None:
+        out_buf.reshape(T, H).copy_(out_f32)
+        return out_buf
+    return out_f32.to(x.dtype).reshape(orig_shape)
