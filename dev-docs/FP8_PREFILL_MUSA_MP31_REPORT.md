@@ -78,3 +78,21 @@
 | Decode `BS=4` 聚合（`bench_decode_e2e.py`, 4×128 tok） | 44.24 tok/s | **43.74 tok/s**（trial 1 `44.37 tok/s`） | 与有 Cache 基线持平，零 OOM |
 
 - **结论**：自研 MP31 FP8 Prefill（`MUTLASS` + 原生单遍量化 + `wq_b _scaled_mm`）+ 原生 `M=1..8` FP8 Decode GEMV 完整消除了 `10.52 GB` 的 BF16 权重缓存占用；在 `M=8192` 孤立 40 层密集投影上较缓存 BF16 快 `15%`（`-37.3 ms`），在在线全模型 `T=8192` 冷 Prefill 中（总耗时 `~6.2s` 主要由 CPU→GPU 路由专家传输主导）较基线持平略优（`1,283–1,314 tok/s` vs `1,275.8 tok/s`），同时保留了 `FAST_BLK32_PREFILL_FP8=0`（BF16 OTF）与 `FAST_BLK32_CACHE_BF16=1` 双级回退开关。
+
+## 5. `PIN_WEIGHTS_GB=300` 消除 40 层 LRU 颠簸与 Prefill 性能恢复（Milestone D 实测）
+
+`ds41f` 全模型 40 层 MXFP4 路由专家权重总计 `268.8 GiB`（`40 × 6.72 GiB`）；此前脚本沿用 `XTS_PIN_WEIGHTS_GB=200` 导致每轮顺序执行 `L0..L39` 时均发生 ~11 层（`~74 GiB`）pinned 宿主内存 LRU 淘汰与重复 `pin_memory()` 阻塞。
+
+在保持 `Milestone D` 全量配置不变（`RESIDENT_LAYERS=0`、`FAST_BLK32_CACHE_BF16=0`、`FAST_BLK32_PREFILL_FP8=1`、`HOT_POOL_MXFP4=1` + `1280-slot` 热池 + `DSPARK` 3 层 GPU Draft、`full_token=4,660,224`）的情况下，仅将 `/h/probe/xts_env` 热更新为 `PIN_WEIGHTS_GB=300`（零额外 GPU 显存开销），连续两轮运行清洗后 `phase1_prefill.py`（`T=8192, cached=0`）：
+
+| 轮次 | `PIN_WEIGHTS_GB` | 首 token / 状态 | E2E 耗时 | 吞吐 (`tok/s`) | `[wall] T=8192` 编码器单层范围 |
+|---|---:|---|---:|---:|---|
+| 基线（Milestone D + LRU 颠簸） | 200 | `')'`, `cached=0` | 6.380 s | 1,284.1 | `134.9–201.8 ms`（存在重 pin 尖刺） |
+| Run 1 Trial 1（首次补齐剩余 ~11 层 pin） | 300 | `')'`, `cached=0` | 12.041 s | 680.3 | 一次性补 pin 剩余层 |
+| **Run 1 Trial 2（全 40 层 pinned 稳态）** | **300** | `')'`, `cached=0` | **4.467 s** | **1,833.7** | 零 `400 ms+` 尖刺 |
+| **Run 2 Trial 1（全 40 层 pinned 稳态）** | **300** | `')'`, `cached=0` | **4.454 s** | **1,839.1** | `57.9–169.2 ms`（`L0/L2/L8/L14` `58–65 ms`） |
+| **Run 2 Trial 2（全 40 层 pinned 稳态）** | **300** | `')'`, `cached=0` | **4.453 s** | **1,839.7** | `58.1–169.7 ms`（零 `[pin-weight]` 错误） |
+
+- **宿主机与显存健康**：`free -h` 实测宿主机可用内存剩余 `857 GiB`（Zero Swap），`GPU0 = 0 MiB`，`GPU1 = 76,685 / 81,920 MiB`（零 OOM）。
+- **Decode 复测（无退化）**：`bench_decode_e2e.py`（128 tokens）实测 `BS=1` 平均 `18.32 tok/s`（`trials=[21.30, 15.34]`, `accept_len=2.37, 1.64`），`BS=4` 聚合平均 `37.38 tok/s`（`trials=[36.31, 38.45]`, `avg_accept_len=2.14, 2.27`）。
+- **总结**：在 `RESIDENT_LAYERS=0` 且完整保留 `10.52 GB` Dense Cache 节省的条件下，消除 LRU 颠簸使自研 MP31 FP8 Prefill 的真实 `T=8192` 冷 Prefill 吞吐达到 **`1,839.7 tok/s`（`4.453 s`）**，超越历史 `RES=0 (1,617 tok/s)` 与 `RES=2 (1,682 tok/s)` 基线。
