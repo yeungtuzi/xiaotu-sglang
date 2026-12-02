@@ -2981,6 +2981,7 @@ def _get_hot_pool(layer, layer_id: int, device: torch.device, H: int, I: int):
             s13 = _scale_to_u8(w13.reshape(-1, w13.shape[-1]), s13_raw.reshape(-1, s13_raw.shape[-1])).reshape(E, 2 * I, -1)
             s2 = _scale_to_u8(w2.reshape(-1, w2.shape[-1]), s2_raw.reshape(-1, s2_raw.shape[-1])).reshape(E, H, -1)
         win = int(_env("HOT_EXPERTS_WINDOW", "64") or 64)
+        use_mx4 = _env("HOT_POOL_MXFP4", "1") == "1"
         pool = LayerHotPool(
             layer_id=layer_id,
             num_experts=E,
@@ -2994,14 +2995,17 @@ def _get_hot_pool(layer, layer_id: int, device: torch.device, H: int, I: int):
             s13_u8_cpu=s13,
             s2_u8_cpu=s2,
             window=win,
+            packed=use_mx4,
             # HOT_EXPERTS_SWAP=1 restores the dynamic warmup-style pool; the default
             # static pool is what a routing-table seed wants (see LayerHotPool).
             static=_env("HOT_EXPERTS_SWAP", "0") != "1",
         )
         _HOT_POOLS[layer_id] = pool
         if layer_id == 0:
-            mb = min(n_slots, E) * (2 * I * H + H * I + 2 * I * (H // 32) + H * (I // 32)) / (1 << 20)
-            print(f"[hot-pool] enabled: FP8+E8M0 slots={min(n_slots, E)}/layer (~{mb:.0f} MiB/layer, ~{mb*40/1024:.1f} GiB total), window={win}", flush=True)
+            w_bytes = (I * H + H * (I // 2)) if use_mx4 else (2 * I * H + H * I)
+            mb = min(n_slots, E) * (w_bytes + 2 * I * (H // 32) + H * (I // 32)) / (1 << 20)
+            fmt = "MXFP4" if use_mx4 else "FP8"
+            print(f"[hot-pool] enabled: {fmt}+E8M0 slots={min(n_slots, E)}/layer (~{mb:.0f} MiB/layer), window={win}", flush=True)
         return pool
     except Exception as _he:
         print(f"[hot-pool] L{layer_id} init failed: {_he}", flush=True)
@@ -3361,6 +3365,7 @@ def _get_draft_gpu_pool(layer, layer_id: int, device: torch.device, H: int, I: i
             s2_raw = getattr(layer, "w2_weight_scale_inv", None)
             s13 = _scale_to_u8(w13.reshape(-1, w13.shape[-1]), s13_raw.reshape(-1, s13_raw.shape[-1])).reshape(E, 2 * I, -1)
             s2 = _scale_to_u8(w2.reshape(-1, w2.shape[-1]), s2_raw.reshape(-1, s2_raw.shape[-1])).reshape(E, H, -1)
+        use_mx4 = _env("HOT_POOL_MXFP4", "1") == "1"
         pool = LayerHotPool(
             layer_id=layer_id,
             num_experts=E,
@@ -3374,14 +3379,17 @@ def _get_draft_gpu_pool(layer, layer_id: int, device: torch.device, H: int, I: i
             s13_u8_cpu=s13,
             s2_u8_cpu=s2,
             window=0,
+            packed=use_mx4,
             static=True,
         )
         # Pre-allocate scratch buffers up to T=32, P=192 before any MUSA graph capture.
         _get_dev_state(device, H, I, max_p=192, max_t=32)
         _DRAFT_GPU_POOLS[layer_id] = pool
-        mb = E * (2 * I * H + H * I + 2 * I * (H // 32) + H * (I // 32)) / (1 << 20)
+        w_bytes = (I * H + H * (I // 2)) if use_mx4 else (2 * I * H + H * I)
+        mb = E * (w_bytes + 2 * I * (H // 32) + H * (I // 32)) / (1 << 20)
+        fmt = "MXFP4" if use_mx4 else "FP8"
         print(
-            f"[dspark-gpu-moe] L{layer_id} all-resident FP8 pool ready: "
+            f"[dspark-gpu-moe] L{layer_id} all-resident {fmt} pool ready: "
             f"E={E} H={H} I={I} (~{mb:.0f} MiB)",
             flush=True,
         )

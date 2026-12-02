@@ -665,11 +665,43 @@ def _get_dev_state(device: torch.device, H: int, I: int, max_p: int = 256, max_t
             "counts_gpu": torch.empty(3, dtype=torch.int32, device=device),
             "counts_cpu": torch.empty(2, dtype=torch.int32, pin_memory=True),
             "act": torch.empty((mp, I), dtype=torch.bfloat16, device=device),
+            "act_f32": torch.empty((mp, I), dtype=torch.float32, device=device),
             "out": torch.empty((mt, H), dtype=torch.float32, device=device),
             "native_grouped": False,
         }
         _DEV_STATE[k] = st
     return st
+
+
+_MXFP4_MOE_FN = None
+_MXFP4_MOE_TRIED = False
+
+
+def _load_mxfp4_moe_fn():
+    global _MXFP4_MOE_FN, _MXFP4_MOE_TRIED
+    if _MXFP4_MOE_TRIED:
+        return _MXFP4_MOE_FN
+    _MXFP4_MOE_TRIED = True
+    try:
+        import ctypes, os
+        so_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_mp31_mxfp4_moe.so")
+        if not os.path.exists(so_path):
+            return None
+        lib = ctypes.CDLL(so_path)
+        fn = lib.mp31_mxfp4_moe_forward
+        fn.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_void_p,
+        ]
+        fn.restype = ctypes.c_int
+        _MXFP4_MOE_FN = fn
+    except Exception as _e:
+        print(f"[hot-pool] _mp31_mxfp4_moe.so load skipped: {_e}", flush=True)
+        _MXFP4_MOE_FN = None
+    return _MXFP4_MOE_FN
 
 
 def _ensure_packed_scratch(st: dict, device: torch.device) -> None:
@@ -763,7 +795,10 @@ class LayerHotPool:
                 self.seeded += 1
             self.used_slots = self.seeded
             _st = _get_dev_state(self.device, self.H, self.I)
-            _st["stream"].synchronize()
+            if self.packed_mode:
+                torch.musa.current_stream(self.device).synchronize()
+            else:
+                _st["stream"].synchronize()
             self.sync_gpu_slot_map()
 
     def sync_gpu_slot_map(self) -> None:
@@ -1118,12 +1153,35 @@ def launch_gpu_hot_experts_direct(
     K: int,
     swiglu_limit: float = 10.0,
 ) -> torch.Tensor:
-    """Launch GPU hot-expert Triton direct GEMVs on ``current_stream`` using ``st['slot_gpu'][:P]``."""
+    """Launch GPU hot-expert GEMVs (native MXFP4 or Triton FP8) on ``current_stream``."""
     P = T * K
-    eff_p = int(st.get("eff_p", P))
-    BN, BK, NG_K = _pick_direct_tile(eff_p)
     out = st["out"][:T]
     out.zero_()
+    if pool.packed_mode:
+        fn = _load_mxfp4_moe_fn()
+        if fn is not None:
+            x_c = x if x.is_contiguous() else x.contiguous()
+            wts_f32 = wts_flat if wts_flat.dtype == torch.float32 else wts_flat.to(torch.float32)
+            if not wts_f32.is_contiguous():
+                wts_f32 = wts_f32.contiguous()
+            rc = fn(
+                x_c.data_ptr(),
+                pool.w13_packed.data_ptr(),
+                pool.s13.data_ptr(),
+                pool.w2_packed.data_ptr(),
+                pool.s2.data_ptr(),
+                st["slot_gpu"].data_ptr(),
+                wts_f32.data_ptr(),
+                st["act_f32"].data_ptr(),
+                out.data_ptr(),
+                int(T), int(P), int(pool.H), int(pool.I), int(K),
+                float(swiglu_limit),
+                int(torch.musa.current_stream(pool.device).musa_stream),
+            )
+            if rc == 0:
+                return out
+    eff_p = int(st.get("eff_p", P))
+    BN, BK, NG_K = _pick_direct_tile(eff_p)
     _fp8_blk32_gu_direct_kernel[(P, triton.cdiv(pool.I, BN))](
         x,
         pool.w13_fp8,
@@ -1180,9 +1238,38 @@ def forward_gpu_all_resident_fp8(
     ids_flat = topk_ids.reshape(-1).to(torch.int64)
     slots = pool.slot_of_expert_gpu.index_select(0, ids_flat.clamp(0, pool.E - 1))
     slots = torch.where((ids_flat >= 0) & (ids_flat < pool.E), slots, -1)
-    BN, BK, NG_K = _pick_direct_tile(P)
     out_f32 = st["out"][:T]
     out_f32.zero_()
+    if pool.packed_mode:
+        fn = _load_mxfp4_moe_fn()
+        if fn is not None:
+            x2_c = x2 if x2.is_contiguous() else x2.contiguous()
+            slots_i32 = slots.to(torch.int32).contiguous()
+            wts_f32 = topk_weights.reshape(-1)
+            if wts_f32.dtype != torch.float32:
+                wts_f32 = wts_f32.to(torch.float32)
+            if not wts_f32.is_contiguous():
+                wts_f32 = wts_f32.contiguous()
+            rc = fn(
+                x2_c.data_ptr(),
+                pool.w13_packed.data_ptr(),
+                pool.s13.data_ptr(),
+                pool.w2_packed.data_ptr(),
+                pool.s2.data_ptr(),
+                slots_i32.data_ptr(),
+                wts_f32.data_ptr(),
+                st["act_f32"].data_ptr(),
+                out_f32.data_ptr(),
+                int(T), int(P), int(pool.H), int(pool.I), int(K),
+                float(swiglu_limit),
+                int(torch.musa.current_stream(pool.device).musa_stream),
+            )
+            if rc == 0:
+                if out_buf is not None:
+                    out_buf.reshape(T, H).copy_(out_f32)
+                    return out_buf
+                return out_f32.to(x.dtype).reshape(orig_shape)
+    BN, BK, NG_K = _pick_direct_tile(P)
     act = st["act"][:P]
     _fp8_blk32_gu_direct_kernel[(P, triton.cdiv(pool.I, BN))](
         x2,
