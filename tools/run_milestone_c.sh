@@ -45,7 +45,7 @@ exec python3.10 -u -c "import sglang.srt.layers.moe.musa_prefill_opt as m; m.ins
   --trust-remote-code --tp-size 1 --host 127.0.0.1 --port 31010 \
   --mem-fraction-static 0.35 --page-size 256 --disable-radix-cache \
   --cuda-graph-backend-decode=breakable --cuda-graph-backend-prefill=disabled \
-  --cuda-graph-bs-decode 1 2 4 \
+  --cuda-graph-bs-decode 1 2 3 4 \
   --decode-log-interval 16 --engram-config '{"placement":"cpu"}' \
   --speculative-algorithm DSPARK \
   --skip-server-warmup --enable-decoder-swa-bounded-replay \
