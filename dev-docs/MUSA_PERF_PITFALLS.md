@@ -484,3 +484,23 @@ ip -br addr show tun0                           # 应出现 200.125.x.x
   误差应 ≈1e-5；一旦看到 1e-1 量级，先查 scale 是否非连续（`.is_contiguous()`）。
 - 相关：`_scaled_mm` 只接受 **ndim-2、float32** 的 scale（1 维报 `Invalid scale tensor ndim 1`，
   bf16 报 `must be float scalar or float tensor ... but got <numel>`）。
+
+
+---
+
+## §30 ⛔ `fp8_kernel.py:1461` 默认 `num_stages=3` 条件性 IMA、Overlap WAR 栅栏与 BS 自适应 MTP 坑位（2026-12-03）
+
+1. **`w8a8_block_fp8_matmul_triton` 默认 `num_stages=3` 在长请求序列后触发 MUSA IMA**：
+   - **现象**：单独跑 `bench 4096+128`（4 轮）完全通过；但同一服务实例先跑 `ruler + semgate + cmp_truth` 后再进 `bench 4096+128` 的 `run1`，必定在 Layer 2（全模型唯一 PLE 层）的 `linear_attn -> out_proj -> w8a8_block_fp8_matmul_triton` 报 `an illegal memory access was encountered`（异步常见错位于其后的 `metadata.py:204`）。
+   - **根因**：`sglang/kernels/ops/quantization/fp8_kernel.py:1447` 的 `get_w8a8_block_fp8_configs` 在 MUSA（`MTT S5000`）返回 `None`，落入 L1461 硬编码 `"num_stages": 3`。MUSA 后端上 Triton FP8 `tl.dot` 若 `num_stages >= 2/3`，在内存分布靠近页边界时会发生越界预取。
+   - **修复**：MUSA 上将 `fp8_kernel.py:1461` 默认与配置上限强制设为 **`num_stages=1`**（实测 `num_stages=2` 仍偶发一次，`num_stages=1` 后完整回归 `ruler + semgate + cmp_truth + 4K×6 + 16K×6 + bench_bs` 全程 **0 崩溃**，且 `cmp_truth` 与 W3 `mean_abs_lp_diff=0.00000`）；`fp8_utils.py:2202` `triton_scaled_mm` 同步收紧为 `num_stages=2 if _is_musa else 3`。
+
+2. **Overlap Scheduler MUSA 缺少 WAR 栅栏（`scheduler.py:1498`）**：
+   - `self._war_barrier_enabled = is_cuda() or envs.SGLANG_ENABLE_WAR_BARRIER.get()` 遗漏了 `is_musa()`。已补充 `is_musa()` 并在启动脚本默认打开 `SGLANG_ENABLE_WAR_BARRIER=1` 与 `SGLANG_FORCE_COARSE_WAR_BARRIER=1`。
+
+3. **BS 自适应 MTP（`--speculative-adaptive`）MUSA 工程要点**：
+   - `EAGLEWorkerV2` 开启 `speculative_adaptive` 后会强制关闭 `index_share_for_mtp_iteration`（`eagle_worker_v2.py:407`）；但在开启 `QFNMX_QSA_TOPK1=1` 与 `EAGLEDraftCudaGraphRunner` 后，单流 `4096+128` 实测 `51.71 tok/s`（vs 非自适应 `52.41 tok/s`），无显著退化。
+   - 使用单元素确定性 `candidate_steps`（如 [`tools/qfn_tp2_adaptive_mtp.json`](../tools/qfn_tp2_adaptive_mtp.json)：`{"1": {"candidate_steps": [3]}, "16": {"candidate_steps": [1]}, "48": {"candidate_steps": [0]}}`）配合离散 `--cuda-graph-bs-decode`，使 `cuda_graph_bs_for_step()` 仅按档位剪枝捕图，三套运行态附加显存极小（`steps=0` 仅 `0.84 GB`，`steps=1` 仅 `1.35 GB`）。
+   - `SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND=1` 下高并发 `steps=0` 可跳过 `draft_extend`，且经实测从 `bs=48/64` 或 `bs=256`（`steps=0`）回落到 `bs=1`（`steps=3`）后再次运行 `ruler` 全 `0.0` 通过。
+   - **扩展 `--max-running-requests 256` 的三处隐含坑位**：(a) `base_cuda_graph_runner.py` 读取 `server_args.cuda_graph_config.decode.bs` 而非 `cuda_graph_bs_decode`，必须在 `_override_worker_state` 与 `scheduler.py:init_all_cuda_graphs()` 同步覆写 `cuda_graph_config.decode.bs`，分档剪枝才真正生效；(b) `scheduler.py` 缩窄初始 `cfg_bs.bs` 前必须先按自适应全档位最大行数（`max(12×4, 32×2, 256×1) = 256` 行）初始化 `GraphSharedOutput._process_shared`，否则 `steps=0 bs=256` 触发 `shared logits buffer holds 48 rows but caller needs 256`；(c) 通过 `steps=0`（`draft_token_num=1`）在 `gdn_backend.py` 走原地 `causal_conv1d_update + packed_decode` 并裁剪 `mamba_spec_state_size=32`，可将 `intermediate_ssm` 控制在 `6.96 GB` 内解锁 `bs=256`。
+   - **CPU MoE（Case 2 `xiaotu-moe`）补充**：宿主机为 `AMD EPYC 9T34`（Zen 4），目前镜像内仅有 `gcc-11/12`；按 `xiaotu-llm` 经验，后续升级 `gcc/g++ 16` 并启用 `-march=znver4` 编译 `xiaotu-moe` 可额外带来 ~3% 性能提升（Case 1 TP=2 全权重常驻 GPU MoE，不受影响）。
