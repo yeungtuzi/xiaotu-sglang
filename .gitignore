@@ -2,6 +2,8 @@
 build/dl/
 build/*.tgz
 *.raw
+*.b64
+*.bak_*
 __pycache__/
 *.pyc
 # 探针大产物

@@ -5,6 +5,8 @@
 # every (layer, token, top-k experts) record to XIAOTU_ROUTING_DUMP (a no-op unless
 # set, built into every engine variant), enables per-op timing, and applies the
 # offline-measured engine tuning (threads 64, spin 5 ms -> -1.8 ms/step).
+# NOTE: XTS_OP_TIMING is deliberately absent - it only instruments prefill-side ops
+# (MQALayer / sparse indexer / kstore / engram), not the decode GPU segments.
 #
 # After the run (stop the server first):
 #   python3 probe/expert_profile.py /h/probe/route_ds41f.bin #       --slots 4,8,12,16,24 --lru 320,480,640,960
@@ -45,7 +47,6 @@ export XTS_STEP_TIMING=0
 export XTS_FAULTHANDLER=1
 export XIAOTU_MOE_VARIANT=avx512_bf16_vbmi_mr4nr4
 export XIAOTU_ROUTING_DUMP=/h/probe/route_ds41f.bin
-export XTS_OP_TIMING=1
 export XIAOTU_MOE_THREADS=64
 export XIAOTU_MOE_SPIN_IDLE_US=5000
 exec python3.10 -u -c "import sglang.srt.layers.moe.musa_prefill_opt as m; m.install(); import runpy; runpy.run_module('sglang.launch_server', run_name='__main__')" \
