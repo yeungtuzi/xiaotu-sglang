@@ -1,0 +1,27 @@
+{
+  "default": {
+    "verify_tokens_per_req": 6,
+    "bypass_draft": false
+  },
+  "buckets": [
+    {
+      "min_bs": 1,
+      "max_bs": 2,
+      "verify_tokens_per_req": 6,
+      "bypass_draft": false
+    },
+    {
+      "min_bs": 3,
+      "max_bs": 7,
+      "verify_tokens_per_req": 4,
+      "bypass_draft": false
+    },
+    {
+      "min_bs": 8,
+      "max_bs": 999999,
+      "verify_tokens_per_req": 1,
+      "bypass_draft": true
+    }
+  ],
+  "capture_token_tiers": [4, 6, 8, 12, 16, 20, 24, 28, 32]
+}

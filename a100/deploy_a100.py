@@ -33,6 +33,9 @@ REMOTE_SGLANG_PY = f"{REMOTE_BASE}/sglang/python/sglang"
 # Runtime files copied from a100/ into the remote SGLang tree as well.
 SGLANG_FILE_MAP = {
     "cuda_hybrid_moe.py": "srt/layers/moe/cuda_hybrid_moe.py",
+    "dspark_adaptive.py": "srt/speculative/dspark_components/dspark_adaptive.py",
+    "sm80_mxfp4_bf16.cu": "srt/layers/moe/sm80_mxfp4_bf16.cu",
+    "sm80_mxfp4_ops.py": "srt/layers/moe/sm80_mxfp4_ops.py",
     "sm80_sparse_mla.py": "kernels/ops/attention/sm80_sparse_mla.py",
 }
 

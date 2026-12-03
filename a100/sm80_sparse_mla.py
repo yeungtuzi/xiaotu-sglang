@@ -1141,3 +1141,60 @@ def flash_mla_sparse_fwd_sm80(
         num_stages=2,
     )
     return out, lse, lse
+
+
+# ---------------------------------------------------------------------------
+# 6. Engram FP8 row gather (SM80 uint8 pointer + bitwise E4M3FN & UE8M0)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _engram_gather_sm80_kernel(
+    w_ptr,
+    s_ptr,
+    ids_ptr,
+    out_ptr,
+    row_lo,
+    row_hi,
+    DIM: tl.constexpr,
+    BLK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    idx = tl.load(ids_ptr + row).to(tl.int64)
+    owned = (idx >= row_lo) & (idx < row_hi)
+    local = tl.where(owned, idx - row_lo, 0)
+    w = w_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
+    s = s_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
+    offs = tl.arange(0, DIM)
+    u8_vals = tl.load(w + local * DIM + offs, mask=owned, other=0)
+    vals = _e4m3fn_u8_to_f32(u8_vals)
+    exps = tl.load(s + local * (DIM // BLK) + offs // BLK, mask=owned, other=127)
+    scale = _ue8m0_to_f32(exps)
+    out = tl.where(owned, vals * scale, 0.0)
+    tl.store(out_ptr + row * DIM + offs, out.to(tl.bfloat16))
+
+
+def engram_gather_sm80(
+    weight_ptr: int,
+    scale_ptr: int,
+    ids: torch.Tensor,
+    out: torch.Tensor,
+    dim: int,
+    block_size: int,
+    row_lo: int = 0,
+    row_hi: int = 2**62,
+) -> torch.Tensor:
+    """SM80 replacement for engram_gather without tl.float8e4nv."""
+    n = ids.numel()
+    if n:
+        _engram_gather_sm80_kernel[(n,)](
+            weight_ptr,
+            scale_ptr,
+            ids,
+            out,
+            row_lo,
+            row_hi,
+            DIM=dim,
+            BLK=block_size,
+        )
+    return out

@@ -458,6 +458,1041 @@ PATCHES: list[PatchEntry] = [
             "            _xts_prealloc_ring(self.model)\n"
         ),
     ),
+    # Patch 9: Engram gather SM80 (no tl.float8e4nv in Triton)
+    PatchEntry(
+        name="engram_gather_sm80",
+        rel_path="kernels/ops/embeddings/engram_gather.py",
+        marker="XTS_A100_SM80_ENGRAM_GATHER",
+        old=(
+            "    n = ids.numel()\n"
+            "    if n:\n"
+            "        _engram_gather_kernel[(n,)](\n"
+        ),
+        new=(
+            "    # XTS_A100_SM80_ENGRAM_GATHER\n"
+            "    if ids.is_cuda and torch.cuda.get_device_capability(ids.device)[0] < 9:\n"
+            "        from sglang.kernels.ops.attention.sm80_sparse_mla import engram_gather_sm80\n"
+            "        return engram_gather_sm80(\n"
+            "            weight_ptr, scale_ptr, ids, out, dim, block_size, row_lo=row_lo, row_hi=row_hi\n"
+            "        )\n"
+            "    n = ids.numel()\n"
+            "    if n:\n"
+            "        _engram_gather_kernel[(n,)](\n"
+        ),
+    ),
+    # Patch 10: Interleave Engram host table across all online NUMA nodes before first-touch
+    # so 8-NUMA NPS=4 hosts (~192 GiB/node) never fill a single node and trigger MPOL_BIND OOM.
+    PatchEntry(
+        name="engram_host_table_numa_interleave",
+        rel_path="srt/layers/engram.py",
+        marker="XTS_A100_ENGRAM_NUMA_INTERLEAVE",
+        old=(
+            "        # Advisory before the first touch: pages are allocated huge at fault time.\n"
+            "        self.mm.madvise(mmap.MADV_HUGEPAGE)\n"
+            "        self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)\n"
+        ),
+        new=(
+            "        # Advisory before the first touch: pages are allocated huge at fault time.\n"
+            "        self.mm.madvise(mmap.MADV_HUGEPAGE)\n"
+            "        self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)\n"
+            "        # XTS_A100_ENGRAM_NUMA_INTERLEAVE\n"
+            "        try:\n"
+            "            with open('/sys/devices/system/node/online', 'r') as _nf:\n"
+            "                _online_str = _nf.read().strip()\n"
+            "            _nodes = []\n"
+            "            for _part in _online_str.split(','):\n"
+            "                if '-' in _part:\n"
+            "                    _a, _b = _part.split('-', 1)\n"
+            "                    _nodes.extend(range(int(_a), int(_b) + 1))\n"
+            "                elif _part:\n"
+            "                    _nodes.append(int(_part))\n"
+            "            _nodes = [n for n in _nodes if 0 <= n < 64]\n"
+            "            if len(_nodes) > 1:\n"
+            "                _mask = 0\n"
+            "                for _n in _nodes:\n"
+            "                    _mask |= 1 << _n\n"
+            "                _maxnode = max(_nodes) + 2\n"
+            "                _nodemask = ctypes.c_ulong(_mask)\n"
+            "                _libc = ctypes.CDLL(None, use_errno=True)\n"
+            "                _libc.syscall.restype = ctypes.c_long\n"
+            "                _rc = _libc.syscall(\n"
+            "                    ctypes.c_long(237),\n"
+            "                    ctypes.c_void_p(self.bytes.data_ptr()),\n"
+            "                    ctypes.c_size_t(nbytes),\n"
+            "                    ctypes.c_int(3),\n"
+            "                    ctypes.byref(_nodemask),\n"
+            "                    ctypes.c_ulong(_maxnode),\n"
+            "                    ctypes.c_uint(0),\n"
+            "                )\n"
+            "                if _rc == 0:\n"
+            "                    logger.info(\n"
+            "                        'engram host table: mbind(MPOL_INTERLEAVE) nodes=%s (%.1f GiB)',\n"
+            "                        _online_str,\n"
+            "                        nbytes / (1024**3),\n"
+            "                    )\n"
+            "                else:\n"
+            "                    logger.warning(\n"
+            "                        'engram host table: mbind(MPOL_INTERLEAVE) failed errno=%d',\n"
+            "                        ctypes.get_errno(),\n"
+            "                    )\n"
+            "        except Exception as _e:\n"
+            "            logger.warning('engram host table: NUMA interleave skipped: %s', _e)\n"
+        ),
+    ),
+    # Patch 11: Avoid Triton tl.float8e4nv in rope_tail_fake_quant_fp4(compressed_kv=True) on SM80;
+    # fall back cleanly to rope_tail + torch fake_quant_compressed_kv on pre-SM89 GPUs.
+    PatchEntry(
+        name="dsv41_sparse_rope_fq4_sm80",
+        rel_path="srt/layers/attention/dsv4/dsv41_sparse.py",
+        marker="XTS_A100_SM80_ROPE_FQ4",
+        old=(
+            "def _rope_fq4(x, freqs, rope_dim, *, compressed_kv=False):\n"
+            "    if x.is_cuda and torch.version.cuda is not None and x.dtype == torch.bfloat16:\n"
+        ),
+        new=(
+            "def _rope_fq4(x, freqs, rope_dim, *, compressed_kv=False):\n"
+            "    # XTS_A100_SM80_ROPE_FQ4\n"
+            "    if (\n"
+            "        x.is_cuda\n"
+            "        and torch.version.cuda is not None\n"
+            "        and x.dtype == torch.bfloat16\n"
+            "        and (not compressed_kv or torch.cuda.get_device_capability(x.device)[0] >= 9)\n"
+            "    ):\n"
+        ),
+    ),
+    # Patch 12: Add hc_hidden_size=20480 (ds41f: 4 x 5120) support to TileLang mhc_pre split-k.
+    PatchEntry(
+        name="mhc_pre_splitk_20480",
+        rel_path="kernels/ops/layernorm/mhc.py",
+        marker="XTS_A100_MHC_PRE_20480",
+        old=(
+            "            elif hc_hidden_size == 28672:\n"
+            "                hidden_block = 128\n"
+            "            else:\n"
+            "                raise NotImplementedError(\n"
+            '                    f"mhc_pre splitk kernel only supports hc_hidden_size in {{16384, 28672}}, "\n'
+            '                    f"got {hc_hidden_size}"\n'
+            "                )\n"
+        ),
+        new=(
+            "            elif hc_hidden_size == 28672:\n"
+            "                hidden_block = 128\n"
+            "            elif hc_hidden_size == 20480:  # XTS_A100_MHC_PRE_20480\n"
+            "                hidden_block = 128 if (20480 // n_splits_pre) % 128 == 0 else 64\n"
+            "            else:\n"
+            "                raise NotImplementedError(\n"
+            '                    f"mhc_pre splitk kernel only supports hc_hidden_size in {{16384, 20480, 28672}}, "\n'
+            '                    f"got {hc_hidden_size}"\n'
+            "                )\n"
+        ),
+    ),
+    # Patch 13: Enable mhc_post_split_h on SM80 (15x faster than hc_post_torch_impl).
+    PatchEntry(
+        name="dsv4_hc_post_split_h_sm80",
+        rel_path="srt/models/deepseek_v4.py",
+        marker="XTS_A100_MHC_POST_SPLIT_H_SM80",
+        old=(
+            "        if (\n"
+            "            _is_cuda\n"
+            "            and get_platform().is_blackwell\n"
+            "            and self.hc_pre_from_prev_sublayer\n"
+            "            and self.hc_mult == 4\n"
+        ),
+        new=(
+            "        if (  # XTS_A100_MHC_POST_SPLIT_H_SM80\n"
+            "            _is_cuda\n"
+            "            and (get_platform().is_blackwell or torch.cuda.get_device_capability(x.device)[0] >= 8)\n"
+            "            and self.hc_pre_from_prev_sublayer\n"
+            "            and self.hc_mult == 4\n"
+        ),
+    ),
+    # Patch 14: Enable fused hc_combine_norm kernel on SM80.
+    PatchEntry(
+        name="dsv4_hc_combine_norm_sm80",
+        rel_path="srt/models/deepseek_v4.py",
+        marker="XTS_A100_HC_COMBINE_NORM_SM80",
+        old=(
+            "            if (\n"
+            "                x.is_cuda\n"
+            "                and get_platform().is_blackwell\n"
+            "                and (\n"
+            "                    0 < x.shape[0] <= 96\n"
+        ),
+        new=(
+            "            if (  # XTS_A100_HC_COMBINE_NORM_SM80\n"
+            "                x.is_cuda\n"
+            "                and (get_platform().is_blackwell or torch.cuda.get_device_capability(x.device)[0] >= 8)\n"
+            "                and (\n"
+            "                    0 < x.shape[0] <= 96\n"
+        ),
+    ),
+    # Patch 14b: Keep Blackwell-only mxfp8 scale writer off on SM80 even if quantize=True.
+    PatchEntry(
+        name="dsv4_hc_combine_norm_mxfp8_guard",
+        rel_path="srt/models/deepseek_v4.py",
+        marker="XTS_A100_HC_COMBINE_MXFP8_GUARD",
+        old=(
+            "                # The fused scale writer supports the small decode/verify tile only.\n"
+            "                if quantize and x.shape[0] <= 8:\n"
+        ),
+        new=(
+            "                # The fused scale writer supports the small decode/verify tile only.\n"
+            "                # XTS_A100_HC_COMBINE_MXFP8_GUARD\n"
+            "                if quantize and x.shape[0] <= 8 and get_platform().is_blackwell:\n"
+        ),
+    ),
+    # Patch 15: Enable fused hc_mix_stats_sinkhorn (and stats_stream overlap) on SM80.
+    PatchEntry(
+        name="dsv4_hc_mix_stats_sinkhorn_sm80",
+        rel_path="srt/models/deepseek_v4.py",
+        marker="XTS_A100_HC_MIX_STATS_SM80",
+        old=(
+            "        if (\n"
+            "            x.is_cuda\n"
+            "            and torch.version.cuda is not None\n"
+            "            and (\n"
+            "                get_platform().is_blackwell\n"
+            "                or (get_platform().is_sm90 and x.shape[0] == 1)\n"
+            "            )\n"
+            "            and x.dtype == torch.bfloat16\n"
+        ),
+        new=(
+            "        if (  # XTS_A100_HC_MIX_STATS_SM80\n"
+            "            x.is_cuda\n"
+            "            and torch.version.cuda is not None\n"
+            "            and (\n"
+            "                get_platform().is_blackwell\n"
+            "                or (get_platform().is_sm90 and x.shape[0] == 1)\n"
+            "                or torch.cuda.get_device_capability(x.device)[0] == 8\n"
+            "            )\n"
+            "            and x.dtype == torch.bfloat16\n"
+        ),
+    ),
+    # Patch 16: Enable fused _hc_post_with_combine (mhc_post_combine & mhc_post_combine_norm_prefill) on SM80.
+    PatchEntry(
+        name="dsv4_hc_post_combine_prefill_sm80",
+        rel_path="srt/models/deepseek_v4.py",
+        marker="XTS_A100_MHC_POST_COMBINE_SM80",
+        old=(
+            "        if (\n"
+            '            self.config.model_type == "deepseek_v41"\n'
+            "            and x.is_cuda\n"
+            "            and get_platform().is_blackwell\n"
+            "            and (\n"
+        ),
+        new=(
+            "        if (  # XTS_A100_MHC_POST_COMBINE_SM80\n"
+            '            self.config.model_type == "deepseek_v41"\n'
+            "            and x.is_cuda\n"
+            "            and (get_platform().is_blackwell or torch.cuda.get_device_capability(x.device)[0] >= 8)\n"
+            "            and (\n"
+        ),
+    ),
+    # Patch 17a: Support BS-adaptive compact verify in DSparkVerifyPlanner.__init__ without confidence head.
+    PatchEntry(
+        name="dspark_planner_init_adaptive",
+        rel_path="srt/speculative/dspark_components/dspark_planner.py",
+        marker="XTS_DSPARK_ADAPTIVE_INIT",
+        old=(
+            "        self._ragged_verify_mode = read_ragged_verify_mode()\n"
+            "        self._schedule_cfg = DSparkScheduleConfig(gamma=self.gamma)\n"
+            "        self._budget_planner: Optional[HostConfidenceBudgetPlanner] = None\n"
+            "        self._dynamic_graph_tier = False\n"
+            "        self._dp_tier_gather_enabled = False\n"
+            "        self._is_verify_all = True\n"
+            "        self._uniform_layout_cache: dict = {}\n"
+            "        if self._ragged_verify_mode is not RaggedVerifyMode.STATIC:\n"
+            "            if self._confidence_head is None:\n"
+        ),
+        new=(
+            "        self._tp_rank = int(tp_rank)  # XTS_DSPARK_ADAPTIVE_INIT\n"
+            "        self._ragged_verify_mode = read_ragged_verify_mode()\n"
+            "        self._schedule_cfg = DSparkScheduleConfig(gamma=self.gamma)\n"
+            "        self._budget_planner: Optional[HostConfidenceBudgetPlanner] = None\n"
+            "        self._dynamic_graph_tier = False\n"
+            "        self._dp_tier_gather_enabled = False\n"
+            "        self._is_verify_all = True\n"
+            "        self._uniform_layout_cache: dict = {}\n"
+            "        from sglang.srt.speculative.dspark_components.dspark_adaptive import get_adaptive_dspark_policy\n"
+            "        self._adaptive_policy = get_adaptive_dspark_policy()\n"
+            "        if self._ragged_verify_mode is RaggedVerifyMode.COMPACT and self._adaptive_policy is not None:\n"
+            "            if tp_rank == 0:\n"
+            '                logger.info(\n'
+            '                    "DSpark BS-adaptive compact verify enabled (%s).",\n'
+            "                    self._adaptive_policy.config_path,\n"
+            "                )\n"
+            "        elif self._ragged_verify_mode is not RaggedVerifyMode.STATIC:\n"
+            "            if self._confidence_head is None:\n"
+        ),
+    ),
+    # Patch 17b: Add DSparkVerifyPlanner.select_adaptive helper.
+    PatchEntry(
+        name="dspark_planner_select_adaptive",
+        rel_path="srt/speculative/dspark_components/dspark_planner.py",
+        marker="XTS_DSPARK_ADAPTIVE_SELECT",
+        old=(
+            "    def should_run_compact(self, *, layout: Optional[RaggedVerifyLayout]) -> bool:\n"
+            "        return (\n"
+            "            self._ragged_verify_mode is RaggedVerifyMode.COMPACT and layout is not None\n"
+            "        )\n"
+        ),
+        new=(
+            "    def should_run_compact(self, *, layout: Optional[RaggedVerifyLayout]) -> bool:\n"
+            "        return (\n"
+            "            self._ragged_verify_mode is RaggedVerifyMode.COMPACT and layout is not None\n"
+            "        )\n\n"
+            "    def select_adaptive(self, bs: int):  # XTS_DSPARK_ADAPTIVE_SELECT\n"
+            "        if self._adaptive_policy is None or self._ragged_verify_mode is not RaggedVerifyMode.COMPACT:\n"
+            "            return None\n"
+            "        return self._adaptive_policy.select(int(bs), self.verify_num_draft_tokens, tp_rank=self._tp_rank)\n"
+        ),
+    ),
+    # Patch 17c: Schedule cached BS-adaptive uniform RaggedVerifyLayout when enabled.
+    PatchEntry(
+        name="dspark_planner_schedule_layout_adaptive",
+        rel_path="srt/speculative/dspark_components/dspark_planner.py",
+        marker="XTS_DSPARK_ADAPTIVE_LAYOUT",
+        old=(
+            "        if self._ragged_verify_mode is RaggedVerifyMode.STATIC:\n"
+            "            return None\n"
+            "        if self._is_verify_all and self._ragged_verify_mode is RaggedVerifyMode.COMPACT:\n"
+        ),
+        new=(
+            "        if self._ragged_verify_mode is RaggedVerifyMode.STATIC:\n"
+            "            return None\n"
+            "        adaptive_dec = self.select_adaptive(int(req_pool_indices.shape[0]))  # XTS_DSPARK_ADAPTIVE_LAYOUT\n"
+            "        if adaptive_dec is not None and self._ragged_verify_mode is RaggedVerifyMode.COMPACT:\n"
+            "            bs_a = int(req_pool_indices.shape[0])\n"
+            "            k_a = int(adaptive_dec.verify_tokens_per_req)\n"
+            "            key_a = (bs_a, k_a, global_num_reqs)\n"
+            "            if key_a not in self._uniform_layout_cache:\n"
+            "                cap_tokens = ragged_capture_num_tokens(model_runner=self.model_runner)\n"
+            "                max_slots = ragged_capture_max_slots(model_runner=self.model_runner)\n"
+            "                total_a = bs_a * k_a\n"
+            "                if cap_tokens is not None and (max_slots is None or bs_a <= max_slots) and total_a <= cap_tokens[-1]:\n"
+            "                    grid_a = cap_tokens\n"
+            "                    floor_a = min(cap_tokens[-1], (global_num_reqs or bs_a) * k_a)\n"
+            "                else:\n"
+            "                    grid_a = [total_a]\n"
+            "                    floor_a = 0\n"
+            "                self._uniform_layout_cache[key_a] = RaggedVerifyLayout.from_verify_lens(\n"
+            "                    verify_lens_cpu=[k_a] * bs_a,\n"
+            "                    device=device,\n"
+            "                    grid=grid_a,\n"
+            "                    graph_num_tokens_floor=floor_a,\n"
+            "                )\n"
+            "            return self._uniform_layout_cache[key_a]\n"
+            "        if self._is_verify_all and self._ragged_verify_mode is RaggedVerifyMode.COMPACT:\n"
+        ),
+    ),
+    # Patch 18: Skip draft model forward when BS-adaptive policy triggers bypass_draft=True.
+    PatchEntry(
+        name="dspark_worker_v2_bypass_draft",
+        rel_path="srt/speculative/dspark_components/dspark_worker_v2.py",
+        marker="XTS_DSPARK_ADAPTIVE_BYPASS_DRAFT_V2",
+        old=(
+            "        sampling_info = batch.sampling_info\n"
+            "        with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):\n"
+            "            proposal = self._proposer.propose(\n"
+            "                batch=batch,\n"
+            "                draft_input=draft_input,\n"
+            "                verify_window=verify_window,\n"
+            "                bs=bs,\n"
+            "                device=device,\n"
+            "                target_model=target_model,\n"
+            "                sampling_info=sampling_info,\n"
+            "            )\n"
+        ),
+        new=(
+            "        sampling_info = batch.sampling_info\n"
+            "        adaptive_dec = self._verify_planner.select_adaptive(bs)  # XTS_DSPARK_ADAPTIVE_BYPASS_DRAFT_V2\n"
+            "        if adaptive_dec is not None and adaptive_dec.bypass_draft:\n"
+            "            from sglang.srt.speculative.dspark_components.dspark_draft import (\n"
+            "                DraftBlockResult,\n"
+            "                DraftProposal,\n"
+            "                resolve_greedy_mask,\n"
+            "            )\n"
+            "            greedy_mask = resolve_greedy_mask(bs=bs, sampling_info=sampling_info, device=device)\n"
+            "            if sampling_info is None:\n"
+            "                temperatures = torch.ones(bs, dtype=torch.float32, device=device)\n"
+            "            else:\n"
+            "                temperatures = sampling_info.temperatures.view(-1).to(torch.float32).clamp_min(1e-5)\n"
+            "            draft_block_ids_b = torch.zeros((bs, self.gamma), dtype=torch.int64, device=device)\n"
+            "            draft_block_ids_b[:, 0].copy_(draft_input.bonus_tokens.view(-1))\n"
+            "            draft_block_b = DraftBlockResult(\n"
+            "                draft_tokens=torch.zeros((bs, self.gamma), dtype=torch.int64, device=device),\n"
+            "                corrected_logits=None,\n"
+            "                greedy_mask=greedy_mask,\n"
+            "                temperatures=temperatures,\n"
+            "            )\n"
+            "            proposal = DraftProposal(\n"
+            "                draft_block_ids=draft_block_ids_b,\n"
+            "                draft_block=draft_block_b,\n"
+            "                draft_hidden=None,\n"
+            "                confidence=None,\n"
+            "                confidence_tap=None,\n"
+            "                folded=False,\n"
+            "            )\n"
+        "        else:\n"
+            "            with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):\n"
+            "                proposal = self._proposer.propose(\n"
+            "                    batch=batch,\n"
+            "                    draft_input=draft_input,\n"
+            "                    verify_window=verify_window,\n"
+            "                    bs=bs,\n"
+            "                    device=device,\n"
+            "                    target_model=target_model,\n"
+            "                    sampling_info=sampling_info,\n"
+            "                )\n"
+        ),
+    ),
+    # Patch 19: Handle bypass-draft non-greedy sampling when draft_block.corrected_logits is None.
+    PatchEntry(
+        name="dspark_verify_bypass_sampling",
+        rel_path="srt/speculative/dspark_components/dspark_verify.py",
+        marker="XTS_DSPARK_ADAPTIVE_BYPASS_SAMPLING_V2",
+        old=(
+            "    bs, gamma_rows, vocab = draft_block.corrected_logits.shape\n"
+        ),
+        new=(
+            "    if draft_block.corrected_logits is None:  # XTS_DSPARK_ADAPTIVE_BYPASS_SAMPLING_V2\n"
+            "        bs = int(candidates.shape[0])\n"
+            "        anchor_logits = target_logits.view(bs, verify_num_draft_tokens, -1)[:, 0, :].contiguous()\n"
+            "        if sampling_info is not None and (\n"
+            "            getattr(sampling_info, \"need_top_k_sampling\", False)\n"
+            "            or getattr(sampling_info, \"need_top_p_sampling\", False)\n"
+            "        ):\n"
+            "            from sglang.srt.speculative.dflash_utils import build_dflash_verify_target_probs\n"
+            "            probs = build_dflash_verify_target_probs(\n"
+            "                next_token_logits=anchor_logits,\n"
+            "                sampling_info=sampling_info,\n"
+            "                draft_token_num=1,\n"
+            "                bs=bs,\n"
+            "                max_top_k=getattr(draft_input, \"max_top_k\", None),\n"
+            "                uniform_top_k_value=getattr(draft_input, \"uniform_top_k_value\", None),\n"
+            "            ).view(bs, -1)\n"
+            "        else:\n"
+            "            temps = draft_block.temperatures.view(-1).to(torch.float32).clamp_min(1e-5)\n"
+            "            probs = SoftmaxTemp.execute(\n"
+            "                logits=anchor_logits,\n"
+            "                temperatures=temps,\n"
+            "                rows_per_request=1,\n"
+            "            )\n"
+            "        argmax_tok = torch.argmax(anchor_logits, dim=-1).to(torch.int64)\n"
+            "        sampled_tok = torch.multinomial(probs, num_samples=1).squeeze(-1).to(torch.int64)\n"
+            "        bonus = torch.where(greedy_mask.bool(), argmax_tok, sampled_tok).to(torch.int64)\n"
+            "        zero_len = torch.zeros((bs,), dtype=torch.int32, device=target_logits.device)\n"
+            "        zero_trim = torch.zeros((bs,), dtype=torch.int32, device=target_logits.device)\n"
+            "        return zero_len, bonus, zero_trim\n"
+            "    bs, gamma_rows, vocab = draft_block.corrected_logits.shape\n"
+        ),
+    ),
+    # Patch 20: Merge adaptive DSPARK compact capture tiers into decode_cuda_graph_runner.
+    PatchEntry(
+        name="cuda_graph_runner_adaptive_tiers",
+        rel_path="srt/model_executor/runner/decode_cuda_graph_runner.py",
+        marker="XTS_DSPARK_ADAPTIVE_TIERS",
+        old=(
+            "    def _build_ragged_verify_token_buckets(self) -> list[int]:\n"
+            "        buckets = sorted({bs * self.captured_req_width for bs in self.capture_bs})\n"
+            '        assert buckets and buckets[0] > 0, f"{buckets=}"\n'
+            "        return buckets\n"
+        ),
+        new=(
+            "    def _build_ragged_verify_token_buckets(self) -> list[int]:\n"
+            "        buckets = {bs * self.captured_req_width for bs in self.capture_bs}\n"
+            "        # XTS_DSPARK_ADAPTIVE_TIERS\n"
+            "        from sglang.srt.speculative.dspark_components.dspark_adaptive import get_adaptive_dspark_policy\n"
+            "        policy = get_adaptive_dspark_policy()\n"
+            "        if policy is not None:\n"
+            "            buckets.update(policy.extra_capture_token_tiers(max_tokens=max(buckets)))\n"
+            "        out = sorted(buckets)\n"
+            '        assert out and out[0] > 0, f"{out=}"\n'
+            "        return out\n"
+        ),
+    ),
+    # Patch 21: Disable confidence relay when BS-adaptive compact DSPARK runs without confidence head.
+    PatchEntry(
+        name="overlap_utils_no_confidence_relay_adaptive",
+        rel_path="srt/managers/overlap_utils.py",
+        marker="XTS_DSPARK_NO_RELAY_ADAPTIVE",
+        old=(
+            "    algo = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)\n"
+            "    if not algo.is_dspark():\n"
+            "        return False\n"
+            "    return read_ragged_verify_mode() is not RaggedVerifyMode.STATIC\n"
+        ),
+        new=(
+            "    algo = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)\n"
+            "    if not algo.is_dspark():\n"
+            "        return False\n"
+            "    import os  # XTS_DSPARK_NO_RELAY_ADAPTIVE\n"
+            '    raw_cfg = os.environ.get("XTS_DSPARK_ADAPTIVE_CONFIG", "").strip().lower()\n'
+            '    if raw_cfg and raw_cfg not in ("0", "off", "false", "none"):\n'
+            "        return False\n"
+            "    return read_ragged_verify_mode() is not RaggedVerifyMode.STATIC\n"
+        ),
+    ),
+    # Patch 22: Support RaggedVerifyMode.COMPACT in EngramHasher.forward (CUDA-Graph safe via qo_indptr_device).
+    PatchEntry(
+        name="engram_hasher_ragged_verify",
+        rel_path="srt/layers/engram.py",
+        marker="XTS_A100_ENGRAM_RAGGED_VERIFY",
+        old=(
+            "        elif mode.is_target_verify():\n"
+            "            block = int(forward_batch.spec_info.draft_token_num)\n"
+            "            assert num_tokens == bs * block, (\n"
+            '                "engram target-verify expects one equal block per request, got "\n'
+            '                f"{num_tokens} tokens for {bs} requests of {block}"\n'
+            "            )\n"
+            "            kmode = MODE_VERIFY\n"
+            "            commit_rows = commit_last = None\n"
+        ),
+        new=(
+            "        elif mode.is_target_verify():  # XTS_A100_ENGRAM_RAGGED_VERIFY\n"
+            "            from sglang.srt.speculative.ragged_verify import resolve_ragged_verify_layout\n"
+            "            ragged_layout = resolve_ragged_verify_layout(forward_batch) or getattr(\n"
+            '                forward_batch, "ragged_verify_layout", None\n'
+            "            )\n"
+            "            if ragged_layout is not None:\n"
+            '                qo_indptr = getattr(ragged_layout, "qo_indptr_device", None)\n'
+            "                starts = (\n"
+            "                    qo_indptr[:-1].to(torch.int64)\n"
+            "                    if qo_indptr is not None\n"
+            "                    else ragged_layout.extend_start_loc.to(torch.int64)\n"
+            "                )\n"
+            "                if starts.shape[0] != bs or bs == 0:\n"
+            "                    raise ValueError(\n"
+            '                        f"Engram ragged verification requires one start per request slot: "\n'
+            '                        f"starts={starts.shape[0]} bs={bs}"\n'
+            "                    )\n"
+            "                row = (\n"
+            "                    torch.searchsorted(\n"
+            "                        starts,\n"
+            "                        torch.arange(num_tokens, device=device, dtype=starts.dtype),\n"
+            "                        right=True,\n"
+            "                    )\n"
+            "                    - 1\n"
+            "                ).clamp(0, bs - 1)\n"
+            "                num_real = num_tokens\n"
+            "                block = 1\n"
+            "                kmode = MODE_EXTEND\n"
+            "                commit_rows = commit_last = None\n"
+            "            else:\n"
+            "                block = int(forward_batch.spec_info.draft_token_num)\n"
+            "                assert num_tokens == bs * block, (\n"
+            '                    "engram target-verify expects one equal block per request, got "\n'
+            '                    f"{num_tokens} tokens for {bs} requests of {block}"\n'
+            "                )\n"
+            "                kmode = MODE_VERIFY\n"
+            "                commit_rows = commit_last = None\n"
+        ),
+    ),
+    # Patch 23: Support RaggedVerifyMode.COMPACT in dsv41_sparse.token_req_indices.
+    PatchEntry(
+        name="dsv41_sparse_token_req_indices_ragged",
+        rel_path="srt/layers/attention/dsv4/dsv41_sparse.py",
+        marker="XTS_A100_TOKEN_REQ_INDICES_RAGGED",
+        old=(
+            "    if forward_batch.forward_mode.is_target_verify():\n"
+            "        return torch.repeat_interleave(\n"
+            "            req, int(forward_batch.spec_info.draft_token_num), output_size=num_tokens\n"
+            "        )\n"
+        ),
+        new=(
+            "    if forward_batch.forward_mode.is_target_verify():  # XTS_A100_TOKEN_REQ_INDICES_RAGGED\n"
+            "        from sglang.srt.speculative.ragged_verify import resolve_ragged_verify_layout\n"
+            "        ragged_layout = resolve_ragged_verify_layout(forward_batch) or getattr(\n"
+            '            forward_batch, "ragged_verify_layout", None\n'
+            "        )\n"
+            "        if ragged_layout is not None:\n"
+            '            qo_indptr = getattr(ragged_layout, "qo_indptr_device", None)\n'
+            "            starts = (\n"
+            "                qo_indptr[:-1].to(torch.int64)\n"
+            "                if qo_indptr is not None\n"
+            "                else ragged_layout.extend_start_loc.to(torch.int64)\n"
+            "            )\n"
+            "            n_tok = int(forward_batch.positions.shape[0]) if num_tokens is None else int(num_tokens)\n"
+            "            rows = (\n"
+            "                torch.searchsorted(\n"
+            "                    starts,\n"
+            "                    torch.arange(n_tok, device=starts.device, dtype=starts.dtype),\n"
+            "                    right=True,\n"
+            "                )\n"
+            "                - 1\n"
+            "            ).clamp(0, req.shape[0] - 1)\n"
+            "            return req[rows]\n"
+            "        return torch.repeat_interleave(\n"
+            "            req, int(forward_batch.spec_info.draft_token_num), output_size=num_tokens\n"
+            "        )\n"
+        ),
+    ),
+    # Patch 24: Multi-threaded O_DIRECT fast load for EngramEmbedding host tables (preserves hugepages & NUMA interleave).
+    PatchEntry(
+        name="engram_embedding_odirect_fast_load",
+        rel_path="srt/layers/engram.py",
+        marker="XTS_A100_ENGRAM_FAST_LOAD",
+        old=(
+            "    def __init__(self, num_embeddings: int, dim: int, layer_id: int):\n"
+            "        super().__init__()\n"
+            "        self.dim = dim\n"
+            "        self.tp_size = get_parallel().tp_size\n"
+            "        tp_rank = get_parallel().tp_rank\n"
+            "        self.row_start = num_embeddings * tp_rank // self.tp_size\n"
+            "        row_end = num_embeddings * (tp_rank + 1) // self.tp_size\n"
+            "        self.rows = row_end - self.row_start\n"
+            "        self.host_table: Optional[_HostTable] = None\n"
+            "        if envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get():\n"
+            "            self._init_host_table(num_embeddings, dim, layer_id)\n"
+            "        else:\n"
+            "            self.weight = nn.Parameter(\n"
+            "                torch.empty(self.rows, dim, dtype=torch.float8_e4m3fn),\n"
+            "                requires_grad=False,\n"
+            "            )\n"
+            "            self.scale = nn.Parameter(\n"
+            "                torch.empty(\n"
+            "                    self.rows, dim // FP8_BLOCK_SIZE, dtype=torch.float8_e8m0fnu\n"
+            "                ),\n"
+            "                requires_grad=False,\n"
+            "            )\n"
+            "        self.weight.weight_loader = self._load_rows\n"
+            "        self.scale.weight_loader = self._load_rows\n"
+        ),
+        new=(
+            "    _FAST_INDEX_LOCK = None\n"
+            "    _FAST_INDEX_CACHE: dict[str, dict[str, str]] = {}\n\n"
+            "    def __init__(self, num_embeddings: int, dim: int, layer_id: int):  # XTS_A100_ENGRAM_FAST_LOAD\n"
+            "        super().__init__()\n"
+            "        self.layer_id = int(layer_id)\n"
+            "        self.dim = dim\n"
+            "        self.tp_size = get_parallel().tp_size\n"
+            "        tp_rank = get_parallel().tp_rank\n"
+            "        self.row_start = num_embeddings * tp_rank // self.tp_size\n"
+            "        row_end = num_embeddings * (tp_rank + 1) // self.tp_size\n"
+            "        self.rows = row_end - self.row_start\n"
+            "        self.host_table: Optional[_HostTable] = None\n"
+            "        if envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get():\n"
+            "            self._init_host_table(num_embeddings, dim, layer_id)\n"
+            "        else:\n"
+            "            self.weight = nn.Parameter(\n"
+            "                torch.empty(self.rows, dim, dtype=torch.float8_e4m3fn),\n"
+            "                requires_grad=False,\n"
+            "            )\n"
+            "            self.scale = nn.Parameter(\n"
+            "                torch.empty(\n"
+            "                    self.rows, dim // FP8_BLOCK_SIZE, dtype=torch.float8_e8m0fnu\n"
+            "                ),\n"
+            "                requires_grad=False,\n"
+            "            )\n"
+            '        self.weight._xts_engram_kind = "weight"\n'
+            '        self.scale._xts_engram_kind = "scale"\n'
+            "        self.weight.weight_loader = self._load_rows\n"
+            "        self.scale.weight_loader = self._load_rows\n\n"
+            "    @classmethod\n"
+            "    def _get_weight_map(cls, model_path: str) -> dict[str, str]:\n"
+            "        import json\n"
+            "        import threading\n\n"
+            "        if cls._FAST_INDEX_LOCK is None:\n"
+            "            cls._FAST_INDEX_LOCK = threading.Lock()\n"
+            "        with cls._FAST_INDEX_LOCK:\n"
+            "            cached = cls._FAST_INDEX_CACHE.get(model_path)\n"
+            "            if cached is not None:\n"
+            "                return cached\n"
+            '            idx_path = os.path.join(model_path, "model.safetensors.index.json")\n'
+            "            wmap: dict[str, str] = {}\n"
+            "            if os.path.isfile(idx_path):\n"
+            '                with open(idx_path, "r", encoding="utf-8") as f:\n'
+            '                    wmap = json.load(f).get("weight_map", {})\n'
+            "            cls._FAST_INDEX_CACHE[model_path] = wmap\n"
+            "            return wmap\n\n"
+            "    @classmethod\n"
+            "    def _try_fast_load_rows(\n"
+            "        cls,\n"
+            "        dst: torch.Tensor,\n"
+            "        *,\n"
+            "        model_path: str,\n"
+            "        layer_id: int,\n"
+            "        kind: str,\n"
+            "        row_start: int,\n"
+            "        rows: int,\n"
+            "        full_shape: tuple[int, ...],\n"
+            "        elem_size: int,\n"
+            "        chunk_bytes: Optional[int] = None,\n"
+            "        threads: Optional[int] = None,\n"
+            "    ) -> bool:\n"
+            "        import json\n"
+            "        import struct\n"
+            "        import threading\n"
+            "        from concurrent.futures import ThreadPoolExecutor\n\n"
+            '        if os.environ.get("XTS_ENGRAM_FAST_LOAD", "1") == "0":\n'
+            "            return False\n"
+            '        if not model_path or dst.device.type != "cpu" or not dst.is_contiguous() or len(full_shape) != 2:\n'
+            "            return False\n"
+            "        if tuple(dst.shape) != (rows, int(full_shape[1])) or dst.element_size() != elem_size:\n"
+            "            return False\n"
+            "        if rows <= 0:\n"
+            "            return True\n"
+            "        wmap = cls._get_weight_map(model_path)\n"
+            "        shard_rel = None\n"
+            "        tensor_key = None\n"
+            '        for k in (f"layers.{layer_id}.engram.embed.{kind}", f"model.layers.{layer_id}.engram.embed.{kind}"):\n'
+            "            if k in wmap:\n"
+            "                shard_rel = wmap[k]\n"
+            "                tensor_key = k\n"
+            "                break\n"
+            "        if shard_rel is None:\n"
+            "            return False\n"
+            "        shard_path = os.path.join(model_path, shard_rel)\n"
+            "        if not os.path.isfile(shard_path):\n"
+            "            return False\n"
+            '        with open(shard_path, "rb") as f:\n'
+            "            hlen_raw = f.read(8)\n"
+            "            if len(hlen_raw) != 8:\n"
+            "                return False\n"
+            '            hlen = struct.unpack("<Q", hlen_raw)[0]\n'
+            "            hdr = json.loads(f.read(hlen))\n"
+            "        info = hdr.get(tensor_key)\n"
+            "        if not isinstance(info, dict):\n"
+            "            return False\n"
+            '        if tuple(info.get("shape", ())) != (int(full_shape[0]), int(full_shape[1])):\n'
+            "            return False\n"
+            '        d_off0, d_off1 = info["data_offsets"]\n'
+            "        row_bytes = int(full_shape[1]) * int(elem_size)\n"
+            "        if (d_off1 - d_off0) != int(full_shape[0]) * row_bytes:\n"
+            "            return False\n"
+            "        file_start = 8 + hlen + int(d_off0) + int(row_start) * row_bytes\n"
+            "        total_bytes = int(rows) * row_bytes\n"
+            "        if dst.numel() * dst.element_size() != total_bytes:\n"
+            "            return False\n"
+            "        try:\n"
+            "            fd = os.open(shard_path, os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)\n"
+            "        except OSError:\n"
+            "            return False\n\n"
+            "        t0 = time.perf_counter()\n"
+            '        chk = int(chunk_bytes) if chunk_bytes is not None else (max(1, int(os.environ.get("XTS_ENGRAM_FAST_LOAD_CHUNK_MB", "32"))) << 20)\n'
+            "        if threads is not None:\n"
+            "            n_workers = max(1, int(threads))\n"
+            "        elif total_bytes < (64 << 20):\n"
+            "            n_workers = 1\n"
+            "        else:\n"
+            '            n_workers = max(1, int(os.environ.get("XTS_ENGRAM_FAST_LOAD_THREADS", "4")))\n'
+            "        ALIGN = 4096\n"
+            "        buf_cap = ((chk + 2 * ALIGN + ALIGN - 1) // ALIGN) * ALIGN\n"
+            "        dst_ptr = dst.data_ptr()\n"
+            "        tl = threading.local()\n"
+            "        bufs: list[mmap.mmap] = []\n"
+            "        buf_lock = threading.Lock()\n\n"
+            "        def _worker(rel: int, size: int) -> None:\n"
+            '            buf = getattr(tl, "buf", None)\n'
+            "            if buf is None:\n"
+            "                buf = mmap.mmap(-1, buf_cap)\n"
+            "                with buf_lock:\n"
+            "                    bufs.append(buf)\n"
+            "                tl.buf = buf\n"
+            "                tl.addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))\n"
+            "            off = file_start + rel\n"
+            "            a0 = (off // ALIGN) * ALIGN\n"
+            "            a1 = ((off + size + ALIGN - 1) // ALIGN) * ALIGN\n"
+            "            need = (off + size) - a0\n"
+            "            view = memoryview(buf)\n"
+            "            got = 0\n"
+            "            try:\n"
+            "                while got < need:\n"
+            "                    r = os.preadv(fd, [view[got : a1 - a0]], a0 + got)\n"
+            "                    if r <= 0:\n"
+            '                        raise OSError(f"short O_DIRECT read on {shard_path}: got={got} need={need}")\n'
+            "                    got += r\n"
+            "            finally:\n"
+            "                view.release()\n"
+            "            ctypes.memmove(dst_ptr + rel, tl.addr + (off - a0), size)\n\n"
+            '        pool = ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="xts-engram")\n'
+            "        try:\n"
+            "            futs = []\n"
+            "            rel = 0\n"
+            "            while rel < total_bytes:\n"
+            "                sz = min(chk, total_bytes - rel)\n"
+            "                futs.append(pool.submit(_worker, rel, sz))\n"
+            "                rel += sz\n"
+            "            for fut in futs:\n"
+            "                fut.result()\n"
+            "        finally:\n"
+            "            pool.shutdown(wait=True)\n"
+            "            for b in bufs:\n"
+            "                b.close()\n"
+            "            os.close(fd)\n\n"
+            "        dt = max(1e-6, time.perf_counter() - t0)\n"
+            "        if total_bytes >= (64 << 20):\n"
+            "            logger.info(\n"
+            '                "[xts-engram-fast-load] layer=%d kind=%s rows=%d bytes=%.2f GiB threads=%d elapsed=%.2fs (%.2f GB/s)",\n'
+            "                layer_id,\n"
+            "                kind,\n"
+            "                rows,\n"
+            "                total_bytes / (1024**3),\n"
+            "                n_workers,\n"
+            "                dt,\n"
+            "                total_bytes / 1e9 / dt,\n"
+            "            )\n"
+            "        return True\n"
+        ),
+    ),
+    # Patch 25: Hook EngramEmbedding._load_rows into O_DIRECT fast load with safe copy fallback.
+    PatchEntry(
+        name="engram_embedding_load_rows_fast",
+        rel_path="srt/layers/engram.py",
+        marker="XTS_A100_ENGRAM_LOAD_ROWS_FAST",
+        old=(
+            "    def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):\n"
+            "        rows = slice(self.row_start, self.row_start + self.rows)\n"
+            "        if self._shared:\n"
+            "            param.data[rows].copy_(loaded_weight[rows])\n"
+            "        else:\n"
+            "            param.data.copy_(loaded_weight[rows])\n"
+            "        if self.host_table is not None:\n"
+            "            self.host_table.dirty = True\n"
+        ),
+        new=(
+            "    def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):  # XTS_A100_ENGRAM_LOAD_ROWS_FAST\n"
+            "        rows = slice(self.row_start, self.row_start + self.rows)\n"
+            "        dst = param.data[rows] if self._shared else param.data\n"
+            "        used_fast = False\n"
+            '        if os.environ.get("XTS_ENGRAM_FAST_LOAD", "1") != "0":\n'
+            "            try:\n"
+            "                model_path = get_model().model_path\n"
+            '                kind = getattr(param, "_xts_engram_kind", "weight" if param is self.weight else "scale")\n'
+            "                used_fast = self._try_fast_load_rows(\n"
+            "                    dst,\n"
+            "                    model_path=model_path,\n"
+            "                    layer_id=self.layer_id,\n"
+            "                    kind=kind,\n"
+            "                    row_start=self.row_start,\n"
+            "                    rows=self.rows,\n"
+            "                    full_shape=tuple(int(d) for d in loaded_weight.shape),\n"
+            "                    elem_size=int(loaded_weight.element_size()),\n"
+            "                )\n"
+            "            except Exception as exc:\n"
+            "                logger.warning(\n"
+            '                    "[xts-engram-fast-load] layer=%d fallback to copy_: %s",\n'
+            '                    getattr(self, "layer_id", -1),\n'
+            "                    exc,\n"
+            "                )\n"
+            "        if not used_fast:\n"
+            "            dst.copy_(loaded_weight[rows])\n"
+            "        if self.host_table is not None:\n"
+            "            self.host_table.dirty = True\n"
+        ),
+    ),
+    # Patch 26: Do not stage/unstage _xts_cpu_experts FusedMoE modules through GPU in
+    # device_loading_context so XTS_HOT_MTP_GPU repacked Marlin weights stay on CUDA.
+    PatchEntry(
+        name="loader_skip_stage_xts_cpu_experts",
+        rel_path="srt/model_loader/loader.py",
+        marker="XTS_A100_SKIP_STAGE_CPU_EXPERTS",
+        old=(
+            "def device_loading_context(module: torch.nn.Module, target_device: torch.device):\n"
+            '    if target_device.type == "cpu":\n'
+            "        yield module\n"
+            "        return\n"
+        ),
+        new=(
+            "def device_loading_context(module: torch.nn.Module, target_device: torch.device):\n"
+            '    if target_device.type == "cpu" or getattr(module, "_xts_cpu_experts", False):  # XTS_A100_SKIP_STAGE_CPU_EXPERTS\n'
+            "        yield module\n"
+            "        return\n"
+        ),
+    ),
+    # Patch 27: Capture all ragged_verify_mode token tiers (including adaptive small-K
+    # buckets such as 4, 8, 16, 20, 28, 32) instead of only bs * captured_req_width.
+    PatchEntry(
+        name="cuda_graph_runner_capture_ragged_tiers",
+        rel_path="srt/model_executor/runner/decode_cuda_graph_runner.py",
+        marker="XTS_DSPARK_CAPTURE_RAGGED_TIERS",
+        old=(
+            "        # Reverse so cuda graphs share memory better.\n"
+            "        capture_range = (\n"
+            "            tqdm.tqdm(list(reversed(self.capture_bs)))\n"
+            "            if get_parallel().tp_rank == 0\n"
+            "            else reversed(self.capture_bs)\n"
+            "        )\n"
+            "        lora_variants = (\n"
+            '            [("lora", True), ("nolora", False)]\n'
+            "            if self.record_nolora_graph\n"
+            "            else [(None, None)]\n"
+            "        )\n"
+            "        variants = self.attention_graph_variants\n"
+            "        attention_variants = (\n"
+            "            variants.capture_labels if variants is not None else (None,)\n"
+            "        )\n"
+            "        for bs in capture_range:\n"
+            "            if get_parallel().tp_rank == 0:\n"
+            "                avail_mem = get_available_gpu_memory(\n"
+            "                    self.model_runner.device,\n"
+            "                    self.model_runner.gpu_id,\n"
+            "                    empty_cache=False,\n"
+            "                )\n"
+            "                capture_range.set_description(\n"
+            '                    f"Capturing batches ({bs=} {avail_mem=:.2f} GB)"\n'
+            "                )\n\n"
+            "            for variant_label, _variant_has_lora in lora_variants:\n"
+            "                _set_capture_lora_variant(variant_label)\n"
+            "                for attention_variant in attention_variants:\n"
+            "                    _set_capture_attention_variant(attention_variant)\n"
+            "                    with torch_compile_decoration.patch_model(\n"
+            "                        self.model_runner.model,\n"
+            "                        bs in self.compile_bs,\n"
+            "                        num_tokens=bs * self.captured_req_width,\n"
+            "                        tp_group=self.model_runner.tp_group,\n"
+            "                    ) as forward:\n"
+            "                        self.capture_one_shape(\n"
+            "                            bs,\n"
+            "                            forward,\n"
+            "                            stream_idx,\n"
+            "                            variant_label,\n"
+            "                            attention_variant,\n"
+            "                        )\n"
+            "        _set_capture_attention_variant(None)\n\n"
+            "    def capture_one_shape(\n"
+            "        self,\n"
+            "        size: int,\n"
+            "        forward: Callable,\n"
+            "        stream_idx: Optional[int] = None,\n"
+            "        variant_label: Optional[str] = None,\n"
+            "        attention_variant: Optional[str] = None,\n"
+            "    ):\n"
+            "        num_tokens = size * self.captured_req_width\n"
+            "        bs = self._ragged_capture_slots(num_tokens) if self.ragged_verify_mode else size\n"
+        ),
+        new=(
+            "        # Reverse so cuda graphs share memory better.  # XTS_DSPARK_CAPTURE_RAGGED_TIERS\n"
+            "        is_ragged_capture = bool(self.ragged_verify_mode and self.capture_num_tokens)\n"
+            "        capture_items = list(\n"
+            "            reversed(self.capture_num_tokens if is_ragged_capture else self.capture_bs)\n"
+            "        )\n"
+            "        capture_range = (\n"
+            "            tqdm.tqdm(capture_items)\n"
+            "            if get_parallel().tp_rank == 0\n"
+            "            else capture_items\n"
+            "        )\n"
+            "        lora_variants = (\n"
+            '            [("lora", True), ("nolora", False)]\n'
+            "            if self.record_nolora_graph\n"
+            "            else [(None, None)]\n"
+            "        )\n"
+            "        variants = self.attention_graph_variants\n"
+            "        attention_variants = (\n"
+            "            variants.capture_labels if variants is not None else (None,)\n"
+            "        )\n"
+            "        for item in capture_range:\n"
+            "            if get_parallel().tp_rank == 0:\n"
+            "                avail_mem = get_available_gpu_memory(\n"
+            "                    self.model_runner.device,\n"
+            "                    self.model_runner.gpu_id,\n"
+            "                    empty_cache=False,\n"
+            "                )\n"
+            '                cap_label = "tokens" if is_ragged_capture else "batches"\n'
+            "                capture_range.set_description(\n"
+            '                    f"Capturing {cap_label} ({item=} {avail_mem=:.2f} GB)"\n'
+            "                )\n\n"
+            "            item_num_tokens = item if is_ragged_capture else item * self.captured_req_width\n"
+            "            use_compile = (\n"
+            "                (\n"
+            "                    item % self.captured_req_width == 0\n"
+            "                    and (item // self.captured_req_width) in self.compile_bs\n"
+            "                )\n"
+            "                if is_ragged_capture\n"
+            "                else (item in self.compile_bs)\n"
+            "            )\n"
+            "            for variant_label, _variant_has_lora in lora_variants:\n"
+            "                _set_capture_lora_variant(variant_label)\n"
+            "                for attention_variant in attention_variants:\n"
+            "                    _set_capture_attention_variant(attention_variant)\n"
+            "                    with torch_compile_decoration.patch_model(\n"
+            "                        self.model_runner.model,\n"
+            "                        use_compile,\n"
+            "                        num_tokens=item_num_tokens,\n"
+            "                        tp_group=self.model_runner.tp_group,\n"
+            "                    ) as forward:\n"
+            "                        self.capture_one_shape(\n"
+            "                            item,\n"
+            "                            forward,\n"
+            "                            stream_idx,\n"
+            "                            variant_label,\n"
+            "                            attention_variant,\n"
+            "                        )\n"
+            "        _set_capture_attention_variant(None)\n\n"
+            "    def capture_one_shape(\n"
+            "        self,\n"
+            "        size: int,\n"
+            "        forward: Callable,\n"
+            "        stream_idx: Optional[int] = None,\n"
+            "        variant_label: Optional[str] = None,\n"
+            "        attention_variant: Optional[str] = None,\n"
+            "    ):\n"
+            "        if self.ragged_verify_mode and self.capture_num_tokens:\n"
+            "            num_tokens = size\n"
+            "            bs = self._ragged_capture_slots(num_tokens)\n"
+            "        else:\n"
+            "            num_tokens = size * self.captured_req_width\n"
+            "            bs = size\n"
+        ),
+    ),
+    # Patch 28: Make DeepseekV41Indexer.scores in-place on BF16 tensor [t, H, n] to eliminate
+    # triple-allocation (3 GiB -> 1 GiB) during 8192-token chunked prefill on 40GB A100.
+    PatchEntry(
+        name="dsv41_sparse_scores_inplace",
+        rel_path="srt/layers/attention/dsv4/dsv41_sparse.py",
+        marker="XTS_A100_SCORES_INPLACE",
+        old=(
+            "    def scores(\n"
+            "        self, q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor\n"
+            "    ) -> torch.Tensor:\n"
+            '        """q [t, H, d], k [n, d], weights [t, H] -> [t, n], summed over all heads."""\n'
+            '        s = torch.einsum("bhd,nd->bhn", q, k)\n'
+            "        s = (s.relu() * weights.unsqueeze(-1)).sum(dim=1)\n"
+            "        return s.float()\n"
+        ),
+        new=(
+            "    def scores(\n"
+            "        self, q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor\n"
+            "    ) -> torch.Tensor:\n"
+            '        """q [t, H, d], k [n, d], weights [t, H] -> [t, n], summed over all heads."""\n'
+            '        s = torch.einsum("bhd,nd->bhn", q, k)  # XTS_A100_SCORES_INPLACE\n'
+            "        s.relu_()\n"
+            "        if s.dtype == weights.dtype:\n"
+            "            s.mul_(weights.unsqueeze(-1))\n"
+            "        else:\n"
+            "            s = s * weights.unsqueeze(-1)\n"
+            "        return s.sum(dim=1).float()\n"
+        ),
+    ),
+    # Patch 29: Provide non-None (bs, gamma) zero confidence tensor when bypass_draft=True
+    # so dspark_worker_v2 skips compute_confidence_tensor() (which asserts confidence_tap != None on DS41F).
+    PatchEntry(
+        name="dspark_worker_v2_bypass_confidence",
+        rel_path="srt/speculative/dspark_components/dspark_worker_v2.py",
+        marker="XTS_DSPARK_ADAPTIVE_BYPASS_CONFIDENCE",
+        old=(
+            "            proposal = DraftProposal(\n"
+            "                draft_block_ids=draft_block_ids_b,\n"
+            "                draft_block=draft_block_b,\n"
+            "                draft_hidden=None,\n"
+            "                confidence=None,\n"
+            "                confidence_tap=None,\n"
+            "                folded=False,\n"
+            "            )\n"
+        ),
+        new=(
+            "            proposal = DraftProposal(\n"
+            "                draft_block_ids=draft_block_ids_b,\n"
+            "                draft_block=draft_block_b,\n"
+            "                draft_hidden=None,\n"
+            "                confidence=torch.zeros(  # XTS_DSPARK_ADAPTIVE_BYPASS_CONFIDENCE\n"
+            "                    (bs, self.gamma), dtype=torch.float32, device=device\n"
+            "                ),\n"
+            "                confidence_tap=None,\n"
+            "                folded=False,\n"
+            "            )\n"
+        ),
+    ),
 ]
 
 
