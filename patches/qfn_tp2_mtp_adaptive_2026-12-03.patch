@@ -1,0 +1,2178 @@
+diff --git a/python/sglang/kernels/ops/attention/fla/fused_sigmoid_gating_recurrent.py b/python/sglang/kernels/ops/attention/fla/fused_sigmoid_gating_recurrent.py
+--- a/python/sglang/kernels/ops/attention/fla/fused_sigmoid_gating_recurrent.py
++++ b/python/sglang/kernels/ops/attention/fla/fused_sigmoid_gating_recurrent.py
+@@ -286,11 +286,14 @@
+     stride_a = a.stride()[1] if a.ndim == 4 else a.stride()[-2]
+     HV = v.shape[2]
+     N = B if cu_seqlens is None else len(cu_seqlens) - 1
+-    BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 32)
++    import os as _os_gdn
++
++    _bvmax = int(_os_gdn.environ.get("QFNMX_GDN_BV", "32"))
++    BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), _bvmax)
+     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
+     assert NK == 1, "NK > 1 is not supported yet"
+-    num_stages = 3
+-    num_warps = 1
++    num_stages = int(_os_gdn.environ.get("QFNMX_GDN_STAGES", "3"))
++    num_warps = int(_os_gdn.environ.get("QFNMX_GDN_WARPS", "1"))
+ 
+     if scale is None:
+         scale = k.shape[-1] ** -0.5
+diff --git a/python/sglang/kernels/ops/quantization/fp8_kernel.py b/python/sglang/kernels/ops/quantization/fp8_kernel.py
+--- a/python/sglang/kernels/ops/quantization/fp8_kernel.py
++++ b/python/sglang/kernels/ops/quantization/fp8_kernel.py
+@@ -1458,9 +1458,12 @@
+             "BLOCK_SIZE_K": block_size[1],
+             "GROUP_SIZE_M": 32,
+             "num_warps": 4,
+-            "num_stages": 3,
++            "num_stages": 1 if _is_musa else 3,
+         }
+ 
++    if _is_musa and config.get("num_stages", 1) >= 2:
++        config = {**config, "num_stages": 1}
++
+     needs_masking = bool(K % config["BLOCK_SIZE_K"] != 0)
+ 
+     def grid(META):
+diff --git a/python/sglang/srt/distributed/parallel_state.py b/python/sglang/srt/distributed/parallel_state.py
+--- a/python/sglang/srt/distributed/parallel_state.py
++++ b/python/sglang/srt/distributed/parallel_state.py
+@@ -159,9 +159,101 @@
+     _groups[group.unique_name] = weakref.ref(group)
+ 
+ 
++_QFNMX_LSA = {"lib": None, "ranks": None, "failed": False}
++
++
++def _qfnmx_lsa_try_init(group, group_name: Optional[str]) -> None:
++    if os.environ.get("QFNMX_LSA_AR", "1") != "1":
++        return
++    if _QFNMX_LSA["lib"] is not None or _QFNMX_LSA["failed"]:
++        return
++    if group_name != "tp" or group.world_size not in (2, 4):
++        return
++    if list(group.ranks) != list(range(group.world_size)):
++        return
++    try:
++        import ctypes
++
++        _so_dirs = (
++            os.environ.get("QFNMX_SO_DIR", "/h/musa52_so"),
++            "/h/musa52_so",
++        )
++        _lsa_p = next(
++            (
++                os.path.join(_d, "libqfnmx_lsa_ar.so")
++                for _d in _so_dirs
++                if os.path.exists(os.path.join(_d, "libqfnmx_lsa_ar.so"))
++            ),
++            None,
++        )
++        if _lsa_p is None:
++            _QFNMX_LSA["failed"] = True
++            return
++        lib = ctypes.CDLL(_lsa_p)
++        U, I32, VP = ctypes.c_uint64, ctypes.c_int32, ctypes.c_void_p
++        lib.qfnmx_lsa_unique_id_size.restype = I32
++        lib.qfnmx_lsa_get_unique_id.restype = I32
++        lib.qfnmx_lsa_get_unique_id.argtypes = [VP]
++        lib.qfnmx_lsa_init.restype = I32
++        lib.qfnmx_lsa_init.argtypes = [I32, I32, VP]
++        lib.qfnmx_lsa_allreduce_bf16.restype = I32
++        lib.qfnmx_lsa_allreduce_bf16.argtypes = [U, U, U, I32]
++
++        group.device_module.set_device(group.device)
++        uid_sz = lib.qfnmx_lsa_unique_id_size()
++        if group.rank_in_group == 0:
++            raw = (ctypes.c_ubyte * uid_sz)()
++            rc = lib.qfnmx_lsa_get_unique_id(ctypes.byref(raw))
++            if rc != 0:
++                _QFNMX_LSA["failed"] = True
++                print(f"[QFNMX_LSA_AR] get_unique_id failed rc={rc}", flush=True)
++                return
++            uid_t = torch.tensor(list(raw), dtype=torch.uint8)
++        else:
++            uid_t = torch.zeros(uid_sz, dtype=torch.uint8)
++        torch.distributed.broadcast(uid_t, src=group.ranks[0], group=group.cpu_group)
++        uid_bytes = bytes(uid_t.tolist())
++        uid_arg = (ctypes.c_ubyte * uid_sz).from_buffer_copy(uid_bytes)
++        rc = lib.qfnmx_lsa_init(group.rank_in_group, group.world_size, ctypes.byref(uid_arg))
++        if rc == 0:
++            _QFNMX_LSA["lib"] = lib
++            _QFNMX_LSA["ranks"] = tuple(group.ranks)
++            print(
++                f"[QFNMX_LSA_AR] initialized rank={group.rank_in_group}/{group.world_size} max_bytes=65536",
++                flush=True,
++            )
++        else:
++            _QFNMX_LSA["failed"] = True
++            print(
++                f"[QFNMX_LSA_AR] init fallback rank={group.rank_in_group}/{group.world_size} rc={rc}",
++                flush=True,
++            )
++    except Exception as _e:
++        _QFNMX_LSA["failed"] = True
++        print(f"[QFNMX_LSA_AR] init exception fallback: {_e}", flush=True)
++
++
++_QFNMX_AR_CAP_COUNT = 0
++
++
++def _qfnmx_ar_capture_reset() -> None:
++    global _QFNMX_AR_CAP_COUNT
++    _QFNMX_AR_CAP_COUNT = 0
++
++
++def _qfnmx_ar_capture_get() -> int:
++    return _QFNMX_AR_CAP_COUNT
++
++
+ @register_custom_op(mutates_args=["tensor"])
+ @register_split_op()
+ def _qfnmx_ar_impl(tensor: torch.Tensor, group_name: str) -> None:
++    import os as _os_arc
++    if _os_arc.environ.get("QFNMX_AR_CAPTURE_COUNT", "1") == "1":
++        _mod = getattr(torch, "musa", None) or torch.cuda
++        if _mod.is_current_stream_capturing():
++            global _QFNMX_AR_CAP_COUNT
++            _QFNMX_AR_CAP_COUNT += 1
+     # QFNMX_NO_AR: 诊断用，跳过真实归约（输出会错，仅测时）
+     import os as _os_noar
+ 
+@@ -403,6 +495,8 @@
+         assert self.cpu_group is not None
+         assert self.device_group is not None
+ 
++        _qfnmx_lsa_try_init(self, group_name)
++
+         # Import communicators
+         self.use_pynccl = use_pynccl
+         self.use_pymscclpp = use_pymscclpp
+@@ -894,6 +988,26 @@
+         return out
+ 
+     def _all_reduce_in_place(self, input_: torch.Tensor) -> None:
++        _lsa_lib = _QFNMX_LSA["lib"]
++        if (
++            _lsa_lib is not None
++            and tuple(self.ranks) == _QFNMX_LSA["ranks"]
++            and input_.dtype is torch.bfloat16
++            and input_.is_contiguous()
++            and 0 < input_.numel() <= 32768
++            and (input_.data_ptr() & 15) == 0
++        ):
++            _rc_lsa = _lsa_lib.qfnmx_lsa_allreduce_bf16(
++                torch.musa.current_stream().musa_stream,
++                input_.data_ptr(),
++                input_.data_ptr(),
++                input_.numel(),
++            )
++            if _rc_lsa == 0:
++                return
++            _QFNMX_LSA["lib"] = None
++            _QFNMX_LSA["failed"] = True
++            print(f"[QFNMX_LSA_AR] runtime fallback rc={_rc_lsa}", flush=True)
+         pynccl_comm = self.pynccl_comm
+         torch_symm_mem_comm = self.torch_symm_mem_comm
+         if pynccl_comm is not None and not pynccl_comm.disabled:
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -472,6 +472,54 @@
+         mamba_cache_params = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+         conv_states = mamba_cache_params.conv[0]
+         ssm_states = mamba_cache_params.temporal
++        if (
++            is_target_verify
++            and getattr(forward_batch.spec_info, "draft_token_num", 0) == 1
++        ):
++            batch_size = seq_len
++            cache_indices_bs = cache_indices[:batch_size]
++            mixed_qkv = causal_conv1d_update(
++                mixed_qkv,
++                conv_states,
++                layer.conv_weights,
++                layer.bias,
++                layer.activation,
++                conv_state_indices=cache_indices_bs,
++            )
++            if self.kernel_dispatcher.supports_packed_decode:
++                return self.kernel_dispatcher.packed_decode(
++                    mixed_qkv=mixed_qkv,
++                    a=a,
++                    b=b,
++                    A_log=layer.A_log,
++                    dt_bias=layer.dt_bias,
++                    scale=layer.head_k_dim**-0.5,
++                    ssm_states=ssm_states,
++                    cache_indices=cache_indices_bs,
++                    num_v_heads=layer.num_v_heads,
++                    head_v_dim=layer.head_v_dim,
++                )
++            query, key, value = torch.split(
++                mixed_qkv,
++                [layer.q_dim, layer.k_dim, layer.v_dim],
++                dim=-1,
++            )
++            query = query.view(1, batch_size, layer.num_q_heads, layer.head_q_dim)
++            key = key.view(1, batch_size, layer.num_k_heads, layer.head_k_dim)
++            value = value.view(1, batch_size, layer.num_v_heads, layer.head_v_dim)
++            return self.kernel_dispatcher.decode(
++                q=query,
++                k=key,
++                v=value,
++                a=a,
++                b=b,
++                A_log=layer.A_log,
++                dt_bias=layer.dt_bias,
++                ssm_states=ssm_states,
++                cache_indices=cache_indices_bs,
++                query_start_loc=query_start_loc,
++            )
++
+         if is_target_verify:
+             assert isinstance(mamba_cache_params, MambaPool.SpeculativeState)
+             intermediate_state_cache = mamba_cache_params.intermediate_ssm
+@@ -509,6 +557,11 @@
+         if is_target_verify:
+             batch_size = seq_len // forward_batch.spec_info.draft_token_num
+             draft_token_num = forward_batch.spec_info.draft_token_num
++            if intermediate_state_cache is not None:
++                assert batch_size <= intermediate_state_cache.shape[0] - 1, (
++                    f"batch_size={batch_size} exceeds intermediate_ssm slots="
++                    f"{intermediate_state_cache.shape[0] - 1}"
++                )
+             mixed_qkv_reshaped = mixed_qkv.view(
+                 batch_size, draft_token_num, -1
+             ).transpose(1, 2)
+diff --git a/python/sglang/srt/layers/attention/qsa/qfnmx_topk.py b/python/sglang/srt/layers/attention/qsa/qfnmx_topk.py
+--- a/python/sglang/srt/layers/attention/qsa/qfnmx_topk.py
++++ b/python/sglang/srt/layers/attention/qsa/qfnmx_topk.py
+@@ -1,12 +1,16 @@
+-"""QFNMX：capture-safe 的单行 top-k（decode 用）。
++"""QFNMX：capture-safe 的多行/单行 top-k（decode & verify 用）。
+ 
+-生产用的 ``fast_topk`` 是为"多行、小 topk"设计的 radix-select；
+-bs=1、k=512/1024 时实测 206 µs/层，比整段 ``torch.sort``（35 µs）还慢 6 倍。
++生产用的 ``fast_topk`` 在 MUSA 上 k=512、M=1..8 时会落到 GatherTopKSBCol +
++RadixFindKth + bitonic_sort 多 kernel 链（M=4 实测 ~100-150+ µs/层）。
+ 
+ 本实现：
+-* 单 program、BLOCK_N 覆盖全序列（2048），值全在片上；
++* 1 program 处理 1 行（grid=(M,)），BLOCK_N=min(next_pow2(N), 4096)；
++* ``eff_n <= BLOCK_N`` 单趟全在片上；``eff_n > BLOCK_N``（>16K 上下文，
++  或 ``logits.shape[-1] == max_model_len``）自动分块精确归约，不截断；
+ * 长度从**设备张量**读，不做 host 同步；输出**预分配**传入 ⇒ 可进 CUDA 图；
+-* 算法：float→单调 int32 映射 + 32 轮二分定位第 k 大阈值 + cumsum 收集。
++* 严格遵循 qsa ``min_scored_len`` 契约：当 ``eff_n <= K`` 时不读取 ``logits``，
++  直接输出 ``[0..eff_n-1, -1...]``（防止未初始化/NaN score 槽位污染）；
++* 算法：float→单调 int32 位映射 + 32 轮 int64 无溢出精确二分 + cumsum 收集。
+ """
+ 
+ from typing import Optional
+@@ -17,55 +21,133 @@
+ 
+ 
+ @triton.jit
+-def _topk1_kernel(
+-    logits_ptr, len_ptr, out_idx_ptr,
+-    N, K,
++def _load_key_chunk(row_ptr, base, offs, eff_n):
++    idx = base + offs
++    mask = idx < eff_n
++    x = tl.load(row_ptr + idx, mask=mask, other=float("-inf"))
++    u = x.to(tl.int32, bitcast=True)
++    key = tl.where(u >= 0, u, u ^ 0x7FFFFFFF)
++    return idx, mask, key
++
++
++@triton.jit
++def _topk_rows_kernel(
++    logits_ptr,
++    len_ptr,
++    out_idx_ptr,
++    stride_l,
++    stride_o,
++    N,
++    K,
+     BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
+ ):
+-    offs = tl.arange(0, BLOCK_N)
+-    n = tl.load(len_ptr).to(tl.int32)
+-    mask = offs < tl.minimum(n, N)
+-    x = tl.load(logits_ptr + offs, mask=mask, other=float("-inf"))
+-
+-    # 直接在浮点上二分（比位变换简单，且 32 轮精度足够）
+-    fin = tl.where(mask, x, float("inf"))
+-    # 无效槽位置为 +inf 会污染 min；改用 -inf 参与 max、inf 参与 min
+-    x_min = tl.min(tl.where(mask, x, float("inf")), axis=0)
+-    x_max = tl.max(tl.where(mask, x, float("-inf")), axis=0)
+-    lo = x_min
+-    hi = x_max
+-    for _ in range(32):
+-        mid = 0.5 * (lo + hi)
+-        cnt = tl.sum(tl.where(x >= mid, 1, 0).to(tl.int32), axis=0)
+-        ge = cnt >= K
+-        lo = tl.where(ge, mid, lo)
+-        hi = tl.where(ge, hi, mid)
+-    thr = lo
+-
+-    gt = x > thr
+-    eq = (x == thr) & mask
+-    n_gt = tl.sum(tl.where(gt, 1, 0).to(tl.int32), axis=0)
+-    need = K - n_gt  # 还需要从 == thr 里取几个
+-    ord_eq = tl.cumsum(tl.where(eq, 1, 0).to(tl.int32), axis=0)
+-    take = gt | (eq & (ord_eq <= need))
+-    rank = tl.cumsum(tl.where(take, 1, 0).to(tl.int32), axis=0) - 1
+-    tl.store(out_idx_ptr + rank, offs.to(tl.int32), mask=take)
++    row = tl.program_id(0)
++    n = tl.load(len_ptr + row).to(tl.int32)
++    eff_n = tl.maximum(tl.minimum(n, N), 0)
++    row_l_ptr = logits_ptr + row * stride_l
++    row_o_ptr = out_idx_ptr + row * stride_o
++
++    if eff_n <= K:
++        offs_k = tl.arange(0, BLOCK_K)
++        vals = tl.where(offs_k < eff_n, offs_k.to(tl.int32), -1)
++        tl.store(row_o_ptr + offs_k, vals, mask=offs_k < K)
++    elif eff_n <= BLOCK_N:
++        offs = tl.arange(0, BLOCK_N)
++        idx, mask, key = _load_key_chunk(row_l_ptr, 0, offs, eff_n)
++        lo = tl.min(tl.where(mask, key, 2147483647), axis=0)
++        hi = tl.max(tl.where(mask, key, -2147483648), axis=0)
++        for _bisect_it in range(32):
++            mid = ((lo.to(tl.int64) + hi.to(tl.int64) + 1) >> 1).to(tl.int32)
++            cnt = tl.sum(tl.where((key >= mid) & mask, 1, 0).to(tl.int32), axis=0)
++            ge = cnt >= K
++            lo = tl.where(ge, mid, lo)
++            hi = tl.where(ge, hi, mid - 1)
++
++        gt = (key > lo) & mask
++        eq = (key == lo) & mask
++        n_gt = tl.sum(tl.where(gt, 1, 0).to(tl.int32), axis=0)
++        need = K - n_gt
++        ord_eq = tl.cumsum(tl.where(eq, 1, 0).to(tl.int32), axis=0)
++        take = gt | (eq & (ord_eq <= need))
++        rank = tl.cumsum(tl.where(take, 1, 0).to(tl.int32), axis=0) - 1
++        tl.store(row_o_ptr + rank, idx.to(tl.int32), mask=take & (rank < K))
++    else:
++        n_chunks = (eff_n + BLOCK_N - 1) // BLOCK_N
++        offs = tl.arange(0, BLOCK_N)
++
++        lo = tl.full((), 2147483647, dtype=tl.int32)
++        hi = tl.full((), -2147483648, dtype=tl.int32)
++        for c in range(0, n_chunks):
++            _unused_idx, mask, key = _load_key_chunk(row_l_ptr, c * BLOCK_N, offs, eff_n)
++            c_min = tl.min(tl.where(mask, key, 2147483647), axis=0)
++            c_max = tl.max(tl.where(mask, key, -2147483648), axis=0)
++            lo = tl.minimum(lo, c_min)
++            hi = tl.maximum(hi, c_max)
++
++        for _bisect_it in range(32):
++            mid = ((lo.to(tl.int64) + hi.to(tl.int64) + 1) >> 1).to(tl.int32)
++            cnt = tl.zeros((), dtype=tl.int32)
++            for c in range(0, n_chunks):
++                _unused_idx, mask, key = _load_key_chunk(row_l_ptr, c * BLOCK_N, offs, eff_n)
++                cnt = cnt + tl.sum(
++                    tl.where((key >= mid) & mask, 1, 0).to(tl.int32), axis=0
++                )
++            ge = cnt >= K
++            lo = tl.where(ge, mid, lo)
++            hi = tl.where(ge, hi, mid - 1)
++
++        n_gt = tl.zeros((), dtype=tl.int32)
++        for c in range(0, n_chunks):
++            _unused_idx, mask, key = _load_key_chunk(row_l_ptr, c * BLOCK_N, offs, eff_n)
++            n_gt = n_gt + tl.sum(
++                tl.where((key > lo) & mask, 1, 0).to(tl.int32), axis=0
++            )
++        eq_rem = K - n_gt
++        out_pos = tl.zeros((), dtype=tl.int32)
++        for c in range(0, n_chunks):
++            idx, mask, key = _load_key_chunk(row_l_ptr, c * BLOCK_N, offs, eff_n)
++            gt = (key > lo) & mask
++            eq = (key == lo) & mask
++            ord_eq = tl.cumsum(tl.where(eq, 1, 0).to(tl.int32), axis=0)
++            take = gt | (eq & (ord_eq <= eq_rem))
++            take_i = tl.where(take, 1, 0).to(tl.int32)
++            rank = out_pos + tl.cumsum(take_i, axis=0) - 1
++            tl.store(
++                row_o_ptr + rank,
++                idx.to(tl.int32),
++                mask=take & (rank < K),
++            )
++            out_pos = out_pos + tl.sum(take_i, axis=0)
++            n_eq_c = tl.sum(tl.where(eq, 1, 0).to(tl.int32), axis=0)
++            eq_rem = tl.maximum(eq_rem - n_eq_c, 0)
+ 
+ 
+-def qfnmx_topk_single_row(
++def qfnmx_topk_rows(
+     logits: torch.Tensor,
+     lengths: torch.Tensor,
+     out_idx: torch.Tensor,
+     k: int,
+     scratch: Optional[dict] = None,
+ ) -> torch.Tensor:
+-    """logits [1, N] fp32；lengths [1] int32；out_idx [1, K] int32 预分配（会被全量写入）。"""
+-    n = int(logits.shape[-1])
+-    block_n = triton.next_power_of_2(min(n, 4096))
+-    _topk1_kernel[(1,)](
+-        logits, lengths, out_idx,
+-        n, int(k),
++    """logits [M, N] fp32；lengths [M] int32；out_idx [M, K] int32 预分配（全量写入）。"""
++    m, n = int(logits.shape[0]), int(logits.shape[1])
++    block_n = triton.next_power_of_2(max(min(n, 4096), 1))
++    block_k = triton.next_power_of_2(max(int(k), 1))
++    _topk_rows_kernel[(m,)](
++        logits,
++        lengths,
++        out_idx,
++        logits.stride(0),
++        out_idx.stride(0),
++        n,
++        int(k),
+         BLOCK_N=block_n,
+-        num_warps=8, num_stages=1,
++        BLOCK_K=block_k,
++        num_warps=8,
++        num_stages=1,
+     )
+     return out_idx
++
++
++qfnmx_topk_single_row = qfnmx_topk_rows
+diff --git a/python/sglang/srt/layers/attention/qsa/qfnmx_triton.py b/python/sglang/srt/layers/attention/qsa/qfnmx_triton.py
+--- a/python/sglang/srt/layers/attention/qsa/qfnmx_triton.py
++++ b/python/sglang/srt/layers/attention/qsa/qfnmx_triton.py
+@@ -183,41 +183,117 @@
+     tl.store(pl_ptr + h * SPLITS + sp, l)
+ 
+ 
++@triton.jit
++def _packed_split_rows_kernel(
++    q_ptr, k_ptr, v_ptr, cu_k_ptr, valid_ptr, pacc_ptr, pm_ptr, pl_ptr,
++    QH, KV, D, K_SLOT_STRIDE, V_SLOT_STRIDE, scale, SPLITS,
++    BLOCK_D: tl.constexpr, BLOCK_K: tl.constexpr,
++):
++    mh = tl.program_id(0)
++    sp = tl.program_id(1)
++    row = mh // QH
++    h = mh % QH
++    d = tl.arange(0, BLOCK_D)
++    q = tl.load(q_ptr + mh * D + d).to(tl.float32)
++    kv = h // (QH // KV)
++
++    k_start = tl.load(cu_k_ptr + row).to(tl.int64)
++    valid = tl.load(valid_ptr + row).to(tl.int32)
++    per = tl.cdiv(valid, SPLITS)
++    k0 = sp * per
++    k1 = tl.minimum(valid, k0 + per)
++
++    m = -float("inf")
++    l = 0.0
++    acc = tl.zeros([BLOCK_D], dtype=tl.float32)
++
++    for base in range(k0, k1, BLOCK_K):
++        ks = base + tl.arange(0, BLOCK_K)
++        mask = ks < k1
++        rel = k_start + ks.to(tl.int64)
++        kk = tl.load(
++            k_ptr + rel[:, None] * K_SLOT_STRIDE + kv * D + d[None, :],
++            mask=mask[:, None], other=0.0,
++        ).to(tl.float32)
++        s = tl.sum(kk * q[None, :], axis=1) * scale
++        s = tl.where(mask, s, -float("inf"))
++        m_new = tl.maximum(m, tl.max(s, axis=0))
++        m_c = tl.maximum(m, -1e30)
++        mn_c = tl.maximum(m_new, -1e30)
++        p = tl.where(mask, tl.exp(s - mn_c), 0.0)
++        alpha = tl.exp(m_c - mn_c)
++        l = l * alpha + tl.sum(p, axis=0)
++        vv = tl.load(
++            v_ptr + rel[:, None] * V_SLOT_STRIDE + kv * D + d[None, :],
++            mask=mask[:, None], other=0.0,
++        ).to(tl.float32)
++        acc = acc * alpha + tl.sum(p[:, None] * vv, axis=0)
++        m = m_new
++
++    idx = (mh * SPLITS + sp) * D + d
++    tl.store(pacc_ptr + idx, acc)
++    tl.store(pm_ptr + mh * SPLITS + sp, m)
++    tl.store(pl_ptr + mh * SPLITS + sp, l)
++
++
+ def qsa_packed_decode_triton(
+     q: torch.Tensor,
+     packed_k: torch.Tensor,
+     packed_v: torch.Tensor,
+     valid_counts: torch.Tensor,
+     scale: float,
+-    splits: int = 16,
++    splits: Optional[int] = None,
+     block_k: int = 16,
+     scratch: Optional[dict] = None,
++    cu_seqlens_k: Optional[torch.Tensor] = None,
+ ) -> torch.Tensor:
+-    """q [1, QH, D]；packed_k/packed_v [cap, KV, D]（前 valid_counts[0] 行有效）。"""
+-    assert q.shape[0] == 1 and q.dim() == 3
+-    QH, D = int(q.shape[1]), int(q.shape[2])
++    """q [M, QH, D] (1 <= M <= 32); packed_k/packed_v [cap, KV, D] at cu_seqlens_k[m]..+valid_counts[m]."""
++    assert q.dim() == 3 and 1 <= q.shape[0] <= 32
++    M, QH, D = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+     KV = int(packed_k.shape[1])
++    sp = int(splits) if splits is not None else (16 if M <= 4 else (8 if M <= 16 else 4))
++    if not q.is_contiguous():
++        q = q.contiguous()
++    if packed_k.stride(1) != D or packed_k.stride(2) != 1:
++        packed_k = packed_k.contiguous()
++    if packed_v.stride(1) != D or packed_v.stride(2) != 1:
++        packed_v = packed_v.contiguous()
++    if not valid_counts.is_contiguous():
++        valid_counts = valid_counts.contiguous()
+     scratch = scratch if scratch is not None else {}
+-    key = (q.device, QH, D, splits)
++    key = (q.device, q.dtype, M, QH, D, sp)
+     b = scratch.get(key)
+     if b is None:
+         b = {
+-            "out": torch.empty((1, QH, D), dtype=q.dtype, device=q.device),
+-            "pacc": torch.empty(QH * splits * D, dtype=torch.float32, device=q.device),
+-            "pm": torch.empty(QH * splits, dtype=torch.float32, device=q.device),
+-            "pl": torch.empty(QH * splits, dtype=torch.float32, device=q.device),
++            "out": torch.empty((M, QH, D), dtype=q.dtype, device=q.device),
++            "pacc": torch.empty(M * QH * sp * D, dtype=torch.float32, device=q.device),
++            "pm": torch.empty(M * QH * sp, dtype=torch.float32, device=q.device),
++            "pl": torch.empty(M * QH * sp, dtype=torch.float32, device=q.device),
+         }
+         scratch[key] = b
+-    _packed_split_kernel[(QH, splits)](
+-        q, packed_k, packed_v, valid_counts, b["pacc"], b["pm"], b["pl"],
+-        QH, KV, D, int(packed_k.stride(0)), float(scale), splits,
+-        BLOCK_D=triton.next_power_of_2(D), BLOCK_K=block_k,
+-        num_warps=8, num_stages=1,
+-    )
+-    _combine_kernel[(QH,)](
++    if M == 1 and cu_seqlens_k is None:
++        assert packed_k.stride(0) == packed_v.stride(0)
++        _packed_split_kernel[(QH, sp)](
++            q, packed_k, packed_v, valid_counts, b["pacc"], b["pm"], b["pl"],
++            QH, KV, D, int(packed_k.stride(0)), float(scale), sp,
++            BLOCK_D=triton.next_power_of_2(D), BLOCK_K=block_k,
++            num_warps=8, num_stages=1,
++        )
++    else:
++        assert cu_seqlens_k is not None, "cu_seqlens_k is required when M > 1"
++        assert valid_counts.shape[0] >= M and cu_seqlens_k.shape[0] >= M
++        if not cu_seqlens_k.is_contiguous():
++            cu_seqlens_k = cu_seqlens_k.contiguous()
++        _packed_split_rows_kernel[(M * QH, sp)](
++            q, packed_k, packed_v, cu_seqlens_k, valid_counts, b["pacc"], b["pm"], b["pl"],
++            QH, KV, D, int(packed_k.stride(0)), int(packed_v.stride(0)), float(scale), sp,
++            BLOCK_D=triton.next_power_of_2(D), BLOCK_K=block_k,
++            num_warps=8, num_stages=1,
++        )
++    _combine_kernel[(M * QH,)](
+         b["pacc"], b["pm"], b["pl"], b["out"],
+-        QH, D, splits,
+-        BLOCK_D=triton.next_power_of_2(D), SPLITS_P=triton.next_power_of_2(splits),
++        M * QH, D, sp,
++        BLOCK_D=triton.next_power_of_2(D), SPLITS_P=triton.next_power_of_2(sp),
+         num_warps=8, num_stages=1,
+     )
+     return b["out"]
+diff --git a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+--- a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
++++ b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+@@ -668,19 +668,21 @@
+             fold_sort = envs.SGLANG_QSA_SORT_TOPK.get()
+             import os as _os_st
+             _topk1 = _os_st.environ.get("QFNMX_QSA_TOPK1", "1") == "1"
+-            if _topk1 and logits.shape[0] == 1:
+-                # 自研单行 top-k（capture-safe：输出预分配、长度读设备张量）。
+-                # MUSA 实测 fast_topk(512/1024) 218 µs → 本实现 31 µs。
++            _topk_maxm = int(_os_st.environ.get("QFNMX_QSA_TOPK_MAXM", "8"))
++            if _topk1 and 1 <= logits.shape[0] <= _topk_maxm:
++                # 自研多行/单行 top-k（capture-safe：输出预分配、长度读设备张量）。
++                # MUSA 实测 fast_topk(512/1024) 218 µs → 本实现 ~31 µs。
+                 from sglang.srt.layers.attention.qsa.qfnmx_topk import (
+                     qfnmx_topk_single_row,
+                 )
+ 
+                 _cache = globals().setdefault("_qfnmx_topk1_buf", {})
+-                _key = (logits.device, int(self.block_topk))
++                _rows = int(logits.shape[0])
++                _key = (logits.device, _rows, int(self.block_topk))
+                 _buf = _cache.get(_key)
+                 if _buf is None:
+                     _buf = torch.empty(
+-                        (1, int(self.block_topk)), dtype=torch.int32, device=logits.device
++                        (_rows, int(self.block_topk)), dtype=torch.int32, device=logits.device
+                     )
+                     _cache[_key] = _buf
+                 topk_indices = qfnmx_topk_single_row(
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -239,6 +239,41 @@
+ _QFNMX_QSA_SPLITS = 16
+ 
+ 
++def _qfnmx_qsa_ensure_lib():
++    import ctypes
++    import os as _os_qsa
++
++    st = _QFNMX_QSAK
++    if st["bad"]:
++        return None
++    if st["lib"] is not None:
++        return st["lib"]
++    try:
++        _qsa_p = next(
++            (
++                _os_qsa.path.join(_d, "libqfnmx_qsa2.so")
++                for _d in (
++                    _os_qsa.environ.get("QFNMX_SO_DIR", "/h/musa52_so"),
++                    "/h/musa52_so",
++                    "/h/transfer",
++                    "/home/mccuseradmin/s5000/transfer",
++                )
++                if _os_qsa.path.exists(_os_qsa.path.join(_d, "libqfnmx_qsa2.so"))
++            ),
++            "/home/mccuseradmin/s5000/transfer/libqfnmx_qsa2.so",
++        )
++        lib = ctypes.CDLL(_qsa_p)
++        U, I32, F = ctypes.c_uint64, ctypes.c_int32, ctypes.c_float
++        lib.qfnmx_qsa2_run.restype = ctypes.c_int
++        lib.qfnmx_qsa2_run.argtypes = [U, U, U, U, U, U, U, I32, I32, I32, I32, I32, F, I32]
++        st["lib"] = lib
++        return lib
++    except Exception as _eqsa:
++        st["bad"] = True
++        print(f"[QFNMX_QSA_FAST] preload fallback: {_eqsa}", flush=True)
++        return None
++
++
+ def _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, scale, layer_id=-1):
+     """rows=1 的 QSA 稀疏注意力，替代 torch 参考实现。失败返回 None 回退。"""
+     import ctypes
+@@ -289,12 +324,8 @@
+         # per = ceil(TOPK/SPLITS) 必须 <= 256（kernel 的 s_p 大小）
+         if TOPK > 4096 or KV <= 0 or QH % KV != 0:
+             return None
+-        if st["lib"] is None:
+-            lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_qsa2.so")
+-            U, I32, F = ctypes.c_uint64, ctypes.c_int32, ctypes.c_float
+-            lib.qfnmx_qsa2_run.restype = ctypes.c_int
+-            lib.qfnmx_qsa2_run.argtypes = [U, U, U, U, U, U, U, I32, I32, I32, I32, I32, F, I32]
+-            st["lib"] = lib
++        if _qfnmx_qsa_ensure_lib() is None:
++            return None
+         sp = _QFNMX_QSA_SPLITS
+         key = (q.device, QH, D, sp, int(layer_id))  # 每层独立输出缓冲，避免被后续层覆盖
+         b = st["part"].get(key)
+@@ -321,7 +352,9 @@
+             if _lib2 is None:
+                 import ctypes as _ct
+ 
+-                _lib2 = _ct.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_empty.so")
++                import os as _os_emp
++                _emp_p = next((_os_emp.path.join(_d, "libqfnmx_empty.so") for _d in (_os_emp.environ.get("QFNMX_SO_DIR", "/h/musa52_so"), "/h/musa52_so", "/h/transfer", "/home/mccuseradmin/s5000/transfer") if _os_emp.path.exists(_os_emp.path.join(_d, "libqfnmx_empty.so"))), "/home/mccuseradmin/s5000/transfer/libqfnmx_empty.so")
++                _lib2 = _ct.CDLL(_emp_p)
+                 _lib2.qfnmx_tiny_run.restype = _ct.c_int
+                 _lib2.qfnmx_tiny_run.argtypes = [
+                     _ct.c_uint64, _ct.c_uint64, _ct.c_int32, _ct.c_int32
+@@ -408,6 +441,10 @@
+ 
+     def __init__(self, runner=None) -> None:
+         self.runner = runner
++        try:
++            _qfnmx_qsa_ensure_lib()
++        except Exception:
++            pass
+         self.token_to_kv_pool = getattr(runner, "token_to_kv_pool", None)
+         self._kv_offload = self._kv_offload_of(self.token_to_kv_pool)
+         self._fused_kv_pool_eligible = self._supports_fused_kv_pool(
+@@ -3140,14 +3177,12 @@
+         # 【MUSA 移植补丁 P11】这条 Triton 打包 decode 分支原本只给 ROCm 用；
+         # MUSA 同样没有 flash_attn/FA4-CuTe，所以一并走 Triton。
+         if is_hip() or is_musa():
+-            relative_indices = torch.arange(
+-                topk, dtype=torch.int32, device=q.device
+-            ).expand(batch, -1)
+-            relative_indices = relative_indices.masked_fill(
+-                relative_indices >= valid_counts[:, None], -1
+-            ).contiguous()
+             import os as _os_pk
+-            if _os_pk.environ.get("QFNMX_QSA_PACK", "1") == "1":
++            _pk_maxm = int(_os_pk.environ.get("QFNMX_QSA_PACK_MAXM", "32"))
++            if (
++                _os_pk.environ.get("QFNMX_QSA_PACK", "1") == "1"
++                and 1 <= q.shape[0] <= _pk_maxm
++            ):
+                 try:
+                     from sglang.srt.layers.attention.qsa.qfnmx_triton import (
+                         qsa_packed_decode_triton as _qp,
+@@ -3155,8 +3190,9 @@
+ 
+                     _o = _qp(
+                         q, packed_k, packed_v, valid_counts, float(layer.scaling),
+-                        splits=16, block_k=16,
++                        block_k=16,
+                         scratch=_QFNMX_QSAK.setdefault("pack", {}),
++                        cu_seqlens_k=cu_seqlens_k,
+                     )
+                     return _o.reshape(q.shape[0], -1)
+                 except Exception as _ep:
+@@ -3164,6 +3200,12 @@
+                     if _c < 3:
+                         globals()["_pk_err"] = _c + 1
+                         print(f"[QFNMX_QSA_PACK] fallback: {_ep}", flush=True)
++            relative_indices = torch.arange(
++                topk, dtype=torch.int32, device=q.device
++            ).expand(batch, -1)
++            relative_indices = relative_indices.masked_fill(
++                relative_indices >= valid_counts[:, None], -1
++            ).contiguous()
+             output = sparse_gqa_packed_decode_triton(
+                 q.contiguous(),
+                 packed_k,
+diff --git a/python/sglang/srt/layers/hyperconnection.py b/python/sglang/srt/layers/hyperconnection.py
+--- a/python/sglang/srt/layers/hyperconnection.py
++++ b/python/sglang/srt/layers/hyperconnection.py
+@@ -147,6 +147,14 @@
+ # ===== QFNMX_HC_INJECT：HC combine 门控投影 [1,10240]@[10240,4] 的自研 kernel =====
+ # 实测（`dev-docs/repro/ar_cpp/test_inject.py`）：厂商 GEMV 242 µs/次（只读 80 KB!），
+ # 自研 8.3 µs/次（29.4×），逐位一致（max|diff|=0）。线上每次 ~67 µs、每层 2 次 ⇒ 约省 5.7 ms/step。
++def _qfnmx_hc_cdll(name="libqfnmx_hc.so"):
++    import ctypes, os
++    for d in (os.environ.get("QFNMX_SO_DIR", "/h/musa52_so"), "/h/musa52_so", "/h/transfer", "/home/mccuseradmin/s5000/transfer"):
++        p = os.path.join(d, name)
++        if os.path.exists(p):
++            return ctypes.CDLL(p)
++    raise FileNotFoundError(f"missing {name} in QFNMX_SO_DIR=/h/musa52_so or /h/transfer")
++
+ _QFNMX_HC_INJ = {"lib": None, "buf": {}, "bad": False}
+ 
+ 
+@@ -161,7 +169,7 @@
+         return None
+     try:
+         if st["lib"] is None:
+-            lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_hc.so")
++            lib = _qfnmx_hc_cdll("libqfnmx_hc.so")
+             lib.qfnmx_hc_inject_run.restype = ctypes.c_int
+             lib.qfnmx_hc_inject_run.argtypes = [ctypes.c_uint64] * 4 + [ctypes.c_int] * 2
+             st["lib"] = lib
+@@ -261,7 +269,7 @@
+         return None
+     try:
+         if st["lib"] is None:
+-            lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_hc.so")
++            lib = _qfnmx_hc_cdll("libqfnmx_hc.so")
+             lib.qfnmx_hc_down_r1b_run.restype = ctypes.c_int
+             lib.qfnmx_hc_down_r1b_run.argtypes = [ctypes.c_uint64] * 4 + [ctypes.c_int] * 2
+             st["lib"] = lib
+@@ -346,6 +354,39 @@
+         return combined_output
+ 
+ 
++_QFNMX_HCF = {"lib": None, "bad": False, "printed": False}
++
++
++def _qfnmx_hc_fused_ensure_lib():
++    import ctypes
++    import torch
++
++    st = _QFNMX_HCF
++    if st["lib"] is not None:
++        return st["lib"]
++    if st["bad"]:
++        return None
++    try:
++        lib = _qfnmx_hc_cdll("libmp31_hc_fused.so")
++        U, I = ctypes.c_uint64, ctypes.c_int
++        lib.mp31_hc_mix_fused_run.restype = I
++        lib.mp31_hc_mix_fused_run.argtypes = [U, U, U, U, U, U, I, I, I, I]
++        lib.mp31_hc_inject_combine_run.restype = I
++        lib.mp31_hc_inject_combine_run.argtypes = [U, U, U, U, U, U, I, I, I]
++        st["lib"] = lib
++        if not st["printed"]:
++            st["printed"] = True
++            try:
++                if not torch.musa.is_available() or torch.musa.current_device() == 0:
++                    print("[QFNMX_HC_FUSED] loaded libmp31_hc_fused.so", flush=True)
++            except Exception:
++                pass
++        return lib
++    except Exception:
++        st["bad"] = True
++        return None
++
++
+ class GatedResidual(HyperConnectionBase):
+     def __init__(
+         self,
+@@ -449,6 +490,21 @@
+         self._w_inject_fold = None
+         # Set by fp8_hc_mix.quantize_hc_mix_to_mxfp8 at load time.
+         self._mxfp8_mix = False
++        import os as _os_hcf
++
++        self._hcf_enabled = _os_hcf.environ.get("QFNMX_HC_FUSED", "0") == "1"
++        self._hcf_read_maxm = int(_os_hcf.environ.get("QFNMX_HC_READ_MAXM", "4") or 4)
++        self._hcf_comb_maxm = int(_os_hcf.environ.get("QFNMX_HC_COMBINE_MAXM", "8") or 8)
++        self._hcf_lib = None
++        self._hcf_buf = None
++        if self._hcf_enabled and torch.musa.is_available():
++            self._hcf_lib = _qfnmx_hc_fused_ensure_lib()
++            if self._hcf_lib is not None:
++                self._hcf_buf = torch.empty(
++                    8 * 320,
++                    dtype=torch.float32,
++                    device=torch.device("musa", torch.musa.current_device()),
++                )
+ 
+         def _mix_compute(
+             hyper_input_normed: torch.Tensor,
+@@ -457,6 +513,44 @@
+             hc: int,
+             hs: int,
+         ) -> torch.Tensor:
++            _hcf_lib = self._hcf_lib
++            _hcf_buf = self._hcf_buf
++            if (
++                _hcf_lib is not None
++                and _hcf_buf is not None
++                and hc == 4
++                and hs == 2560
++                and hyper_input_normed.dim() == 2
++                and 1 <= hyper_input_normed.shape[0] <= self._hcf_read_maxm
++                and hyper_input_normed.shape[1] == 10240
++                and input_mix_weight_down.shape == (320, 10240)
++                and input_mix_weight_up.shape == (10240, 320)
++                and hyper_input_normed.is_cuda
++                and hyper_input_normed.device == _hcf_buf.device
++                and hyper_input_normed.dtype is torch.bfloat16
++                and input_mix_weight_down.dtype is torch.bfloat16
++                and input_mix_weight_up.dtype is torch.bfloat16
++                and hyper_input_normed.is_contiguous()
++                and input_mix_weight_down.is_contiguous()
++                and input_mix_weight_up.is_contiguous()
++            ):
++                _m_hcf = hyper_input_normed.shape[0]
++                _out_hcf = torch.empty((_m_hcf, hs), dtype=torch.bfloat16, device=hyper_input_normed.device)
++                if (
++                    _hcf_lib.mp31_hc_mix_fused_run(
++                        torch.musa.current_stream().musa_stream,
++                        hyper_input_normed.data_ptr(),
++                        input_mix_weight_down.data_ptr(),
++                        input_mix_weight_up.data_ptr(),
++                        _hcf_buf.data_ptr(),
++                        _out_hcf.data_ptr(),
++                        _m_hcf,
++                        hs,
++                        320,
++                        hc,
++                    ) == 0
++                ):
++                    return _out_hcf
+             # QFNMX_HC_TIMER
+             import os as _os_hc
+ 
+@@ -572,6 +666,47 @@
+             hc: int,
+             hs: int,
+         ) -> torch.Tensor:
++            _hcf_lib = self._hcf_lib
++            if (
++                _hcf_lib is not None
++                and hc == 4
++                and hs == 2560
++                and block_output.dim() == 2
++                and residual.dim() == 2
++                and normed_residual.dim() == 2
++                and 1 <= residual.shape[0] <= self._hcf_comb_maxm
++                and block_output.shape == (residual.shape[0], 2560)
++                and residual.shape == (residual.shape[0], 10240)
++                and normed_residual.shape == (residual.shape[0], 10240)
++                and block_inject_weight.shape == (4, 10240)
++                and block_output.is_cuda
++                and residual.is_cuda
++                and normed_residual.is_cuda
++                and block_output.dtype is torch.bfloat16
++                and residual.dtype is torch.bfloat16
++                and normed_residual.dtype is torch.bfloat16
++                and block_inject_weight.dtype is torch.bfloat16
++                and block_output.is_contiguous()
++                and residual.is_contiguous()
++                and normed_residual.is_contiguous()
++                and block_inject_weight.is_contiguous()
++            ):
++                _m_hcf = residual.shape[0]
++                _out_hcf = torch.empty((_m_hcf, 10240), dtype=torch.bfloat16, device=residual.device)
++                if (
++                    _hcf_lib.mp31_hc_inject_combine_run(
++                        torch.musa.current_stream().musa_stream,
++                        normed_residual.data_ptr(),
++                        block_inject_weight.data_ptr(),
++                        residual.data_ptr(),
++                        block_output.data_ptr(),
++                        _out_hcf.data_ptr(),
++                        _m_hcf,
++                        hs,
++                        hc,
++                    ) == 0
++                ):
++                    return _out_hcf
+             # QFNMX_HC_INJECT：rows=1（decode）时用自研 kernel 取代厂商 GEMV（8.3 vs 242 µs/次）
+             _gate = None
+             if _os_hct.environ.get("QFNMX_HC_INJECT", "1") == "1":
+diff --git a/python/sglang/srt/layers/quantization/fp8_utils.py b/python/sglang/srt/layers/quantization/fp8_utils.py
+--- a/python/sglang/srt/layers/quantization/fp8_utils.py
++++ b/python/sglang/srt/layers/quantization/fp8_utils.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
+ from enum import Enum
+ from functools import lru_cache
+ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
+@@ -994,6 +995,54 @@
+     ).view(*output_shape)
+ 
+ 
++_QFNMX_FP8G = {"lib": None, "bad": False, "logged": False}
++
++
++def _qfnmx_fp8_gemv_ensure_lib():
++    import ctypes
++
++    st = _QFNMX_FP8G
++    if st["bad"]:
++        return None
++    if st["lib"] is not None:
++        return st["lib"]
++    try:
++        _fp8_p = next(
++            (
++                os.path.join(_d, "libmp31_fp8_gemv.so")
++                for _d in (
++                    os.environ.get("QFNMX_SO_DIR", "/h/musa52_so"),
++                    "/h/musa52_so",
++                )
++                if os.path.exists(os.path.join(_d, "libmp31_fp8_gemv.so"))
++            ),
++            None,
++        )
++        if _fp8_p is None:
++            st["bad"] = True
++            return None
++        lib = ctypes.CDLL(_fp8_p)
++        U, I32 = ctypes.c_uint64, ctypes.c_int32
++        lib.mp31_fp8_blk128_gemv.restype = I32
++        lib.mp31_fp8_blk128_gemv.argtypes = [U, U, U, U, U, U, I32, I32, I32]
++        st["lib"] = lib
++        if not st["logged"]:
++            st["logged"] = True
++            print(f"[QFNMX_FP8_GEMV] loaded {_fp8_p}", flush=True)
++        return lib
++    except Exception as _efp8:
++        st["bad"] = True
++        print(f"[QFNMX_FP8_GEMV] fallback: {_efp8}", flush=True)
++        return None
++
++
++try:
++    if os.environ.get("QFNMX_FP8_GEMV", "1") == "1":
++        _qfnmx_fp8_gemv_ensure_lib()
++except Exception:
++    pass
++
++
+ def triton_w8a8_block_fp8_linear(
+     input: torch.Tensor,
+     weight: torch.Tensor,
+@@ -1006,6 +1055,39 @@
+     input_2d = input.view(-1, input.shape[-1])
+     output_shape = [*input.shape[:-1], weight.shape[0]]
+ 
++    if os.environ.get("QFNMX_FP8_GEMV", "1") == "1":
++        _fp8_lib = _qfnmx_fp8_gemv_ensure_lib()
++        _maxm_fp8 = int(os.environ.get("QFNMX_FP8_GEMV_MAXM", "2"))
++        _M, _K = int(input_2d.shape[0]), int(input_2d.shape[1])
++        _N = int(weight.shape[0])
++        if (
++            _fp8_lib is not None
++            and 1 <= _M <= _maxm_fp8
++            and (_K & 127) == 0
++            and list(block_size) == [128, 128]
++            and input_2d.dtype is torch.bfloat16
++            and weight.dtype is torch.float8_e4m3fn
++            and weight_scale.dtype is torch.float32
++            and weight.is_contiguous()
++            and weight_scale.is_contiguous()
++            and (bias is None or (bias.dtype is torch.bfloat16 and bias.is_contiguous()))
++        ):
++            _x = input_2d if input_2d.is_contiguous() else input_2d.contiguous()
++            _out = torch.empty((_M, _N), dtype=torch.bfloat16, device=_x.device)
++            _rc = _fp8_lib.mp31_fp8_blk128_gemv(
++                torch.musa.current_stream().musa_stream,
++                _x.data_ptr(),
++                weight.data_ptr(),
++                weight_scale.data_ptr(),
++                bias.data_ptr() if bias is not None else 0,
++                _out.data_ptr(),
++                _M,
++                _N,
++                _K,
++            )
++            if _rc == 0:
++                return _out.view(*output_shape)
++
+     q_input, x_scale = per_token_group_quant_fp8(
+         input_2d, block_size[1], column_major_scales=False
+     )
+@@ -2117,7 +2199,7 @@
+         block_size_k=128,
+         use_heuristic=False,
+         num_warps=4,
+-        num_stages=3,
++        num_stages=2 if _is_musa else 3,
+     )
+     return output.view(*output_shape)
+ 
+diff --git a/python/sglang/srt/layers/quantization/mxfp4.py b/python/sglang/srt/layers/quantization/mxfp4.py
+--- a/python/sglang/srt/layers/quantization/mxfp4.py
++++ b/python/sglang/srt/layers/quantization/mxfp4.py
+@@ -544,7 +544,7 @@
+                 intermediate_size_per_partition_after_pad
+                 - layer.intermediate_size_per_partition
+             )
+-        elif _is_xpu:
++        elif _is_xpu or (_is_musa and _mxfp4_packed_triton()):
+             # The XPU grouped GEMM recovers K/N from the packed weight shapes and
+             # the group size from the scale shape, so it takes the checkpoint
+             # dims. Keep this ahead of the bf16-dequant branch so the XPU layout
+diff --git a/python/sglang/srt/layers/quantization/unquant.py b/python/sglang/srt/layers/quantization/unquant.py
+--- a/python/sglang/srt/layers/quantization/unquant.py
++++ b/python/sglang/srt/layers/quantization/unquant.py
+@@ -197,6 +197,58 @@
+         return F.embedding(input_, layer.weight)
+ 
+ 
++import ctypes as _ctypes_bf16g
++import os as _os_bf16g
++
++_QFNMX_BF16G = {
++    "lib": None,
++    "bad": False,
++    "printed": False,
++    "gemv_on": _os_bf16g.environ.get("QFNMX_BF16_GEMV", "0") == "1",
++    "mink": int(_os_bf16g.environ.get("QFNMX_BF16_GEMV_MINK", "1024") or 1024),
++    "maxn": int(_os_bf16g.environ.get("QFNMX_BF16_GEMV_MAXN", "1024") or 1024),
++    "maxm": int(_os_bf16g.environ.get("QFNMX_BF16_GEMV_MAXM", "2") or 2),
++}
++
++
++def _qfnmx_bf16_gemv_ensure_lib():
++    st = _QFNMX_BF16G
++    if st["lib"] is not None:
++        return st["lib"]
++    if st["bad"]:
++        return None
++    try:
++        lib = None
++        for d in (
++            _os_bf16g.environ.get("QFNMX_SO_DIR", "/h/musa52_so"),
++            "/h/musa52_so",
++            "/h/transfer",
++        ):
++            p = _os_bf16g.path.join(d, "libmp31_bf16_gemv.so")
++            if _os_bf16g.path.exists(p):
++                lib = _ctypes_bf16g.CDLL(p)
++                break
++        if lib is None:
++            raise FileNotFoundError("missing libmp31_bf16_gemv.so")
++        U, I = _ctypes_bf16g.c_uint64, _ctypes_bf16g.c_int32
++        lib.mp31_bf16_gemv_run.restype = I
++        lib.mp31_bf16_gemv_run.argtypes = [U, U, U, U, U, I, I, I]
++        lib.mp31_bf16_gemv_swiglu_run.restype = I
++        lib.mp31_bf16_gemv_swiglu_run.argtypes = [U, U, U, U, I, I, I]
++        st["lib"] = lib
++        if not st["printed"]:
++            st["printed"] = True
++            try:
++                if not torch.musa.is_available() or torch.musa.current_device() == 0:
++                    print("[QFNMX_BF16_GEMV] loaded libmp31_bf16_gemv.so", flush=True)
++            except Exception:
++                pass
++        return lib
++    except Exception:
++        st["bad"] = True
++        return None
++
++
+ class UnquantizedLinearMethod(LinearMethodBase):
+     """Linear method without quantization."""
+ 
+@@ -210,6 +262,8 @@
+         params_dtype: torch.dtype,
+         **extra_weight_attrs,
+     ):
++        if _QFNMX_BF16G["gemv_on"] and torch.musa.is_available():
++            _qfnmx_bf16_gemv_ensure_lib()
+         weight = Parameter(
+             torch.empty(
+                 sum(output_partition_sizes),
+@@ -274,6 +328,61 @@
+                 return output.view(*x_shapes[:-1], -1)
+             return F.linear(x, layer.weight, bias)
+ 
++        _st_bg = _QFNMX_BF16G
++        if (
++            _st_bg["gemv_on"]
++            and _st_bg["lib"] is not None
++            and x.is_cuda
++            and x.dtype is torch.bfloat16
++            and layer.weight.is_cuda
++            and layer.weight.dtype is torch.bfloat16
++            and layer.weight.dim() == 2
++            and x.dim() >= 2
++            and x.is_contiguous()
++            and layer.weight.is_contiguous()
++            and (
++                bias is None
++                or (
++                    bias.is_cuda
++                    and bias.dtype is torch.bfloat16
++                    and bias.is_contiguous()
++                    and bias.shape == (layer.weight.shape[0],)
++                )
++            )
++        ):
++            _n_bg, _k_bg = layer.weight.shape
++            if (
++                x.shape[-1] == _k_bg
++                and _k_bg >= _st_bg["mink"]
++                and (_k_bg & 7) == 0
++            ):
++                _maxm_bg = (
++                    8
++                    if _n_bg <= 128
++                    else (_st_bg["maxm"] if _n_bg <= _st_bg["maxn"] else 0)
++                )
++                _m_bg = x.numel() // _k_bg
++                if 1 <= _m_bg <= _maxm_bg:
++                    _out_bg = torch.empty(
++                        (*x.shape[:-1], _n_bg),
++                        dtype=torch.bfloat16,
++                        device=x.device,
++                    )
++                    if (
++                        _st_bg["lib"].mp31_bf16_gemv_run(
++                            torch.musa.current_stream().musa_stream,
++                            x.data_ptr(),
++                            layer.weight.data_ptr(),
++                            bias.data_ptr() if bias is not None else 0,
++                            _out_bg.data_ptr(),
++                            _m_bg,
++                            _n_bg,
++                            _k_bg,
++                        )
++                        == 0
++                    ):
++                        return _out_bg
++
+         return F.linear(x, layer.weight, bias)
+ 
+ 
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -258,6 +258,7 @@
+     get_bool_env_var,
+     get_int_env_var,
+     is_cuda,
++    is_musa,
+     is_hip,
+     is_mps,
+     kill_itself_when_parent_died,
+@@ -838,7 +839,81 @@
+ 
+     def init_all_cuda_graphs(self):
+         """Capture cuda graphs for all workers."""
+-        self.tp_worker.init_cuda_graphs()
++        from sglang.srt.model_executor.cuda_graph_config import (
++            Backend,
++            Phase,
++            check_cuda_graph_backend,
++        )
++
++        dw = self.draft_worker
++        adaptive_ctrl = (
++            getattr(dw, "adaptive_controller", None) if dw is not None else None
++        )
++        cfg_bs = getattr(
++            getattr(self.server_args, "cuda_graph_config", None), "decode", None
++        )
++        full_bs = (
++            list(cfg_bs.bs)
++            if (cfg_bs is not None and cfg_bs.bs is not None)
++            else (
++                list(self.server_args.cuda_graph_bs_decode)
++                if self.server_args.cuda_graph_bs_decode is not None
++                else None
++            )
++        )
++        if (
++            adaptive_ctrl is not None
++            and not check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
++            and full_bs
++        ):
++            adaptive_ctrl.params.set_cuda_graph_bs(full_bs)
++            from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
++
++            adaptive_max_rows = max(
++                (
++                    max(bs_list) * (s + 1)
++                    for s in adaptive_ctrl.candidate_steps
++                    for bs_list in [adaptive_ctrl.params.cuda_graph_bs_for_step(s)]
++                    if bs_list
++                ),
++                default=0,
++            )
++            if adaptive_max_rows > 0:
++                shared = GraphSharedOutput._process_shared
++                dev = torch.device(self.tp_worker.model_runner.device)
++                if (
++                    shared is None
++                    or shared.device != dev
++                    or shared.max_rows < adaptive_max_rows
++                ):
++                    GraphSharedOutput._process_shared = GraphSharedOutput(
++                        device=dev, max_rows=adaptive_max_rows
++                    )
++            init_bs = adaptive_ctrl.params.cuda_graph_bs_for_step(
++                dw.speculative_num_steps
++            )
++            orig_bs_decode = self.server_args.cuda_graph_bs_decode
++            orig_cfg_bs = cfg_bs.bs
++            orig_cfg_backend = cfg_bs.backend
++            if init_bs:
++                cfg_bs.bs = init_bs
++                self.server_args.override(
++                    "adaptive_spec.init_target_capture",
++                    cuda_graph_bs_decode=init_bs,
++                )
++            else:
++                cfg_bs.backend = Backend.DISABLED
++            try:
++                self.tp_worker.init_cuda_graphs()
++            finally:
++                cfg_bs.bs = orig_cfg_bs
++                cfg_bs.backend = orig_cfg_backend
++                self.server_args.override(
++                    "adaptive_spec.init_target_restore",
++                    cuda_graph_bs_decode=orig_bs_decode,
++                )
++        else:
++            self.tp_worker.init_cuda_graphs()
+         if self.draft_worker is not None:
+             self.draft_worker.init_cuda_graphs()
+ 
+@@ -1495,7 +1570,9 @@
+                 _redraws += 1
+         # The global WAR barrier fences the scheduler's next shared-buffer write
+         # on the previous forward's read of the unified memory pool.
+-        self._war_barrier_enabled = is_cuda() or envs.SGLANG_ENABLE_WAR_BARRIER.get()
++        self._war_barrier_enabled = (
++            is_cuda() or is_musa() or envs.SGLANG_ENABLE_WAR_BARRIER.get()
++        )
+         with self.device_module.StreamContext(self.schedule_stream):
+             dispatch_event_loop(self)
+ 
+diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+--- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -401,7 +401,9 @@
+                 # (SpeculativeState) buffers only the target pool consumes.
+                 req_to_token_pool = req_to_token_pool.clone_with_new_mamba(
+                     mamba_size=self.server_args.max_mamba_cache_size,
+-                    mamba_spec_state_size=sizes.max_running_requests,
++                    mamba_spec_state_size=self._resolve_adaptive_mamba_spec_state_size(
++                        sizes.max_running_requests
++                    ),
+                     cache_params=self.mambaish_config.mamba2_cache_params,
+                     device=self.device,
+                     # QFNMX_PLE_POOL
+@@ -768,6 +770,48 @@
+             "ngram_eos_token_id": int(cfg.eos_token_id),
+         }
+ 
++    def _resolve_adaptive_mamba_spec_state_size(self, max_num_reqs: int) -> int:
++        if (
++            self.server_args.speculative_adaptive
++            and self.server_args.speculative_adaptive_config
++            and self.server_args.cuda_graph_bs_decode
++        ):
++            from sglang.srt.speculative.adaptive_spec_params import (
++                AdaptiveSpeculativeParams,
++            )
++
++            params = AdaptiveSpeculativeParams(
++                initial_steps=self.server_args.speculative_num_steps,
++                cfg_path=self.server_args.speculative_adaptive_config,
++            )
++            params.set_cuda_graph_bs(self.server_args.cuda_graph_bs_decode)
++            nonzero_bs = [
++                v
++                for s in params.candidate_steps
++                if s > 0
++                for v in (params.cuda_graph_bs_for_step(s) or [])
++            ]
++            if nonzero_bs:
++                max_nz = max(nonzero_bs)
++                all_above_zero_step = all(
++                    params._route(bs).candidate_steps == [0]
++                    for bs in list(self.server_args.cuda_graph_bs_decode)
++                    + [max_num_reqs]
++                    if bs > max_nz
++                )
++                if all_above_zero_step:
++                    capped = min(max_num_reqs, max_nz)
++                    if capped < max_num_reqs:
++                        logger.info(
++                            "Adaptive MTP steps=0 uses in-place GDN decode above "
++                            "bs=%d: capping mamba_spec_state_size %d -> %d",
++                            max_nz,
++                            max_num_reqs,
++                            capped,
++                        )
++                    return capped
++        return max_num_reqs
++
+     def _build_hybrid_req_pool(
+         self,
+         *,
+@@ -777,7 +821,9 @@
+         req_to_token_pool = HybridReqToTokenPool(
+             size=max_num_reqs,
+             mamba_size=self.server_args.max_mamba_cache_size,
+-            mamba_spec_state_size=max_num_reqs,
++            mamba_spec_state_size=self._resolve_adaptive_mamba_spec_state_size(
++                max_num_reqs
++            ),
+             max_context_len=self.model_config.context_len + extra_max_context_len,
+             device=self.device,
+             enable_memory_saver=self.server_args.enable_memory_saver,
+@@ -1832,9 +1878,11 @@
+             # Reserve intermediate memory based on capped max_num_reqs
+             if has_spec_dec:
+                 ratio = self._calculate_mamba_ratio()
+-                capped_reqs = min(
+-                    server_args.max_running_requests // self.ps.attn_dp_size,
+-                    server_args.max_mamba_cache_size // ratio,
++                capped_reqs = self._resolve_adaptive_mamba_spec_state_size(
++                    min(
++                        server_args.max_running_requests // self.ps.attn_dp_size,
++                        server_args.max_mamba_cache_size // ratio,
++                    )
+                 )
+                 intermediate_size = (
+                     config.mamba2_cache_params.mamba_cache_per_req
+@@ -1854,9 +1902,12 @@
+             )
+             # Reserve intermediate memory based on capped max_num_reqs
+             if has_spec_dec:
++                spec_reqs = self._resolve_adaptive_mamba_spec_state_size(
++                    server_args.max_mamba_cache_size
++                )
+                 intermediate_size = (
+                     config.mamba2_cache_params.mamba_cache_per_req
+-                    * server_args.max_mamba_cache_size
++                    * spec_reqs
+                     * server_args.speculative_num_draft_tokens
+                 )
+                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
+@@ -1889,9 +1940,11 @@
+                 )
+                 # Intermediate memory is included in mamba_budget, subtract it
+                 # so the return value only has main_state subtracted from total
+-                capped_reqs = min(
+-                    server_args.max_running_requests // self.ps.attn_dp_size,
+-                    server_args.max_mamba_cache_size // ratio,
++                capped_reqs = self._resolve_adaptive_mamba_spec_state_size(
++                    min(
++                        server_args.max_running_requests // self.ps.attn_dp_size,
++                        server_args.max_mamba_cache_size // ratio,
++                    )
+                 )
+                 intermediate_size = per_req * capped_reqs * D
+                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
+diff --git a/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py b/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
+--- a/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
++++ b/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
+@@ -68,6 +68,13 @@
+ 
+     @contextmanager
+     def capture_session(self, stream: torch.cuda.Stream):
++        import faulthandler as _fh_qfn, signal as _sig_qfn
++        if not getattr(self, "_qfnmx_fh_reg", False):
++            self._qfnmx_fh_reg = True
++            try:
++                _fh_qfn.register(_sig_qfn.SIGUSR2, all_threads=True, chain=False)
++            except Exception:
++                pass
+         # QFNMX_GC_FREEZE: 捕获期禁用 GC，避免已编译 Triton kernel 被回收
+         # （pytorch#199412 / sglang#35348）
+         import gc as _gc_qfnmx
+@@ -101,9 +108,14 @@
+         dummies: Optional[Any] = None,
+         post_warmup_hook: Optional[Callable[[], None]] = None,
+     ) -> None:
++        import os as _os_rel
++        _bs_val = getattr(shape_key, "size", getattr(shape_key, "num_reqs", getattr(shape_key, "batch_size", shape_key)))
++        _cap_trace = (_os_rel.environ.get("QFNMX_CAP_TRACE", "0") == "1") and (_bs_val in (1, 2, 4, 8, 12))
+         # Two warmups so kernels are loaded and one-time setup is paid before capture.
+         # post_warmup_hook lets the attention backend reset state that warmup mutated.
+-        for _ in range(2):
++        for _wi in range(2):
++            if _cap_trace:
++                print(f"[QFNMX_CAP_TRACE] bs={_bs_val} before_warmup{_wi}", flush=True)
+             self._device_module.synchronize()
+             self._tp_group.barrier()
+             forward_fn()
+@@ -127,8 +139,14 @@
+         _qfnmx_gkw = dict(
+             cuda_graph=graph, pool=self._pool, stream=self._capture_stream
+         )
+-        import os as _os_rel
+ 
++        from sglang.srt.distributed.parallel_state import (
++            _qfnmx_ar_capture_get,
++            _qfnmx_ar_capture_reset,
++        )
++        _qfnmx_ar_capture_reset()
++        if _cap_trace:
++            print(f"[QFNMX_CAP_TRACE] bs={_bs_val} before_capture", flush=True)
+         if _os_rel.environ.get("QFNMX_GRAPH_RELAXED", "1") == "1":
+             # QFNMX_GRAPH_RELAXED: MUSA 捕获期默认禁止任何分配，relaxed 模式放行
+             try:
+@@ -140,6 +158,13 @@
+         else:
+             with graph_ctx(**_qfnmx_gkw):
+                 out = forward_fn()
++        if _cap_trace:
++            print(f"[QFNMX_CAP_TRACE] bs={_bs_val} after_capture", flush=True)
++        if _os_rel.environ.get("QFNMX_AR_CAPTURE_COUNT", "1") == "1":
++            _ar_cnt = _qfnmx_ar_capture_get()
++            if _bs_val in (1, 2, 4, 8) or not hasattr(self, "_ar_cnt_logged"):
++                self._ar_cnt_logged = True
++                print(f"[QFNMX_AR_CAPTURE_COUNT] bs={_bs_val} ar_calls={_ar_cnt}", flush=True)
+ 
+         self._graphs[shape_key] = graph
+         self._outputs[shape_key] = out
+@@ -157,7 +182,10 @@
+         static_forward_batch: ForwardBatch,
+         **kwargs,
+     ) -> Any:
+-        _qfnmx_replay_profiled(self._graphs[shape_key])  # QFNMX_GRAPH_PROF
++        _qfnmx_replay_profiled(
++            self._graphs[shape_key],
++            tag=getattr(getattr(static_forward_batch, "forward_mode", None), "name", ""),
++        )  # QFNMX_GRAPH_PROF
+         return self._outputs[shape_key]
+ 
+     def cleanup(self) -> None:
+@@ -177,11 +205,15 @@
+ 
+     import torch
+ 
+-    _QFNMX_GP["n"] += 1
+-    n = _QFNMX_GP["n"]
+     if os.environ.get("QFNMX_GRAPH_PROF", "0") != "1":
+         graph.replay()
+         return
++    _mode_f = os.environ.get("QFNMX_PROF_MODE", "")
++    if _mode_f and tag != _mode_f:
++        graph.replay()
++        return
++    _QFNMX_GP["n"] += 1
++    n = _QFNMX_GP["n"]
+     _at = int(os.environ.get("QFNMX_PROF_AT", "5"))  # 图 profil 在第几次 replay 触发
+     do_prof = n == _at and not _QFNMX_GP["done"]
+     if not do_prof:
+@@ -196,7 +228,7 @@
+         gpu = ev0.elapsed_time(ev1)
+         if n % 5 == 0:
+             print(
+-                f"[QFNMX_GRAPH_TIME] replay#{n} wall={wall:.1f}ms gpu={gpu:.1f}ms cpu={wall-gpu:.1f}ms",
++                f"[QFNMX_GRAPH_TIME] replay#{n} mode={tag} wall={wall:.1f}ms gpu={gpu:.1f}ms cpu={wall-gpu:.1f}ms",
+                 flush=True,
+             )
+         return
+@@ -209,10 +241,10 @@
+         graph.replay()
+         torch.musa.synchronize()
+     print("[QFNMX_GRAPH_PROF] === top by CUDA self time ===", flush=True)
+-    tbl = prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=18)
++    tbl = prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=40)
+     print(tbl, flush=True)
+     _tr = os.environ.get("QFNMX_GRAPH_TRACE")
+-    if _tr:
++    if _tr and torch.musa.current_device() == 0:
+         try:
+             import os as _os_tr2
+ 
+diff --git a/python/sglang/srt/models/qwen2_moe.py b/python/sglang/srt/models/qwen2_moe.py
+--- a/python/sglang/srt/models/qwen2_moe.py
++++ b/python/sglang/srt/models/qwen2_moe.py
+@@ -205,11 +205,75 @@
+                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
+             )
+         self.act_fn = SiluAndMul()
++        import os as _os_swg
++
++        self._qfnmx_swiglu_enabled = (
++            _os_swg.environ.get("QFNMX_BF16_SWIGLU", "0") == "1"
++        )
++        self._qfnmx_swiglu_maxm = int(
++            _os_swg.environ.get("QFNMX_BF16_SWIGLU_MAXM", "5") or 5
++        )
++        self._qfnmx_swiglu_lib = None
++        if self._qfnmx_swiglu_enabled and torch.musa.is_available():
++            from sglang.srt.layers.quantization.unquant import (
++                _qfnmx_bf16_gemv_ensure_lib,
++            )
++
++            self._qfnmx_swiglu_lib = _qfnmx_bf16_gemv_ensure_lib()
+ 
+     def forward(
+         self,
+         x,
+     ):
++        _lib_swg = getattr(self, "_qfnmx_swiglu_lib", None)
++        if _lib_swg is not None:
++            _gu_w = getattr(self.gate_up_proj, "weight", None)
++            _gu_bias = getattr(self.gate_up_proj, "bias", None)
++            _gu_qm = getattr(self.gate_up_proj, "quant_method", None)
++            if (
++                _gu_bias is None
++                and _gu_w is not None
++                and type(_gu_qm).__name__ == "UnquantizedLinearMethod"
++                and x.is_cuda
++                and _gu_w.is_cuda
++                and x.dtype is torch.bfloat16
++                and _gu_w.dtype is torch.bfloat16
++                and x.dim() >= 2
++                and _gu_w.dim() == 2
++                and (_gu_w.shape[0] & 1) == 0
++                and x.is_contiguous()
++                and _gu_w.is_contiguous()
++            ):
++                _i_swg = _gu_w.shape[0] >> 1
++                _k_swg = _gu_w.shape[1]
++                if (
++                    _i_swg > 0
++                    and _k_swg >= 1024
++                    and (_k_swg & 7) == 0
++                    and x.shape[-1] == _k_swg
++                ):
++                    _m_swg = x.numel() // _k_swg
++                    _maxm_swg = 8 if _i_swg <= 160 else self._qfnmx_swiglu_maxm
++                    if 1 <= _m_swg <= _maxm_swg:
++                        _mid_swg = torch.empty(
++                            (*x.shape[:-1], _i_swg),
++                            dtype=torch.bfloat16,
++                            device=x.device,
++                        )
++                        if (
++                            _lib_swg.mp31_bf16_gemv_swiglu_run(
++                                torch.musa.current_stream().musa_stream,
++                                x.data_ptr(),
++                                _gu_w.data_ptr(),
++                                _mid_swg.data_ptr(),
++                                _m_swg,
++                                _i_swg,
++                                _k_swg,
++                            )
++                            == 0
++                        ):
++                            out, _ = self.down_proj(_mid_swg)
++                            return out
+         gate_up, _ = self.gate_up_proj(x)
+         x = self.act_fn(gate_up)
+         x, _ = self.down_proj(x)
+@@ -246,6 +310,86 @@
+ 
+ # ==================== QFNMX_MOE_KERNEL：MXFP4 小 M 自研 MoE（decode bs=1）====================
+ _QFNMX_MOEK = {"lib": None, "buf": {}, "bad": False}
++_QFNMX_MOEV4 = {"lib": None, "act": None, "bad": False, "logged": False}
++
++
++def _qfnmx_moe_v4_ensure_lib():
++    import ctypes
++    import os
++
++    st = _QFNMX_MOEV4
++    if st["bad"]:
++        return None
++    if st["lib"] is not None:
++        return st["lib"]
++    try:
++        _moe4_p = next(
++            (
++                os.path.join(_d, "libmp31_mxfp4_moe_v4.so")
++                for _d in (
++                    os.environ.get("QFNMX_SO_DIR", "/h/musa52_so"),
++                    "/h/musa52_so",
++                )
++                if os.path.exists(os.path.join(_d, "libmp31_mxfp4_moe_v4.so"))
++            ),
++            None,
++        )
++        if _moe4_p is None:
++            st["bad"] = True
++            return None
++        lib = ctypes.CDLL(_moe4_p)
++        U, I32 = ctypes.c_uint64, ctypes.c_int32
++        lib.mp31_mxfp4_moe_v4_forward.restype = I32
++        lib.mp31_mxfp4_moe_v4_forward.argtypes = [U] * 10 + [I32] * 6
++        st["lib"] = lib
++        if not st["logged"]:
++            st["logged"] = True
++            print(f"[QFNMX_MOE_V4] loaded {_moe4_p}", flush=True)
++        return lib
++    except Exception as e:
++        st["bad"] = True
++        print(f"[QFNMX_MOE_V4] fallback: {e}", flush=True)
++        return None
++
++
++def _qfnmx_moe_ensure_lib():
++    import ctypes
++    import os
++
++    st = _QFNMX_MOEK
++    if st["bad"]:
++        return None
++    if st["lib"] is not None:
++        return st["lib"]
++    try:
++        _moe_p = next(
++            (
++                os.path.join(_d, "libqfnmx_moe.so")
++                for _d in (
++                    os.environ.get("QFNMX_SO_DIR", "/h/musa52_so"),
++                    "/h/musa52_so",
++                    "/h/transfer",
++                    "/home/mccuseradmin/s5000/transfer",
++                )
++                if os.path.exists(os.path.join(_d, "libqfnmx_moe.so"))
++            ),
++            "/home/mccuseradmin/s5000/transfer/libqfnmx_moe.so",
++        )
++        lib = ctypes.CDLL(_moe_p)
++        if not st.get("logged"):
++            st["logged"] = True
++            print(f"[QFNMX_MOE_KERNEL] loaded {_moe_p}", flush=True)
++        U, I32 = ctypes.c_uint64, ctypes.c_int32
++        lib.qfnmx_moe_gu_run.restype = ctypes.c_int
++        lib.qfnmx_moe_gu_run.argtypes = [U, U, U, U, U, U, U, I32, I32, I32]
++        lib.qfnmx_moe_dn_run.restype = ctypes.c_int
++        lib.qfnmx_moe_dn_run.argtypes = [U, U, U, U, U, U, U, I32, I32, I32, I32]
++        st["lib"] = lib
++        return lib
++    except Exception as e:
++        st["bad"] = True
++        print(f"[QFNMX_MOE_KERNEL] fallback: {e}", flush=True)
++        return None
+ 
+ 
+ def _qfnmx_moe_fast(hidden_states, experts, topk_output):
+@@ -276,15 +420,61 @@
+     if ids is None or wts is None or ids.shape[0] != M:
+         return None
+     _verify = os.environ.get("QFNMX_MOE_VERIFY", "0") == "1"
++    _moe_trace = (os.environ.get("QFNMX_CAP_TRACE", "0") == "1") and (getattr(experts, "layer_id", -1) == 0)
++    if os.environ.get("QFNMX_MOE_V4", "1") == "1":
++        try:
++            _v4_lib = _qfnmx_moe_v4_ensure_lib()
++            if (
++                _v4_lib is not None
++                and s13.dtype is torch.uint8
++                and s2.dtype is torch.uint8
++                and w13.is_contiguous()
++                and s13.is_contiguous()
++                and w2.is_contiguous()
++                and s2.is_contiguous()
++                and ids.dtype in (torch.int32, torch.int64)
++                and wts.dtype in (torch.float32, torch.bfloat16)
++            ):
++                _x = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
++                _ids_c = ids.reshape(-1).contiguous()
++                _wts_c = wts.reshape(-1).contiguous()
++                _I_loc = int(w13.shape[1]) // 2
++                _H = int(w2.shape[1])
++                _topk = int(ids.shape[1])
++                _need = _maxm * _topk * _I_loc
++                _st4 = _QFNMX_MOEV4
++                if _st4["act"] is None or _st4["act"].device != _x.device or _st4["act"].numel() < _need:
++                    _st4["act"] = torch.empty(_need, dtype=torch.float32, device=_x.device)
++                _out = torch.empty((M, _H), dtype=torch.bfloat16, device=_x.device)
++                _stream = torch.musa.current_stream().musa_stream
++                _rc4 = _v4_lib.mp31_mxfp4_moe_v4_forward(
++                    _stream,
++                    _x.data_ptr(),
++                    w13.data_ptr(),
++                    s13.data_ptr(),
++                    w2.data_ptr(),
++                    s2.data_ptr(),
++                    _ids_c.data_ptr(),
++                    _wts_c.data_ptr(),
++                    _st4["act"].data_ptr(),
++                    _out.data_ptr(),
++                    M,
++                    _H,
++                    _I_loc,
++                    _topk,
++                    1 if _ids_c.dtype is torch.int64 else 0,
++                    1 if _wts_c.dtype is torch.bfloat16 else 0,
++                )
++                if _rc4 == 0:
++                    return _out
++                _st4["bad"] = True
++                print(f"[QFNMX_MOE_V4] runtime fallback rc={_rc4}", flush=True)
++        except Exception as _ev4:
++            _QFNMX_MOEV4["bad"] = True
++            print(f"[QFNMX_MOE_V4] exception fallback: {_ev4}", flush=True)
+     try:
+-        if st["lib"] is None:
+-            lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_moe.so")
+-            U, I32 = ctypes.c_uint64, ctypes.c_int32
+-            lib.qfnmx_moe_gu_run.restype = ctypes.c_int
+-            lib.qfnmx_moe_gu_run.argtypes = [U, U, U, U, U, U, U, I32, I32, I32]
+-            lib.qfnmx_moe_dn_run.restype = ctypes.c_int
+-            lib.qfnmx_moe_dn_run.argtypes = [U, U, U, U, U, U, U, I32, I32, I32, I32]
+-            st["lib"] = lib
++        if _qfnmx_moe_ensure_lib() is None:
++            return None
+         N13 = int(w13.shape[1])          # 2 * I_local
+         K = int(w13.shape[2]) * 2        # hidden
+         H = int(w2.shape[1])             # hidden
+@@ -308,16 +498,22 @@
+         b["wts"].copy_(wts.reshape(-1).to(torch.float32))
+ 
+         stream = torch.musa.current_stream().musa_stream
++        if _moe_trace:
++            print(f"[QFNMX_MOE_TRACE] M={M} dev={dev} cap={torch.musa.is_current_stream_capturing()} stream={hex(stream)} enter", flush=True)
+         rc = st["lib"].qfnmx_moe_gu_run(
+             stream, hidden_states.data_ptr(), w13.data_ptr(), s13.data_ptr(),
+             b["ids"].data_ptr(), b["tok"].data_ptr(), b["act"].data_ptr(), K, N13, nslots)
+         rc |= st["lib"].qfnmx_moe_dn_run(
+             stream, b["act"].data_ptr(), w2.data_ptr(), s2.data_ptr(), b["ids"].data_ptr(),
+             b["wts"].data_ptr(), b["out"].data_ptr(), I_loc, H, topk, M)
++        if _moe_trace:
++            print(f"[QFNMX_MOE_TRACE] M={M} dev={dev} cap={torch.musa.is_current_stream_capturing()} stream={hex(stream)} after_gu_dn rc={rc}", flush=True)
+         if rc != 0:
+             st["bad"] = True
+             return None
+         b["outb"].copy_(b["out"])
++        if _moe_trace:
++            print(f"[QFNMX_MOE_TRACE] M={M} dev={dev} cap={torch.musa.is_current_stream_capturing()} stream={hex(stream)} exit", flush=True)
+         if _verify:
+             # 与厂商路径逐元素对照（只用于定位 M>1 的退化）
+             try:
+@@ -342,6 +538,28 @@
+         return None
+ 
+ 
++def _qfnmx_shared_expert_uses_fp8_blk128(quant_config, prefix: str) -> bool:
++    import os as _os_se
++    if _os_se.environ.get("QFNMX_SHARED_FP8", "0") == "1":
++        return True
++    try:
++        if get_exec().features.enable_fp8_shared_expert:
++            return True
++    except Exception:
++        pass
++    if quant_config is None:
++        return False
++    resolver = getattr(quant_config, "_resolve_quant_algo", None)
++    if resolver is not None:
++        se_prefix = add_prefix("shared_expert", prefix)
++        for sub in ("down_proj", "gate_up_proj"):
++            algo = resolver(add_prefix(sub, se_prefix))
++            if algo in ("FP8_PB_WO", "FP8_BLOCK_SCALES", "FP8_PB_WO_E3M4"):
++                return True
++        return False
++    return getattr(quant_config, "weight_block_size", None) is not None
++
++
+ class Qwen2MoeSparseMoeBlock(nn.Module):
+     def __init__(
+         self,
+@@ -358,6 +576,24 @@
+         self.tp_size = get_parallel().tp_size
+         self.layer_id = layer_id
+         self.alt_stream = alt_stream
++        import os as _os_moepre
++        if self.layer_id == 0 and _os_moepre.environ.get("QFNMX_MOE_KERNEL", "1") == "1":
++            if _os_moepre.environ.get("QFNMX_MOE_V4", "1") == "1":
++                _qfnmx_moe_v4_ensure_lib()
++                try:
++                    _maxm_v4 = int(_os_moepre.environ.get("QFNMX_MOE_MAXM", "8"))
++                    _iloc_v4 = int(config.moe_intermediate_size) // max(1, self.tp_size)
++                    _topk_v4 = int(config.num_experts_per_tok)
++                    _dev_v4 = torch.device("musa", torch.musa.current_device())
++                    _QFNMX_MOEV4["act"] = torch.empty(
++                        _maxm_v4 * _topk_v4 * _iloc_v4,
++                        dtype=torch.float32,
++                        device=_dev_v4,
++                    )
++                except Exception as _eact:
++                    print(f"[QFNMX_MOE_V4] act_buf init deferred: {_eact}", flush=True)
++            else:
++                _qfnmx_moe_ensure_lib()
+         if self.tp_size > config.num_experts:
+             raise ValueError(
+                 f"Tensor parallel size {self.tp_size} is greater than "
+@@ -424,19 +660,29 @@
+         # double-count. If fusion is off (num_fused_shared_experts == 0), keep shared_expert.
+         # QFNMX: shared expert 若按 TP 分片后中间维不能被 FP8 block(128) 整除，
+         # 则该分片无法使用 block-quant 权重尺度 -> 改为复制式计算（全量 640）。
++        import os as _os_setp
+         _tp = get_parallel().tp_size
+         _sei = int(config.shared_expert_intermediate_size or 0)
++        _tp_enable = _os_setp.environ.get("QFNMX_SHARED_EXPERT_TP", "1") == "1"
++        _se_fp8_blk = _qfnmx_shared_expert_uses_fp8_blk128(quant_config, prefix) if _tp_enable else True
+         self._shared_expert_replicated = bool(
+             _sei > 0
+             and _tp > 1
++            and _se_fp8_blk
+             and _sei % 128 == 0
+             and (_sei // _tp) % 128 != 0
+         )
+-        if self._shared_expert_replicated:
+-            print(
+-                f"[QFNMX] shared expert 复制式（sei={_sei}, tp={_tp} 分片不整除 128）",
+-                flush=True,
+-            )
++        if self.layer_id == 0 and _sei > 0 and _tp > 1:
++            if self._shared_expert_replicated:
++                print(
++                    f"[QFNMX] shared expert 复制式（sei={_sei}, tp={_tp} fp8-blk128 分片不整除 128）",
++                    flush=True,
++                )
++            else:
++                print(
++                    f"[QFNMX] shared expert TP 分片（sei={_sei}, tp={_tp}, bf16）",
++                    flush=True,
++                )
+         if (
+             config.shared_expert_intermediate_size > 0
+             and not self.enable_shared_expert_fusion
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -2207,7 +2207,8 @@
+         return None
+     try:
+         if st["lib"] is None:
+-            lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_gdn_conv.so")
++            _gdn_p = next((os.path.join(_d, "libqfnmx_gdn_conv.so") for _d in (os.environ.get("QFNMX_SO_DIR", "/h/musa52_so"), "/h/musa52_so", "/h/transfer", "/home/mccuseradmin/s5000/transfer") if os.path.exists(os.path.join(_d, "libqfnmx_gdn_conv.so"))), "/home/mccuseradmin/s5000/transfer/libqfnmx_gdn_conv.so")
++            lib = ctypes.CDLL(_gdn_p)
+             U, I32 = ctypes.c_uint64, ctypes.c_int32
+             lib.qfnmx_gdn_conv_run.restype = ctypes.c_int
+             lib.qfnmx_gdn_conv_run.argtypes = [U, U, U, U, U, U, I32, I32, I32, I32, I32]
+@@ -2495,6 +2496,17 @@
+                     import os as _os_skipmoe
+                     if _os_skipmoe.environ.get("QFNMX_SKIP_MOE", "0") == "1":
+                         hidden_states = torch.zeros_like(hidden_states)
++                    elif (
++                        _os_skipmoe.environ.get("QFNMX_FIX_DOUBLE_AR", "1") == "1"
++                        and not getattr(self.mlp, "_shared_expert_replicated", False)
++                    ):
++                        # QFNMX_FIX_DOUBLE_AR: 避免 mlp 内部与 ffn_exit.finish() 重复 all_reduce
++                        with get_forward().scoped(fuse_mlp_allreduce=True):
++                            hidden_states = self.mlp(
++                                hidden_states,
++                                forward_batch,
++                                defer_finalize=ffn_exit.defer_moe_finalize,
++                            )
+                     else:
+                         hidden_states = self.mlp(
+                             hidden_states,
+diff --git a/python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py b/python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py
+--- a/python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py
++++ b/python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py
+@@ -309,7 +309,9 @@
+         # empty server remains cheap. Once any DP rank has work, make both the
+         # active and synchronized-idle ranks use eager execution; mixing graph
+         # and eager DeepEP collectives across ranks serializes the whole step.
+-        if _is_musa:
++        import os as _os_mge
++
++        if _is_musa and _os_mge.environ.get("QFNMX_QSA_EXTEND_GRAPH", "0") != "1":
+             # A synchronized idle rank receives the same draft-extend spec
+             # descriptor as the active ranks. Pure all-idle polling has no
+             # descriptor, so it can safely keep using the captured graph.
+diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
+--- a/python/sglang/srt/speculative/eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/eagle_worker_v2.py
+@@ -514,6 +514,14 @@
+             )
+ 
+             graph_supported_backend_types.append(DeepseekV4AttnBackend)
++            import os as _os_qeg
++
++            if _os_qeg.environ.get("QFNMX_QSA_EXTEND_GRAPH", "0") == "1":
++                from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
++                    QwenSparseAttnBackend,
++                )
++
++                graph_supported_backend_types.append(QwenSparseAttnBackend)
+         if _is_cuda:
+             # FlashMLA is CUDA-only; import lazily so CPU builds don't pull
+             # sgl_kernel.flash_mla at import time.
+@@ -533,6 +541,10 @@
+         if (
+             self.draft_extend_attn_backend
+             and not envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.get()
++            and not (
++                self.speculative_num_steps == 0
++                and envs.SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND.get()
++            )
+             and (
+                 _is_npu
+                 or _is_xpu
+@@ -998,6 +1010,68 @@
+                 draft_logits_output = self.cuda_graph_runner_for_draft_extend.execute(
+                     forward_batch
+                 )
++                import os as _os_ec
++                if _os_ec.environ.get("QFNMX_EXTEND_CMP", "0") == "1":
++                    _ec_cnt = getattr(self, "_qfnmx_ec_cnt", 0)
++                    self._qfnmx_ec_cnt = _ec_cnt + 1
++                    if _ec_cnt < 12:
++                        _g_logits = draft_logits_output.next_token_logits.detach().clone()
++                        _g_hid = (
++                            draft_logits_output.hidden_states.detach().clone()
++                            if draft_logits_output.hidden_states is not None
++                            else None
++                        )
++                        _ssi = getattr(self.draft_extend_attn_backend, "_mtp_shared_sparse_indices", None)
++                        _g_cap_len = _ssi.captured_len.detach().clone() if _ssi is not None else None
++                        _g_cap_idx = _ssi.indices.detach().clone() if _ssi is not None else None
++                        _gm = getattr(self.draft_extend_attn_backend, "forward_metadata", None)
++                        _g_seq = _gm.sequence_lengths.detach().clone() if _gm is not None else None
++                        _g_pos = (
++                            _gm.indexer_metadata.decode_logical_positions.detach().clone()
++                            if (_gm is not None and _gm.indexer_metadata.decode_logical_positions is not None)
++                            else None
++                        )
++                        self.draft_runner.attn_backend.init_forward_metadata(forward_batch)
++                        _e_out = self.draft_runner.forward(forward_batch).logits_output
++                        _em = getattr(self.draft_extend_attn_backend, "forward_metadata", None)
++                        _e_seq = _em.sequence_lengths.detach().clone() if _em is not None else None
++                        _e_pos = (
++                            _em.indexer_metadata.decode_logical_positions.detach().clone()
++                            if (_em is not None and _em.indexer_metadata.decode_logical_positions is not None)
++                            else None
++                        )
++                        _e_cap_len = _ssi.captured_len.detach().clone() if _ssi is not None else None
++                        _e_cap_idx = _ssi.indices.detach().clone() if _ssi is not None else None
++                        if torch.musa.current_device() == 0:
++                            _gl = _g_logits.float()
++                            _el = _e_out.next_token_logits.float()
++                            _ldiff = (_gl - _el).abs().max().item()
++                            _lrel = ((_gl - _el).norm() / (_el.norm() + 1e-8)).item()
++                            _ag_g = _gl.argmax(dim=-1).tolist()
++                            _ag_e = _el.argmax(dim=-1).tolist()
++                            if _g_hid is not None and _e_out.hidden_states is not None:
++                                _gh = _g_hid.float()
++                                _eh = _e_out.hidden_states.float()
++                                _hdiff = (_gh - _eh).abs().max().item()
++                                _hrel = ((_gh - _eh).norm() / (_eh.norm() + 1e-8)).item()
++                            else:
++                                _hdiff, _hrel = -1.0, -1.0
++                            _cl_eq = bool(torch.equal(_g_cap_len, _e_cap_len)) if _g_cap_len is not None else None
++                            _ci_eq = bool(torch.equal(_g_cap_idx, _e_cap_idx)) if _g_cap_idx is not None else None
++                            print(
++                                f"[QFNMX_EXTEND_CMP] step={_ec_cnt+1} bs={forward_batch.batch_size} "
++                                f"accept={batch_result.accept_lens.tolist()} req_pool={forward_batch.req_pool_indices.tolist()} "
++                                f"seq_lens={forward_batch.seq_lens.tolist()} pos={forward_batch.positions.tolist()} "
++                                f"g_seq={_g_seq.tolist() if _g_seq is not None else None} "
++                                f"e_seq={_e_seq.tolist() if _e_seq is not None else None} "
++                                f"g_pos={_g_pos.tolist() if _g_pos is not None else None} "
++                                f"e_pos={_e_pos.tolist() if _e_pos is not None else None} "
++                                f"logits_max_diff={_ldiff:.4e} logits_rel={_lrel:.4e} "
++                                f"argmax_g={_ag_g} argmax_e={_ag_e} "
++                                f"hid_max_diff={_hdiff:.4e} hid_rel={_hrel:.4e} "
++                                f"cap_len_eq={_cl_eq} cap_idx_eq={_ci_eq}",
++                                flush=True,
++                            )
+             else:
+                 draft_logits_output = self.draft_runner.forward(
+                     forward_batch
+@@ -1168,7 +1242,49 @@
+         )
+ 
+     def init_cuda_graphs(self):
+-        super().init_cuda_graphs()
++        if self.adaptive_controller is not None:
++            cfg_decode = self.server_args.cuda_graph_config.decode
++            full_bs = (
++                list(cfg_decode.bs)
++                if cfg_decode.bs is not None
++                else (
++                    list(self.server_args.cuda_graph_bs_decode)
++                    if self.server_args.cuda_graph_bs_decode is not None
++                    else None
++                )
++            )
++            if (
++                not check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
++                and full_bs
++            ):
++                self.adaptive_controller.params.set_cuda_graph_bs(full_bs)
++                init_bs = self.adaptive_controller.params.cuda_graph_bs_for_step(
++                    self.speculative_num_steps
++                )
++                orig_bs_decode = self.server_args.cuda_graph_bs_decode
++                orig_cfg_bs = cfg_decode.bs
++                orig_cfg_backend = cfg_decode.backend
++                if init_bs:
++                    cfg_decode.bs = init_bs
++                    self.server_args.override(
++                        "adaptive_spec.init_draft_capture",
++                        cuda_graph_bs_decode=init_bs,
++                    )
++                else:
++                    cfg_decode.backend = Backend.DISABLED
++                try:
++                    super().init_cuda_graphs()
++                finally:
++                    cfg_decode.bs = orig_cfg_bs
++                    cfg_decode.backend = orig_cfg_backend
++                    self.server_args.override(
++                        "adaptive_spec.init_draft_restore",
++                        cuda_graph_bs_decode=orig_bs_decode,
++                    )
++            else:
++                super().init_cuda_graphs()
++        else:
++            super().init_cuda_graphs()
+         # Build adaptive runtime states after target and draft backends exist.
+         if self.adaptive_controller is not None:
+             with (
+@@ -1255,6 +1371,13 @@
+                     capture_hidden_mode=capture_mode,
+                     vocab_size=self.target_worker.model_config.vocab_size,
+                 )
++            import os as _os_mtpt
++            import time as _t_mtpt
++
++            _mtp_timed = _os_mtpt.environ.get("QFNMX_MTP_TIMER", "0") == "1"
++            if _mtp_timed:
++                torch.musa.synchronize()
++                _mtp_t0 = _t_mtpt.perf_counter()
+             if self.speculative_num_steps == 0:
+                 # Drafting disabled (high batch size). _draft_extend below still
+                 # runs, keeping draft KV warm for when the batch shrinks.
+@@ -1269,9 +1392,15 @@
+                     spec_stage_span("draft"),
+                 ):
+                     verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
++            if _mtp_timed:
++                torch.musa.synchronize()
++                _mtp_t1 = _t_mtpt.perf_counter()
+             assert verify_input.is_verify_input()
+             batch.spec_info = verify_input
+             batch_output = self.verify(batch)
++            if _mtp_timed:
++                torch.musa.synchronize()
++                _mtp_t2 = _t_mtpt.perf_counter()
+             # Publish before draft_extend so the fence is at verify-end.
+             if on_publish is not None:
+                 on_publish(batch_output.new_seq_lens)
+@@ -1290,6 +1419,22 @@
+                     spec_stage_span("draft_extend"),
+                 ):
+                     self.draft_worker._draft_extend_for_decode(batch, batch_output)
++            if _mtp_timed:
++                torch.musa.synchronize()
++                _mtp_t3 = _t_mtpt.perf_counter()
++                _mtp_c = getattr(self, "_qfnmx_mtp_cnt", 0) + 1
++                self._qfnmx_mtp_cnt = _mtp_c
++                try:
++                    _is_r0 = (not torch.musa.is_available()) or torch.musa.current_device() == 0
++                except Exception:
++                    _is_r0 = True
++                if _is_r0:
++                    print(
++                        f"[QFNMX_MTP_TIME] step={_mtp_c} bs={batch.seq_lens.shape[0]} "
++                        f"draft={(_mtp_t1-_mtp_t0)*1e3:.2f}ms verify={(_mtp_t2-_mtp_t1)*1e3:.2f}ms "
++                        f"extend={(_mtp_t3-_mtp_t2)*1e3:.2f}ms tot={(_mtp_t3-_mtp_t0)*1e3:.2f}ms",
++                        flush=True,
++                    )
+ 
+             return batch_output
+ 
+@@ -1527,6 +1672,8 @@
+             sa.speculative_num_draft_tokens,
+             sa.cuda_graph_bs_decode,
+             sa.disable_cuda_graph,
++            sa.cuda_graph_config.decode.bs,
++            sa.cuda_graph_config.decode.backend,
+         )
+ 
+         self.speculative_num_steps = speculative_num_steps
+@@ -1543,6 +1690,10 @@
+             # for steps that no BS range uses (e.g. step=1). Disable graph
+             # capture for those steps; restore in finally so subsequent steps
+             # are not affected.
++            if cuda_graph_bs:
++                sa.cuda_graph_config.decode.bs = cuda_graph_bs
++            else:
++                sa.cuda_graph_config.decode.backend = Backend.DISABLED
+             sa.override(
+                 "adaptive_spec.capture_override",
+                 cuda_graph_bs_decode=cuda_graph_bs,
+@@ -1565,6 +1716,8 @@
+                 dw.cuda_graph_runner,
+                 dw.cuda_graph_runner_for_draft_extend,
+             ) = backup[:10]
++            sa.cuda_graph_config.decode.bs = backup[14]
++            sa.cuda_graph_config.decode.backend = backup[15]
+             sa.override(
+                 "adaptive_spec.capture_restore",
+                 speculative_num_steps=backup[10],
+diff --git a/python/sglang/srt/speculative/spec_utils.py b/python/sglang/srt/speculative/spec_utils.py
+--- a/python/sglang/srt/speculative/spec_utils.py
++++ b/python/sglang/srt/speculative/spec_utils.py
+@@ -809,12 +809,13 @@
+             mamba_steps_to_track = None
+ 
+         if hasattr(attn_backend, "update_mamba_state_after_mtp_verify"):
+-            attn_backend.update_mamba_state_after_mtp_verify(
+-                last_correct_step_indices=last_correct_step_indices,
+-                mamba_track_indices=batch.mamba_track_indices,
+-                mamba_steps_to_track=mamba_steps_to_track,
+-                model=model_runner.model,
+-            )
++            if not (draft_token_num == 1 and batch.mamba_track_indices is None):
++                attn_backend.update_mamba_state_after_mtp_verify(
++                    last_correct_step_indices=last_correct_step_indices,
++                    mamba_track_indices=batch.mamba_track_indices,
++                    mamba_steps_to_track=mamba_steps_to_track,
++                    model=model_runner.model,
++                )
+         elif hasattr(model_runner.model, "update_conv_state_after_mtp_verify"):
+             # Models whose conv layers bypass the attention-backend wrapper
+             # (Inkling) own the commit themselves.
