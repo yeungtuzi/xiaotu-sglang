@@ -74,7 +74,8 @@ TP=4 自适应 MTP 额外启用三档 256B 对齐 Wide LSA AR（`<= 245,760 B` �
 [`dev-docs/QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md`](dev-docs/QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md)（TP=2 + MTP 修复、全并发交叉扫描与 `bs=1..256` 自适应报告）；
 [`INSTALL.md`](INSTALL.md)（环境组装、MP31 算子与 `xiaotu-moe` 编译部署指南）；
 [`dev-docs/TECH_REPORT_2026-11-24.md`](dev-docs/TECH_REPORT_2026-11-24.md)（早期阶段技术报告）；
-[`dev-docs/RESEARCH_MCCL_AR_2026-11-23.md`](dev-docs/RESEARCH_MCCL_AR_2026-11-23.md)（all-reduce 延迟-带宽分解与 `mccl.h` API 清点）。
+[`dev-docs/RESEARCH_MCCL_AR_2026-11-23.md`](dev-docs/RESEARCH_MCCL_AR_2026-11-23.md)（all-reduce 延迟-带宽分解与 `mccl.h` API 清点）；
+[`dev-docs/MCCL_LSA_ALLREDUCE_VENDOR_REPORT_2026-12-03.md`](dev-docs/MCCL_LSA_ALLREDUCE_VENDOR_REPORT_2026-12-03.md)（MTT S5000 MCCL 2.30.4 与自研 LSA All-Reduce 对比及原厂优化建议报告）。
 
 ---
 
