@@ -4,58 +4,62 @@
 后端；权重既可全驻留 GPU，也可按层在 GPU 与 CPU 之间调度。混合推理与显存管理方法引自同作者项目
 [Xiaotu-LLM](https://github.com/yeungtuzi/Xiaotu-LLM)。
 
-项目以两类部署形态作为验证案例：**案例一** 为单机双卡、权重全驻留 GPU 的典型 GPU 推理；
-**案例二** 为单卡、权重分层的典型 GPU+CPU 混合推理。两者在硬件配置、内存策略与瓶颈结构上均不相同，
-下文分别叙述。
+项目以三类部署形态作为验证案例：**案例一** 为 MUSA 单机双卡、权重全驻留 GPU 的典型 GPU 推理；
+**案例二** 为 MUSA 单卡、权重分层的典型 GPU+CPU 混合推理；**案例三** 为 `2× NVIDIA A100 PCIe 40GB`
+CUDA 后端上同款 `ds41f` 模型的 TP=2 混合推理参照，用以印证本项目在同一引擎代码库上同时支持
+**MUSA 与 CUDA** 双后端。三者在硬件配置、内存策略与瓶颈结构上均不相同，下文分别叙述。
 
-文档索引与仓库结构见 §5。
+安装与复现指南（含上游 `sglang-musa` 依赖说明与案例二 `xiaotu-moe` 构建接入）见 [`INSTALL.md`](INSTALL.md)；文档索引与仓库结构见 §6。
 
 ---
 
 ## 1 案例一：qfn-mxfp4，权重全驻留 GPU（TP=2）
 
 **配置**：`Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`，专家权重 MXFP4，其余 FP8，共 117 GB；
-双卡 TP=2，权重全部常驻 GPU，全部计算在 GPU 上完成；MUSA 5.2.0 + MCCL 2.4.0，
-开启 `--cuda-graph-backend-decode full`。基准口径见 [`dev-docs/BENCH_PROTOCOL.md`](dev-docs/BENCH_PROTOCOL.md)（§2 / §6：15K 载荷、
-`max_tokens = min_tokens`、salt、warmup；解码按稳态窗口统计，不摊入预填等待）。
+双卡 TP=2（GPU0–1），权重全部常驻 GPU，全部计算在 GPU 上完成；MUSA 5.2.0 + MCCL 2.4.0，
+开启 `--cuda-graph-backend-decode full`（覆盖 `bs=1..256`）、Triton FP8 `num_stages=1` IMA 修复、
+Overlap WAR 栅栏与自研 MP31 MXFP4 MoE / FP8 & BF16 GEMV / HC Fused / Multi-row QSA / LSA AR 算子。
+对比基准（同一环境实测）：Prefill 与 `4K+128` 见 [`tools/bench.py`](tools/bench.py)（`/h/ids_20k.json`，warmup + 5 轮去极值均值），
+并发纯解码见 [`tools/bench_bs.py`](tools/bench_bs.py)（`data/ids_src.json`，`n=512, new=128, base=64` 边际法，扣除 prefill；长距口径参见 [`dev-docs/BENCH_PROTOCOL.md`](dev-docs/BENCH_PROTOCOL.md)）。
 
 ### 1.1 结果
 
-**prefill（tok/s）**
+**prefill（`tok/s`，warmup + 5 轮 trimmed mean）**
 
-| 载荷 | 非 MTP | MTP |
+| 载荷 | 非 MTP | 自适应 MTP（`3→1→0`） |
 |---:|---:|---:|
-| 1K | **2,145.0** | 1,842.2 |
-| 4K | **3,328.0** | 3,041.0 |
-| 16K | **3,731.8** | 3,448.0 |
+| 1K | **2,351.7** | 2,124.5 |
+| 4K | **3,573.1** | 3,413.3 |
+| 16K | **3,997.8** | 3,831.6 |
 
-**纯 decode（tok/s，边际法，扣除 prefill）**
+> 单流 `4096+128`（5 轮去极值均值）：非 MTP Decode **`35.81 tok/s`**（Prefill `3,611.2`），自适应 MTP Decode **`52.80 tok/s`**（`+47.4%`，Prefill `3,424.4`；固定 `steps=3` 为 `52.41`）。
 
-| bs | 1 | 8 | 16 | 64 | 128 | 192 | 256 |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 非 MTP | 18.5 | 66.2 | 178.0 | 337.2 | 567.8 | **695.6** | 578.7 |
-| MTP draft4 | **31.0** | 102.8 | 109.4 | 225.7 | — | — | — |
-| MTP draft2 | — | — | — | — | 238.3 | 289.9 | 257.8 |
+**纯 decode（`tok/s`，`n=512, new=128, base=64` 边际法，扣除 prefill）**
 
-正确性：ruler C1 = 0.0（非 MTP / MTP 均通过），语义闸门通过（真实源码续写为合法 Python）。
+| bs | 1 | 8 | 16 | 32 | 64 | 128 | 192 | 256 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 非 MTP | 38.5 | 144.9 | 198.3 | 306.7 | 381.4 | 682.0 | 729.6 | 909.0 |
+| **自适应 MTP（`3→1→0`）** | **63.1** | **191.6** | **220.1** | **346.0** | **419.8** | **710.0** | **797.6** | **988.0** |
+
+> 服务日志并发窗口中位解码吞吐（`decode_graph_true=100%`，`LOG_ERROR_COUNT=0`）：非 MTP `bs=256` 达 `996.5 tok/s`；自适应 MTP `bs=256` 达 **`1,096.3 tok/s`**（端到端 `total tok/s` 见 [`dev-docs/QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md`](dev-docs/QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md) §5）。
+>
+> 正确性：`ruler` `C1=C2=C3_50=C3_59=0.0`（非 MTP 与自适应 MTP 压测前后及从 `bs=256 steps=0` 回切 `bs=1 steps=3` 后均 PASS）；`cmp_truth` vs W3 `mean_abs_lp_diff = 0.00000`；`semgate` 通过（真实源码续写为合法 Python）。
 
 ### 1.2 观察
 
-1. MTP 仅在低并发有正收益：bs=1 时 18.5 → 31.0 tok/s；bs≥16 后 draft 开销超过收益，
-   大并发场景应关闭 MTP。
-2. 非 MTP 峰值出现在 bs=192（695.6 tok/s）；bs=256 回落至 578.7 tok/s，与调度拥塞和
-   KV 分页相关，尚未定论。
-3. **单流 decode 受限于 MCCL All-Reduce 固定延迟**。每步执行 147 次约 5 KB 的 all-reduce，
-   当前栈实测 24.9 µs/次；该消息尺寸下纯数据搬运仅占 0.39%，单流吞吐由固定开销决定。
-   MCCL 2.4.0 将固定项由 41.8 µs 降至 24.2 µs，但单流 decode 仍为 18.5 tok/s（关闭 AR 的
-   上限为 26.98 tok/s），故该路径的进一步改进依赖 kernel 内通信（LSA / Window / DevComm），
-   而非更换集合通信库版本。
+1. **三档 BS 自适应 MTP（[`tools/qfn_tp2_adaptive_mtp.json`](tools/qfn_tp2_adaptive_mtp.json)）消除高并发退化并覆盖 `bs=1..256`**：
+   - `bs < 16` 启用 `steps=3`（`bs=1` 边际 `38.5 → 63.1 tok/s`，`4096+128` `35.81 → 52.80 tok/s`）；
+   - `16 <= bs < 48` 切至 `steps=1`（规避 `steps=3` 在 `bs=16` 起因 `M=64 > QSA_PACK_MAXM=32` 导致的 `-4.3%~-8.8%` 负收益，稳住 `+11%–+13%` 净加速）；
+   - `bs >= 48` 动态降为 `steps=0` 并走原地 GDN 解码 + 跳过 `draft_extend`，将 `mamba_spec_state_size` 上限由 `256` 剪枝为 `32`（`intermediate_ssm` 由 `~54.8 GB` 降至 `6.96 GB`），在 `bs=64..256` 全档仍稳超或优于纯非 MTP。
+2. **原 `bs=256` 回落已解决**：早期 `tools/run52.sh` 使用 `--cuda-graph-max-bs-decode 192` 导致 `bs=256` 回退 eager（曾由 `695.6` 跌至 `578.7 tok/s`）；将 `256` 纳入 `--cuda-graph-bs-decode` 后，非 MTP（`909.0 tok/s`）与自适应 MTP（`988.0 tok/s`）均随并发单调上升，不再回落。
+3. **单流 decode 仍主要受限于片间通信与内核发射串联**：早期干净栈上每步执行 147 次约 5 KB 的 all-reduce（MCCL 2.4.0 约 24.2 µs/次，纯数据搬运占 0.39%，关闭 AR 上限曾为 26.98 vs 18.5 tok/s）；叠加本轮算子优化后非 MTP 单流升至 `35.81–38.5 tok/s`、MTP 升至 `52.80–63.1 tok/s`，进一步突破单流仍依赖片内 LSA / Window / DevComm 与全图通信融合。
 
 ### 1.3 相关文档
 
-[`dev-docs/TECH_REPORT_2026-11-24.md`](dev-docs/TECH_REPORT_2026-11-24.md)（主技术报告）；
-[`dev-docs/RESEARCH_MCCL_AR_2026-11-23.md`](dev-docs/RESEARCH_MCCL_AR_2026-11-23.md)（all-reduce
-延迟-带宽分解与 `mccl.h` API 清点）。
+[`dev-docs/QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md`](dev-docs/QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md)（TP=2 + MTP 修复、全并发交叉扫描与 `bs=1..256` 自适应报告）；
+[`INSTALL.md`](INSTALL.md)（环境组装、MP31 算子与 `xiaotu-moe` 编译部署指南）；
+[`dev-docs/TECH_REPORT_2026-11-24.md`](dev-docs/TECH_REPORT_2026-11-24.md)（早期阶段技术报告）；
+[`dev-docs/RESEARCH_MCCL_AR_2026-11-23.md`](dev-docs/RESEARCH_MCCL_AR_2026-11-23.md)（all-reduce 延迟-带宽分解与 `mccl.h` API 清点）。
 
 ---
 
@@ -132,7 +136,42 @@ GPU 热专家池、NUMA 本地化 CPU MoE 与 DSPARK 3 层 GPU 常驻草稿，�
 
 ---
 
-## 3 平台实测事实
+## 3 案例三：ds41f，2× A100 PCIe 40GB CUDA 参照（TP=2）
+
+作为本项目同时支持 MUSA 与 CUDA 后端的跨平台参照，在同一 `DeepSeek-V4.1-Flash-1017` 权重（`40` 目标 MoE 层 + `3` 层 DSPARK 草稿 + 双 host Engram 大表）下，于 `2× NVIDIA A100-PCIE-40GB`（SM80、`TP=2` on `GPU1+GPU2`、PCIe 4.0 x16，`GPU0` 零占用）+ 双路 AMD EPYC 9654 平台实测端到端混合推理：
+
+**配置**：`GCC 16.2.0 -march=znver4` 隔离构建 `xiaotu-moe`（`avx512_bf16_vbmi` + AVX512-VNNI W4A8 ALIGN，每 rank 专核负责 H2D、余 `95` 核并行计算，TP=2 共 `190` 核）；SM80 原生 BF16 宽度 4-bit MXFP4 CUDA 算子（Large-M Tensor Core Prefill + Small-M Split-K Decode）；`0.840 GiB/rank` 零暂存 Row-Major Tile-Ring；预热标定半静态 CPU+GPU Co-Prefill；严格 **4-bit MXFP4** GPU 热专家池（XTUP 预热填充 `36 slots/layer = 12.607 GiB/rank`、`8.96 MiB/expert`）+ 3 层 GPU Marlin 草稿（`3 × 1,147.50 MiB`）+ `full_token = 2,510,848`（`4.78 × 512K` KV）；三档 BS 自适应动态 DSPARK（`RaggedVerifyMode.COMPACT`，18 档 token CUDA Graph）；多线程 `O_DIRECT` Engram 极速加载与 `loader` 去重暂存（目标权重加载 `1,706.55 s → 343–451 s`，保持每 rank `96,678 MiB` THP 大页常驻）。
+
+### 3.1 结果
+
+**冷 Prefill 对比（`cached_tokens == 0`，`:8700`）**
+
+| 载荷 | SM80 基线 | `Xiaotu-LLM` TP=2 参照 | **`xiaotu-sglang` CUDA 优化栈** | 加速比 |
+|---:|---:|---:|---:|---|
+| 1K | `165.57 tok/s` (`6.15 s`) | — | **`805.87 tok/s`** (`1.34 s`) | **`4.87×`** vs 基线 |
+| 4K | `530.63 tok/s` (`7.62 s`) | — | **`1,812.10 tok/s`** (`2.27 s`) | **`3.42×`** vs 基线 |
+| 8K | `629.48 tok/s` (`13.74 s`) | — | **`2,520.73 tok/s`** (`3.20 s`) | **`4.00×`** vs 基线 |
+| 16K | `760.50 tok/s` (`21.38 s`) | `1,190 tok/s` (`~15K, C=1`) | **`2,515.17 tok/s`** (`6.25 s`) | **`3.31×`** vs 基线 / **`2.11×`** vs `Xiaotu-LLM` |
+
+**Decode 性能与步时对比（BS 自适应动态 DSPARK：`BS 1–2→k=6`, `BS 3–7→k=4`, `BS≥8→k=1 bypass`）**
+
+| 并发 | SM80 基线 | `Xiaotu-LLM` TP=2 (`v0.2.8` / `README`) | **`xiaotu-sglang` CUDA (`bench_opt_v2_dynamic`)** | **实测步时 (`ms/step`)** |
+|---:|---:|---|---|---|
+| **BS=1** | `33.39 tok/s` | `79.8–81.3 ms/step`，`48.1–68.6 tok/s` | **`44.98 tok/s`**（`opt_full` `50.16 tok/s`） | **`56.59 ms/step`**（`1.41×` 快于 `Xiaotu-LLM PIN`） |
+| **BS=2** | — | `108.2–113.2 ms/step`，`70.8–77.7 tok/s` | **`65.04 tok/s`** 聚合（`33.98`/流） | **`79.00 ms/step`**（`1.37×` 快于 `Xiaotu-LLM PIN`） |
+| **BS=4** | `87.10 tok/s` | `160.8–188.1 ms/step`，`79.6–84.4 tok/s` | **`100.86 tok/s`** 聚合（`91.71` wall） | **`92.38 ms/step`**（`1.74×–2.04×` 快于 `Xiaotu-LLM`） |
+| **BS=8** | — | — | **`129.32 tok/s`** 聚合（峰值窗口 `159.01 tok/s`） | **`61.86–63.52 ms/step`**（低于 `Xiaotu-LLM BS=1` 步时） |
+
+> 正确性与运维验证：`GPU0` 单元测试 `Tests 1–4k` 全通过；在线精度套件（`health=200`、未鉴权 `/v1/models=401`、factual/math/code/stream/tool_call）全通过；`BS=8 → BS=1` 回切压测（`108.50 / 51.72 tok/s` E2E）草稿 KV 状态保持同步、输出连贯无乱码。
+
+### 3.2 相关文档
+
+- [`dev-docs/A100_DEPLOY_AND_PERF_REPORT.md`](dev-docs/A100_DEPLOY_AND_PERF_REPORT.md)（A100 SM80 CUDA 部署、优化拆解、完整对账表与运维手册）；
+- [`a100/launch_a100_ds41f.sh`](a100/launch_a100_ds41f.sh)、[`a100/deploy_a100.py`](a100/deploy_a100.py)（A100 一键补丁同步与生产启动脚本）。
+
+---
+
+## 4 平台实测事实（MUSA MTT S5000）
 
 | 项 | 实测值 | 来源 |
 |---|---:|---|
@@ -151,7 +190,7 @@ GPU 热专家池、NUMA 本地化 CPU MoE 与 DSPARK 3 层 GPU 常驻草稿，�
 
 ---
 
-## 4 开放问题
+## 5 开放问题
 
 | # | 问题 | 影响 | 处置 |
 |---|---|---|---|
@@ -159,17 +198,20 @@ GPU 热专家池、NUMA 本地化 CPU MoE 与 DSPARK 3 层 GPU 常驻草稿，�
 | 2 | `mate` / `compressed_tensors` / FA3 / `deep_gemm` 未安装 | 多模态、DeepGEMM、biased-grouped-topk 路径不可用 | `tools/patch_optional_*.py` 缺失即跳过 |
 | 3 | MTLink 未承载数据 | 16 MB all-reduce 实测 563 µs（31 GB/s），PCIe 5.0 x16 为实际通路 | 需厂商确认 MT2 链路行为 |
 | 4 | kernel 内通信未验证 | LSA / Window / DevComm 头文件已具备（`mcclCommRegister` / `mcclWinGetUserPtr` 等） | 单流 decode 的下一改进方向 |
-| 5 | MTP 大并发退化 | bs≥16 时较非 MTP 慢 14%–33% | 按并发自适应开关（bs≤8 开） |
-| 6 | ds41f decode 距离 `50 / 150 tok/s` 目标仍有差距 | 已打通全流程：非 MTP `BS=1 18.43 / BS=4 43.74 tok/s`，MTP 达 `BS=1 21.76 / BS=4 40.43 tok/s` | 继续压缩冷专家 CPU 带宽（`~40 ms/步` 瓶颈）并优化 verify 动态宽度与前缀热表匹配度 |
-| 7 | 并发 decode 在 bs=256 回落 | 578.7 vs bs=192 的 695.6 tok/s | 排查 KV 分页、图 bucket 与调度拥塞 |
+| 5 | MTP 大并发退化 | 未开自适应时 `steps=3` 在 `bs≥16` 转负；`4K bs≥48` 时 `steps=1` 亦转负 | **已通过 `--speculative-adaptive` 扫描并锁定三档策略**（[`tools/qfn_tp2_adaptive_mtp.json`](tools/qfn_tp2_adaptive_mtp.json)：`bs<16→3`, `16≤bs<48→1`, `bs≥48→0`，见 [`dev-docs/QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md`](dev-docs/QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md)） |
+| 6 | ds41f decode 距离 `50 / 150 tok/s` 目标仍有差距 | 已打通全流程：非 MTP `BS=1 18.43 / BS=4 43.74 tok/s`，MTP 达 `BS=1 21.76 / BS=4 40.43 tok/s` | 继续压缩冷专家 CPU 带宽（`~40 ms/步` 瓶颈）并优化 verify 动态宽度与前缀热表匹配度；据 `xiaotu-llm` 经验，在 EPYC 9T34 (Zen 4) 上使用 `gcc/g++ 16 + -march=znver4` 编译 `xiaotu-moe` CPU 引擎可获额外 ~3% 收益（当前宿主机仅装 `gcc-11/12`，后续升级工具链时重编验证） |
+| 7 | 并发 decode 在 bs=256 回落 | 原 `bs=256` 相对 `192` 回落（578.7 vs 695.6 tok/s） | **已解决**：原 `tools/run52.sh` `--cuda-graph-max-bs-decode 192` 导致 `bs=256` 回退 eager；纳入 `--cuda-graph-bs-decode ... 256` 后，非 MTP / 自适应 MTP 分别提升至 `909.0 / 988.0 tok/s` |
 
 ---
 
-## 5 仓库结构
+## 6 仓库结构
 
 | 路径 | 内容 |
 |---|---|
+| [`INSTALL.md`](INSTALL.md) | 安装与复现指南（`sglang-musa` 基线叠加、MP31 `.mu` 编译与 `xiaotu-moe` 构建接入） |
 | `src/` | 引擎源码（SGLang 分支） |
+| `a100/` | CUDA SM80（A100）独立优化栈：4-bit MXFP4 CUDA 算子、`O_DIRECT` 加载、自适应 DSPARK 补丁与运维脚本 |
+| [`dev-docs/A100_DEPLOY_AND_PERF_REPORT.md`](dev-docs/A100_DEPLOY_AND_PERF_REPORT.md) | 案例三（2× A100 PCIe 40GB）完整部署与性能报告 |
 | `patches/` | 对上游的 diff 与新增文件 |
 | `probe/` | 独立探针：精度、带宽、图捕获、kernel 原型 |
 | `tools/` | 构建、启动、基准脚本（`launch52.sh`、`run52.sh`、`bench_bs.py`、`ruler.py` 等） |
