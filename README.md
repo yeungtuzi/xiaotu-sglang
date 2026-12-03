@@ -4,11 +4,12 @@
 后端；权重既可全驻留 GPU，也可按层在 GPU 与 CPU 之间调度。混合推理与显存管理方法引自同作者项目
 [Xiaotu-LLM](https://github.com/yeungtuzi/Xiaotu-LLM)。
 
-项目以两类部署形态作为验证案例：**案例一** 为单机多卡（TP=2 / TP=4）、权重全驻留 GPU 的典型 GPU 推理；
-**案例二** 为单卡、权重分层的典型 GPU+CPU 混合推理。两者在硬件配置、内存策略与瓶颈结构上均不相同，
-下文分别叙述。
+项目以三类部署形态作为验证案例：**案例一** 为 MUSA 单机多卡（TP=2 / TP=4）、权重全驻留 GPU 的典型 GPU 推理；
+**案例二** 为 MUSA 单卡、权重分层的典型 GPU+CPU 混合推理；**案例三** 为 `2× NVIDIA A100 PCIe 40GB`
+CUDA 后端上同款 `ds41f` 模型的 TP=2 混合推理参照，用以印证本项目在同一引擎代码库上同时支持
+**MUSA 与 CUDA** 双后端。三者在硬件配置、内存策略与瓶颈结构上均不相同，下文分别叙述。
 
-安装与复现指南（含上游 `sglang-musa` 依赖说明与案例二 `xiaotu-moe` 构建接入）见 [`INSTALL.md`](INSTALL.md)；文档索引与仓库结构见 §5。
+安装与复现指南（含上游 `sglang-musa` 依赖说明与案例二 `xiaotu-moe` 构建接入）见 [`INSTALL.md`](INSTALL.md)；文档索引与仓库结构见 §6。
 
 ---
 
@@ -150,7 +151,42 @@ GPU 热专家池、NUMA 本地化 CPU MoE 与 DSPARK 3 层 GPU 常驻草稿，�
 
 ---
 
-## 3 平台实测事实
+## 3 案例三：ds41f，2× A100 PCIe 40GB CUDA 参照（TP=2）
+
+作为本项目同时支持 MUSA 与 CUDA 后端的跨平台参照，在同一 `DeepSeek-V4.1-Flash-1017` 权重（`40` 目标 MoE 层 + `3` 层 DSPARK 草稿 + 双 host Engram 大表）下，于 `2× NVIDIA A100-PCIE-40GB`（SM80、`TP=2` on `GPU1+GPU2`、PCIe 4.0 x16，`GPU0` 零占用）+ 双路 AMD EPYC 9654 平台实测端到端混合推理：
+
+**配置**：`GCC 16.2.0 -march=znver4` 隔离构建 `xiaotu-moe`（`avx512_bf16_vbmi` + AVX512-VNNI W4A8 ALIGN，每 rank 专核负责 H2D、余 `95` 核并行计算，TP=2 共 `190` 核）；SM80 原生 BF16 宽度 4-bit MXFP4 CUDA 算子（Large-M Tensor Core Prefill + Small-M Split-K Decode）；`0.840 GiB/rank` 零暂存 Row-Major Tile-Ring；预热标定半静态 CPU+GPU Co-Prefill；严格 **4-bit MXFP4** GPU 热专家池（XTUP 预热填充 `36 slots/layer = 12.607 GiB/rank`、`8.96 MiB/expert`）+ 3 层 GPU Marlin 草稿（`3 × 1,147.50 MiB`）+ `full_token = 2,510,848`（`4.78 × 512K` KV）；三档 BS 自适应动态 DSPARK（`RaggedVerifyMode.COMPACT`，18 档 token CUDA Graph）；多线程 `O_DIRECT` Engram 极速加载与 `loader` 去重暂存（目标权重加载 `1,706.55 s → 343–451 s`，保持每 rank `96,678 MiB` THP 大页常驻）。
+
+### 3.1 结果
+
+**冷 Prefill 对比（`cached_tokens == 0`，`:8700`）**
+
+| 载荷 | SM80 基线 | `Xiaotu-LLM` TP=2 参照 | **`xiaotu-sglang` CUDA 优化栈** | 加速比 |
+|---:|---:|---:|---:|---|
+| 1K | `165.57 tok/s` (`6.15 s`) | — | **`805.87 tok/s`** (`1.34 s`) | **`4.87×`** vs 基线 |
+| 4K | `530.63 tok/s` (`7.62 s`) | — | **`1,812.10 tok/s`** (`2.27 s`) | **`3.42×`** vs 基线 |
+| 8K | `629.48 tok/s` (`13.74 s`) | — | **`2,520.73 tok/s`** (`3.20 s`) | **`4.00×`** vs 基线 |
+| 16K | `760.50 tok/s` (`21.38 s`) | `1,190 tok/s` (`~15K, C=1`) | **`2,515.17 tok/s`** (`6.25 s`) | **`3.31×`** vs 基线 / **`2.11×`** vs `Xiaotu-LLM` |
+
+**Decode 性能与步时对比（BS 自适应动态 DSPARK：`BS 1–2→k=6`, `BS 3–7→k=4`, `BS≥8→k=1 bypass`）**
+
+| 并发 | SM80 基线 | `Xiaotu-LLM` TP=2 (`v0.2.8` / `README`) | **`xiaotu-sglang` CUDA (`bench_opt_v2_dynamic`)** | **实测步时 (`ms/step`)** |
+|---:|---:|---|---|---|
+| **BS=1** | `33.39 tok/s` | `79.8–81.3 ms/step`，`48.1–68.6 tok/s` | **`44.98 tok/s`**（`opt_full` `50.16 tok/s`） | **`56.59 ms/step`**（`1.41×` 快于 `Xiaotu-LLM PIN`） |
+| **BS=2** | — | `108.2–113.2 ms/step`，`70.8–77.7 tok/s` | **`65.04 tok/s`** 聚合（`33.98`/流） | **`79.00 ms/step`**（`1.37×` 快于 `Xiaotu-LLM PIN`） |
+| **BS=4** | `87.10 tok/s` | `160.8–188.1 ms/step`，`79.6–84.4 tok/s` | **`100.86 tok/s`** 聚合（`91.71` wall） | **`92.38 ms/step`**（`1.74×–2.04×` 快于 `Xiaotu-LLM`） |
+| **BS=8** | — | — | **`129.32 tok/s`** 聚合（峰值窗口 `159.01 tok/s`） | **`61.86–63.52 ms/step`**（低于 `Xiaotu-LLM BS=1` 步时） |
+
+> 正确性与运维验证：`GPU0` 单元测试 `Tests 1–4k` 全通过；在线精度套件（`health=200`、未鉴权 `/v1/models=401`、factual/math/code/stream/tool_call）全通过；`BS=8 → BS=1` 回切压测（`108.50 / 51.72 tok/s` E2E）草稿 KV 状态保持同步、输出连贯无乱码。
+
+### 3.2 相关文档
+
+- [`dev-docs/A100_DEPLOY_AND_PERF_REPORT.md`](dev-docs/A100_DEPLOY_AND_PERF_REPORT.md)（A100 SM80 CUDA 部署、优化拆解、完整对账表与运维手册）；
+- [`a100/launch_a100_ds41f.sh`](a100/launch_a100_ds41f.sh)、[`a100/deploy_a100.py`](a100/deploy_a100.py)（A100 一键补丁同步与生产启动脚本）。
+
+---
+
+## 4 平台实测事实（MUSA MTT S5000）
 
 | 项 | 实测值 | 来源 |
 |---|---:|---|
@@ -169,7 +205,7 @@ GPU 热专家池、NUMA 本地化 CPU MoE 与 DSPARK 3 层 GPU 常驻草稿，�
 
 ---
 
-## 4 开放问题
+## 5 开放问题
 
 | # | 问题 | 影响 | 处置 |
 |---|---|---|---|
@@ -183,12 +219,14 @@ GPU 热专家池、NUMA 本地化 CPU MoE 与 DSPARK 3 层 GPU 常驻草稿，�
 
 ---
 
-## 5 仓库结构
+## 6 仓库结构
 
 | 路径 | 内容 |
 |---|---|
 | [`INSTALL.md`](INSTALL.md) | 安装与复现指南（`sglang-musa` 基线叠加、MP31 `.mu` 编译与 `xiaotu-moe` 构建接入） |
 | `src/` | 引擎源码（SGLang 分支） |
+| `a100/` | CUDA SM80（A100）独立优化栈：4-bit MXFP4 CUDA 算子、`O_DIRECT` 加载、自适应 DSPARK 补丁与运维脚本 |
+| [`dev-docs/A100_DEPLOY_AND_PERF_REPORT.md`](dev-docs/A100_DEPLOY_AND_PERF_REPORT.md) | 案例三（2× A100 PCIe 40GB）完整部署与性能报告 |
 | `patches/` | 对上游的 diff 与新增文件 |
 | `probe/` | 独立探针：精度、带宽、图捕获、kernel 原型 |
 | `tools/` | 构建、启动、基准脚本（`launch52.sh`、`run52.sh`、`bench_bs.py`、`ruler.py` 等） |
