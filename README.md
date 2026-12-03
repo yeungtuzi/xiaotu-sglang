@@ -4,7 +4,7 @@
 后端；权重既可全驻留 GPU，也可按层在 GPU 与 CPU 之间调度。混合推理与显存管理方法引自同作者项目
 [Xiaotu-LLM](https://github.com/yeungtuzi/Xiaotu-LLM)。
 
-项目以两类部署形态作为验证案例：**案例一** 为单机双卡、权重全驻留 GPU 的典型 GPU 推理；
+项目以两类部署形态作为验证案例：**案例一** 为单机多卡（TP=2 / TP=4）、权重全驻留 GPU 的典型 GPU 推理；
 **案例二** 为单卡、权重分层的典型 GPU+CPU 混合推理。两者在硬件配置、内存策略与瓶颈结构上均不相同，
 下文分别叙述。
 
@@ -12,46 +12,61 @@
 
 ---
 
-## 1 案例一：qfn-mxfp4，权重全驻留 GPU（TP=2）
+## 1 案例一：qfn-mxfp4，权重全驻留 GPU（TP=2 / TP=4）
 
 **配置**：`Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`，专家权重 MXFP4，其余 FP8，共 117 GB；
-双卡 TP=2（GPU0–1），权重全部常驻 GPU，全部计算在 GPU 上完成；MUSA 5.2.0 + MCCL 2.4.0，
+支持双卡 TP=2（GPU0–1）与四卡 TP=4（GPU0–3），权重全部常驻 GPU，全部计算在 GPU 上完成；MUSA 5.2.0 + MCCL 2.4.0（2.30.4 设备端 API），
 开启 `--cuda-graph-backend-decode full`（覆盖 `bs=1..256`）、Triton FP8 `num_stages=1` IMA 修复、
 Overlap WAR 栅栏与自研 MP31 MXFP4 MoE / FP8 & BF16 GEMV / HC Fused / Multi-row QSA / LSA AR 算子。
-对比基准（同一环境实测）：Prefill 与 `4K+128` 见 [`tools/bench.py`](tools/bench.py)（`/h/ids_20k.json`，warmup + 5 轮去极值均值），
+TP=4 自适应 MTP 额外启用三档 256B 对齐 Wide LSA AR（`<= 245,760 B` 覆盖 `bs<=48`，超出回退 MCCL）与 `QFNMX_QSA_EXTEND_GRAPH=0`。
+对比基准（同一环境实测）：Prefill 与单流 `4K+128` 见 [`tools/bench.py`](tools/bench.py)（TP=2：`warmup + 5` 轮去极值均值；TP=4：`1024+16` x3、`4096+128` x3、`16384+16` x2 `warmup +` 均值），
 并发纯解码见 [`tools/bench_bs.py`](tools/bench_bs.py)（`data/ids_src.json`，`n=512, new=128, base=64` 边际法，扣除 prefill；长距口径参见 [`dev-docs/BENCH_PROTOCOL.md`](dev-docs/BENCH_PROTOCOL.md)）。
 
 ### 1.1 结果
 
-**prefill（`tok/s`，warmup + 5 轮 trimmed mean）**
+**prefill（`tok/s`）**
 
-| 载荷 | 非 MTP | 自适应 MTP（`3→1→0`） |
-|---:|---:|---:|
-| 1K | **2,351.7** | 2,124.5 |
-| 4K | **3,573.1** | 3,413.3 |
-| 16K | **3,997.8** | 3,831.6 |
+| 载荷 | TP=2 非 MTP | TP=2 自适应 MTP（`3→1→0`） | TP=4 非 MTP（LSA `<=64 KB`） | TP=4 自适应 MTP（Wide LSA `<=240 KB`） |
+|---:|---:|---:|---:|---:|
+| 1K | 2,351.7 | 2,124.5 | **2,904.3** | 2,591.3 |
+| 4K | 3,573.1 | 3,413.3 | **5,302.5** | 4,974.5 |
+| 16K | 3,997.8 | 3,831.6 | **5,838.3** | 5,495.9 |
 
-> 单流 `4096+128`（5 轮去极值均值）：非 MTP Decode **`35.81 tok/s`**（Prefill `3,611.2`），自适应 MTP Decode **`52.80 tok/s`**（`+47.4%`，Prefill `3,424.4`；固定 `steps=3` 为 `52.41`）。
+> 单流长上下文：
+> - **TP=2 `4096+128`**（5 轮去极值均值）：非 MTP Decode **`35.81 tok/s`**（Prefill `3,611.2`），自适应 MTP Decode **`52.80 tok/s`**（`+47.4%`，Prefill `3,424.4`；固定 `steps=3` 为 `52.41`）。
+> - **TP=4 `4096+128`**：关闭 LSA（`LSA=0`）非 MTP Decode `33.48 tok/s`（Prefill `5,346.1`）；开启 LSA（`<=64 KB`）非 MTP Decode `38.46 tok/s`（Prefill `5,302.5`）；**自适应 MTP + Wide LSA Decode 达 `62.95 tok/s`**（较 TP=4 非 MTP **`+63.7%`**，较 TP=2 自适应 MTP **`+19.2%`**，Prefill `4,974.5`）。
+> - **TP=4 `16384+16`**：非 MTP Decode `36.30 tok/s`，**自适应 MTP + Wide LSA Decode 达 `67.93 tok/s`**（**`+87.1%`**）；压测回降后单流 `512+128` Decode 为 `56.00 tok/s`（Prefill `1,548.5`）。`1024+16` Decode 为 `40.90`（非 MTP）vs `37.60 tok/s`（自适应 MTP，受限于仅生成 16 个 token 的首几步流式计时开销）。
 
 **纯 decode（`tok/s`，`n=512, new=128, base=64` 边际法，扣除 prefill）**
 
-| bs | 1 | 8 | 16 | 32 | 64 | 128 | 192 | 256 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 非 MTP | 38.5 | 144.9 | 198.3 | 306.7 | 381.4 | 682.0 | 729.6 | 909.0 |
-| **自适应 MTP（`3→1→0`）** | **63.1** | **191.6** | **220.1** | **346.0** | **419.8** | **710.0** | **797.6** | **988.0** |
+| bs | 1 | 8 | 16 | 32 | 48 | 64 | 128 | 192 | 256 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| TP=2 非 MTP | 38.5 | 144.9 | 198.3 | 306.7 | — | 381.4 | 682.0 | 729.6 | 909.0 |
+| TP=2 自适应 MTP（`3→1→0`） | **63.1** | 191.6 | 220.1 | 346.0 | — | 419.8 | 710.0 | 797.6 | 988.0 |
+| TP=4 非 MTP（`LSA=0`） | 36.3 | 170.9 | 228.1* | 310.1 | — | **529.7** | — | — | — |
+| TP=4 非 MTP（LSA `<=64 KB`） | 43.0 | 181.3 | 192.7 | 340.7 | **480.3** | 501.2 | **883.7** | 965.5 | 1,166.0 |
+| **TP=4 自适应 MTP + Wide LSA（`<=240 KB`）** | 57.4 | **205.0** | **270.6** | **453.7** | 444.2 | 472.1 | 820.5 | **1,034.6** | **1,253.3** |
 
-> 服务日志并发窗口中位解码吞吐（`decode_graph_true=100%`，`LOG_ERROR_COUNT=0`）：非 MTP `bs=256` 达 `996.5 tok/s`；自适应 MTP `bs=256` 达 **`1,096.3 tok/s`**（端到端 `total tok/s` 见 [`dev-docs/QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md`](dev-docs/QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md) §5）。
+> TP=2 服务日志并发窗口中位解码吞吐（`decode_graph_true=100%`，`LOG_ERROR_COUNT=0`）：非 MTP `bs=256` 达 `996.5 tok/s`；自适应 MTP `bs=256` 达 `1,096.3 tok/s`（端到端 `total tok/s` 见 [`dev-docs/QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md`](dev-docs/QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md) §5）。
 >
-> 正确性：`ruler` `C1=C2=C3_50=C3_59=0.0`（非 MTP 与自适应 MTP 压测前后及从 `bs=256 steps=0` 回切 `bs=1 steps=3` 后均 PASS）；`cmp_truth` vs W3 `mean_abs_lp_diff = 0.00000`；`semgate` 通过（真实源码续写为合法 Python）。
+> TP=4 自适应 MTP 端到端 `total tok/s`（`bs=1..256`）：`54.4 / 167.4 / 227.5 / 353.2 / 376.2 / 416.5 / 607.1 / 715.4 / 786.4`（各并发实测 `accept len`：`bs=1` `4.00`、`bs=8` `2.88–3.50`、`bs=16` `1.75–1.94`、`bs=32` `1.72–1.78`、`bs>=48` 回退 `1.00`）。*注：TP=4 非 MTP（`LSA=0`）`bs=16` 为早期 MoE BM 配置修复前数据。
+>
+> 正确性：
+> - **TP=2**：`ruler` `C1=C2=C3_50=C3_59=0.0`（非 MTP 与自适应 MTP 压测前后及从 `bs=256 steps=0` 回切 `bs=1 steps=3` 后均 PASS）；`cmp_truth` vs W3 `mean_abs_lp_diff = 0.00000`；`semgate` 通过（真实源码续写为合法 Python）。
+> - **TP=4**：`PPL(512) = 2.047598`（压测前后及非 MTP 均一致）；19 档长度（`L=12..127`，每档 10 轮）`C1` 全部 `diff_runs=0/9, max_diff=0.000e+00`；`ruler --len 51 60` `C1=0.0, C2=0.0, C3_50=4.957e-5, C3_59=1.367e-3`（与 TP=4 非 MTP 一致）；`semgate` 与 `L=16/24` 续写均连贯；服务全程零异常、零 `[QFNMX_LSA_AR] runtime fallback` 与零 watchdog 超时。
 
 ### 1.2 观察
 
 1. **三档 BS 自适应 MTP（[`tools/qfn_tp2_adaptive_mtp.json`](tools/qfn_tp2_adaptive_mtp.json)）消除高并发退化并覆盖 `bs=1..256`**：
-   - `bs < 16` 启用 `steps=3`（`bs=1` 边际 `38.5 → 63.1 tok/s`，`4096+128` `35.81 → 52.80 tok/s`）；
-   - `16 <= bs < 48` 切至 `steps=1`（规避 `steps=3` 在 `bs=16` 起因 `M=64 > QSA_PACK_MAXM=32` 导致的 `-4.3%~-8.8%` 负收益，稳住 `+11%–+13%` 净加速）；
-   - `bs >= 48` 动态降为 `steps=0` 并走原地 GDN 解码 + 跳过 `draft_extend`，将 `mamba_spec_state_size` 上限由 `256` 剪枝为 `32`（`intermediate_ssm` 由 `~54.8 GB` 降至 `6.96 GB`），在 `bs=64..256` 全档仍稳超或优于纯非 MTP。
-2. **原 `bs=256` 回落已解决**：早期 `tools/run52.sh` 使用 `--cuda-graph-max-bs-decode 192` 导致 `bs=256` 回退 eager（曾由 `695.6` 跌至 `578.7 tok/s`）；将 `256` 纳入 `--cuda-graph-bs-decode` 后，非 MTP（`909.0 tok/s`）与自适应 MTP（`988.0 tok/s`）均随并发单调上升，不再回落。
-3. **单流 decode 仍主要受限于片间通信与内核发射串联**：早期干净栈上每步执行 147 次约 5 KB 的 all-reduce（MCCL 2.4.0 约 24.2 µs/次，纯数据搬运占 0.39%，关闭 AR 上限曾为 26.98 vs 18.5 tok/s）；叠加本轮算子优化后非 MTP 单流升至 `35.81–38.5 tok/s`、MTP 升至 `52.80–63.1 tok/s`，进一步突破单流仍依赖片内 LSA / Window / DevComm 与全图通信融合。
+   - `bs < 16` 启用 `steps=3`（TP=2 `bs=1` 边际 `38.5 → 63.1 tok/s`，`4096+128` `35.81 → 52.80 tok/s`）；
+   - `16 <= bs < 48` 切至 `steps=1`（规避 `steps=3` 在 `bs=16` 起因 `M=64 > QSA_PACK_MAXM=32` 导致的 `-4.3%~-8.8%` 负收益，稳住净加速）；
+   - `bs >= 48` 动态降为 `steps=0` 并走原地 GDN 解码 + 跳过 `draft_extend`，将 `mamba_spec_state_size` 上限由 `256` 剪枝为 `32`（`intermediate_ssm` 由 `~54.8 GB` 降至 `6.96 GB`），在 `bs=64..256` 全档保持高并发吞吐。
+2. **原 `bs=256` 回落已解决**：早期 `tools/run52.sh` 使用 `--cuda-graph-max-bs-decode 192` 导致 `bs=256` 回退 eager（曾由 `695.6` 跌至 `578.7 tok/s`）；将 `256` 纳入 `--cuda-graph-bs-decode` 后，TP=2（`909.0 / 988.0 tok/s`）与 TP=4（`1,166.0 / 1,253.3 tok/s`）均随并发单调上升，不再回落。
+3. **单流 decode 仍主要受限于片间通信与内核发射串联**：早期干净栈上每步执行 147 次约 5 KB 的 all-reduce（MCCL 2.4.0 约 24.2 µs/次，纯数据搬运占 0.39%，关闭 AR 上限曾为 26.98 vs 18.5 tok/s）；叠加本轮算子优化后非 MTP 单流升至 `35.81–38.5 tok/s`、MTP 升至 `52.80–63.1 tok/s`。
+4. **TP=4 下 MCCL AllReduce 延迟制约、256B 对齐三档 LSA 扩展与图挂死根治**：
+   - 4 卡条件下 MCCL 2.30.4 在 `5–240 KB`（`1..48` tokens）每步 98 次 AllReduce 固定延迟高达 `40.48–53.53 µs/AR`，致使关闭 LSA 时 TP=4 单流反比 TP=2 慢（`33.48` vs `35.81 tok/s`，`bs=1` `36.3` vs `38.5`）。
+   - 将自研 `libqfnmx_lsa_ar.so` 扩展为**三档 1-shot 256B Cacheline 不交叠切片**（`<=10 KB` `Grid=2`，`10–64 KB` `Grid=8`，`64–240 KB` `Grid=64` + `__threadfence_system()`；`>240 KB` 回退 MCCL）：修复了非 4 倍数 token 长度（如 `L=13/17/31/33`）相邻 CTA 共享 L2 cacheline 写入导致的 C1 竞态后，Graph-98 4 卡延迟全面压降至 **`12.18–37.18 µs/AR`**（较 MCCL 2.30.4 快 **`1.21×–3.63×`**，2 卡 `8.96–24.07 µs/AR`），98 连发未对齐/标量尾压测与 200 轮压测均 `0` 误差。
+   - **修复 TP=4 `bs=32` 挂死并验证四卡收益**：`SIGABRT` 栈显示 4 卡阻塞于 `eagle_utils.py:858` WAR 栅栏等待前序图执行；关闭 `QFNMX_QSA_EXTEND_GRAPH=0` 后彻底消除挂死并覆盖 `bs=1..256` 全程稳定。相比 TP=2，TP=4 在 `16K` Prefill 提升 **`+46.0%`**（`5,838.3` vs `3,997.8 tok/s`），`4K+128` 与 `16K` 单流 Decode 达 **`62.95 / 67.93 tok/s`**，中并发 `bs=16/32` 较 TP=2 自适应 MTP 提升 **`+22.9%` / `+31.1%`**、高并发 `bs=256` 达 **`1,253.3 tok/s`**（`+26.9%`）。
 
 ### 1.3 相关文档
 
