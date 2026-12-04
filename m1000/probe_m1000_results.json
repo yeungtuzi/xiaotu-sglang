@@ -1,0 +1,202 @@
+{
+  "device_and_stack": {
+    "python": "3.10.20",
+    "torch": "2.11.0.post2",
+    "torch_musa": "2.11.0.post2+395c00c",
+    "triton_musa": "3.2.0+musa5.2.2",
+    "tilelang_musa": "0.1.6.post2+musa.3",
+    "mate": "0.2.5+20261101.torch2.11",
+    "sglang": "0.5.18+20261101.torch2.11",
+    "sglang_kernel": "0.4.6.post1+20261101.torch2.11",
+    "transformers": "5.3.0",
+    "device_name": "M1000",
+    "capability": [
+      2,
+      2
+    ],
+    "multi_processor_count": 8,
+    "total_memory_mib": 30781.81,
+    "free_memory_mib": 27412.27,
+    "sglang_path": "/home/lf/miniforge3/envs/sglang-py310/lib/python3.10/site-packages/sglang/__init__.py"
+  },
+  "dtypes_and_gemm": {
+    "float16": {
+      "ok": true,
+      "err1": 0.014824,
+      "err2": 0.015598,
+      "outputs_differ": true
+    },
+    "bfloat16": {
+      "ok": true,
+      "err1": 0.120945,
+      "err2": 0.124985,
+      "outputs_differ": true
+    },
+    "float32": {
+      "ok": true,
+      "err1": 0.0,
+      "err2": 0.0,
+      "outputs_differ": true
+    },
+    "fp8_cast_dequant": {
+      "ok": false,
+      "max_err": 5.5,
+      "outputs_differ": true
+    },
+    "fp8_scaled_mm": {
+      "ok": false,
+      "error": "scaled_gemm is only supported for MUSA_ARCH >= 310"
+    }
+  },
+  "triton_musa": {
+    "vadd": {
+      "ok": true,
+      "err1": 0.0,
+      "err2": 0.0,
+      "differ": true
+    },
+    "tl_dot_bfloat16": {
+      "ok": true,
+      "err1": 0.0,
+      "err2": 0.0,
+      "differ": true
+    },
+    "tl_dot_float16": {
+      "ok": true,
+      "err1": 0.0,
+      "err2": 0.0,
+      "differ": true
+    }
+  },
+  "unified_memory": {
+    "attributes": {
+      "integrated": {
+        "rc": 0,
+        "val": 1
+      },
+      "canMapHostMemory": {
+        "rc": 0,
+        "val": 1
+      },
+      "unifiedAddressing": {
+        "rc": 0,
+        "val": 1
+      },
+      "managedMemory": {
+        "rc": 0,
+        "val": 1
+      },
+      "concurrentManagedAccess": {
+        "rc": 0,
+        "val": 1
+      },
+      "pageableMemoryAccess": {
+        "rc": 0,
+        "val": 0
+      }
+    },
+    "pool_sharing": {
+      "musa_256mib_host_avail_delta_mib": 258.86,
+      "musa_256mib_musa_free_delta_mib": 258.92,
+      "mapped_256mib_host_avail_delta_mib": 257.22,
+      "mapped_256mib_musa_free_delta_mib": 257.66
+    },
+    "zero_copy": {
+      "ok": true,
+      "host_ptr_eq_dev_ptr": true,
+      "max_err_a": 0.0,
+      "max_err_b": 0.0,
+      "differ": true
+    }
+  },
+  "musa_graph": {
+    "zero_alloc_capture": {
+      "ok": true,
+      "err1": 0.0,
+      "err2": 0.0,
+      "differ": true
+    },
+    "alloc_during_capture": {
+      "allowed": true
+    }
+  },
+  "compiled_so": {
+    "libqfnmx_empty.so": {
+      "ok": true,
+      "rc_empty": 0,
+      "rc_tiny": [
+        0,
+        0
+      ],
+      "differ": true
+    },
+    "libmp31_bf16_gemv.so": {
+      "ok": true,
+      "rc": [
+        0,
+        0
+      ],
+      "max_err1": 0.02952,
+      "max_err2": 0.04527,
+      "differ": true
+    },
+    "libmp31_mxfp4_moe_v4.so": {
+      "ok": true,
+      "rc": [
+        0,
+        0
+      ],
+      "cos": [
+        0.999999,
+        0.999999
+      ],
+      "max_err": [
+        31.3184,
+        58.6836
+      ],
+      "differ": true
+    }
+  },
+  "vendor_sglang": {
+    "sglang_version": "0.5.18+20261101.torch2.11",
+    "qwen_models_registered": [
+      "LlavaQwenForCausalLM",
+      "QWenLMHeadModel",
+      "Qwen2AudioForConditionalGeneration",
+      "Qwen2ForCausalLM",
+      "Qwen2ForCausalLMEagle",
+      "Qwen2ForRewardModel",
+      "Qwen2ForSequenceClassification",
+      "Qwen2MoeForCausalLM",
+      "Qwen2VLForConditionalGeneration",
+      "Qwen2_5_VLForConditionalGeneration",
+      "Qwen3ASRForConditionalGeneration",
+      "Qwen3DSparkModel",
+      "Qwen3ForCausalLM",
+      "Qwen3ForRewardModel",
+      "Qwen3ForSequenceClassification",
+      "Qwen3Model",
+      "Qwen3MoeForCausalLM",
+      "Qwen3MoeForCausalLMMTP",
+      "Qwen3NextForCausalLM",
+      "Qwen3NextForCausalLMMTP",
+      "Qwen3OmniMoeForConditionalGeneration",
+      "Qwen3VLForConditionalGeneration",
+      "Qwen3VLMoeForConditionalGeneration",
+      "Qwen3_5ForCausalLM",
+      "Qwen3_5ForCausalLMMTP",
+      "Qwen3_5ForConditionalGeneration",
+      "Qwen3_5MoeForCausalLM",
+      "Qwen3_5MoeForConditionalGeneration"
+    ],
+    "has_qwen4_in_vendor_sglang": false,
+    "mate_available_ops": [
+      "gdn_prefill",
+      "gdn_decode",
+      "hyperconnection",
+      "mhc_pre",
+      "mega_moe",
+      "chunk_gated_delta_rule"
+    ]
+  }
+}

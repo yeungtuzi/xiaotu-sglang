@@ -1,6 +1,7 @@
 # 下载/传输暂存（可重建）
 build/dl/
 build/*.tgz
+build_m1000_so/
 *.raw
 *.b64
 *.bak_*
