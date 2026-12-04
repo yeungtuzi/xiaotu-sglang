@@ -108,6 +108,7 @@ from sglang.srt.models.qwen4_exp_ple_table import (
     allocate_ple_host_table,
     allocate_ple_safetensors_table,
     device_faults_pageable_pages,
+    gather_ple_segments_host_to_bf16,
     make_ple_file_prefetcher,
     make_ple_file_rss_trimmer,
 )
@@ -118,6 +119,7 @@ from sglang.srt.runtime_context import (
     linear_attn_parallel_group,
 )
 from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, logger
+from sglang.srt.utils.common import is_musa
 from torch import nn
 
 _is_cuda = is_cuda()
@@ -891,11 +893,23 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             "weight_scale", torch.ones(1, dtype=torch.bfloat16), persistent=True
         )
         if offload_embedding:
-            backend = getattr(config, "ple_offload_backend", "pinned")
+            backend = getattr(config, "ple_offload_backend", None)
+            if not backend or backend == "auto":
+                if is_musa():
+                    from sglang.srt.hardware_backend.musa.musa_arch import (
+                        get_musa_arch_profile,
+                    )
+
+                    backend = get_musa_arch_profile().default_ple_offload_backend
+                else:
+                    backend = "pinned"
+            table_dir = getattr(config, "ple_offload_dir", None) or os.environ.get(
+                "XIAOTU_PLE_DIR"
+            )
             ngram_embedding = Qwen4ExpPinnedHostEmbedding(
                 ngram_embedding,
                 backend=backend,
-                table_dir=getattr(config, "ple_offload_dir", None),
+                table_dir=table_dir,
                 # checkpoint shard i holds global rows [i*S, (i+1)*S) with
                 # S = ceil(org_vocab / split_ngram_parts) -- the same formula
                 # the loader uses to place shard tensors; the safetensors
@@ -1383,6 +1397,16 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self._file_rss_trimmer = make_ple_file_rss_trimmer(
             host_table, self._file_prefetcher
         )
+        self._musa_host_segments = False
+        self._musa_zc_buf = None
+        if self._segments is not None and is_musa():
+            from sglang.srt.hardware_backend.musa.musa_arch import (
+                get_musa_arch_profile,
+            )
+
+            self._musa_host_segments = bool(
+                get_musa_arch_profile().ple_requires_host_staging
+            )
         cpu_weight = nn.Parameter(host_table, requires_grad=False)
         for name, value in vars(source_weight).items():
             setattr(cpu_weight, name, value)
@@ -1413,6 +1437,39 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self._seg_tensors = None
         del embedding.weight
         self._block_d = triton.next_power_of_2(self.embedding_dim)
+
+    def _get_musa_zc_buf(self, nbytes: int):
+        if nbytes <= 0:
+            return None
+        from sglang.srt.hardware_backend.musa.musa_arch import (
+            MusaZeroCopyBuffer,
+            get_musa_arch_profile,
+        )
+
+        prof = get_musa_arch_profile()
+        if not prof.can_map_host_memory:
+            return None
+        if self._musa_zc_buf is not None and self._musa_zc_buf.nbytes >= nbytes:
+            return self._musa_zc_buf
+        alloc_bytes = max(int(nbytes), 2 * 1024 * 1024)
+        old_buf = self._musa_zc_buf
+        self._musa_zc_buf = None
+        if old_buf is not None:
+            old_buf.close()
+        try:
+            dev_idx = (
+                int(self.weight_scale.device.index or 0)
+                if hasattr(self, "weight_scale") and self.weight_scale.device.type == "musa"
+                else 0
+            )
+            self._musa_zc_buf = MusaZeroCopyBuffer(alloc_bytes, device_index=dev_idx)
+        except Exception as exc:
+            logger.warning(
+                "MUSA PLE zero-copy buffer alloc failed (%s); falling back to H2D",
+                exc,
+            )
+            self._musa_zc_buf = None
+        return self._musa_zc_buf
 
     def allocate_output(
         self, shape: Tuple[int, ...], device: torch.device
@@ -1483,6 +1540,23 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             output.copy_(_emb.view(expected_shape))
             return output
         if flat_ids.numel():
+            if self._musa_host_segments:
+                vocab_start = self.shard_indices.org_vocab_start_index
+                vocab_end = self.shard_indices.org_vocab_end_index
+                need_bytes = int(flat_ids.numel()) * self.embedding_dim * 2
+                zc_buf = self._get_musa_zc_buf(need_bytes)
+                gather_ple_segments_host_to_bf16(
+                    segments=self._segments,
+                    flat_ids=flat_ids,
+                    vocab_start=vocab_start,
+                    vocab_end=vocab_end,
+                    is_fp8=(self.weight.dtype == torch.float8_e4m3fn),
+                    weight_scale=None,
+                    device=output.device,
+                    zc_buf=zc_buf,
+                    out=output,
+                )
+                return output
             table, ids = self.weight, flat_ids
             vocab_start = self.shard_indices.org_vocab_start_index
             vocab_end = self.shard_indices.org_vocab_end_index
@@ -2207,7 +2281,13 @@ def _qfnmx_gdn_conv(x, w, conv_state, idx, L, KD, dil):
         return None
     try:
         if st["lib"] is None:
-            lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_gdn_conv.so")
+            from sglang.srt.hardware_backend.musa.musa_arch import resolve_musa_so
+
+            so_path = resolve_musa_so("libqfnmx_gdn_conv.so")
+            if not so_path:
+                st["bad"] = True
+                return None
+            lib = ctypes.CDLL(so_path)
             U, I32 = ctypes.c_uint64, ctypes.c_int32
             lib.qfnmx_gdn_conv_run.restype = ctypes.c_int
             lib.qfnmx_gdn_conv_run.argtypes = [U, U, U, U, U, U, I32, I32, I32, I32, I32]
@@ -3359,6 +3439,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         prefix: str = "",
         language_model_cls=Qwen4ExpVLModel,
     ) -> None:
+        if os.environ.get("XIAOTU_SKIP_VISION", "0") == "1":
+            config.language_model_only = True
         super().__init__(config, quant_config, prefix, language_model_cls)
         rope_config = getattr(self.config, "rope_parameters", None) or getattr(
             self.config, "rope_scaling", {}
@@ -3438,6 +3520,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             ("gate_up_proj", "up_proj", 1),
             # Checkpoints use the qwen3.5 head-first in_proj layout,
             # matching Qwen3_5GatedDeltaNet's forward, not qwen3-next's group-first.
+            ("in_proj_qkvzba.", "in_proj_qkv.", (0, 1, 2)),
+            ("in_proj_qkvzba.", "in_proj_z.", 3),
+            ("in_proj_qkvzba.", "in_proj_b.", 4),
+            ("in_proj_qkvzba.", "in_proj_a.", 5),
             ("in_proj_qkvz.", "in_proj_qkv.", (0, 1, 2)),
             ("in_proj_qkvz.", "in_proj_z.", 3),
             ("in_proj_ba.", "in_proj_b.", 0),
@@ -3661,7 +3747,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 continue
             if "mtp" in name:
                 continue
-            if "visual" in name and getattr(self, "language_model_only", True):
+            if "visual" in name and (
+                getattr(self, "language_model_only", True)
+                or os.environ.get("XIAOTU_SKIP_VISION", "0") == "1"
+            ):
                 skipped_visual_count += 1
                 continue
             if "language_model" in name:
@@ -4090,7 +4179,11 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         )
 
 
-EntryClass = [Qwen4ExpForConditionalGeneration]
+class Qwen4MoeForConditionalGeneration(Qwen4ExpForConditionalGeneration):
+    """Alias for Qwen4-MoE checkpoints declaring architectures=["Qwen4MoeForConditionalGeneration"]."""
+
+
+EntryClass = [Qwen4ExpForConditionalGeneration, Qwen4MoeForConditionalGeneration]
 
 
 # ===================== QFNMX_PROF_HOOK =====================

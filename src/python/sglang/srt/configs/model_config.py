@@ -1229,7 +1229,15 @@ class ModelConfig:
                 for layer_info in quantized_layers.values()
                 if isinstance(layer_info, dict)
             )
-            if has_modelopt_nvfp4_layers:
+            config_groups = json_quant_configs.get("config_groups") or {}
+            has_group_nvfp4 = any(
+                isinstance(grp, dict)
+                and isinstance(grp.get("weights"), dict)
+                and str(grp["weights"].get("type", "")).lower() == "float"
+                and grp["weights"].get("num_bits") == 4
+                for grp in config_groups.values()
+            )
+            if has_modelopt_nvfp4_layers or has_group_nvfp4:
                 return {"quant_method": "modelopt_mixed", "quant_algo": quant_algo}
             # QFNMX_USE_MIXED: ModelOpt MIXED_PRECISION 是逐层量化，
             # 必须按 quantized_layers 判定；非列表层保持 bf16

@@ -71,8 +71,10 @@ def _get_best_config(total_q: int):
         return (32, 4, 2)
     from sglang.srt.environ import envs
     from sglang.srt.utils import is_sm120
+    from sglang.srt.utils.common import is_musa
 
-    if "MTT" in torch.cuda.get_device_name(0):
+    _is_musa = is_musa()
+    if _is_musa or "MTT" in torch.cuda.get_device_name(0):
         table = _MUSA_CONFIGS
     elif is_sm120():
         table = _SM120_CONFIGS
@@ -84,6 +86,12 @@ def _get_best_config(total_q: int):
     # One warp has nowhere to put the head_dim-deep QK reduction, so it serialises it.
     if cfg[1] == 1 and envs.SGLANG_QSA_PREFILL_MULTI_WARP.get():
         cfg = _MULTI_WARP_CONFIG
+    if _is_musa:
+        from sglang.srt.hardware_backend.musa.musa_arch import musa_max_triton_num_warps
+
+        max_w = musa_max_triton_num_warps()
+        if cfg[1] > max_w:
+            cfg = (cfg[0], max_w, cfg[2])
     return cfg
 
 

@@ -170,6 +170,10 @@ class QSAIndexer(MultiPlatformOp):
 
     def _use_fused_prep(self, tensor: torch.Tensor) -> bool:
         """Whether the fused indexer-prep kernels support this configuration."""
+        from sglang.srt.utils.common import is_musa
+
+        if is_musa():
+            return False
         return (
             tensor.is_cuda
             and tensor.dtype in (torch.bfloat16, torch.float16)
@@ -668,7 +672,7 @@ class QSAIndexer(MultiPlatformOp):
             fold_sort = envs.SGLANG_QSA_SORT_TOPK.get()
             import os as _os_st
             _topk1 = _os_st.environ.get("QFNMX_QSA_TOPK1", "1") == "1"
-            if _topk1 and logits.shape[0] == 1:
+            if _topk1 and logits.shape[0] == 1 and logits.shape[-1] <= 4096:
                 # 自研单行 top-k（capture-safe：输出预分配、长度读设备张量）。
                 # MUSA 实测 fast_topk(512/1024) 218 µs → 本实现 31 µs。
                 from sglang.srt.layers.attention.qsa.qfnmx_topk import (

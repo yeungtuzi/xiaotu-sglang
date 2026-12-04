@@ -37,6 +37,7 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
+from sglang.srt.utils import is_musa
 
 
 @lru_cache(None)
@@ -161,7 +162,9 @@ def _qfnmx_hc_inject(normed_residual, block_inject_weight, hc):
         return None
     try:
         if st["lib"] is None:
-            lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_hc.so")
+            from sglang.srt.hardware_backend.musa.musa_arch import resolve_musa_so
+
+            lib = ctypes.CDLL(resolve_musa_so("libqfnmx_hc.so"))
             lib.qfnmx_hc_inject_run.restype = ctypes.c_int
             lib.qfnmx_hc_inject_run.argtypes = [ctypes.c_uint64] * 4 + [ctypes.c_int] * 2
             st["lib"] = lib
@@ -261,7 +264,9 @@ def _qfnmx_hc_down(normed_input, w_down, out_dim):
         return None
     try:
         if st["lib"] is None:
-            lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_hc.so")
+            from sglang.srt.hardware_backend.musa.musa_arch import resolve_musa_so
+
+            lib = ctypes.CDLL(resolve_musa_so("libqfnmx_hc.so"))
             lib.qfnmx_hc_down_r1b_run.restype = ctypes.c_int
             lib.qfnmx_hc_down_r1b_run.argtypes = [ctypes.c_uint64] * 4 + [ctypes.c_int] * 2
             st["lib"] = lib
@@ -643,10 +648,11 @@ class GatedResidual(HyperConnectionBase):
             a = 2 * torch.sigmoid(gate_in / hc)
             return (R + block_output.unsqueeze(-2) * a.unsqueeze(-1)).flatten(-2)
 
-        self._mix_compute = torch.compile(_mix_compute)
-        self._combine_compute = torch.compile(_combine_compute)
-        self._mix_folded = torch.compile(_mix_folded)
-        self._combine_folded = torch.compile(_combine_folded)
+        _compile = (lambda fn: fn) if is_musa() else torch.compile
+        self._mix_compute = _compile(_mix_compute)
+        self._combine_compute = _compile(_combine_compute)
+        self._mix_folded = _compile(_mix_folded)
+        self._combine_folded = _compile(_combine_folded)
 
     def _ensure_fold_weights(self) -> None:
         # First eager call (weights are loaded before any forward), so folding

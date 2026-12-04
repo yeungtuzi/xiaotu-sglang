@@ -172,11 +172,30 @@ class Qwen4ExpConfig(PretrainedConfig):
         super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)
 
 
+class Qwen4MoeVisionConfig(Qwen4ExpVisionConfig):
+    model_type = "qwen4_moe_vision"
+
+
+class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
+    model_type = "qwen4_moe_text"
+
+
+class Qwen4MoeConfig(Qwen4ExpConfig):
+    model_type = "qwen4_moe"
+    sub_configs = {
+        "vision_config": Qwen4MoeVisionConfig,
+        "text_config": Qwen4MoeTextConfig,
+    }
+
+
 # QFNMX 移植：向 transformers 注册 qwen4 自定义 config（否则 AutoConfig 不识别 model_type）
 try:
     from transformers import AutoConfig as _AutoConfig
 
     _AutoConfig.register("qwen4_exp", Qwen4ExpConfig, exist_ok=True)
     _AutoConfig.register("qwen4_exp_text", Qwen4ExpTextConfig, exist_ok=True)
+    _AutoConfig.register("qwen4_moe", Qwen4MoeConfig, exist_ok=True)
+    _AutoConfig.register("qwen4_moe_text", Qwen4MoeTextConfig, exist_ok=True)
+    _AutoConfig.register("qwen4_moe_vision", Qwen4MoeVisionConfig, exist_ok=True)
 except Exception as _e:  # pragma: no cover
     print(f"[QFNMX] AutoConfig.register failed: {_e}", flush=True)

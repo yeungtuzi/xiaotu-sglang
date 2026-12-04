@@ -290,7 +290,9 @@ def _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, scale, layer_id=-1):
         if TOPK > 4096 or KV <= 0 or QH % KV != 0:
             return None
         if st["lib"] is None:
-            lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_qsa2.so")
+            from sglang.srt.hardware_backend.musa.musa_arch import resolve_musa_so
+
+            lib = ctypes.CDLL(resolve_musa_so("libqfnmx_qsa2.so"))
             U, I32, F = ctypes.c_uint64, ctypes.c_int32, ctypes.c_float
             lib.qfnmx_qsa2_run.restype = ctypes.c_int
             lib.qfnmx_qsa2_run.argtypes = [U, U, U, U, U, U, U, I32, I32, I32, I32, I32, F, I32]
@@ -321,7 +323,9 @@ def _qfnmx_qsa_fast(q, k_buffer, v_buffer, slots, scale, layer_id=-1):
             if _lib2 is None:
                 import ctypes as _ct
 
-                _lib2 = _ct.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_empty.so")
+                from sglang.srt.hardware_backend.musa.musa_arch import resolve_musa_so
+
+                _lib2 = _ct.CDLL(resolve_musa_so("libqfnmx_empty.so"))
                 _lib2.qfnmx_tiny_run.restype = _ct.c_int
                 _lib2.qfnmx_tiny_run.argtypes = [
                     _ct.c_uint64, _ct.c_uint64, _ct.c_int32, _ct.c_int32
