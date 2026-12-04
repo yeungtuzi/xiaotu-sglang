@@ -2552,31 +2552,28 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
     def __init__(self, quant_config: ModelOptFp4Config):
         self.quant_config = quant_config
         self._use_musa_nvfp4 = is_musa()
-        moe_runner_backend = get_moe_runner_backend()
-        self._lora_marlin = moe_runner_backend.is_lora_marlin()
-        if moe_runner_backend.is_lora() and not self._lora_marlin:
-            raise ValueError(
-                "NVFP4 MoE LoRA requires --moe-runner-backend lora_marlin."
-            )
-        if (moe_runner_backend.is_auto() or moe_runner_backend.is_lora()) and is_cuda():
-            capability = get_device_capability()
-            use_marlin_fallback = (8, 0) <= capability < (10, 0)
-        else:
-            use_marlin_fallback = moe_runner_backend.is_marlin()
-        if (
-            not get_platform().is_blackwell
-            and not use_marlin_fallback
-            and not self._use_musa_nvfp4
-        ):
-            raise ValueError(
-                "Current platform does not support NVFP4"
-                " quantization with the selected MoE backend. Please use "
-                "Blackwell and above, or use moe_runner_backend=marlin on SM80+."
-            )
         if self._use_musa_nvfp4:
+            self._lora_marlin = False
             self.enable_flashinfer_trtllm_moe = False
             self.use_flashinfer_trtllm_weight_layout = False
         else:
+            moe_runner_backend = get_moe_runner_backend()
+            self._lora_marlin = moe_runner_backend.is_lora_marlin()
+            if moe_runner_backend.is_lora() and not self._lora_marlin:
+                raise ValueError(
+                    "NVFP4 MoE LoRA requires --moe-runner-backend lora_marlin."
+                )
+            if (moe_runner_backend.is_auto() or moe_runner_backend.is_lora()) and is_cuda():
+                capability = get_device_capability()
+                use_marlin_fallback = (8, 0) <= capability < (10, 0)
+            else:
+                use_marlin_fallback = moe_runner_backend.is_marlin()
+            if not get_platform().is_blackwell and not use_marlin_fallback:
+                raise ValueError(
+                    "Current platform does not support NVFP4"
+                    " quantization with the selected MoE backend. Please use "
+                    "Blackwell and above, or use moe_runner_backend=marlin on SM80+."
+                )
             self.enable_flashinfer_trtllm_moe = (
                 get_moe_runner_backend().is_flashinfer_trtllm()
                 or get_moe_runner_backend().is_flashinfer_trtllm_routed()
@@ -2708,7 +2705,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
             scale_weight_loader = _musa_scale_weight_loader
         moe_runner_backend = get_moe_runner_backend()
-        if moe_runner_backend.is_flashinfer_megamoe():
+        if not self._use_musa_nvfp4 and moe_runner_backend.is_flashinfer_megamoe():
             from sglang.srt.layers.moe.flashinfer_megamoe import (
                 make_nvfp4_megamoe_weight_loader,
             )
@@ -3683,7 +3680,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         layer: FusedMoE,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
-        if layer._mega_moe_nvfp4:
+        if getattr(layer, "_mega_moe_nvfp4", False):
             raise RuntimeError(
                 "NVFP4 MegaMoE experts cannot fall back to the fused MoE path; "
                 "the model block must route every forward through "

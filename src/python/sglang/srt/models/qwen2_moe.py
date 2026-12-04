@@ -269,6 +269,12 @@ def _qfnmx_moe_fast(hidden_states, experts, topk_output):
     s2 = getattr(experts, "w2_weight_scale", None)
     if w13 is None or s13 is None or w2 is None or s2 is None:
         return None
+    if (
+        getattr(experts, "w13_weight_scale_2", None) is not None
+        or type(getattr(experts, "quant_method", None)).__name__
+        == "ModelOptNvFp4FusedMoEMethod"
+    ):
+        return None
     if w13.dtype not in (torch.uint8, torch.int8) or w2.dtype not in (torch.uint8, torch.int8):
         return None
     ids = getattr(topk_output, "topk_ids", None)
