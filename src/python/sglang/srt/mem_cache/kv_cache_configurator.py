@@ -806,6 +806,10 @@ class KVCacheConfigurator:
                 self.server_args.enable_gdn_replayssm_spec
                 and self.hybrid_gdn_config is not None
             ),
+            # QFNMX_HYBRID_REQ_PLE: wire PLE short-conv & n-gram pools on main hybrid pool
+            **self._qfnmx_ple_pool_kwargs(),
+            ple_ngram_size=_qfnmx_hf_get(self.model_config, "ngram_size"),
+            ple_ngram_eos_token_id=_qfnmx_hf_get(self.model_config, "eos_token_id"),
         )
         return req_to_token_pool
 

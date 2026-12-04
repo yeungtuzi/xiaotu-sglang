@@ -849,7 +849,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             is_layer_sparse = False
             is_previous_layer_sparse = False
             is_next_layer_sparse = False
-        elif config.model_type in ("qwen3_5_moe_text", "qwen4_exp_text"):
+        elif config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES:
             self.mlp = Qwen2MoeSparseMoeBlock(
                 layer_id=layer_id,
                 config=config,
@@ -1259,7 +1259,7 @@ class Qwen3_5ForCausalLM(nn.Module):
         # Auto-disable fusion when the checkpoint can't fuse (e.g. MXFP4 Qwen3.5)
         # so the model still gets the #25885 multi-streaming path. ROCm-only.
         if (
-            config.model_type in ("qwen3_5_moe_text", "qwen4_exp_text")
+            config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
             and not get_server_args().disable_shared_experts_fusion
             and not can_fuse_shared_expert(config, quant_config)
         ):

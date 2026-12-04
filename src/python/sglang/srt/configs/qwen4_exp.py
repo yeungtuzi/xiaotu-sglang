@@ -175,9 +175,15 @@ class Qwen4ExpConfig(PretrainedConfig):
 class Qwen4MoeVisionConfig(Qwen4ExpVisionConfig):
     model_type = "qwen4_moe_vision"
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
 
 class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
     model_type = "qwen4_moe_text"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
 
 
 class Qwen4MoeConfig(Qwen4ExpConfig):
@@ -186,6 +192,9 @@ class Qwen4MoeConfig(Qwen4ExpConfig):
         "vision_config": Qwen4MoeVisionConfig,
         "text_config": Qwen4MoeTextConfig,
     }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
 
 
 # QFNMX 移植：向 transformers 注册 qwen4 自定义 config（否则 AutoConfig 不识别 model_type）
