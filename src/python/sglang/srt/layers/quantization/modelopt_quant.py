@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import copy
+import ctypes
 import logging
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import regex as re
 import torch
+import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
@@ -70,7 +72,7 @@ from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import alias_or_bind_derived_param, copy_or_rebind_param
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import get_exec, get_platform
-from sglang.srt.utils.common import round_up
+from sglang.srt.utils.common import is_musa, round_up
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.device import get_device_capability, is_cuda
 from sglang.srt.utils.patch_torch import register_fake_if_exists
@@ -82,6 +84,43 @@ if TYPE_CHECKING:
         StandardDispatchOutput,
     )
     from sglang.srt.models.utils import WeightsMapper
+
+
+_MUSA_NVFP4_MOE_STATE: Dict[str, Any] = {
+    "lib": None,
+    "act_buf": {},
+    "w13_scratch": {},
+    "w2_scratch": {},
+}
+
+
+def _get_musa_nvfp4_moe_lib():
+    lib = _MUSA_NVFP4_MOE_STATE["lib"]
+    if lib is None:
+        from sglang.srt.hardware_backend.musa.musa_arch import resolve_musa_so
+
+        so_path = resolve_musa_so("libmusa_nvfp4_moe.so")
+        if not so_path:
+            raise RuntimeError(
+                "libmusa_nvfp4_moe.so not found via resolve_musa_so; build with build_musa_so.sh"
+            )
+        lib = ctypes.CDLL(so_path)
+        lib.musa_nvfp4_moe_forward.argtypes = [ctypes.c_uint64] * 12 + [
+            ctypes.c_int
+        ] * 6
+        lib.musa_nvfp4_moe_forward.restype = ctypes.c_int
+        lib.musa_nvfp4_dequant_mat.argtypes = [
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_float,
+            ctypes.c_uint64,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        lib.musa_nvfp4_dequant_mat.restype = ctypes.c_int
+        _MUSA_NVFP4_MOE_STATE["lib"] = lib
+    return lib
 
 
 def _make_per_tensor_scale_parameter(
@@ -906,6 +945,33 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             raise ValueError(
                 "ModelOptMixedPrecisionConfig only supports MIXED_PRECISION checkpoints."
             )
+        if not quantized_layers and isinstance(config.get("config_groups"), dict):
+            synthesized: Dict[str, Dict[str, Any]] = {}
+            for grp in config["config_groups"].values():
+                if not isinstance(grp, dict):
+                    continue
+                w_cfg = (
+                    grp.get("weights")
+                    if isinstance(grp.get("weights"), dict)
+                    else grp
+                )
+                w_type = str(w_cfg.get("type", "")).lower()
+                n_bits = w_cfg.get("num_bits")
+                if w_type == "float" and n_bits == 4:
+                    entry: Dict[str, Any] = {
+                        "quant_algo": "NVFP4",
+                        "group_size": int(w_cfg.get("group_size", 16)),
+                    }
+                elif w_type == "float" and n_bits == 8:
+                    entry = {"quant_algo": "FP8"}
+                    if w_cfg.get("group_size") is not None:
+                        entry["group_size"] = int(w_cfg["group_size"])
+                else:
+                    continue
+                for target in grp.get("targets") or []:
+                    if isinstance(target, str):
+                        synthesized[target] = dict(entry)
+            quantized_layers = synthesized
         if not quantized_layers:
             raise ValueError(
                 "MIXED_PRECISION quantization requires a non-empty quantized_layers map."
@@ -1457,6 +1523,10 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
+        if self._use_musa_nvfp4:
+            self._moe_runner_backend = MoeRunnerBackend.TRITON
+            self.runner = None
+            return
         moe_runner_backend = get_moe_runner_backend()
         if moe_runner_backend.is_flashinfer_cutlass():
             import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass  # noqa: F401
@@ -2481,6 +2551,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
     def __init__(self, quant_config: ModelOptFp4Config):
         self.quant_config = quant_config
+        self._use_musa_nvfp4 = is_musa()
         moe_runner_backend = get_moe_runner_backend()
         self._lora_marlin = moe_runner_backend.is_lora_marlin()
         if moe_runner_backend.is_lora() and not self._lora_marlin:
@@ -2492,21 +2563,30 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             use_marlin_fallback = (8, 0) <= capability < (10, 0)
         else:
             use_marlin_fallback = moe_runner_backend.is_marlin()
-        if not get_platform().is_blackwell and not use_marlin_fallback:
+        if (
+            not get_platform().is_blackwell
+            and not use_marlin_fallback
+            and not self._use_musa_nvfp4
+        ):
             raise ValueError(
                 "Current platform does not support NVFP4"
                 " quantization with the selected MoE backend. Please use "
                 "Blackwell and above, or use moe_runner_backend=marlin on SM80+."
             )
-        self.enable_flashinfer_trtllm_moe = (
-            get_moe_runner_backend().is_flashinfer_trtllm()
-            or get_moe_runner_backend().is_flashinfer_trtllm_routed()
-        )
-        # MegaMoE consumes canonical W13 directly, regardless of the nominal
-        # runner.
-        self.use_flashinfer_trtllm_weight_layout = (
-            self.enable_flashinfer_trtllm_moe and not get_moe_a2a_backend().is_megamoe()
-        )
+        if self._use_musa_nvfp4:
+            self.enable_flashinfer_trtllm_moe = False
+            self.use_flashinfer_trtllm_weight_layout = False
+        else:
+            self.enable_flashinfer_trtllm_moe = (
+                get_moe_runner_backend().is_flashinfer_trtllm()
+                or get_moe_runner_backend().is_flashinfer_trtllm_routed()
+            )
+            # MegaMoE consumes canonical W13 directly, regardless of the nominal
+            # runner.
+            self.use_flashinfer_trtllm_weight_layout = (
+                self.enable_flashinfer_trtllm_moe
+                and not get_moe_a2a_backend().is_megamoe()
+            )
         self._cache_permute_indices = {}
 
     @property
@@ -2606,10 +2686,27 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         layer.quant_config = self.quant_config
 
         weight_dtype = torch.uint8
-        weight_scale_dtype = torch.float8_e4m3fn
+        weight_scale_dtype = (
+            torch.uint8 if self._use_musa_nvfp4 else torch.float8_e4m3fn
+        )
         weight_loader = self.prepare_weight_loader(
             layer, extra_weight_attrs.get("weight_loader")
         )
+        scale_weight_loader = weight_loader
+        if self._use_musa_nvfp4:
+            def _musa_scale_weight_loader(param, loaded_weight, *args, **kwargs):
+                if (
+                    loaded_weight.dtype == torch.float8_e4m3fn
+                    and param.dtype == torch.uint8
+                ):
+                    loaded_weight = loaded_weight.view(torch.uint8)
+                elif param.dtype == torch.uint8 and loaded_weight.dtype != torch.uint8:
+                    loaded_weight = loaded_weight.to(torch.float8_e4m3fn).view(
+                        torch.uint8
+                    )
+                return weight_loader(param, loaded_weight, *args, **kwargs)
+
+            scale_weight_loader = _musa_scale_weight_loader
         moe_runner_backend = get_moe_runner_backend()
         if moe_runner_backend.is_flashinfer_megamoe():
             from sglang.srt.layers.moe.flashinfer_megamoe import (
@@ -2658,14 +2755,15 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             ),
             input_dim=1,
             output_dim=2,
-            weight_loader=weight_loader,
+            weight_loader=scale_weight_loader,
         )
         layer.register_parameter("w13_weight_scale", w13_weight_scale)
 
         # AUTO is resolved later in create_moe_runner(); process_weights_after_loading()
         # rebinds the swizzled scales for every backend that reads them.
         skip_swizzled_blockscales = (
-            self.enable_flashinfer_trtllm_moe
+            self._use_musa_nvfp4
+            or self.enable_flashinfer_trtllm_moe
             or moe_runner_backend.is_flashinfer_megamoe()
             or moe_runner_backend.is_marlin()
             or moe_runner_backend.is_lora_marlin()
@@ -2687,7 +2785,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             ),
             input_dim=1,
             output_dim=2,
-            weight_loader=weight_loader,
+            weight_loader=scale_weight_loader,
         )
         layer.register_parameter("w2_weight_scale", w2_weight_scale)
 
@@ -2927,6 +3025,32 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 layer.w13_weight_scale.data, up_first=up_first
             )
             layer._w13_deinterleaved = True
+
+        if self._use_musa_nvfp4:
+            layer.w13_weight.data = layer.w13_weight.data.contiguous()
+            layer.w2_weight.data = layer.w2_weight.data.contiguous()
+            w13_sc = layer.w13_weight_scale.data
+            if w13_sc.dtype != torch.uint8:
+                w13_sc = w13_sc.view(torch.uint8)
+            layer.w13_weight_scale.data = w13_sc.contiguous()
+            w2_sc = layer.w2_weight_scale.data
+            if w2_sc.dtype != torch.uint8:
+                w2_sc = w2_sc.view(torch.uint8)
+            layer.w2_weight_scale.data = w2_sc.contiguous()
+            gs13 = layer.w13_weight_scale_2.data.to(torch.float32)
+            if gs13.dim() == 1:
+                gs13 = gs13.unsqueeze(-1).expand(-1, 2).contiguous()
+            elif gs13.dim() == 2 and gs13.shape[1] == 1:
+                gs13 = gs13.expand(-1, 2).contiguous()
+            layer.w13_weight_scale_2.data = gs13.contiguous()
+            layer.w2_weight_scale_2.data = (
+                layer.w2_weight_scale_2.data.to(torch.float32)
+                .reshape(-1)
+                .contiguous()
+            )
+            layer._musa_gs13_list = layer.w13_weight_scale_2.data.detach().cpu().tolist()
+            layer._musa_gs2_list = layer.w2_weight_scale_2.data.detach().cpu().tolist()
+            return
 
         if get_moe_a2a_backend().is_megamoe():
             self._build_mega_moe_weights(layer)
@@ -3316,6 +3440,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
+        if self._use_musa_nvfp4:
+            self._moe_runner_backend = MoeRunnerBackend.TRITON
+            self.runner = None
+            return
         moe_runner_backend = get_moe_runner_backend()
 
         if moe_runner_backend.is_auto():
@@ -3393,6 +3521,163 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             global_num_experts=global_num_experts,
         )
 
+    def _apply_musa_nvfp4(
+        self,
+        layer: torch.nn.Module,
+        dispatch_output: StandardDispatchOutput,
+    ) -> CombineInput:
+        from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+        x = dispatch_output.hidden_states
+        if x.numel() == 0 or x.shape[0] == 0:
+            return StandardCombineInput(hidden_states=torch.empty_like(x))
+
+        if x.dtype != torch.bfloat16 or not x.is_contiguous():
+            x = x.to(torch.bfloat16).contiguous()
+
+        topk_output = dispatch_output.topk_output
+        topk_ids = topk_output.topk_ids
+        topk_weights = topk_output.topk_weights
+        if topk_ids.dtype not in (torch.int32, torch.int64):
+            topk_ids = topk_ids.to(torch.int32)
+        if not topk_ids.is_contiguous():
+            topk_ids = topk_ids.contiguous()
+        if topk_weights.dtype not in (torch.float32, torch.bfloat16):
+            topk_weights = topk_weights.to(torch.float32)
+        if not topk_weights.is_contiguous():
+            topk_weights = topk_weights.contiguous()
+
+        if (
+            not getattr(layer, "should_fuse_routed_scaling_factor_in_topk", True)
+            and (getattr(layer, "routed_scaling_factor", 1.0) or 1.0) != 1.0
+        ):
+            topk_weights = (topk_weights * float(layer.routed_scaling_factor)).contiguous()
+
+        M, H = int(x.shape[0]), int(x.shape[1])
+        I = int(layer.intermediate_size_per_partition)
+        topk = int(topk_ids.shape[1])
+        E = int(layer.w13_weight.shape[0])
+
+        w13_u8 = layer.w13_weight.data
+        s13_u8 = layer.w13_weight_scale.data
+        gs13_d = layer.w13_weight_scale_2.data
+        w2_u8 = layer.w2_weight.data
+        s2_u8 = layer.w2_weight_scale.data
+        gs2_d = layer.w2_weight_scale_2.data
+
+        lib = _get_musa_nvfp4_moe_lib()
+        cur_s = torch.musa.current_stream(x.device)
+        stream_ptr = int(getattr(cur_s, "musa_stream", getattr(cur_s, "cuda_stream", 0)))
+
+        if M <= 16:
+            buf_key = (x.device, I)
+            act_buf = _MUSA_NVFP4_MOE_STATE["act_buf"].get(buf_key)
+            need_rows = max(M * topk, 16 * topk)
+            if act_buf is None or act_buf.shape[0] < need_rows:
+                act_buf = torch.empty((need_rows, I), dtype=torch.float32, device=x.device)
+                _MUSA_NVFP4_MOE_STATE["act_buf"][buf_key] = act_buf
+            out = torch.empty((M, H), dtype=torch.bfloat16, device=x.device)
+            rc = lib.musa_nvfp4_moe_forward(
+                stream_ptr,
+                x.data_ptr(),
+                w13_u8.data_ptr(),
+                s13_u8.data_ptr(),
+                gs13_d.data_ptr(),
+                w2_u8.data_ptr(),
+                s2_u8.data_ptr(),
+                gs2_d.data_ptr(),
+                topk_ids.data_ptr(),
+                topk_weights.data_ptr(),
+                act_buf.data_ptr(),
+                out.data_ptr(),
+                M,
+                H,
+                I,
+                topk,
+                1 if topk_ids.dtype == torch.int64 else 0,
+                1 if topk_weights.dtype == torch.bfloat16 else 0,
+            )
+            if rc != 0:
+                raise RuntimeError(f"musa_nvfp4_moe_forward failed rc={rc}")
+            return StandardCombineInput(hidden_states=out)
+
+        # Prefill / batched path (M > 16): dequant active experts once to BF16 + torch.mm
+        sc_key = (x.device, H, I)
+        w13_bf16 = _MUSA_NVFP4_MOE_STATE["w13_scratch"].get(sc_key)
+        if w13_bf16 is None:
+            w13_bf16 = torch.empty((2 * I, H), dtype=torch.bfloat16, device=x.device)
+            _MUSA_NVFP4_MOE_STATE["w13_scratch"][sc_key] = w13_bf16
+        w2_bf16 = _MUSA_NVFP4_MOE_STATE["w2_scratch"].get(sc_key)
+        if w2_bf16 is None:
+            w2_bf16 = torch.empty((H, I), dtype=torch.bfloat16, device=x.device)
+            _MUSA_NVFP4_MOE_STATE["w2_scratch"][sc_key] = w2_bf16
+
+        gs13_list = getattr(layer, "_musa_gs13_list", None)
+        if gs13_list is None:
+            gs13_list = gs13_d.detach().cpu().tolist()
+            layer._musa_gs13_list = gs13_list
+        gs2_list = getattr(layer, "_musa_gs2_list", None)
+        if gs2_list is None:
+            gs2_list = gs2_d.detach().cpu().tolist()
+            layer._musa_gs2_list = gs2_list
+
+        out = torch.zeros((M, H), dtype=torch.bfloat16, device=x.device)
+        flat_ids = topk_ids.reshape(-1)
+        flat_wts = topk_weights.reshape(-1)
+        order = torch.argsort(flat_ids, stable=False)
+        sorted_ids = flat_ids[order]
+        uniq_e, counts = torch.unique_consecutive(sorted_ids, return_counts=True)
+        tok_order = torch.div(order, topk, rounding_mode="floor")
+        wt_sorted = flat_wts[order]
+
+        off = 0
+        for e, cnt in zip(uniq_e.tolist(), counts.tolist()):
+            slot_tok = tok_order[off : off + cnt]
+            slot_wt = wt_sorted[off : off + cnt]
+            off += cnt
+            if e < 0 or e >= E or cnt == 0:
+                continue
+
+            rc1 = lib.musa_nvfp4_dequant_mat(
+                stream_ptr,
+                w13_u8[e, :I].data_ptr(),
+                s13_u8[e, :I].data_ptr(),
+                float(gs13_list[e][0]),
+                w13_bf16[:I].data_ptr(),
+                I,
+                H,
+            )
+            rc2 = lib.musa_nvfp4_dequant_mat(
+                stream_ptr,
+                w13_u8[e, I:].data_ptr(),
+                s13_u8[e, I:].data_ptr(),
+                float(gs13_list[e][1]),
+                w13_bf16[I:].data_ptr(),
+                I,
+                H,
+            )
+            rc3 = lib.musa_nvfp4_dequant_mat(
+                stream_ptr,
+                w2_u8[e].data_ptr(),
+                s2_u8[e].data_ptr(),
+                float(gs2_list[e]),
+                w2_bf16.data_ptr(),
+                H,
+                I,
+            )
+            if rc1 != 0 or rc2 != 0 or rc3 != 0:
+                raise RuntimeError(
+                    f"musa_nvfp4_dequant_mat failed rc=({rc1}, {rc2}, {rc3})"
+                )
+
+            x_e = x[slot_tok]
+            gu = torch.mm(x_e, w13_bf16.t())
+            act = F.silu(gu[:, :I]) * gu[:, I:]
+            y_e = torch.mm(act, w2_bf16.t()) * slot_wt.unsqueeze(-1).to(torch.bfloat16)
+            out.index_add_(0, slot_tok, y_e)
+
+        return StandardCombineInput(hidden_states=out)
+
     def apply(
         self,
         layer: FusedMoE,
@@ -3404,6 +3689,13 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 "the model block must route every forward through "
                 "run_mega_routed_experts (check the MegaMoE token budget)."
             )
+        if self._use_musa_nvfp4:
+            activation = self.moe_runner_config.activation
+            if activation != "silu" or not layer.moe_runner_config.is_gated:
+                raise ValueError(
+                    f"MUSA NVFP4 MoE currently supports gated SiLU only, got {activation=}, is_gated={layer.moe_runner_config.is_gated}"
+                )
+            return self._apply_musa_nvfp4(layer, dispatch_output)
         # Note: dispatch_output may be a DeepEPLLDispatchOutput (no topk_output
         # attribute -- topk_ids/topk_weights live directly on the dispatch
         # tuple). Defer per-attribute access to the branches that actually

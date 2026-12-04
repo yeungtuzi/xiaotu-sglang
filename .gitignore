@@ -2,6 +2,7 @@
 build/dl/
 build/*.tgz
 build_m1000_so/
+build_musa_*_so/
 *.raw
 *.b64
 *.bak_*

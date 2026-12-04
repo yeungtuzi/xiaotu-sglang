@@ -12,6 +12,6 @@ else
     echo "[env_m1000] WARNING: /home/lf/sglang-m1000/env.sh not found" >&2
 fi
 
-export QFNMX_SO_DIR="${QFNMX_SO_DIR:-$XIAOTU_SGLANG_ROOT/build_m1000_so}"
+export QFNMX_SO_DIR="${QFNMX_SO_DIR:-$XIAOTU_SGLANG_ROOT/build_musa_mp_22_so}"
 export M1000_OFFLOAD_ARCH="${M1000_OFFLOAD_ARCH:-mp_22}"
 export MUSA_SHIM_DIR="${MUSA_SHIM_DIR:-/opt/musa-shim}"

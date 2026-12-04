@@ -24,7 +24,8 @@ def _topk1_kernel(
 ):
     offs = tl.arange(0, BLOCK_N)
     n = tl.load(len_ptr).to(tl.int32)
-    mask = offs < tl.minimum(n, N)
+    n_eff = tl.minimum(n, N)
+    mask = offs < n_eff
     x = tl.load(logits_ptr + offs, mask=mask, other=float("-inf"))
 
     # 直接在浮点上二分（比位变换简单，且 32 轮精度足够）
@@ -50,6 +51,7 @@ def _topk1_kernel(
     take = gt | (eq & (ord_eq <= need))
     rank = tl.cumsum(tl.where(take, 1, 0).to(tl.int32), axis=0) - 1
     tl.store(out_idx_ptr + rank, offs.to(tl.int32), mask=take)
+    tl.store(out_idx_ptr + offs, -1, mask=(offs >= n_eff) & (offs < K))
 
 
 def qfnmx_topk_single_row(
@@ -61,7 +63,7 @@ def qfnmx_topk_single_row(
 ) -> torch.Tensor:
     """logits [1, N] fp32；lengths [1] int32；out_idx [1, K] int32 预分配（会被全量写入）。"""
     n = int(logits.shape[-1])
-    block_n = triton.next_power_of_2(min(n, 4096))
+    block_n = triton.next_power_of_2(max(min(n, 4096), int(k)))
     _topk1_kernel[(1,)](
         logits, lengths, out_idx,
         n, int(k),
