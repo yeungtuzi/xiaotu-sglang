@@ -1,0 +1,332 @@
+<!-- ===== P7 巧思一 · 零分配图捕获 ===== -->
+<section class="slide" id="s7" data-title="零分配图捕获" data-section="DESIGN 01">
+  <div class="kicker anim"><span class="bar"></span>DESIGN 01 / 图捕获</div>
+  <h2 class="anim" style="--d:80">捕获期禁止分配<span class="thin">，就把分配从捕获期里移走。</span></h2>
+  <div class="duo" style="margin-top:34px">
+    <div class="anim" style="--d:200">
+      <h3 style="font-size:20px">逐项隔离实验的结论</h3>
+      <div class="table" style="margin-top:20px">
+        <div class="tr head" style="grid-template-columns:1.6fr .7fr">
+          <div>捕获体内操作</div><div>结果</div>
+        </div>
+        <div class="tr" style="grid-template-columns:1.6fr .7fr;--d:260"><div class="c1"><span class="mono">torch.empty(4)</span> ／ 4 MB</div><div class="bad">失败</div></div>
+        <div class="tr" style="grid-template-columns:1.6fr .7fr;--d:300"><div class="c1"><span class="mono">F.linear</span>／<span class="mono">addmm</span>／<span class="mono">rms_norm</span></div><div class="bad">失败</div></div>
+        <div class="tr" style="grid-template-columns:1.6fr .7fr;--d:340"><div class="c1"><span class="mono">F.embedding</span>／<span class="mono">topk</span>（C++ 内部分配）</div><div class="bad">失败</div></div>
+        <div class="tr" style="grid-template-columns:1.6fr .7fr;--d:380"><div class="c1">预热分配器缓存后再分配／侧流捕获</div><div class="bad">失败</div></div>
+        <div class="tr" style="grid-template-columns:1.6fr .7fr;--d:420"><div class="c1"><span class="mono">mm(out=)</span>／<span class="mono">copy_</span>／Triton 预分配输出</div><div class="ok">可用</div></div>
+      </div>
+      <div class="note">限制位于 C++ 层，Python 侧无任何开关；<span class="mono">musaMallocAsync</span> 后端在本版本明确未支持。</div>
+    </div>
+    <div class="anim" style="--d:300">
+      <h3 style="font-size:20px">三层补件</h3>
+      <div class="card" style="margin-top:20px">
+        <div class="idx">PYTHON 垫片 · 1,063 行</div>
+        <p>将 <span class="mono">empty／zeros／full／like／cat／stack／gather／linear／to</span> 等构造入口
+           在捕获态重定向至预分配竞技场；<span class="mono">F.embedding</span> 因自行调用
+           <span class="mono">musaMalloc</span> 而替换为 <span class="mono">index_select(out=)</span>。</p>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <div class="idx">C 侧分配器 · 79 行</div>
+        <p>捕获态自竞技场基址做 512 对齐 bump 分配，非捕获态经 <span class="mono">dlsym</span> 转发至
+           <span class="mono">musaMalloc</span>；落在竞技场区间的指针不回收。状态全部经环境变量传递，
+           以适配 <span class="mono">.so</span> 多实例不共享静态变量的事实。</p>
+      </div>
+      <div class="card cy" style="margin-top:16px">
+        <div class="idx">注入方式 · 13 行</div>
+        <p>经 <span class="mono">sitecustomize.py</span> 在解释器启动时安装，故调度器子进程同样生效；
+           竞技场延迟至首次捕获时建立，避免每个进程白占显存。</p>
+      </div>
+    </div>
+  </div>
+  <div class="big-nums anim" style="--d:480">
+    <div><div class="n">4.36 → 1.50<small> ms</small></div><div class="l">48 层合成算子链，eager → 图重放</div><div class="d">probe/gcap_poc.py · 发射受限链</div></div>
+    <div><div class="n">2.90<small>×</small></div><div class="l">同一链的图收益</div><div class="d">真实服务内 GPU 占用已 95%，图收益天花板 ≈5%</div></div>
+    <div><div class="n">1…256</div><div class="l">整图覆盖的并发档位</div><div class="d">eager 发射 17.7 µs／kernel vs 图内 1.4–1.5 µs</div></div>
+    <div><div class="n">695.6 → 578.7<small> 已修</small></div><div class="l">早期 <span class="mono">max-bs=192</span> 使 256 档回退 eager</div><div class="d">改为显式档位列表后单调上升</div></div>
+  </div>
+  <div class="src anim" style="--d:620">来源：<b>REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md</b>:1234-1246（隔离矩阵）·<b>:933-936</b>（图收益天花板）·
+    <b>patches/musa_graph_arena.py</b>:24-27,896-913 · <b>patches/musa_graph_alloc/*</b> · <b>README.md</b> §1.2 第 2 条</div>
+</section>
+
+<!-- ===== P8 挑战 · 归约延迟解剖 ===== -->
+<section class="slide" id="s8" data-title="归约延迟解剖" data-section="ANATOMY">
+  <div class="kicker cyan anim" style="--d:60"><span class="bar"></span>ANATOMY / 通信</div>
+  <h2 class="anim" style="--d:80">延迟与消息规模无关<span class="thin">：一次归约的 99.6% 是固定开销。</span></h2>
+  <div class="curve anim" style="--d:200">
+    <svg viewBox="0 0 1200 320" width="1200" height="320">
+      <line class="grid-l" x1="90" y1="30" x2="1130" y2="30"/>
+      <line class="grid-l" x1="90" y1="130" x2="1130" y2="130"/>
+      <line class="grid-l" x1="90" y1="230" x2="1130" y2="230"/>
+      <line class="axis" x1="90" y1="280" x2="1130" y2="280"/>
+      <line class="axis" x1="90" y1="30" x2="90" y2="280"/>
+      <text class="lab" x="78" y="34" text-anchor="end">60 µs</text>
+      <text class="lab" x="78" y="134" text-anchor="end">36 µs</text>
+      <text class="lab" x="78" y="234" text-anchor="end">12 µs</text>
+      <polyline class="ser s1 draw" style="--d:500" points="90,279.3 239,278.0 387,276.4 536,274.8 684,273.1 833,270.0 981,266.8 1130,261.6"/>
+      <polyline class="ser s2 draw" style="--d:300" points="90,95.6 239,90.7 387,83.9 536,78.5 684,111.3 833,57.0 981,99.6 1130,88.5"/>
+      <line x1="90" y1="179.2" x2="1130" y2="179.2" stroke="#FF4D6D" stroke-width="1" stroke-dasharray="4 6" opacity=".7"/>
+      <text class="lab" x="96" y="172" fill="#FF4D6D">拟合截距 a = 24.2 µs</text>
+      <text class="lab am" x="900" y="52">MCCL 2.30.4 · 每步 98 次实测均值</text>
+      <text class="lab" x="900" y="256">纯数据搬运（B = 31.1 GB/s）0.17 – 7.9 µs</text>
+      <text class="lab" x="90" y="300" text-anchor="middle">5 KB</text>
+      <text class="lab" x="387" y="300" text-anchor="middle">41 KB</text>
+      <text class="lab" x="684" y="300" text-anchor="middle">82 KB</text>
+      <text class="lab" x="981" y="300" text-anchor="middle">164 KB</text>
+      <text class="lab" x="1130" y="300" text-anchor="middle">240 KB</text>
+    </svg>
+  </div>
+  <div class="trio anim" style="--d:420">
+    <div class="card rd">
+      <div class="idx">每步次数</div>
+      <h3>98 次 ／ 147 次</h3>
+      <p>TP=4 图内单步连续 98 次归约（48 层，hidden 2560 BF16，单 token 张量 5,120 B）；
+         早期 TP=2 干净栈为每步 147 次约 5 KB。两数属不同栈，不可互换。</p>
+      <div class="foot">合计 <b>3.97–5.25 ms</b> 每步仅用于归约</div>
+    </div>
+    <div class="card rd">
+      <div class="idx">延迟─带宽分解</div>
+      <h3><span class="mono">t = a + bytes/B</span></h3>
+      <p>截距由 41.8 µs 降至 24.2 µs（换栈），而渐近带宽恒为 31.1 GB/s；
+         16 MB 归约耗时 563 µs 亦仅得 31 GB/s。</p>
+      <div class="foot">P2P 直拷 31.1–35.4 GB/s，本地 D2D <b>670.8 GB/s</b></div>
+    </div>
+    <div class="card rd">
+      <div class="idx">后果</div>
+      <h3>并行度倒挂</h3>
+      <p>归约开销使 TP=4 单流（33.48）反慢于 TP=2（35.81 tok/s）；
+         早期栈上关闭归约可得 26.98 vs 18.5 tok/s，通信占单步约 43%。</p>
+      <div class="foot">拓扑探测告警 <span class="mono">TOPO Detect Failed</span>，链路未被使用</div>
+    </div>
+  </div>
+  <div class="src anim" style="--d:640">来源：<b>MCCL_LSA_ALLREDUCE_VENDOR_REPORT_2026-12-03.md</b>:9,55-56,140-147 ·
+    <b>RESEARCH_MCCL_AR_2026-11-23.md</b>:34-37,95,414-426 · <b>HISTORY.md</b>:26-37 · <b>README.md</b> §1.2 第 3–4 条</div>
+</section>
+
+<!-- ===== P9 巧思二 · 对称窗口单发归约 ===== -->
+<section class="slide" id="s9" data-title="单发归约内核" data-section="DESIGN 02">
+  <div class="kicker anim"><span class="bar"></span>DESIGN 02 / 通信</div>
+  <h2 class="anim" style="--d:80">绕过协议栈<span class="thin">：一次内核启动内完成推送、栅栏与规约。</span></h2>
+  <div class="arch anim" style="--d:180">
+    <svg viewBox="0 0 1400 200" width="1400" height="200">
+      <defs>
+        <marker id="arwB2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" fill="#FFB020"/></marker>
+        <marker id="arwC2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" fill="#3BD6D0"/></marker>
+      </defs>
+      <rect class="box acc" x="0" y="20" width="420" height="150"/>
+      <text class="t" x="24" y="52">① Posted Push</text>
+      <text class="ts" x="24" y="80">本地 <tspan class="mono">uint4</tspan> 读入 → 经对称窗口直写所有对端</text>
+      <text class="ts" x="24" y="102">跳过自身 rank；标量尾由末 CTA 独占推送</text>
+      <text class="ta" x="24" y="134">每 CTA 256 线程 · 16 B／次 · 256 B 不交叠切片</text>
+      <rect class="box cya" x="490" y="20" width="420" height="150"/>
+      <text class="t" x="514" y="52">② 跨卡栅栏</text>
+      <text class="ts" x="514" y="80">per-CTA barrier，作用域 <tspan class="mono">acq_rel</tspan></text>
+      <text class="ts" x="514" y="102">宽网格档在栅栏前插入一次 <tspan class="mono">__threadfence_system()</tspan></text>
+      <text class="tc" x="514" y="134">双缓冲 slot 由设备端步数驱动，无需主机步号</text>
+      <rect class="box" x="980" y="20" width="420" height="150"/>
+      <text class="t" x="1004" y="52">③ 本地规约</text>
+      <text class="ts" x="1004" y="80">自身直读原始输入（不绕窗口）＋ 对端本地指针</text>
+      <text class="ts" x="1004" y="102">FP32 累加后 <tspan class="mono">__float2bfloat16_rn</tspan> 写回</text>
+      <text class="ts" x="1004" y="124">支持 <tspan class="mono">in == out</tspan> 原地归约</text>
+      <path class="flow am" marker-end="url(#arwB2)" d="M424 95 H 486"/>
+      <path class="flow cya" marker-end="url(#arwC2)" d="M914 95 H 976"/>
+    </svg>
+  </div>
+  <div class="chart anim" style="--d:300">
+    <div class="yline" style="bottom:25%"><span>15</span></div>
+    <div class="yline" style="bottom:50%"><span>30</span></div>
+    <div class="yline" style="bottom:75%"><span>45</span></div>
+    <div class="grp" style="left:6.25%"><div class="bar b1 grow-y" style="height:177px"><span class="v">44.24</span></div><div class="bar b2 grow-y" style="height:49px;--d:400"><span class="v">12.18</span></div><div class="g-label"><em>3.63×</em> · 5 KB</div></div>
+    <div class="grp" style="left:18.75%"><div class="bar b1 grow-y" style="height:182px"><span class="v">45.43</span></div><div class="bar b2 grow-y" style="height:57px;--d:440"><span class="v">14.29</span></div><div class="g-label"><em>3.18×</em> · 20 KB</div></div>
+    <div class="grp" style="left:31.25%"><div class="bar b1 grow-y" style="height:188px"><span class="v">47.07</span></div><div class="bar b2 grow-y" style="height:84px;--d:480"><span class="v">20.99</span></div><div class="g-label"><em>2.24×</em> · 41 KB</div></div>
+    <div class="grp" style="left:43.75%"><div class="bar b1 grow-y" style="height:193px"><span class="v">48.35</span></div><div class="bar b2 grow-y" style="height:86px;--d:520"><span class="v">21.43</span></div><div class="g-label"><em>2.26×</em> · 61 KB</div></div>
+    <div class="grp" style="left:56.25%"><div class="bar b1 grow-y" style="height:162px"><span class="v">40.48</span></div><div class="bar b2 grow-y" style="height:120px;--d:560"><span class="v">30.08</span></div><div class="g-label"><em>1.35×</em> · 82 KB</div></div>
+    <div class="grp" style="left:68.75%"><div class="bar b1 grow-y" style="height:214px"><span class="v">53.53</span></div><div class="bar b2 grow-y" style="height:132px;--d:600"><span class="v">32.92</span></div><div class="g-label"><em>1.63×</em> · 123 KB</div></div>
+    <div class="grp" style="left:81.25%"><div class="bar b1 grow-y" style="height:173px"><span class="v">43.30</span></div><div class="bar b2 grow-y" style="height:143px;--d:640"><span class="v">35.80</span></div><div class="g-label"><em>1.21×</em> · 164 KB</div></div>
+    <div class="grp" style="left:93.75%"><div class="bar b1 grow-y" style="height:184px"><span class="v">45.97</span></div><div class="bar b2 grow-y" style="height:149px;--d:680"><span class="v">37.18</span></div><div class="g-label"><em>1.24×</em> · 240 KB</div></div>
+  </div>
+  <div class="legend anim" style="--d:760">
+    <span><i class="b1"></i>MCCL 2.30.4（µs／次）</span>
+    <span><i class="b2"></i>自研 LSA 1-shot（µs／次）</span>
+    <span class="d">4 卡 · 图内 98 次连发实测 · 2 卡对应 8.96–24.07 µs（1.68×–2.93×）</span>
+  </div>
+  <div class="src anim" style="--d:840">来源：<b>MCCL_LSA_ALLREDUCE_VENDOR_REPORT_2026-12-03.md</b>:80-107,140-167 ·
+    <b>probe/qfnmx_lsa_ar.mu</b>:91-164,349-386 · <b>README.md</b> §1.2 第 4 条</div>
+</section>
+
+<!-- ===== P10 一条 cacheline 引发的竞态 ===== -->
+<section class="slide" id="s10" data-title="对齐竞态与修复" data-section="CORRECTNESS">
+  <div class="kicker anim"><span class="bar"></span>CORRECTNESS / 缺陷复盘</div>
+  <h2 class="anim" style="--d:80">错误只出现在非 4 倍数的长度上<span class="thin">：一条 256 B  cacheline 的伪共享。</span></h2>
+  <div class="duo anim" style="--d:200">
+    <div class="card rd">
+      <div class="idx">症状</div>
+      <h3>长度 13／17／31／33 才复现</h3>
+      <p>98 次连发出现非确定性误差，微基准 <span class="mono">max_abs = 2.25</span>；
+         端到端确定性检查在 5 次中错 1–5 次。长度是 4 的整数倍时从不复现——
+         这正是最容易通过抽查的隐蔽形态。</p>
+      <div class="foot">命中长度集合 <b>L = 13, 17, 31, 33</b> · 与 4 的倍数互补</div>
+    </div>
+    <div class="card rd">
+      <div class="idx">根因</div>
+      <h3>per-CTA 栅栏不约束相邻 CTA</h3>
+      <p>按 <span class="mono">uint4</span> 均分时，<span class="mono">L % 4 ≠ 0</span>
+         使相邻 CTA 的处理区间落入同一条 L2 cacheline；两者之间没有任何同步关系，
+         无序写回相互覆盖。</p>
+      <div class="foot">同族问题：宽网格下对端 posted store 偶发不可见</div>
+    </div>
+  </div>
+  <div class="eq anim" style="--d:340">
+    <span class="d">修复为三重硬约束：</span>
+    <span class="hl">入口指针 <span class="mono">(in|out) &amp; 255 ≠ 0 ⇒ 立即回退</span></span>
+    <span class="op">·</span>
+    <span class="hl">切片以 <span class="mono">16 × uint4 = 256 B</span> 为单位互不交叠</span>
+    <span class="op">·</span>
+    <span class="hl">标量尾归末 CTA 独占</span>
+    <span class="note2">宽网格档另在栅栏之前插入一次 <span class="mono">__threadfence_system()</span>：头文件显示
+      <span class="mono">thread_scope_system</span> 的 release fence 与 device scope 下沉到同一内建，故不能依赖其跨卡可见性。</span>
+  </div>
+  <div class="stats anim" style="--d:470">
+    <div class="stat g"><div class="n" data-count="70560" data-decimals="0">70,560</div><div class="l">连发压测次数</div><div class="d">burst · 含非对齐与标量尾用例</div></div>
+    <div class="stat g"><div class="n">0.000e+00</div><div class="l">最大绝对误差</div><div class="d">4 卡 34 项 ＋ 2 卡 34 项全 PASS</div></div>
+    <div class="stat g"><div class="n">0 / 9</div><div class="l">19 档长度重复差异</div><div class="d">L = 12…127，每档 10 轮</div></div>
+    <div class="stat a"><div class="n">0<small> 次</small></div><div class="l">运行期回退到 MCCL</div><div class="d">服务全程无 runtime fallback 日志</div></div>
+  </div>
+  <div class="conclusion anim" style="--d:600">
+    <b>判据沉淀：</b>对称窗口内核的正确性不能靠"平均看起来对"，必须把<em>切片边界</em>与
+    <em> cacheline 边界</em>的关系写成可断言的约束；同时任何跨卡可见性都要显式栅栏，
+    不能假定作用域限定语在厂商实现中已经生效。
+  </div>
+  <div class="src anim" style="--d:700">来源：<b>MCCL_LSA_ALLREDUCE_VENDOR_REPORT_2026-12-03.md</b>:113-128,205,227-253 ·
+    <b>probe/qfnmx_lsa_ar.mu</b>:80-116,349</div>
+</section>
+
+<!-- ===== P11 能力标定 ===== -->
+<section class="slide" id="s11" data-title="能力标定" data-section="CALIBRATION">
+  <div class="kicker cyan anim" style="--d:60"><span class="bar"></span>CALIBRATION / 算力与带宽</div>
+  <h2 class="anim" style="--d:80">先把硬件的真实上限量清楚<span class="thin">，再判断慢在哪一层。</span></h2>
+  <div class="table anim" style="--d:190">
+    <div class="tr head" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr">
+      <div>路径</div><div>实测</div><div>条件</div><div>证据级</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr;--d:240">
+      <div class="c1">FP8 峰值</div><div class="num">1,000 TFLOPS</div><div>MTT S5000 · <span class="mono">mp_31</span></div><div class="d">厂商标称</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr;--d:280">
+      <div class="c1">厂商 FP8 GEMM</div><div class="num hl">703 TFLOPS</div><div>4096³，20 次均值 · 达峰值 70%</div><div class="ok">实测</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr;--d:320">
+      <div class="c1">厂商 BF16 GEMM</div><div class="num">374–397</div><div>同形状对照</div><div class="ok">实测</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr;--d:360">
+      <div class="c1">BF16 GEMV 带宽</div><div class="num">1,278–1,297 GB/s</div><div>扣除约 35 µs 固定开销后接近满带宽</div><div class="ok">实测</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr;--d:400">
+      <div class="c1">Triton <span class="mono">tl.dot</span> FP8／BF16</div><div class="num">74 ／ 90–95</div><div><span class="mono">num_stages=1</span>；≥3 触发非法访存</div><div class="ok">实测</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr;--d:440">
+      <div class="c1">其是否使用张量指令</div><div class="num">是</div><div>目标码内 <span class="mono">sqmma</span> 出现 7 次，无 cvt／fma 回退</div><div class="hl2">反汇编</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr;--d:480">
+      <div class="c1">TileLang FP8</div><div class="num">194–305</div><div>同机同形状，操作数预转换</div><div class="ok">实测</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr;--d:520">
+      <div class="c1">图内／eager 发射开销</div><div class="num">1.4–1.5 ／ 3.7 ／ 17.7 µs</div><div>图内每算子 · eager C 循环 · eager Triton</div><div class="ok">实测</div>
+    </div>
+  </div>
+  <div class="caveat anim" style="--d:610">
+    <b>方法教训（原样保留）：</b>曾先假定平台缺少相应指令，据此写下查表解包实现，
+    再用该实现得到的低数字"证明"硬件弱——这是自证循环。纠正它靠的是一手证据：
+    源码、反汇编与带宽标定，而不是更快的实现或更强的直觉。
+  </div>
+  <div class="src anim" style="--d:700">来源：<b>AGENTS.md</b> §3 能力表 · §4 方法纪律 · <b>probe/asm_probe.py</b> · <b>probe/tdot_sweep.py</b> ·
+    <b>probe/fp8_orient.py</b> · <b>probe/fp8_bw.py</b> · <b>REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md</b>:1003,1023-1028,1008-1016</div>
+</section>
+
+<!-- ===== P12 巧思三 · MXFP4 通路 ===== -->
+<section class="slide" id="s12" data-title="MXFP4 通路" data-section="DESIGN 03">
+  <div class="kicker anim"><span class="bar"></span>DESIGN 03 / 数值通路</div>
+  <h2 class="anim" style="--d:80">把 4-bit 权重留在原处<span class="thin">，只在寄存器里把它变成 FP8。</span></h2>
+  <div class="duo anim" style="--d:180">
+    <div class="anim" style="--d:240">
+      <h3 style="font-size:20px">上游后端在 MUSA 上的可用性</h3>
+      <div class="table" style="margin-top:18px">
+        <div class="tr head" style="grid-template-columns:1.2fr 1.4fr .6fr"><div>后端</div><div>可用条件</div><div>本平台</div></div>
+        <div class="tr" style="grid-template-columns:1.2fr 1.4fr .6fr;--d:280"><div class="c1">flashinfer / deep_gemm</div><div>SM90／SM100 专用</div><div class="bad">不可用</div></div>
+        <div class="tr" style="grid-template-columns:1.2fr 1.4fr .6fr;--d:320"><div class="c1">marlin / aiter</div><div>CUDA kernel ／ ROCm</div><div class="bad">不可用</div></div>
+        <div class="tr" style="grid-template-columns:1.2fr 1.4fr .6fr;--d:360"><div class="c1">triton</div><div>可运行，但加载期 <span class="mono">del</span> 打包权重</div><div class="bad">不可直读</div></div>
+      </div>
+      <div class="note">展开成 BF16 后每卡需 120 GiB，实测 dummy 装载即 77.45／79.91 GiB ⇒ 必 OOM。
+        Triton 解包路线穷尽后停在 <span class="mono">192 GB/s</span> 的地板；TileLang 三条表述全部失败。</div>
+    </div>
+    <div class="anim" style="--d:320">
+      <h3 style="font-size:20px">无损论证</h3>
+      <div class="card" style="margin-top:18px">
+        <div class="idx">CODEC 关系</div>
+        <p>E2M1 的 16 个取值全部是 E4M3 的可精确表示值；乘子为 <span class="mono">2^(s−127)</span>，
+           只平移指数，不舍入。真实权重的 scale 落在 <span class="mono">{119…122}</span>，
+           值域 ±0.1875 全部处于规格化区间 ⇒ 对这一份检查点是真无损。</p>
+        <div class="foot">6,553,600 元素逐元素比对 <b>0 差异</b> · 13.1M 元素独立复测 <b>0 差异</b></div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <div class="idx">失效边界</div>
+        <p>无损成立的前提是指数落在查表覆盖区 <span class="mono">k ∈ [−16, 16]</span> 且不溢出 FP8 范围；
+           建表处一律带 <span class="mono">clamp(−448, 448)</span>。</p>
+      </div>
+    </div>
+  </div>
+  <div class="big-nums anim" style="--d:480">
+    <div><div class="n">2 KB</div><div class="l">每 CTA 共享内存查找表</div><div class="d"><span class="mono">float2 lut[256]</span>，一次解 2 个 nibble</div></div>
+    <div><div class="n">16 B ↔ 32 元素</div><div class="l">合并加载恰好覆盖一个 E8M0 块</div><div class="d"><span class="mono">uint4</span> × 32 lane = 512 B／warp</div></div>
+    <div><div class="n">&lt;&lt; 23</div><div class="l">E8M0 换为浮点乘子</div><div class="d">无查表、无 <span class="mono">exp2f</span></div></div>
+    <div><div class="n">537<small> GB/s</small></div><div class="l">模型带宽（T=6, K=6）</div><div class="d">Triton 解包地板 192 GB/s，约 2.8×</div></div>
+  </div>
+  <div class="src anim" style="--d:640">来源：<b>tools/csrc/mp31_mxfp4_moe.mu</b>:6,14-28,100-132,187-197 · <b>probe/fp8_expand.py</b>:5-66 ·
+    <b>REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md</b>:125-158,803,949 · <b>DECODE_HOT_EXPERTS_PLAN.md</b>:1714-1730,1867-1886</div>
+</section>
+
+<!-- ===== P13 MXFP4 收益与静默缺陷 ===== -->
+<section class="slide" id="s13" data-title="槽位翻倍与静默缺陷" data-section="DESIGN 03 / DEFECTS">
+  <div class="kicker anim"><span class="bar"></span>DESIGN 03 / 收益与缺陷</div>
+  <h2 class="anim" style="--d:80">同一份预算，两倍的槽位<span class="thin">——以及两个静默缺陷。</span></h2>
+  <div class="table anim" style="--d:180">
+    <div class="tr head" style="grid-template-columns:1.5fr 1fr 1fr .9fr 1.2fr">
+      <div>单专家常驻构成</div><div>FP8 展开</div><div>MXFP4 打包</div><div>比例</div><div>同预算槽位数</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1fr .9fr 1.2fr;--d:230">
+      <div class="c1">权重 <span class="mono">w13 ＋ w2</span></div><div class="num">33.6 MiB</div><div class="num">16.8 MiB</div><div class="num hl2">2.00×</div><div class="d">payload 精确减半</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1fr .9fr 1.2fr;--d:280">
+      <div class="c1">E8M0 分块因子</div><div class="num">1.06 MiB</div><div class="num">1.06 MiB</div><div class="d">1.00×</div><div class="d">scale 不压缩</div>
+    </div>
+    <div class="tr total" style="grid-template-columns:1.5fr 1fr 1fr .9fr 1.2fr;--d:330">
+      <div class="c1">合计</div><div class="num">34.80 MiB</div><div class="num hl">17.95 MiB</div><div class="num">1.94×</div>
+      <div class="num">640 → <span class="hl">1,280</span> 槽</div>
+    </div>
+  </div>
+  <div class="duo anim" style="--d:420">
+    <div class="card rd">
+      <div class="idx">缺陷一 · 提交 9623458</div>
+      <h3>43% 权重被静默读错</h3>
+      <p>检查点权重是<strong>有符号 int8</strong>，内核把原值当查表下标使用：约 43% 的字节为负，
+         于是读到表基址之外的内存。不崩溃时也只是数值错。</p>
+      <div class="foot">修复：<span class="mono">.view(uint8)</span> ＋ <span class="mono">&amp; 0xFF</span> ＋ 建表 <span class="mono">clamp</span></div>
+    </div>
+    <div class="card rd">
+      <div class="idx">缺陷二 · 提交 34f4528</div>
+      <h3>40 层专家输出静默全零</h3>
+      <p>加载后的分块因子是 <strong>float32</strong> 形态的 UE8M0，旧实现按小端取首字节，
+         结果恒为 <span class="mono">0x00</span>：权重被整体清零，无报错、无崩溃。</p>
+      <div class="foot">修复：抽 IEEE-754 指数字段 <span class="mono">(view(int32) &gt;&gt; 23) &amp; 0xFF</span></div>
+    </div>
+  </div>
+  <div class="conclusion anim" style="--d:560">
+    <b>两条判据。</b>其一，展开路径必须先与精确反量化对拍，误差应在
+    <em>1e−5</em> 量级；若出现 <em>1e−1</em> 或整层输出为 0，第一步查数据类型与下标偏移，
+    而不是怀疑厂商内核。其二，凡与 scale 相关的单测<strong>必须使用非常数 scale</strong>——
+    常数 scale 恰好让缺陷二通过了全部单测。
+  </div>
+  <div class="src anim" style="--d:680">来源：<b>MUSA_PERF_PITFALLS.md</b> §26.2–§26.3（:455-456,483-484）· <b>tools/qfnmx_cpu_moe.py</b>:612-623,1267,1284-1386 ·
+    <b>DECODE_HOT_EXPERTS_PLAN.md</b>:2000 · git <b>9623458</b>／<b>34f4528</b></div>
+</section>
