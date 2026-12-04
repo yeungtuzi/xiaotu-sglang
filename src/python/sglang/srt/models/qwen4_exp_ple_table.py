@@ -808,11 +808,25 @@ def allocate_ple_safetensors_table(
     # in the first seconds of serving; advise the whole range in once at
     # startup instead (measured 1.9-3.6 GiB/s: ~10-20 s for a 37 GiB table),
     # so the kernel faults through to pages the cache already holds.
-    for seg in table.segments:
-        try:
-            os.posix_fadvise(seg.fd, seg.file_off, seg.nbytes, os.POSIX_FADV_WILLNEED)
-        except OSError:
-            break
+    # On unified-memory MUSA SoCs (e.g., M1000 30 GiB), skip full-table WILLNEED
+    # so the 19 GiB PLE table does not flood the shared memory pool at startup.
+    skip_willneed = False
+    try:
+        from sglang.srt.hardware_backend.musa.musa_arch import get_musa_arch_profile
+        from sglang.srt.utils import is_musa
+
+        if is_musa() and get_musa_arch_profile().skip_ple_startup_willneed:
+            skip_willneed = True
+    except Exception:
+        pass
+    if not skip_willneed:
+        for seg in table.segments:
+            try:
+                os.posix_fadvise(
+                    seg.fd, seg.file_off, seg.nbytes, os.POSIX_FADV_WILLNEED
+                )
+            except OSError:
+                break
     logger.info(
         "PLE table: checkpoint-backed read-only mmap, %.1f GiB in %d segments "
         "over local rows [%d, %d) from %s",
@@ -909,6 +923,16 @@ def check_file_backend_supported(
     device_index: int = 0, backend: str = "file"
 ) -> None:
     """Fail fast at load time instead of silently reading garbage in the kernel."""
+    try:
+        from sglang.srt.hardware_backend.musa.musa_arch import get_musa_arch_profile
+        from sglang.srt.utils import is_musa
+
+        if is_musa():
+            prof = get_musa_arch_profile(device_index)
+            if prof.available and (prof.has_pageable_memory_access or prof.ple_requires_host_staging):
+                return
+    except Exception:
+        pass
     if envs.SGLANG_QWEN4_PLE_FILE_SKIP_DEVICE_CHECK.get():
         logger.warning(
             "PLE table: %s backend device check skipped by "
@@ -1140,3 +1164,107 @@ def _mapping_rss_bytes(
 ) -> Optional[int]:
     total = _ranges_rss_bytes([(addr, nbytes)], smaps_path)
     return None if total is None else total[0]
+
+
+_E4M3_LUT_CPU: Optional[torch.Tensor] = None
+
+
+def _get_e4m3_lut_cpu() -> torch.Tensor:
+    global _E4M3_LUT_CPU
+    if _E4M3_LUT_CPU is None:
+        u8 = torch.arange(256, dtype=torch.uint8)
+        lut = u8.view(torch.float8_e4m3fn).to(torch.float32)
+        # Guard E4M3FN NaN encodings (0x7f, 0xff) to 0.0
+        lut = torch.where(torch.isnan(lut), torch.zeros_like(lut), lut)
+        _E4M3_LUT_CPU = lut
+    return _E4M3_LUT_CPU
+
+
+def gather_ple_segments_host_to_bf16(
+    segments: PleSegmentTable,
+    flat_ids: torch.Tensor,
+    vocab_start: int,
+    vocab_end: int,
+    is_fp8: bool,
+    weight_scale: Optional[torch.Tensor],
+    device: torch.device,
+    zc_buf=None,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Gather PLE rows on CPU from mmap segments and transfer as BF16 (zero-copy if zc_buf given).
+
+    Avoids GPU pageable-memory dereferencing (pageableMemoryAccess=0) and avoids
+    muDNN FP8 Tensor::SetType casts (unsupported on M1000 mp_22).
+    """
+    row_bytes = int(segments.row_bytes)
+    emb_dim = row_bytes if is_fp8 else (row_bytes // 2)
+    n_tokens = int(flat_ids.numel())
+    expected_shape = (n_tokens, emb_dim)
+
+    if n_tokens == 0:
+        if out is not None:
+            return out
+        return torch.empty(expected_shape, dtype=torch.bfloat16, device=device)
+
+    ids_cpu = flat_ids.detach().to("cpu", dtype=torch.int64)
+    valid = (ids_cpu >= vocab_start) & (ids_cpu < vocab_end)
+
+    scale_val: Optional[float] = None
+    if weight_scale is not None:
+        scale_val = float(weight_scale.detach().cpu().float().reshape(-1)[0].item())
+
+    need_bytes = n_tokens * emb_dim * 2
+    use_zc = zc_buf is not None and need_bytes <= int(zc_buf.nbytes)
+    if use_zc:
+        cpu_out = zc_buf.cpu_tensor(expected_shape, torch.bfloat16)
+    else:
+        cpu_out = torch.empty(expected_shape, dtype=torch.bfloat16, device="cpu")
+
+    if not bool(valid.any().item()):
+        cpu_out.zero_()
+    else:
+        local_rows = ids_cpu[valid] - int(vocab_start)
+        uniq_rows, inverse = torch.unique(local_rows, return_inverse=True)
+        n_uniq = int(uniq_rows.numel())
+        raw_u8 = torch.empty((n_uniq, row_bytes), dtype=torch.uint8, device="cpu")
+        dst_base = raw_u8.data_ptr()
+        segs = segments.segments
+        for idx, r_val in enumerate(uniq_rows.tolist()):
+            seg_idx = segments._segment_of(r_val)
+            seg = segs[seg_idx]
+            src_addr = int(seg.addr) + (r_val - int(seg.row_start)) * row_bytes
+            ctypes.memmove(dst_base + idx * row_bytes, src_addr, row_bytes)
+
+        if is_fp8:
+            lut = _get_e4m3_lut_cpu()
+            uniq_f32 = lut[raw_u8.long()]
+            if scale_val is not None:
+                uniq_f32 = uniq_f32 * scale_val
+            uniq_bf16 = uniq_f32.to(torch.bfloat16)
+        else:
+            uniq_bf16 = raw_u8.view(torch.bfloat16)
+            if scale_val is not None:
+                uniq_bf16 = (uniq_bf16.float() * scale_val).to(torch.bfloat16)
+
+        if bool(valid.all().item()):
+            cpu_out.copy_(uniq_bf16[inverse])
+        else:
+            cpu_out.zero_()
+            cpu_out[valid] = uniq_bf16[inverse]
+
+    if use_zc:
+        dev_view = zc_buf.device_tensor(expected_shape, torch.bfloat16)
+        if out is not None:
+            out.reshape(expected_shape).copy_(dev_view)
+            # Ensure GPU consumes zero-copy buffer before next gather reuses zc_buf
+            if hasattr(torch, "musa") and torch.musa.is_available():
+                torch.musa.current_stream().synchronize()
+            return out
+        res = dev_view.clone()
+        return res
+
+    dev_t = cpu_out.to(device=device)
+    if out is not None:
+        out.reshape(expected_shape).copy_(dev_t)
+        return out
+    return dev_t

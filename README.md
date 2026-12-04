@@ -1,8 +1,10 @@
 # xiaotu-sglang
 
-面向摩尔线程 MTT S5000 的 SGLang 推理引擎分支，上游为 sglang-musa。引擎同时支持 CUDA 与 MUSA
-后端；权重既可全驻留 GPU，也可按层在 GPU 与 CPU 之间调度。混合推理与显存管理方法引自同作者项目
+面向摩尔线程 MTT S5000（`MP31`）与 **MTT M1000（`MP22`）** 的 SGLang 推理引擎分支，上游为 sglang-musa。引擎同时支持 CUDA 与 MUSA
+后端（MUSA 后端运行时自动检测 `MP31` / `MP22` 架构及统一内存特性）；权重既可全驻留 GPU，也可按层在 GPU 与 CPU 之间调度。混合推理与显存管理方法引自同作者项目
 [Xiaotu-LLM](https://github.com/yeungtuzi/Xiaotu-LLM)。
+
+> **新增平台与模型支持**：支持 **MTT M1000（`MP22`）** 平台（aarch64 统一内存架构），适配 **`Qwen4-35B-A3B`**（`Qwen4-35B-A3B-NVFP4`，**CUDA / MUSA 均已通过端到端验证**；MUSA 侧含原生 `libmusa_nvfp4_moe.so` 融合算子、128 分片只读 `mmap` PLE 零拷贝加载、QSA 稀疏注意力及 S5000/M1000 自动检测，详见 [`m1000/M1000_COMPAT_REPORT.md`](m1000/M1000_COMPAT_REPORT.md) 与 [`m1000/launch_qwen4_nvfp4.sh`](m1000/launch_qwen4_nvfp4.sh)）。
 
 项目以三类部署形态作为验证案例：**案例一** 为 MUSA 单机多卡（TP=2 / TP=4）、权重全驻留 GPU 的典型 GPU 推理；
 **案例二** 为 MUSA 单卡、权重分层的典型 GPU+CPU 混合推理；**案例三** 为 `2× NVIDIA A100 PCIe 40GB`
@@ -227,6 +229,7 @@ GPU 热专家池、NUMA 本地化 CPU MoE 与 DSPARK 3 层 GPU 常驻草稿，�
 | [`INSTALL.md`](INSTALL.md) | 安装与复现指南（`sglang-musa` 基线叠加、MP31 `.mu` 编译与 `xiaotu-moe` 构建接入） |
 | `src/` | 引擎源码（SGLang 分支） |
 | `a100/` | CUDA SM80（A100）独立优化栈：4-bit MXFP4 CUDA 算子、`O_DIRECT` 加载、自适应 DSPARK 补丁与运维脚本 |
+| `m1000/` | MTT M1000（`MP22`）平台适配与兼容报告（[`M1000_COMPAT_REPORT.md`](m1000/M1000_COMPAT_REPORT.md)）、`Qwen4-35B-A3B-NVFP4` overlay 构建、启动与单测脚本 |
 | [`dev-docs/A100_DEPLOY_AND_PERF_REPORT.md`](dev-docs/A100_DEPLOY_AND_PERF_REPORT.md) | 案例三（2× A100 PCIe 40GB）完整部署与性能报告 |
 | `patches/` | 对上游的 diff 与新增文件 |
 | `probe/` | 独立探针：精度、带宽、图捕获、kernel 原型 |

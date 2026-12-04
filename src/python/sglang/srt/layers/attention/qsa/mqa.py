@@ -7,6 +7,7 @@ from typing import Optional, Tuple
 
 import torch
 
+from sglang.srt.utils.common import is_musa as _is_musa
 from sglang.srt.utils.device import is_hip
 
 try:
@@ -15,6 +16,8 @@ except ImportError:
     pass
 
 try:
+    if _is_musa():
+        raise ImportError("TileLang QSA MQA disabled on MUSA")
     import tilelang
     from tilelang import language as T
 

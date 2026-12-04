@@ -278,7 +278,9 @@ def _qfnmx_moe_fast(hidden_states, experts, topk_output):
     _verify = os.environ.get("QFNMX_MOE_VERIFY", "0") == "1"
     try:
         if st["lib"] is None:
-            lib = ctypes.CDLL("/home/mccuseradmin/s5000/transfer/libqfnmx_moe.so")
+            from sglang.srt.hardware_backend.musa.musa_arch import resolve_musa_so
+
+            lib = ctypes.CDLL(resolve_musa_so("libqfnmx_moe.so"))
             U, I32 = ctypes.c_uint64, ctypes.c_int32
             lib.qfnmx_moe_gu_run.restype = ctypes.c_int
             lib.qfnmx_moe_gu_run.argtypes = [U, U, U, U, U, U, U, I32, I32, I32]

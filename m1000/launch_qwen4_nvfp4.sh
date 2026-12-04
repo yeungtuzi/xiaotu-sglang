@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -eo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/env_m1000.sh"
+
+export PYTHONPATH="${XIAOTU_OVERLAY_DIR:-/home/lf/xiaotu-sglang-overlay}${PYTHONPATH:+:$PYTHONPATH}"
+export XIAOTU_SKIP_VISION="${XIAOTU_SKIP_VISION:-1}"
+export XIAOTU_SKIP_MTP="${XIAOTU_SKIP_MTP:-1}"
+export XIAOTU_PLE_DIR="${XIAOTU_PLE_DIR:-/home/lf/models/Qwen4-35B-A3B-NVFP4}"
+export SGLANG_QWEN4_PLE_FILE_RSS_BUDGET_GB="${SGLANG_QWEN4_PLE_FILE_RSS_BUDGET_GB:-0.5}"
+
+MODEL_PATH="${MODEL_PATH:-/home/lf/models/Qwen4-35B-A3B-NVFP4}"
+TOKENIZER_PATH="${TOKENIZER_PATH:-${MODEL_PATH}/tokenizer-compat}"
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-31020}"
+
+exec python3 -m sglang.launch_server \
+  --model-path "${MODEL_PATH}" \
+  --tokenizer-path "${TOKENIZER_PATH}" \
+  --dtype bfloat16 \
+  --tp 1 \
+  --language-model-only \
+  --disable-cuda-graph \
+  --trust-remote-code \
+  --ple-offload-embedding \
+  --ple-offload-backend safetensors \
+  --ple-offload-dir "${XIAOTU_PLE_DIR}" \
+  --page-size 16 \
+  --mem-fraction-static 0.90 \
+  --context-length 4096 \
+  --max-running-requests 4 \
+  --max-mamba-cache-size 8 \
+  --max-total-tokens 8192 \
+  --model-loader-extra-config '{"enable_multithread_load": false}' \
+  --weight-loader-drop-cache-after-load \
+  --host "${HOST}" \
+  --port "${PORT}" \
+  "$@"
