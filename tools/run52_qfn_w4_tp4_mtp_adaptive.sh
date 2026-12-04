@@ -65,6 +65,8 @@ cd /h
 exec python3.10 -u -m sglang.launch_server \
   --model-path /data/models/Qwen/Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4 \
   --trust-remote-code --tp-size 4 --host 127.0.0.1 --port 31004 \
+  --reasoning-parser qwen3 --tool-call-parser qwen3_coder \
+  --mm-attention-backend sdpa \
   --mem-fraction-static 0.80 --page-size 64 --disable-radix-cache \
   --mamba-radix-cache-strategy extra_buffer --chunked-prefill-size 32768 \
   --cuda-graph-backend-decode full --max-running-requests 256 \

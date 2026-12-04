@@ -1,0 +1,127 @@
+diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
+--- a/python/sglang/srt/configs/model_config.py
++++ b/python/sglang/srt/configs/model_config.py
+@@ -1754,6 +1754,7 @@
+     "Qwen3VLMoeForConditionalGeneration",
+     "Qwen3_5ForConditionalGeneration",
+     "Qwen3_5MoeForConditionalGeneration",
++    "Qwen4ExpForConditionalGeneration",
+     "InternS2PreviewForConditionalGeneration",
+     "Qwen3ASRForConditionalGeneration",
+     "Qwen3OmniMoeForConditionalGeneration",
+diff --git a/python/sglang/srt/configs/update_config.py b/python/sglang/srt/configs/update_config.py
+--- a/python/sglang/srt/configs/update_config.py
++++ b/python/sglang/srt/configs/update_config.py
+@@ -273,6 +273,7 @@
+         [model_config.hf_config, "vision_config", "qwen3_vl_moe", "num_heads"],
+         [model_config.hf_config, "vision_config", "qwen3_vl", "num_heads"],
+         [model_config.hf_config, "vision_config", "qwen3_5_moe", "num_heads"],
++        [model_config.hf_config, "vision_config", "qwen4_exp", "num_heads"],
+         [model_config.hf_config, "vision_config", "qwen3_5", "num_heads"],
+         [model_config.hf_config, "vision_config", "mllama", "attention_heads"],
+         [
+diff --git a/python/sglang/srt/layers/rotary_embedding/mrope_rope_index.py b/python/sglang/srt/layers/rotary_embedding/mrope_rope_index.py
+--- a/python/sglang/srt/layers/rotary_embedding/mrope_rope_index.py
++++ b/python/sglang/srt/layers/rotary_embedding/mrope_rope_index.py
+@@ -159,6 +159,7 @@
+                     "qwen3_vl_moe",
+                     "qwen3_5",
+                     "qwen3_5_moe",
++                    "qwen4_exp",
+                     "intern_s2_preview",
+                 ):
+                     t_index = (
+diff --git a/python/sglang/srt/managers/mm_utils.py b/python/sglang/srt/managers/mm_utils.py
+--- a/python/sglang/srt/managers/mm_utils.py
++++ b/python/sglang/srt/managers/mm_utils.py
+@@ -498,6 +498,7 @@
+         "Qwen3VLMoeForConditionalGeneration",
+         "Qwen3_5ForConditionalGeneration",
+         "Qwen3_5MoeForConditionalGeneration",
++        "Qwen4ExpForConditionalGeneration",
+         "KimiK25ForConditionalGeneration",
+     }
+ 
+diff --git a/python/sglang/srt/managers/multimodal_processor.py b/python/sglang/srt/managers/multimodal_processor.py
+--- a/python/sglang/srt/managers/multimodal_processor.py
++++ b/python/sglang/srt/managers/multimodal_processor.py
+@@ -49,9 +49,11 @@
+     model_config=None,
+     **kwargs,
+ ) -> BaseMultimodalProcessor:
+-    # QFNMX text-only: qwen4 在文本模式下不需要多模态处理器
++    # QFNMX text-only: only skip mm_processor when explicitly running language_only
+     _archs = getattr(hf_config, "architectures", None) or []
+-    if any(str(a).startswith("Qwen4Exp") for a in _archs):
++    if any(str(a).startswith("Qwen4Exp") for a in _archs) and getattr(
++        server_args, "language_only", False
++    ):
+         return None
+     model_impl = str(getattr(server_args, "model_impl", "auto")).lower()
+     uses_transformers_backend = model_impl == "transformers"
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -3376,7 +3376,7 @@
+             self.config, "rope_scaling", {}
+         )
+         self.is_mrope_enabled = (
+-            "mrope_section" in rope_config and not getattr(self, "language_model_only", True)
++            "mrope_section" in rope_config and not getattr(self.config, "language_only", False)
+         )
+         self.deepstack_visual_indexes = (
+             self.visual.deepstack_visual_indexes if self.visual is not None else []
+@@ -3673,7 +3673,7 @@
+                 continue
+             if "mtp" in name:
+                 continue
+-            if "visual" in name and getattr(self, "language_model_only", True):
++            if "visual" in name and getattr(self.config, "language_only", False):
+                 skipped_visual_count += 1
+                 continue
+             if "language_model" in name:
+diff --git a/python/sglang/srt/multimodal/processors/qwen_vl.py b/python/sglang/srt/multimodal/processors/qwen_vl.py
+--- a/python/sglang/srt/multimodal/processors/qwen_vl.py
++++ b/python/sglang/srt/multimodal/processors/qwen_vl.py
+@@ -25,6 +25,8 @@
+     Qwen3_5MoeForConditionalGeneration,
+ )
+ from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
++from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
++from sglang.srt.models.qwen4_exp_mtp import Qwen4ExpForCausalLMMTP
+ from sglang.srt.models.qwen3_omni_moe import Qwen3OmniMoeForConditionalGeneration
+ from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
+ from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
+@@ -267,6 +269,8 @@
+         Qwen3_5ForConditionalGeneration,
+         Qwen3_5MoeForConditionalGeneration,
+         Qwen3_5ForCausalLMMTP,
++        Qwen4ExpForConditionalGeneration,
++        Qwen4ExpForCausalLMMTP,
+         InternS2PreviewForConditionalGeneration,
+         Qwen3OmniMoeForConditionalGeneration,
+     ]
+@@ -473,6 +477,7 @@
+             "qwen3_vl_moe",
+             "qwen3_5",
+             "qwen3_5_moe",
++            "qwen4_exp",
+             "intern_s2_preview",
+         ):
+             return None
+@@ -608,6 +613,7 @@
+                 "qwen3_vl_moe",
+                 "qwen3_5",
+                 "qwen3_5_moe",
++                "qwen4_exp",
+                 "intern_s2_preview",
+             ]
+             and video_timestamps is not None
+@@ -709,6 +715,7 @@
+             "qwen3_vl_moe",
+             "qwen3_5",
+             "qwen3_5_moe",
++            "qwen4_exp",
+             "intern_s2_preview",
+         ):
+             mm_items, input_ids, ret = self.process_and_combine_mm_data(

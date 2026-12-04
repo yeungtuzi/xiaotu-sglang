@@ -11,6 +11,7 @@
    - 原因：本仓库当前采用**增量移植层**组织方式（非完整 SGLang 上游仓库镜像）：
      - `src/python/` 仅包含相对上游 `sglang-musa`（基线 `0becf8ba8`）新增/修改的约 517 个 Python/JIT 文件（完整树约 3,100+ `.py` 文件）；
      - `patches/qfn_tp2_mtp_adaptive_2026-12-03.patch` 包含针对 MUSA 5.2 栈的最新 TP=2 / MTP / FP8 IMA / BS 自适应运行时补丁；
+     - `patches/qfn_vl_2026-12-04.patch` 包含 Qwen3.8-Flash-Next BF16 视觉塔权重加载、M-RoPE 与 `QwenVLImageProcessor` 多模态补丁，配套 `--reasoning-parser qwen3 --tool-call-parser qwen3_coder --mm-attention-backend sdpa`；
      - `probe/*.mu`、`dev-docs/repro/ar_cpp/*.mu` 与 `tools/csrc/*.mu` 包含自研 MP31 原生 MUSA `.so` 算子源码；
      - 完整上游与运行时镜像体积较大，依赖上游 `sglang-musa` 源码树与厂商 `torch_musa` 基础镜像。
 
@@ -47,6 +48,10 @@ rsync -av "$XIAOTU_SGLANG/src/python/" "$SGL_ROOT/python/"
 # 2) 应用 TP=2 + MTP + FP8 num_stages=1 IMA 修复 + BS 自适应 runtime 补丁
 git -C "$SGL_ROOT" apply "$XIAOTU_SGLANG/patches/qfn_tp2_mtp_adaptive_2026-12-03.patch" \
   || patch -d "$SGL_ROOT" -p1 < "$XIAOTU_SGLANG/patches/qfn_tp2_mtp_adaptive_2026-12-03.patch"
+
+# 2b) 应用 Qwen3.8-Flash-Next BF16 视觉塔、M-RoPE 与多模态处理器补丁（启用视觉推理）
+git -C "$SGL_ROOT" apply "$XIAOTU_SGLANG/patches/qfn_vl_2026-12-04.patch" \
+  || patch -d "$SGL_ROOT" -p1 < "$XIAOTU_SGLANG/patches/qfn_vl_2026-12-04.patch"
 
 # 3)（可选依赖缺失即跳过）当镜像缺少 mate / flash_attn_interface / deep_gemm / compressed_tensors 时执行
 python3.10 "$XIAOTU_SGLANG/tools/patch_optional_generic.py" "$SGL_ROOT/python/sglang"
