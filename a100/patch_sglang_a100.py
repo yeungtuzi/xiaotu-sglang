@@ -1493,6 +1493,217 @@ PATCHES: list[PatchEntry] = [
             "            )\n"
         ),
     ),
+    # Patch 30: Software IEEE FP8 E4M3FN decode for Qwen4-Exp pinned PLE gather kernel on SM80
+    # (Triton on A100 lacks tl.float8e4nv pointer loads).
+    PatchEntry(
+        name="qwen4_exp_sm80_fp8_ple_decode",
+        rel_path="srt/models/qwen4_exp.py",
+        marker="SM80_SW_FP8_PLE_DECODE",
+        old=(
+            "    offsets = tl.arange(0, BLOCK_D)\n"
+            "    mask = offsets < embedding_dim\n"
+            "    if is_fp8:\n"
+            "        weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))\n"
+            "    else:\n"
+            "        weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))\n"
+            "    values = tl.load(\n"
+            "        weight_ptr + local_idx * embedding_dim + offsets,\n"
+            "        mask=mask,\n"
+            "        other=0.0,\n"
+            "    ).to(tl.bfloat16)\n"
+        ),
+        new=(
+            "    offsets = tl.arange(0, BLOCK_D)\n"
+            "    mask = offsets < embedding_dim\n"
+            "    if is_fp8:\n"
+            "        # SM80_SW_FP8_PLE_DECODE: Triton lacks tl.float8e4nv on SM80; decode IEEE FP8 E4M3FN in registers.\n"
+            "        u8_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))\n"
+            "        u = tl.load(\n"
+            "            u8_ptr + local_idx * embedding_dim + offsets,\n"
+            "            mask=mask,\n"
+            "            other=0,\n"
+            "        ).to(tl.uint32)\n"
+            "        sign = (u >> 7) & 1\n"
+            "        exp = (u >> 3) & 0xF\n"
+            "        mant = u & 7\n"
+            "        norm_bits = (sign << 31) | ((exp + 120) << 23) | (mant << 20)\n"
+            "        norm_val = norm_bits.to(tl.float32, bitcast=True)\n"
+            "        sub_val = tl.where(sign != 0, -1.0, 1.0) * mant.to(tl.float32) * (1.0 / 512.0)\n"
+            "        is_nan = (exp == 15) & (mant == 7)\n"
+            "        nan_val = tl.full([BLOCK_D], 0x7FC00000, dtype=tl.uint32).to(\n"
+            "            tl.float32, bitcast=True\n"
+            "        )\n"
+            "        values = tl.where(\n"
+            "            is_nan, nan_val, tl.where(exp == 0, sub_val, norm_val)\n"
+            "        ).to(tl.bfloat16)\n"
+            "    else:\n"
+            "        weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))\n"
+            "        values = tl.load(\n"
+            "            weight_ptr + local_idx * embedding_dim + offsets,\n"
+            "            mask=mask,\n"
+            "            other=0.0,\n"
+            "        ).to(tl.bfloat16)\n"
+        ),
+    ),
+    # Patch 31: Declare warned_ple_downcast outside load_qwen4_exp_ple_shard so it does not
+    # mutate a function attribute on a nested closure that captures params_dict.
+    PatchEntry(
+        name="qwen4_exp_ple_shard_nonlocal_decl",
+        rel_path="srt/models/qwen4_exp.py",
+        marker="warned_ple_downcast = False",
+        old=(
+            "        def load_qwen4_exp_ple_shard(name: str, loaded_weight: torch.Tensor) -> bool:\n"
+            '            if ".ngram_embedding.shard_" not in name:\n'
+        ),
+        new=(
+            "        warned_ple_downcast = False\n\n"
+            "        def load_qwen4_exp_ple_shard(name: str, loaded_weight: torch.Tensor) -> bool:\n"
+            "            nonlocal warned_ple_downcast\n"
+            '            if ".ngram_embedding.shard_" not in name:\n'
+        ),
+    ),
+    # Patch 32: Replace load_qwen4_exp_ple_shard._warned_downcast self-reference cycle
+    # (which leaked ~432 MiB/layer of pre-Marlin weights on 40 GB GPU0) with nonlocal flag.
+    PatchEntry(
+        name="qwen4_exp_ple_shard_warn_flag",
+        rel_path="srt/models/qwen4_exp.py",
+        marker="if not warned_ple_downcast:",
+        old=(
+            '                if not getattr(load_qwen4_exp_ple_shard, "_warned_downcast", False):\n'
+            "                    load_qwen4_exp_ple_shard._warned_downcast = True\n"
+        ),
+        new=(
+            "                if not warned_ple_downcast:\n"
+            "                    warned_ple_downcast = True\n"
+        ),
+    ),
+    # Patch 33: Clear params_dict before returning from Qwen4ExpForConditionalGeneration.load_weights
+    # so old tensor references are dropped immediately prior to Marlin weight repacking.
+    PatchEntry(
+        name="qwen4_exp_load_weights_clear_params",
+        rel_path="srt/models/qwen4_exp.py",
+        marker="params_dict.clear()",
+        old=(
+            "        for module in self.modules():\n"
+            "            if isinstance(module, Qwen3_5GatedDeltaNet):\n"
+            "                module.finalize_fused_in_proj()\n\n"
+            "        return loaded_params\n"
+        ),
+        new=(
+            "        for module in self.modules():\n"
+            "            if isinstance(module, Qwen3_5GatedDeltaNet):\n"
+            "                module.finalize_fused_in_proj()\n\n"
+            "        params_dict.clear()\n"
+            "        return loaded_params\n"
+        ),
+    ),
+    # Patch 34: Persist use_marlin_fallback on ModelOptNvFp4FusedMoEMethod so create_weights
+    # can avoid allocating unused NVFP4 swizzled blockscales on SM80 Marlin (~1.875 GiB saved).
+    PatchEntry(
+        name="modelopt_nvfp4_marlin_init_flag",
+        rel_path="srt/layers/quantization/modelopt_quant.py",
+        marker="self.use_marlin_fallback = use_marlin_fallback",
+        old=(
+            '                " quantization with the selected MoE backend. Please use "\n'
+            '                "Blackwell and above, or use moe_runner_backend=marlin on SM80+."\n'
+            "            )\n"
+            "        self.enable_flashinfer_trtllm_moe = (\n"
+        ),
+        new=(
+            '                " quantization with the selected MoE backend. Please use "\n'
+            '                "Blackwell and above, or use moe_runner_backend=marlin on SM80+."\n'
+            "            )\n"
+            "        self.use_marlin_fallback = use_marlin_fallback\n"
+            "        self.enable_flashinfer_trtllm_moe = (\n"
+        ),
+    ),
+    # Patch 35: Skip unused w13_blockscale_swizzled allocation when running NVFP4 Marlin MoE.
+    PatchEntry(
+        name="modelopt_nvfp4_marlin_skip_w13_swizzle",
+        rel_path="srt/layers/quantization/modelopt_quant.py",
+        marker=(
+            "or self.use_marlin_fallback\n"
+            "            or get_moe_runner_backend().is_marlin()\n"
+            "        ):\n"
+            "            layer.w13_blockscale_swizzled = None"
+        ),
+        old=(
+            "        if (\n"
+            "            self.enable_flashinfer_trtllm_moe\n"
+            "            or get_moe_runner_backend().is_flashinfer_megamoe()\n"
+            "        ):\n"
+            "            layer.w13_blockscale_swizzled = None\n"
+        ),
+        new=(
+            "        if (\n"
+            "            self.enable_flashinfer_trtllm_moe\n"
+            "            or get_moe_runner_backend().is_flashinfer_megamoe()\n"
+            "            or self.use_marlin_fallback\n"
+            "            or get_moe_runner_backend().is_marlin()\n"
+            "        ):\n"
+            "            layer.w13_blockscale_swizzled = None\n"
+        ),
+    ),
+    # Patch 36: Skip unused w2_blockscale_swizzled allocation when running NVFP4 Marlin MoE.
+    PatchEntry(
+        name="modelopt_nvfp4_marlin_skip_w2_swizzle",
+        rel_path="srt/layers/quantization/modelopt_quant.py",
+        marker=(
+            "or self.use_marlin_fallback\n"
+            "            or get_moe_runner_backend().is_marlin()\n"
+            "        ):\n"
+            "            layer.w2_blockscale_swizzled = None"
+        ),
+        old=(
+            "        if (\n"
+            "            self.enable_flashinfer_trtllm_moe\n"
+            "            or get_moe_runner_backend().is_flashinfer_megamoe()\n"
+            "        ):\n"
+            "            layer.w2_blockscale_swizzled = None\n"
+        ),
+        new=(
+            "        if (\n"
+            "            self.enable_flashinfer_trtllm_moe\n"
+            "            or get_moe_runner_backend().is_flashinfer_megamoe()\n"
+            "            or self.use_marlin_fallback\n"
+            "            or get_moe_runner_backend().is_marlin()\n"
+            "        ):\n"
+            "            layer.w2_blockscale_swizzled = None\n"
+        ),
+    ),
+    # Patch 37: Use sgl_kernel.flash_attn.flash_attn_varlen_func on SM80 when standalone
+    # flash_attn / flash-attn-4 packages are absent in QSA packed varlen decode.
+    PatchEntry(
+        name="qsa_decode_sgl_kernel_fa3_fallback",
+        rel_path="srt/layers/attention/qwen_sparse_attn_backend.py",
+        marker="from sgl_kernel.flash_attn import",
+        old=(
+            "        return flash_attn_varlen_func\n"
+            "    except ImportError as exc:\n"
+            "        raise ImportError(\n"
+            '            "QSA decode requires flash_attn (FA2) or flash-attn-4 "\n'
+            '            "(FA4 cute) for its packed varlen fallback."\n'
+            "        ) from exc\n"
+        ),
+        new=(
+            "        return flash_attn_varlen_func\n"
+            "    except ImportError:\n"
+            "        pass\n"
+            "    try:\n"
+            "        from sgl_kernel.flash_attn import (\n"
+            "            flash_attn_varlen_func as sgl_flash_attn_varlen_func,\n"
+            "            is_fa3_supported,\n"
+            "        )\n\n"
+            "        if is_fa3_supported():\n"
+            "            return sgl_flash_attn_varlen_func\n"
+            "    except ImportError:\n"
+            "        pass\n"
+            "    raise ImportError(\n"
+            '        "QSA decode requires flash_attn (FA2), flash-attn-4 "\n'
+            '        "(FA4 cute), or sgl_kernel.flash_attn for its packed varlen fallback."\n'
+            "    )\n"
+        ),
+    ),
 ]
 
 
