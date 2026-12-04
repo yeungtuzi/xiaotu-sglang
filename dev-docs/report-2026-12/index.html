@@ -1,0 +1,2789 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=1600, initial-scale=1"/>
+<meta name="description" content="面向摩尔线程 MTT S5000 的 SGLang 引擎适配与优化：零分配图捕获、对称窗口单发归约、MXFP4 与 FP8 数值通路、GPU/CPU 双算力域并行解码，附三条部署形态的实测数据与测量口径。"/>
+<meta name="generator" content="report-2026-12/build.py"/>
+<title>xiaotu-sglang 技术报告 · MUSA 生态上的混合推理引擎 · 2026-12</title>
+<style>
+/* ============================================================
+   xiaotu-sglang · 技术报告 设计体系
+   画布 1600×900，等比缩放；动效只做位移 / 透明度 / 描边生长。
+   缓动两条：--ease（通用入场）、--ease-fly（揭示 / 飞入）。
+   底线纪律：任何页的末元素底边不得越过 848px。
+   ============================================================ */
+
+:root{
+  --bg:#07080A;
+  --panel:#0F1114;
+  --panel-2:#14171B;
+  --line:#23272E;
+  --line-2:#333A44;
+  --ink:#F4F1EA;
+  --muted:#A2AAB5;
+  --dim:#6B7480;
+  --amber:#FFB020;
+  /* 本方结论、关键数字 */
+  --amber-2:#FF8A00;
+  --cyan:#3BD6D0;
+  /* 数据流、对照臂、CPU 侧 */
+  --red:#FF4D6D;
+  /* 瓶颈、代价、风险 */
+  --green:#7EE787;
+  /* 达标、已具备 */
+  --mono:"SFMono-Regular","SF Mono","JetBrains Mono","Menlo","Consolas",monospace;
+  --sans:"SF Pro Display","Inter","Helvetica Neue","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC","Noto Sans SC","Microsoft YaHei",sans-serif;
+  --ease:cubic-bezier(.22,.61,.36,1);
+  --ease-fly:cubic-bezier(.16,.84,.28,1)}
+
+*{
+  box-sizing:border-box;
+  margin:0;
+  padding:0}
+*{
+  box-sizing:border-box}
+html,body{
+  height:100%}
+body{
+  background:var(--bg);
+  color:var(--ink);
+  font-family:var(--sans);
+  -webkit-font-smoothing:antialiased;
+  text-rendering:geometricPrecision;
+  overflow:hidden}
+::selection{
+  background:var(--amber);
+  color:#111}
+a{
+  color:inherit;
+  text-decoration:none}
+b,strong{
+  font-weight:600}
+
+/* ---------- 排版阶梯 ---------- */
+h1{
+  font-size:106px;
+  line-height:1.02;
+  letter-spacing:-.045em;
+  font-weight:600}
+h1.long{
+  font-size:80px;
+  line-height:1.15;
+  letter-spacing:-.03em}
+h2{
+  font-size:44px;
+  line-height:1.14;
+  letter-spacing:-.035em;
+  font-weight:600;
+  margin-top:16px}
+h3{
+  font-size:28px;
+  line-height:1.25;
+  letter-spacing:-.02em;
+  font-weight:600}
+.lead{
+  font-size:23px;
+  line-height:1.5;
+  color:var(--muted);
+  max-width:1240px;
+  margin-top:20px}
+.thin{
+  font-weight:400;
+  color:var(--muted)}
+.mono{
+  font-family:var(--mono);
+  font-variant-numeric:tabular-nums}
+.mono{
+  font-family:var(--mono);
+  font-variant-numeric:tabular-nums}
+em,.accent{
+  color:var(--amber);
+  font-style:normal}
+.c{color:var(--cyan)} .r{color:var(--red)} .g{color:var(--green)} .d{
+  color:var(--dim)}
+.nowrap{
+  white-space:nowrap}
+
+.kicker{
+  font:600 13px/1.4 var(--mono);
+  letter-spacing:.2em;
+  text-transform:uppercase;
+  color:var(--amber);
+  display:flex;
+  align-items:center;
+  gap:14px}
+.kicker.cyan{
+  color:var(--cyan)}
+.kicker.dimk{
+  color:var(--dim)}
+.kicker .bar{
+  width:34px;
+  height:1px;
+  background:currentColor;
+  flex:none}
+
+/* ---------- 舞台 / 页壳 ---------- */
+#app{
+  position:fixed;
+  inset:0;
+  display:flex;
+  align-items:center;
+  justify-content:center}
+#stage{
+  position:relative;
+  width:1600px;
+  height:900px;
+  flex:none;
+  overflow:hidden;
+  background:var(--bg);
+  transform:scale(var(--s,1));
+  transform-origin:center center}
+
+.slide{
+  position:absolute;
+  inset:0;
+  padding:78px 96px 62px;
+  z-index:1;
+  overflow:hidden;
+  opacity:0;
+  visibility:hidden;
+  background:var(--bg);
+  transition:opacity .55s ease,visibility .55s ease}
+.slide.active{
+  opacity:1;
+  visibility:visible;
+  z-index:2}
+.slide::before{
+  content:"";
+  position:absolute;
+  inset:0;
+  pointer-events:none;
+  background:radial-gradient(900px 520px at 82% -10%, rgba(var(--glow,255,176,32),.10), transparent 68%)}
+.slide::after{
+  content:"";
+  position:absolute;
+  left:96px;
+  right:96px;
+  bottom:44px;
+  height:1px;
+  background:linear-gradient(90deg,var(--line),transparent 72%)}
+.slide.no-rule::after{
+  display:none}
+
+/* ---------- 动效原语 ---------- */
+.anim{
+  opacity:1}
+.slide.active .anim{
+  animation:rise .82s var(--ease) both;
+  animation-delay:calc(var(--d,0) * 1ms)}
+@keyframes rise{from{opacity:0;transform:translate3d(0,26px,0)}to{
+  opacity:1;transform:none}}
+@keyframes growX{from{transform:scaleX(0)}to{
+  transform:scaleX(1)}}
+@keyframes growY{from{transform:scaleY(0)}to{
+  transform:scaleY(1)}}
+@keyframes dashmove{to{
+  stroke-dashoffset:-160}}
+@keyframes pulse{0%,100%{opacity:.5;transform:scale(1)}50%{
+  opacity:1;transform:scale(1.06)}}
+@keyframes run{0%{left:0;opacity:0}7%{opacity:1}88%{left:calc(100% - 11px);opacity:1}100%{
+  left:calc(100% - 11px);opacity:0}}
+@keyframes fly{from{opacity:0;transform:translate3d(var(--fx,0),var(--fy,40px),0) scale(.94)}to{
+  opacity:1;transform:none}}
+@keyframes reveal{from{clip-path:inset(0 100% 0 0)}to{
+  clip-path:inset(0 0 0 0)}}
+@keyframes reveal{from{clip-path:inset(0 100% 0 0)}to{
+  clip-path:inset(0 0 0 0)}}
+@keyframes scan{0%{transform:translateX(-30%)}100%{
+  transform:translateX(130%)}}
+
+.slide.active .grow-x{
+  animation:growX 1.15s var(--ease) both;
+  animation-delay:calc(var(--d,0)*1ms);
+  transform-origin:left center}
+.slide.active .grow-y{
+  animation:growY 1.1s var(--ease) both;
+  animation-delay:calc(var(--d,0)*1ms);
+  transform-origin:center bottom}
+.slide.active .reveal{
+  animation:reveal 1s var(--ease-fly) both;
+  animation-delay:calc(var(--d,0)*1ms)}
+.slide.active .tr:not(.head){
+  animation:rise .7s var(--ease) forwards;
+  animation-delay:calc(var(--d,0)*1ms)}
+.slide.active .fly{
+  animation:fly 1.05s var(--ease-fly) both;
+  animation-delay:calc(var(--d,0)*1ms)}
+
+/* ---------- 来源行 / 脚注 ---------- */
+.src{
+  position:absolute;
+  left:96px;
+  bottom:52px;
+  font-size:12.5px;
+  line-height:1.5;
+  color:#525A65;
+  max-width:1250px}
+.src b{
+  color:#7C8694;
+  font-weight:500}
+.note{
+  font-size:12.5px;
+  line-height:1.6;
+  color:var(--dim);
+  margin-top:12px}
+
+/* ---------- 结论条 ---------- */
+.conclusion{
+  border-left:1px solid var(--amber);
+  padding:2px 0 2px 16px;
+  font-size:13px;
+  line-height:1.65;
+  color:var(--muted);
+  margin-top:24px;
+  max-width:1260px}
+.conclusion b{
+  color:var(--ink);
+  font-weight:600}
+.conclusion.cy{
+  border-left-color:1px solid var(--cyan);
+  border-left:1px solid var(--cyan)}
+.caveat{
+  border-left:1px solid var(--red);
+  padding:2px 0 2px 16px;
+  font-size:13px;
+  line-height:1.65;
+  color:var(--muted);
+  margin-top:20px;
+  max-width:1260px}
+.colophon{
+  margin-top:26px;
+  padding-top:13px;
+  border-top:1px solid var(--line);
+  font-size:14px;
+  line-height:1.6;
+  color:var(--muted);
+  max-width:1260px}
+.colophon b{
+  color:var(--amber);
+  font-weight:600}
+.caveat b{
+  color:var(--red);
+  font-weight:600}
+.metric .n{
+  font:600 74px/1 var(--mono);
+  letter-spacing:-.05em;
+  color:var(--amber);
+  font-variant-numeric:tabular-nums}
+.metric .n small{
+  font-size:30px;
+  letter-spacing:-.02em;
+  color:var(--muted);
+  margin-left:8px}
+.metric.warn .n{color:var(--cyan)} .metric.hot .n{color:var(--red)} .metric.ok .n{
+  color:var(--green)}
+.metric .l{
+  font-size:16px;
+  color:var(--muted);
+  margin-top:14px;
+  letter-spacing:.01em}
+.metric .d{
+  font:11.5px/1.6 var(--mono);
+  color:var(--dim);
+  margin-top:8px}
+
+.stats{
+  display:flex;
+  gap:44px;
+  margin-top:24px;
+  flex-wrap:wrap}
+.stat .n{
+  font:600 34px/1 var(--mono);
+  letter-spacing:-.03em;
+  color:var(--ink);
+  font-variant-numeric:tabular-nums}
+.stat .n{
+  font-variant-numeric:tabular-nums}
+.stat .n small{
+  font-size:17px;
+  color:var(--muted);
+  margin-left:6px}
+.stat .l{
+  font-size:13px;
+  color:var(--muted);
+  margin-top:8px}
+.stat .d{
+  font:10.5px/1.5 var(--mono);
+  color:var(--dim);
+  margin-top:5px}
+.stat.a .n{color:var(--amber)} .stat.c .n{color:var(--cyan)} .stat.g .n{color:var(--green)} .stat.r .n{
+  color:var(--red)}
+
+.big-nums{
+  display:grid;
+  grid-template-columns:repeat(4,1fr);
+  gap:0;
+  margin-top:26px;
+  border-top:1px solid var(--line);
+  padding-top:20px}
+.big-nums>div{
+  border-left:1px solid var(--line);
+  padding-left:22px}
+.big-nums>div:first-child{
+  border-left:0;
+  padding-left:0}
+.big-nums .n{
+  font:600 37px/1 var(--mono);
+  letter-spacing:-.04em;
+  color:var(--ink);
+  font-variant-numeric:tabular-nums}
+.big-nums .n{
+  font-variant-numeric:tabular-nums}
+.big-nums .n small{
+  font-size:18px;
+  color:var(--muted);
+  margin-left:6px}
+.big-nums .l{
+  font-size:13px;
+  color:var(--muted);
+  margin-top:9px;
+  line-height:1.45}
+.big-nums .d{
+  font:10.5px/1.45 var(--mono);
+  color:var(--dim);
+  margin-top:6px}
+.big-nums.am .n{color:var(--amber)} .big-nums.cy .n{
+  color:var(--cyan)}
+
+/* ---------- 表格 ---------- */
+.table{
+  margin-top:26px;
+  border-top:1px solid var(--line-2)}
+.tr{
+  display:grid;
+  align-items:center;
+  gap:20px;
+  padding:13px 0;
+  border-bottom:1px solid var(--line);
+  font-size:13.5px;
+  color:var(--muted);
+  grid-template-columns:2fr 1fr 1fr 1fr 1fr}
+.tr:not(.head){
+  opacity:0}
+.tr.head{
+  font:500 11px/1.4 var(--mono);
+  letter-spacing:.14em;
+  text-transform:uppercase;
+  color:var(--dim);
+  border-bottom:1px solid var(--line-2);
+  padding:11px 0;
+  opacity:1}
+.tr .c1{
+  color:var(--ink);
+  font-size:14px}
+.tr .c1 em{
+  color:var(--amber);
+  font-style:normal}
+.tr .num{
+  font-family:var(--mono);
+  font-variant-numeric:tabular-nums;
+  font-size:15px;
+  color:var(--ink);
+  text-align:right}
+.tr.num-r{
+  text-align:right}
+.tr .hl{color:var(--amber)} .tr .hl2{color:var(--cyan)} .tr .bad{color:var(--red)} .tr .ok{
+  color:var(--green)}
+.tr .sub{
+  display:block;
+  font:10.5px/1.5 var(--mono);
+  color:var(--dim);
+  margin-top:3px;
+  text-align:right}
+.tr.total{
+  border-bottom:1px solid var(--line-2);
+  background:linear-gradient(90deg,rgba(255,176,32,.05),transparent 60%)}
+.tr.dim-row{
+  opacity:.55}
+
+/* ---------- 卡片 ---------- */
+.trio{
+  display:grid;
+  grid-template-columns:repeat(3,1fr);
+  gap:20px;
+  margin-top:26px}
+.duo{
+  display:grid;
+  grid-template-columns:repeat(2,1fr);
+  gap:20px;
+  margin-top:26px}
+.card{
+  background:var(--panel);
+  border:1px solid var(--line);
+  padding:20px 22px 18px;
+  position:relative;
+  overflow:hidden}
+.card::before{
+  content:"";
+  position:absolute;
+  left:0;
+  top:0;
+  width:100%;
+  height:1px;
+  background:linear-gradient(90deg,var(--amber),transparent 70%);
+  opacity:.5}
+.card.cy::before{
+  background:linear-gradient(90deg,var(--cyan),transparent 70%)}
+.card.rd::before{
+  background:linear-gradient(90deg,var(--red),transparent 70%)}
+.card .idx{
+  font:500 11px/1 var(--mono);
+  letter-spacing:.18em;
+  color:var(--dim)}
+.card h3{
+  margin-top:12px}
+.card p{
+  font-size:14px;
+  line-height:1.68;
+  color:var(--muted);
+  margin-top:11px}
+.card .foot{
+  margin-top:14px;
+  padding-top:11px;
+  border-top:1px solid var(--line);
+  font:11.5px/1.6 var(--mono);
+  color:var(--dim);
+  font-variant-numeric:tabular-nums}
+.card .foot{
+  font-variant-numeric:tabular-nums}
+.card .foot b{
+  color:var(--amber);
+  font-weight:500}
+.card .foot .cy{
+  color:var(--cyan)}
+
+/* ---------- 标签 / 徽标 ---------- */
+.tag{
+  display:inline-flex;
+  align-items:center;
+  gap:8px;
+  border:1px solid var(--line);
+  padding:5px 11px;
+  font:11px/1 var(--mono);
+  color:var(--muted);
+  letter-spacing:.06em}
+.tag .dot{
+  width:6px;
+  height:6px;
+  border-radius:50%;
+  background:var(--amber);
+  flex:none}
+.tag.tg .dot{background:var(--green)} .tag.tc .dot{
+  background:var(--cyan)}
+.tag.tr2 .dot{background:var(--red)} .tag.td{
+  color:var(--dim)}
+.chips{
+  display:flex;
+  gap:10px;
+  flex-wrap:wrap;
+  margin-top:18px}
+.chips .tag{
+  padding:7px 13px}
+.badge.bm{
+  color:var(--amber);
+  border-color:rgba(255,176,32,.4)}
+.badge.bs{
+  color:var(--cyan);
+  border-color:rgba(59,214,208,.4)}
+.badge.br{
+  color:var(--red);
+  border-color:rgba(255,77,109,.4)}
+.badge.bg{
+  color:var(--green);
+  border-color:rgba(126,231,135,.35)}
+
+/* ---------- 图：坐标条 ---------- */
+.chart{
+  position:relative;
+  height:250px;
+  margin-top:26px;
+  border-bottom:1px solid var(--line-2);
+  border-left:1px solid var(--line)}
+.chart .yline{
+  position:absolute;
+  left:0;
+  right:0;
+  height:1px;
+  background:var(--line);
+  opacity:.55}
+.chart .yline span{
+  position:absolute;
+  left:6px;
+  top:-15px;
+  font:10px/1 var(--mono);
+  color:var(--dim);
+  font-variant-numeric:tabular-nums;
+  transform:none}
+.chart .yline span{
+  font-variant-numeric:tabular-nums}
+.chart .grp{
+  position:absolute;
+  bottom:0;
+  display:flex;
+  align-items:flex-end;
+  gap:8px;
+  transform:translateX(-50%)}
+.chart .bar{
+  width:26px;
+  position:relative;
+  transform-origin:center bottom}
+.chart .bar.b1{
+  background:linear-gradient(180deg,#39424E,#20262E)}
+.chart .bar.b2{
+  background:linear-gradient(180deg,var(--amber),var(--amber-2))}
+.chart .bar.b3{
+  background:linear-gradient(180deg,var(--cyan),#1E9A95)}
+.chart .bar .v{
+  position:absolute;
+  top:-24px;
+  left:50%;
+  transform:translateX(-50%);
+  font:11px/1 var(--mono);
+  color:var(--muted);
+  font-variant-numeric:tabular-nums;
+  white-space:nowrap}
+.chart .bar .v{
+  font-variant-numeric:tabular-nums}
+.chart .bar.b2 .v{color:var(--amber)} .chart .bar.b3 .v{
+  color:var(--cyan)}
+.chart .g-label{
+  position:absolute;
+  bottom:-30px;
+  left:50%;
+  transform:translateX(-50%);
+  font:11px/1 var(--mono);
+  color:var(--dim);
+  white-space:nowrap}
+.chart .g-label em{
+  color:var(--ink);
+  font-style:normal}
+.legend{
+  display:flex;
+  gap:24px;
+  margin-top:40px;
+  font:11.5px/1 var(--mono);
+  color:var(--dim)}
+.legend i{
+  display:inline-block;
+  width:10px;
+  height:10px;
+  margin-right:8px;
+  vertical-align:-1px}
+.legend i.b1{background:#39424E} .legend i.b2{background:var(--amber)} .legend i.b3{
+  background:var(--cyan)}
+
+/* ---------- 图：折线 ---------- */
+.curve{
+  position:relative;
+  margin-top:26px}
+.curve svg{
+  display:block;
+  width:100%;
+  height:auto;
+  overflow:visible}
+.curve .grid-l{
+  stroke:var(--line);
+  stroke-width:1}
+.curve .axis{
+  stroke:var(--line-2);
+  stroke-width:1}
+.curve .ser{
+  fill:none;
+  stroke-width:2.2}
+.curve .ser.s1{
+  stroke:#39424E}
+.curve .ser.s2{
+  stroke:var(--cyan)}
+.curve .ser.s3{
+  stroke:var(--amber)}
+.slide.active .curve .draw{
+  stroke-dasharray:2400;
+  stroke-dashoffset:2400;
+  animation:dashdraw 1.5s var(--ease) forwards;
+  animation-delay:calc(var(--d,300)*1ms)}
+@keyframes dashdraw{to{
+  stroke-dashoffset:0}}
+.curve .pt{
+  fill:var(--bg);
+  stroke:var(--amber);
+  stroke-width:1.6}
+.curve .lab{
+  font:10.5px var(--mono);
+  fill:var(--dim)}
+.curve .lab.ink{fill:var(--ink)} .curve .lab.am{fill:var(--amber)} .curve .lab.cy{
+  fill:var(--cyan)}
+.curve .vlab{
+  font:11px var(--mono);
+  fill:var(--muted)}
+
+/* ---------- 图：时间轴 ---------- */
+.timelines{
+  margin-top:36px;
+  display:grid;
+  gap:14px}
+.tl{
+  display:grid;
+  grid-template-columns:150px 1fr;
+  align-items:center;
+  gap:20px}
+.tl .nm{
+  font:11.5px/1.4 var(--mono);
+  color:var(--muted);
+  text-align:right}
+.tl .lane{
+  position:relative;
+  height:30px;
+  background:var(--panel);
+  border:1px solid var(--line)}
+.tl .seg{
+  position:absolute;
+  top:0;
+  bottom:0;
+  transform-origin:left center;
+  font:10px/30px var(--mono);
+  color:#0B0D10;
+  text-align:center;
+  overflow:hidden;
+  white-space:nowrap}
+.tl .seg.dma{
+  background:var(--cyan)}
+.tl .seg.cmp{
+  background:var(--amber)}
+.tl .seg.cpu{
+  background:#7C8CFF;
+  color:#0B0D10}
+.tl .seg.idle{
+  background:repeating-linear-gradient(135deg,#171B21 0 6px,#101318 6px 12px);
+  color:var(--dim)}
+.tl .seg.sync{
+  background:var(--red);
+  color:#fff}
+
+/* ---------- 架构图 ---------- */
+.arch{
+  margin-top:22px}
+.arch svg{
+  display:block;
+  width:100%;
+  height:auto;
+  overflow:visible}
+.arch .box{
+  fill:var(--panel);
+  stroke:var(--line-2);
+  stroke-width:1}
+.arch .box.acc{
+  fill:rgba(255,176,32,.07);
+  stroke:rgba(255,176,32,.42)}
+.arch .box.cya{
+  fill:rgba(59,214,208,.07);
+  stroke:rgba(59,214,208,.42)}
+.arch .box.rd{
+  fill:rgba(255,77,109,.06);
+  stroke:rgba(255,77,109,.38)}
+.arch .t{
+  font:12.5px var(--sans);
+  fill:var(--ink)}
+.arch .ts{
+  font:10.5px var(--mono);
+  fill:var(--dim)}
+.arch .ta{
+  font:11px var(--mono);
+  fill:var(--amber)}
+.arch .tc{
+  font:11px var(--mono);
+  fill:var(--cyan)}
+.arch .flow{
+  fill:none;
+  stroke-width:1.6;
+  stroke-dasharray:7 9;
+  animation:dashmove 2.4s linear infinite;
+  stroke:var(--dim)}
+.arch .flow.cya{stroke:var(--cyan)} .arch .flow.am{
+  stroke:var(--amber)}
+.arch .flow.slow{
+  animation-duration:4.2s}
+
+/* ---------- 数据流车道（GPU / CPU 并行母题） ---------- */
+.lanes{
+  margin-top:22px;
+  display:grid;
+  gap:12px}
+.lane{
+  position:relative;
+  border:1px solid var(--line);
+  background:var(--panel);
+  padding:12px 18px;
+  overflow:hidden}
+.lane.gpu{
+  border-left:2px solid var(--amber)}
+.lane.cpu{
+  border-left:2px solid var(--cyan)}
+.lane .hd{
+  display:flex;
+  justify-content:space-between;
+  align-items:baseline}
+.lane .hd .t{
+  font:12.5px/1 var(--mono);
+  letter-spacing:.1em;
+  color:var(--muted)}
+.lane .hd .v{
+  font:500 15px/1 var(--mono);
+  color:var(--ink);
+  font-variant-numeric:tabular-nums}
+.lane .hd .v{
+  font-variant-numeric:tabular-nums}
+.lane .trk{
+  position:relative;
+  height:6px;
+  background:#14181E;
+  margin-top:10px;
+  overflow:hidden}
+.lane .trk i{
+  position:absolute;
+  top:0;
+  bottom:0;
+  left:0;
+  width:100%;
+  transform-origin:left center}
+.lane.gpu .trk i{
+  background:linear-gradient(90deg,var(--amber-2),var(--amber))}
+.lane.cpu .trk i{
+  background:linear-gradient(90deg,#2E8F8B,var(--cyan))}
+.lane .dot{
+  position:absolute;
+  top:-3px;
+  width:11px;
+  height:11px;
+  border-radius:50%;
+  animation:run 3.6s linear infinite}
+.lane.gpu .dot{
+  background:var(--amber);
+  box-shadow:0 0 12px rgba(255,176,32,.8)}
+.lane.cpu .dot{
+  background:var(--cyan);
+  box-shadow:0 0 12px rgba(59,214,208,.8)}
+.lane .cap{
+  font:10.5px/1.5 var(--mono);
+  color:var(--dim);
+  margin-top:8px}
+.merge .ln{
+  height:1px;
+  background:linear-gradient(90deg,var(--amber),var(--cyan));
+  opacity:.7}
+.merge .lb{
+  display:inline-block;
+  margin-top:12px;
+  padding:6px 14px;
+  border:1px solid var(--line-2);
+  font:11.5px/1 var(--mono);
+  color:var(--ink);
+  background:var(--panel-2)}
+.merge .lb b{
+  color:var(--green);
+  font-weight:500}
+.experts i.on{
+  background:var(--amber);
+  animation:pulse 4.5s ease-in-out infinite}
+.experts i.miss{
+  background:var(--cyan);
+  opacity:.55}
+.stackbar .segv.hot{
+  background:var(--amber)}
+.stackbar .segv.kv{
+  background:var(--cyan)}
+.stackbar .segv.eng{
+  background:#4C5665}
+.stackbar .segv.free{
+  background:repeating-linear-gradient(135deg,#12161B 0 7px,#0B0E12 7px 14px);
+  color:var(--dim)}
+.stackbar .segv.free span{
+  color:var(--dim)}
+
+/* ---------- 步骤流 ---------- */
+.steps{
+  display:grid;
+  grid-template-columns:repeat(4,1fr);
+  gap:0;
+  margin-top:28px;
+  border-top:1px solid var(--line)}
+.step{
+  padding:16px 18px 14px 0;
+  border-left:1px solid var(--line);
+  padding-left:18px}
+.step:first-child{
+  border-left:0;
+  padding-left:0}
+.step .no{
+  font:500 11px/1 var(--mono);
+  letter-spacing:.16em;
+  color:var(--dim)}
+.step .t{
+  font-size:17px;
+  font-weight:600;
+  margin-top:14px;
+  letter-spacing:-.01em}
+.step .d{
+  font-size:13px;
+  line-height:1.66;
+  color:var(--muted);
+  margin-top:12px}
+.step .v{
+  font:11.5px/1.5 var(--mono);
+  color:var(--amber);
+  margin-top:14px;
+  font-variant-numeric:tabular-nums}
+.step .v{
+  font-variant-numeric:tabular-nums}
+.step.here .t{
+  color:var(--amber)}
+.step.dim2 .t,.step.dim2 .d{
+  opacity:.5}
+.compare .row{
+  display:grid;
+  grid-template-columns:200px 1fr 130px;
+  align-items:center;
+  gap:20px}
+.compare .row .k{
+  font:12px/1.5 var(--mono);
+  color:var(--muted);
+  text-align:right}
+.compare .row .barw{
+  position:relative;
+  height:26px;
+  background:var(--panel);
+  border:1px solid var(--line)}
+.compare .row .f{
+  position:absolute;
+  left:0;
+  top:0;
+  bottom:0;
+  transform-origin:left center;
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  padding-right:10px;
+  font:10.5px/1 var(--mono);
+  color:#0B0D10}
+.compare .row .f.old{
+  background:#39424E;
+  color:var(--muted);
+  justify-content:flex-start;
+  padding-left:10px;
+  padding-right:0}
+.compare .row .f.new{
+  background:var(--amber)}
+.compare .row .f.cy{
+  background:var(--cyan)}
+.compare .row .g{
+  font:500 14px/1 var(--mono);
+  color:var(--amber);
+  font-variant-numeric:tabular-nums;
+  text-align:right}
+.compare .row .g{
+  font-variant-numeric:tabular-nums}
+
+/* ---------- 等式 / 公式 ---------- */
+.eq{
+  margin-top:22px;
+  padding:15px 22px;
+  background:var(--panel);
+  border:1px solid var(--line);
+  font:20px/1.7 var(--mono);
+  color:var(--ink);
+  letter-spacing:-.01em;
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:14px}
+.eq .op{
+  color:var(--dim)}
+.eq .hl{
+  color:var(--amber)}
+.eq .hl2{
+  color:var(--cyan)}
+.eq .note2{
+  font:11.5px/1.6 var(--mono);
+  color:var(--dim);
+  width:100%;
+  margin-top:14px}
+
+/* ---------- 封面：双轨均衡图 ---------- */
+.orbits{
+  position:absolute;
+  right:40px;
+  top:50%;
+  transform:translateY(-50%);
+  width:760px;
+  height:760px;
+  opacity:.9;
+  pointer-events:none}
+.orbits svg{
+  display:block;
+  overflow:visible}
+.orbits .guide{
+  fill:none;
+  stroke:var(--line);
+  stroke-width:1}
+.orbits .guide:nth-child(2){
+  stroke-dasharray:2 8}
+.orbits .arc{
+  fill:none;
+  stroke-width:1.2;
+  opacity:.5}
+.orbits .arc.amber{
+  stroke:rgba(255,176,32,.55);
+  stroke-dasharray:34 22}
+.orbits .arc.cyan{
+  stroke:rgba(59,214,208,.45);
+  stroke-dasharray:14 26}
+.orbits .tile{
+  fill:#10141A;
+  stroke:var(--line-2);
+  stroke-width:1}
+.orbits .tile.am{
+  fill:rgba(255,176,32,.16);
+  stroke:rgba(255,176,32,.5)}
+.orbits .tile.cy{
+  fill:rgba(59,214,208,.13);
+  stroke:rgba(59,214,208,.45)}
+.orbits .ring{
+  transform-origin:380px 380px}
+.orbits .r-inner{
+  animation:spin 46s linear infinite}
+.orbits .r-outer{
+  animation:spin 78s linear infinite reverse}
+@keyframes spin{to{
+  transform:rotate(360deg)}}
+.orbits .core-diamond{
+  transform-origin:380px 380px;
+  animation:spin 24s linear infinite reverse}
+.orbits .core-box{
+  fill:none;
+  stroke:var(--amber);
+  stroke-width:1.4;
+  opacity:.85}
+.orbits .core-t{
+  font:11px var(--mono);
+  fill:var(--amber);
+  text-anchor:middle;
+  letter-spacing:.2em}
+.orbits .core-t.cy2{
+  fill:var(--cyan)}
+.orbits .tick{
+  stroke:var(--line);
+  stroke-width:1}
+body.static .orbits .ring,body.static .orbits .core-diamond{
+  animation:none}
+@media (prefers-reduced-motion: reduce){
+{
+  animation:none}
+}
+.die .sm i.lit{
+  background:linear-gradient(135deg,var(--amber),var(--amber-2));
+  animation:pulse 4.5s ease-in-out infinite}
+.die .ring{
+  position:absolute;
+  inset:-1px;
+  border:1px solid rgba(255,176,32,.25);
+  pointer-events:none}
+
+.cover{
+  padding:0}
+.cover .cv-bg{
+  position:absolute;
+  inset:0;
+  overflow:hidden}
+.cover .cv-bg .glow{
+  position:absolute;
+  left:50%;
+  top:-28%;
+  width:1500px;
+  height:1000px;
+  transform:translateX(-50%);
+  background:radial-gradient(closest-side,rgba(255,176,32,.16),transparent 70%)}
+.cover .cv-bg .glow2{
+  position:absolute;
+  left:-22%;
+  bottom:-46%;
+  width:1200px;
+  height:900px;
+  background:radial-gradient(closest-side,rgba(59,214,208,.12),transparent 70%)}
+.cover .cv-bg .rule{
+  position:absolute;
+  left:0;
+  right:0;
+  height:1px;
+  background:linear-gradient(90deg,transparent,var(--line),transparent);
+  opacity:.8}
+.cover .cv-bg .sweep{
+  position:absolute;
+  top:0;
+  bottom:0;
+  width:34%;
+  background:linear-gradient(90deg,transparent,rgba(255,176,32,.05),transparent);
+  animation:scan 9s linear infinite}
+.cover .wrap{
+  position:absolute;
+  inset:0;
+  padding:96px 110px 80px;
+  display:flex;
+  flex-direction:column;
+  justify-content:space-between}
+.cover .meta{
+  display:flex;
+  justify-content:space-between;
+  align-items:flex-end;
+  gap:40px}
+.cover .meta .l{
+  font:11.5px/1.9 var(--mono);
+  color:var(--dim);
+  letter-spacing:.08em}
+.cover .meta .r{
+  text-align:right;
+  font:11.5px/1.9 var(--mono);
+  color:var(--dim)}
+.cover .sub{
+  font-size:22px;
+  color:var(--muted);
+  margin-top:26px;
+  max-width:1140px;
+  line-height:1.6}
+.cover .nums{
+  display:flex;
+  gap:64px;
+  margin-top:44px}
+.cover .nums .it{
+  border-left:1px solid var(--line-2);
+  padding-left:18px}
+.cover .nums .it:first-child{
+  border-left:0;
+  padding-left:0}
+.cover .nums .n{
+  font:600 34px/1 var(--mono);
+  letter-spacing:-.04em;
+  color:var(--amber);
+  font-variant-numeric:tabular-nums}
+.cover .nums .n{
+  font-variant-numeric:tabular-nums}
+.cover .nums .n small{
+  font-size:15px;
+  color:var(--muted);
+  margin-left:5px}
+.cover .nums .l{
+  font:11px/1.5 var(--mono);
+  color:var(--dim);
+  margin-top:10px;
+  letter-spacing:.06em}
+.cover .die-mini{
+  position:absolute;
+  right:110px;
+  top:96px;
+  width:230px}
+
+/* ---------- HUD / 总览 / 静态 ---------- */
+#hud{
+  position:fixed;
+  left:0;
+  right:0;
+  bottom:0;
+  z-index:60;
+  pointer-events:none;
+  font-family:var(--mono);
+  color:var(--dim)}
+#progress{
+  position:fixed;
+  left:0;
+  top:0;
+  height:2px;
+  background:var(--amber);
+  width:0;
+  z-index:61;
+  transition:width .55s var(--ease)}
+#brand{
+  position:fixed;
+  left:24px;
+  bottom:16px;
+  font-size:11px;
+  letter-spacing:.14em;
+  opacity:.7}
+#crumb{
+  position:fixed;
+  left:50%;
+  transform:translateX(-50%);
+  bottom:16px;
+  font-size:11px;
+  letter-spacing:.1em;
+  opacity:.55}
+#counter{
+  position:fixed;
+  right:24px;
+  bottom:16px;
+  font-size:11px;
+  letter-spacing:.1em;
+  font-variant-numeric:tabular-nums;
+  opacity:.7}
+#counter{
+  font-variant-numeric:tabular-nums}
+#hint{
+  position:fixed;
+  right:24px;
+  top:18px;
+  font-size:10.5px;
+  letter-spacing:.08em;
+  opacity:.35}
+
+#overview{
+  position:fixed;
+  inset:0;
+  background:rgba(7,8,10,.97);
+  z-index:70;
+  display:none;
+  padding:56px 72px;
+  overflow:auto}
+#overview.open{
+  display:block}
+#overview h4{
+  font:500 12px/1 var(--mono);
+  letter-spacing:.2em;
+  color:var(--dim);
+  margin-bottom:26px}
+#ovList{
+  display:grid;
+  grid-template-columns:repeat(3,1fr);
+  gap:10px}
+#ovList .it{
+  display:flex;
+  gap:14px;
+  align-items:baseline;
+  padding:12px 14px;
+  border:1px solid var(--line);
+  cursor:pointer;
+  transition:border-color .2s,background .2s}
+#ovList .it:hover{
+  border-color:var(--line-2);
+  background:var(--panel)}
+#ovList .it .n{
+  font:500 11px/1.5 var(--mono);
+  color:var(--dim);
+  font-variant-numeric:tabular-nums}
+#ovList .it .t{
+  font-size:14px;
+  color:var(--ink)}
+#ovList .it .sec{
+  margin-left:auto;
+  font:10px/1.5 var(--mono);
+  color:var(--dim);
+  letter-spacing:.1em}
+
+body.static{
+  overflow:auto}
+body.static #app{
+  position:static;
+  display:block}
+body.static #stage{
+  transform:none;
+  height:auto;
+  width:1600px}
+body.static .slide{
+  position:relative;
+  height:900px;
+  opacity:1;
+  visibility:visible;
+  page-break-after:always;
+  break-after:page}
+body.static .anim,body.static .tr,body.static .grow-x,body.static .grow-y,body.static .reveal,
+body.static .curve .draw,body.static .arch .flow,body.static .lane .dot{
+  animation:none!important;
+  opacity:1!important;
+  transform:none!important;
+  clip-path:none!important;
+  stroke-dashoffset:0!important}
+body.static #hud,body.static #overview,body.static #progress{
+  display:none!important}
+
+@page{
+  size:1600px 900px;
+  margin:0}
+
+@media (prefers-reduced-motion: reduce){
+{
+  animation-duration:.001ms!important;
+  animation-delay:0ms!important;
+  transition-duration:.001ms!important;
+  animation-iteration-count:1!important}{
+  opacity:1!important;
+  transform:none!important;
+  clip-path:none!important}{
+  animation:none!important}
+
+}
+</style>
+</head>
+<body>
+<div id="progress"></div>
+<div id="app"><div id="stage">
+<!-- ===== P0 封面 ===== -->
+<section class="slide cover no-rule" id="s0" data-title="封面" data-section="COVER">
+  <div class="cv-bg">
+    <div class="glow"></div><div class="glow2"></div>
+    <div class="sweep"></div>
+    <div class="rule" style="top:212px"></div>
+    <div class="rule" style="top:688px;opacity:.45"></div>
+  </div>
+
+  <div class="orbits">
+    <svg viewBox="0 0 760 760" width="760" height="760">
+      <defs>
+        <radialGradient id="core"><stop offset="0%" stop-color="#FFB020" stop-opacity=".85"/>
+          <stop offset="60%" stop-color="#FF8A00" stop-opacity=".22"/><stop offset="100%" stop-color="#FF8A00" stop-opacity="0"/></radialGradient>
+      </defs>
+      <circle class="guide" cx="380" cy="380" r="340"/>
+      <circle class="guide" cx="380" cy="380" r="256"/>
+      <circle class="guide" cx="380" cy="380" r="150"/>
+      <g class="ring r-outer">
+        <circle class="arc cyan" cx="380" cy="380" r="340"/>
+        <g transform="translate(380,40)"><rect class="tile cy" x="-13" y="-13" width="26" height="26"/></g>
+        <g transform="translate(620,140)"><rect class="tile cy" x="-13" y="-13" width="26" height="26"/></g>
+        <g transform="translate(720,380)"><rect class="tile cy" x="-13" y="-13" width="26" height="26"/></g>
+        <g transform="translate(620,620)"><rect class="tile cy" x="-13" y="-13" width="26" height="26"/></g>
+        <g transform="translate(380,720)"><rect class="tile cy" x="-13" y="-13" width="26" height="26"/></g>
+        <g transform="translate(140,620)"><rect class="tile cy" x="-13" y="-13" width="26" height="26"/></g>
+        <g transform="translate(40,380)"><rect class="tile cy" x="-13" y="-13" width="26" height="26"/></g>
+        <g transform="translate(140,140)"><rect class="tile cy" x="-13" y="-13" width="26" height="26"/></g>
+      </g>
+      <g class="ring r-inner">
+        <circle class="arc amber" cx="380" cy="380" r="256"/>
+        <g transform="translate(380,124)"><rect class="tile am" x="-15" y="-15" width="30" height="30"/></g>
+        <g transform="translate(561,199)"><rect class="tile am" x="-15" y="-15" width="30" height="30"/></g>
+        <g transform="translate(636,380)"><rect class="tile am" x="-15" y="-15" width="30" height="30"/></g>
+        <g transform="translate(561,561)"><rect class="tile am" x="-15" y="-15" width="30" height="30"/></g>
+        <g transform="translate(380,636)"><rect class="tile am" x="-15" y="-15" width="30" height="30"/></g>
+        <g transform="translate(199,561)"><rect class="tile am" x="-15" y="-15" width="30" height="30"/></g>
+        <g transform="translate(124,380)"><rect class="tile am" x="-15" y="-15" width="30" height="30"/></g>
+        <g transform="translate(199,199)"><rect class="tile am" x="-15" y="-15" width="30" height="30"/></g>
+      </g>
+      <circle cx="380" cy="380" r="120" fill="url(#core)"/>
+      <g class="core-diamond"><rect class="core-box" x="324" y="324" width="112" height="112"/></g>
+      <text class="core-t" x="380" y="372">GPU</text>
+      <text class="core-t cy2" x="380" y="404">CPU</text>
+      <line class="tick" x1="40" y1="380" x2="120" y2="380"/>
+      <line class="tick" x1="640" y1="380" x2="720" y2="380"/>
+      <line class="tick" x1="380" y1="40" x2="380" y2="120"/>
+      <line class="tick" x1="380" y1="640" x2="380" y2="720"/>
+    </svg>
+  </div>
+
+  <div class="wrap">
+    <div>
+      <div class="kicker anim" style="--d:60"><span class="bar"></span>XIAOTU-SGLANG · TECHNICAL REPORT · 2026-12</div>
+      <h1 class="anim" style="--d:160">在 MUSA 之上<br/>重建一条推理通路</h1>
+      <div class="sub anim" style="--d:300">
+        面向摩尔线程 MTT S5000 的 SGLang 引擎适配与优化：
+        自研零分配图捕获、低延迟对称窗口归约、MXFP4 与 FP8 数值通路，
+        并以 GPU／CPU 双算力域并行执行突破单一访存边界。
+      </div>
+    </div>
+    <div>
+      <div class="nums anim" style="--d:520">
+        <div class="it"><div class="n" data-count="5838.3" data-decimals="1">5,838.3</div><div class="l">PREFILL TOK/S · 16K · TP=4</div></div>
+        <div class="it"><div class="n" data-count="1253.3" data-decimals="1">1,253.3</div><div class="l">并发解码 TOK/S · BS=256</div></div>
+        <div class="it"><div class="n" data-count="1839.7" data-decimals="1">1,839.7</div><div class="l">475 GIB 模型 PREFILL TOK/S</div></div>
+        <div class="it"><div class="n" data-count="0" data-decimals="0" data-suffix=" 次">0 次</div><div class="l">非法访存 / 崩溃 · 全量验收</div></div>
+      </div>
+      <div class="meta anim" style="--d:660;margin-top:44px">
+        <div class="l">MTT S5000 80 GiB × 8 · MUSA 5.2.0 · MP_31<br/>2× AMD EPYC 9T34 · 255 逻辑核 · 2 NUMA（NPS1）</div>
+        <div class="r">SGLANG-MUSA FORK · CUDA／MUSA 双后端<br/>全部数字为单机实测，标注口径与出处</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ===== P1 摘要 ===== -->
+<section class="slide" id="s1" data-title="摘要" data-section="ABSTRACT">
+  <div class="kicker anim"><span class="bar"></span>ABSTRACT / 摘要</div>
+  <h2 class="anim" style="--d:80">在缺少成熟算子生态的加速器上，瓶颈往往不是硬件<span class="thin">，而是通路本身。</span></h2>
+  <p class="lead anim" style="--d:180">
+    本报告记录 <em>xiaotu-sglang</em> 在摩尔线程 MTT S5000 上的完整工程过程。工作从一个结构性事实出发：
+    目标平台上<strong>不存在</strong>可直接读取打包 4-bit 权重的混合专家后端，图捕获期间禁止动态分配，
+    集合通信的固定延迟与消息规模几乎无关。因此优化并未始于算法替换，而始于<strong>通路的自建</strong>——
+    把缺失的每一层逐个补全，再在其上重建执行调度。
+  </p>
+  <div class="duo anim" style="--d:300">
+    <div class="card">
+      <div class="idx">四条主线</div>
+      <h3>通路 · 通信 · 并行 · 装载</h3>
+      <p>数值通路（MXFP4 无损展开与 FP8 完备化）、通信通路（对称窗口单发归约）、
+         执行并行（GPU 张量核与 CPU AVX-512 在同一层内同时抵达）、
+         权重装载（分层常驻与热专家池）。</p>
+      <div class="foot">全部改动均经 <b>ruler／semgate／cmp_truth／PPL</b> 四道闸门验收</div>
+    </div>
+    <div class="card cy">
+      <div class="idx">三项方法</div>
+      <h3>口径 · 证据分级 · 归因</h3>
+      <p>性能数字一律标注测量口径与来源等级（实测／源码／反汇编／厂商标称／推断）；
+         任何"慢若干倍"的判断须同时给出实测值、理论下限与达成率；
+         自研实现的性能不得反推硬件能力。</p>
+      <div class="foot"><b>MUSA_PERF_PITFALLS</b> 的 <b>§1–§30</b> 编号条目，与 <b>8</b> 处静默正确性 / 非法访存缺陷的根治记录</div>
+    </div>
+  </div>
+  <div class="big-nums anim" style="--d:420">
+    <div><div class="n">3<small>类</small></div><div class="l">部署形态</div><div class="d">GPU 全驻留／单卡分层／CUDA 交叉验证</div></div>
+    <div><div class="n">2<small>套</small></div><div class="l">后端栈</div><div class="d">MUSA 5.2.0 与 CUDA SM80 同源实现</div></div>
+    <div><div class="n">1.21–3.63<small>×</small></div><div class="l">归约延迟改善</div><div class="d">4 卡 5 KB–240 KB，相对 MCCL</div></div>
+    <div><div class="n">0<small>误差</small></div><div class="l">MXFP4→FP8 展开</div><div class="d">6,553,600 元素逐元素比对</div></div>
+  </div>
+  <div class="src anim" style="--d:560">来源：<b>README.md</b> 摘要与三案例表 · <b>AGENTS.md</b> §3–§4 · 各条线结案报告（P15–P18）</div>
+</section>
+
+<!-- ===== P2 谱系与定位 ===== -->
+<section class="slide" id="s2" data-title="谱系与定位" data-section="POSITION">
+  <div class="kicker anim"><span class="bar"></span>POSITION / 定位</div>
+  <h2 class="anim" style="--d:80">一条路线的两种实现<span class="thin">：同一批约束，两套执行栈。</span></h2>
+  <p class="lead anim" style="--d:170">
+    本项目是 <em>sglang-musa</em> 分支（基线 <span class="mono">musa/v0.5.16</span>，合并点
+    <span class="mono">0becf8ba8</span>）的 fork，在其上叠加约 <strong>517</strong> 个新增与修改文件；
+    混合推理与显存分层的思路来自同工作区的 <span class="mono">Xiaotu-LLM</span>，
+    但执行栈、调度模型与算子实现均为独立重写。
+  </p>
+  <div class="trio anim" style="--d:280">
+    <div class="card">
+      <div class="idx">形态一 · 全驻留</div>
+      <h3>qfn-mxfp4</h3>
+      <p>权重全部驻留显存，计算完全发生在 GPU；TP=2 与 TP=4 两种并行度。
+         该形态用于检验通信与投机解码的极限。</p>
+      <div class="foot">117 GB · 48 层 · 512 专家／top-10 · hidden 2560</div>
+    </div>
+    <div class="card cy">
+      <div class="idx">形态二 · 分层流式</div>
+      <h3>ds41f</h3>
+      <p>单卡 TP=1，权重 475.1 GiB 远超 80 GiB 显存，依 causal encoder-decoder 结构
+         仅在前 20 层流式上卡，其余由主机侧承担。</p>
+      <div class="foot">专家权重 277.1 GiB · 显存覆盖率约 <b>3.4%</b></div>
+    </div>
+    <div class="card">
+      <div class="idx">形态三 · 交叉验证</div>
+      <h3>CUDA / SM80</h3>
+      <p>同一引擎在 2×A100-PCIe 上的原生实现，用作跨平台一致性检验，
+         不用于任何跨项目性能比较。</p>
+      <div class="foot">SM80 原生路径 · <span class="cy">零 MUSA 兼容层</span></div>
+    </div>
+  </div>
+  <div class="conclusion anim" style="--d:430">
+    <b>报告的比较对象只有一个：本项目自身的基线。</b>
+    所有百分比均以同一栈、同一载荷、同一口径下的前一状态为分母；
+    文档中出现的任何外部数字均在原处标注为参照，不进入结论。
+  </div>
+  <div class="src anim" style="--d:520">来源：<b>INSTALL.md</b>:10-16（上游基线与增量层规模）· <b>AGENTS.md</b> 项目定位段 · <b>m1000/M1000_COMPAT_REPORT.md</b>:94</div>
+</section>
+
+<!-- ===== P3 约束分析 ===== -->
+<section class="slide" id="s3" data-title="四类约束" data-section="CONSTRAINTS">
+  <div class="kicker anim"><span class="bar"></span>CONSTRAINTS / 问题设定</div>
+  <h2 class="anim" style="--d:80">四类约束决定了可行解的形状<span class="thin">：先量清边界，再谈优化。</span></h2>
+  <div class="table anim" style="--d:200">
+    <div class="tr head" style="grid-template-columns:1.5fr 1.1fr 1.2fr 1.5fr">
+      <div>约束</div><div>实测边界</div><div>理论下限</div><div>由此排除的解</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1.1fr 1.2fr 1.5fr;--d:260">
+      <div class="c1">权重体量 ≫ 显存</div>
+      <div class="num">475.1 GiB vs 80 GiB<span class="sub">覆盖率 3.4%</span></div>
+      <div class="num">53 GiB/s<span class="sub">pinned→MUSA 线速</span></div>
+      <div>整体常驻；任何"全量搬运"式方案</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1.1fr 1.2fr 1.5fr;--d:320">
+      <div class="c1">归约固定延迟</div>
+      <div class="num">40.5–53.5 µs<span class="sub">5 KB–240 KB 近乎恒定</span></div>
+      <div class="num">0.17 µs<span class="sub">5 KB 纯数据搬运</span></div>
+      <div>依赖协议内部优化；提高带宽利用率</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1.1fr 1.2fr 1.5fr;--d:380">
+      <div class="c1">算子生态缺口</div>
+      <div class="num">22–32 TFLOPS<span class="sub">Triton 块缩放 FP8</span></div>
+      <div class="num">703 TFLOPS<span class="sub">厂商 GEMM 实测</span></div>
+      <div>以 Triton 性能推断硬件能力</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1.1fr 1.2fr 1.5fr;--d:440">
+      <div class="c1">图捕获期禁止分配</div>
+      <div class="num">连 <span class="mono">empty(4)</span> 亦失败<span class="sub">任意规模、预热后亦然</span></div>
+      <div class="num">1.39–1.54 µs<span class="sub">图内单算子固定开销</span></div>
+      <div>沿用上游以分配器缓存为前提的图路径</div>
+    </div>
+  </div>
+  <div class="conclusion anim" style="--d:540">
+    四条约束彼此独立，却共同指向同一个结论：
+    <b>可用算力与物理带宽都还在，缺的是把它们接到模型上的通路。</b>
+    后文每一项工作都可回溯到其中一条约束。
+  </div>
+  <div class="src anim" style="--d:620">来源：<b>dev-docs/MIGRATION_DS41F_PLAN.md</b>:33-38,49（体量清单）· <b>MUSA_PERF_PITFALLS.md</b>:198（线速）·
+    <b>MCCL_LSA_ALLREDUCE_VENDOR_REPORT_2026-12-03.md</b>:55,140-147 · <b>FP8_PREFILL_MUSA_MP31_REPORT.md</b>:8 · <b>REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md</b>:1234-1246</div>
+</section>
+
+<!-- ===== P4 方法总览 ===== -->
+<section class="slide" id="s4" data-title="五项设计" data-section="DESIGN">
+  <div class="kicker anim"><span class="bar"></span>DESIGN / 方法总览</div>
+  <h2 class="anim" style="--d:80">五项设计，各自封堵一条约束<span class="thin">，合起来构成完整通路。</span></h2>
+  <div class="steps" style="grid-template-columns:repeat(5,1fr)">
+    <div class="step anim" style="--d:200">
+      <div class="no">01</div><div class="t">零分配图捕获</div>
+      <div class="d">以竞技场分配器接管捕获期全部张量构造，使整步解码可被完整图化。</div>
+      <div class="v">4.36 → 1.50 ms<br/>2.90×（合成链）</div>
+    </div>
+    <div class="step anim" style="--d:260">
+      <div class="no">02</div><div class="t">对称窗口归约</div>
+      <div class="d">单发 push 内核直写对端显存，以 256 B 对齐切片消除栅栏竞态。</div>
+      <div class="v">12.18–37.18 µs<br/>1.21–3.63×</div>
+    </div>
+    <div class="step anim" style="--d:320">
+      <div class="no">03</div><div class="t">MXFP4 无损通路</div>
+      <div class="d">查表展开保持 4-bit 驻留，原生内核在寄存器内完成解码与点积。</div>
+      <div class="v">0 误差 · 17.95 MiB<br/>537 GB/s</div>
+    </div>
+    <div class="step anim" style="--d:380">
+      <div class="no">04</div><div class="t">FP8 通路完备化</div>
+      <div class="d">定制 warp-specialized 分块缩放内核与原生量化，修正被低估的算力。</div>
+      <div class="v">603.3 TFLOPS<br/>释放 10.52 GB</div>
+    </div>
+    <div class="step anim" style="--d:440">
+      <div class="no">05</div><div class="t">双算力域并行</div>
+      <div class="d">同一层内 GPU 与 CPU 处理不相交的专家集合，按标定比例同时抵达。</div>
+      <div class="v">命中即 GPU<br/>未命中即 CPU</div>
+    </div>
+  </div>
+  <div class="eq anim" style="--d:560">
+    <span class="d">收益不是相加而是相乘的前提：</span>
+    <span class="hl">正确性闸门</span><span class="op">先于</span><span>计时</span>
+    <span class="op">·</span>
+    <span class="hl2">micro bench</span><span class="op">先于</span><span>端到端</span>
+    <span class="op">·</span>
+    <span>单变量改动</span><span class="op">＋</span><span>可回滚路径</span>
+    <span class="note2">任何跳过前置闸门的速度数字在本项目中不予采信；该纪律在 §19 给出三次真实失效的复盘。</span>
+  </div>
+  <div class="src anim" style="--d:660">来源：<b>probe/gcap_poc.py</b> 与 <b>REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md</b>:893-899 ·
+    <b>MCCL_LSA_ALLREDUCE_VENDOR_REPORT_2026-12-03.md</b>:140-147 · <b>tools/csrc/mp31_mxfp4_moe.mu</b> · <b>FP8_PREFILL_MUSA_MP31_REPORT.md</b>:63 · <b>a100/cuda_hybrid_moe.py</b>:1100-1101</div>
+</section>
+
+<!-- ===== P5 系统结构 ===== -->
+<section class="slide" id="s5" data-title="系统结构" data-section="ARCHITECTURE">
+  <div class="kicker anim"><span class="bar"></span>ARCHITECTURE / 执行通路</div>
+  <h2 class="anim" style="--d:80">一步解码的完整通路<span class="thin">：请求进入之后发生了什么。</span></h2>
+  <div class="arch anim" style="--d:180">
+    <svg viewBox="0 0 1400 470" width="1400" height="470">
+      <defs>
+        <marker id="arw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" fill="#6B7480"/></marker>
+        <marker id="arwA" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" fill="#FFB020"/></marker>
+        <marker id="arwC" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" fill="#3BD6D0"/></marker>
+      </defs>
+      <rect class="box" x="0" y="188" width="170" height="92" rx="2"/>
+      <text class="t" x="22" y="222">请求与调度</text>
+      <text class="ts" x="22" y="246">chunked prefill</text>
+      <text class="ts" x="22" y="264">MTP 接受长度</text>
+
+      <rect class="box acc" x="230" y="120" width="230" height="228" rx="2"/>
+      <text class="t" x="252" y="152">GPU 执行域 · MP_31</text>
+      <rect class="box" x="252" y="170" width="186" height="42"/>
+      <text class="ts" x="264" y="196">注意力 · 稠密投影 FP8</text>
+      <rect class="box" x="252" y="222" width="186" height="42"/>
+      <text class="ts" x="264" y="248">热专家 GEMV（命中）</text>
+      <rect class="box" x="252" y="274" width="186" height="42"/>
+      <text class="ts" x="264" y="300">草稿层常驻 3 层</text>
+      <text class="ta" x="252" y="336">MUSA Graph · bs 1…256</text>
+
+      <rect class="box cya" x="530" y="120" width="230" height="228" rx="2"/>
+      <text class="t" x="552" y="152">CPU 执行域 · EPYC</text>
+      <rect class="box" x="552" y="170" width="186" height="42"/>
+      <text class="ts" x="564" y="196">AVX-512 MoE 内核</text>
+      <rect class="box" x="552" y="222" width="186" height="42"/>
+      <text class="ts" x="564" y="248">NUMA 本地分片</text>
+      <rect class="box" x="552" y="274" width="186" height="42"/>
+      <text class="ts" x="564" y="300">打包权重驻留</text>
+      <text class="tc" x="552" y="336">≈600 GB/s 聚合带宽</text>
+
+      <rect class="box rd" x="830" y="188" width="200" height="92" rx="2"/>
+      <text class="t" x="852" y="222">汇合与归约</text>
+      <text class="ts" x="852" y="246">out = CPU + GPU + shared</text>
+      <text class="ts" x="852" y="264">LSA 1-shot AllReduce</text>
+
+      <rect class="box" x="1100" y="188" width="300" height="92" rx="2"/>
+      <text class="t" x="1122" y="222">采样与输出</text>
+      <text class="ts" x="1122" y="246">投机验证 · 接受长度统计</text>
+      <text class="ts" x="1122" y="264">下一步图重放</text>
+
+      <path class="flow" marker-end="url(#arw)" d="M170 234 H 226"/>
+      <path class="flow am" marker-end="url(#arwA)" d="M460 200 H 500 V 150 H 526"/>
+      <path class="flow cya" marker-end="url(#arwC)" d="M460 268 H 496 V 320 H 526"/>
+      <path class="flow am" marker-end="url(#arwA)" d="M760 200 H 800 V 224 H 826"/>
+      <path class="flow cya" marker-end="url(#arwC)" d="M760 268 H 800 V 246 H 826"/>
+      <path class="flow" marker-end="url(#arw)" d="M1030 234 H 1096"/>
+      <path class="flow slow" d="M1250 280 V 400 H 100 V 284" marker-end="url(#arw)"/>
+      <text class="ts" x="600" y="422">KV 与路由统计回流 · 热池 LFU 刷新</text>
+
+      <text class="ts" x="252" y="112">① 图内执行，无主机同步</text>
+      <text class="ts" x="552" y="112">② 仅接收 10 KB 级激活</text>
+      <text class="ts" x="852" y="176">③ 单发内核，无协议栈</text>
+    </svg>
+  </div>
+  <div class="conclusion anim" style="--d:400">
+    同一步解码被拆入两个算力域：GPU 承担命中专家与全部稠密计算，CPU 承担未命中专家；
+    两者处理<strong>互不相交</strong>的专家集合，因此可以完全并发，代价仅为千字节量级的激活传输。
+  </div>
+  <div class="src anim" style="--d:520">来源：<b>tools/qfnmx_cpu_moe.py</b>:3100-3220（并发发射与汇合）· <b>tools/hot_expert_pool.py</b>:1-19 · <b>probe/qfnmx_lsa_ar.mu</b>:91-164</div>
+</section>
+
+<!-- ===== P6 MUSA 生态缺口清单 ===== -->
+<section class="slide" id="s6" data-title="生态缺口清单" data-section="GAP ANALYSIS">
+  <div class="kicker cyan anim" style="--d:60"><span class="bar"></span>GAP ANALYSIS / 平台适配</div>
+  <h2 class="anim" style="--d:80">必须先补的八层地面<span class="thin">：上游没有、平台没有、只能自己写。</span></h2>
+  <div class="table anim" style="--d:190">
+    <div class="tr head" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr">
+      <div>缺口</div><div>补齐方式</div><div>可验证后果</div><div>性质</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr;--d:240">
+      <div class="c1">捕获期动态分配</div>
+      <div>竞技场分配器：Python 垫片 1,063 行 ＋ C 侧 79 行 ＋ <span class="mono">sitecustomize</span> 注入</div>
+      <div class="num">整图可重放</div><div class="hl">自研</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr;--d:290">
+      <div class="c1">捕获期流未解析</div>
+      <div>发射现场取流，不在库加载期缓存句柄</div>
+      <div class="num">空图 → 有效图</div><div class="hl">自研</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr;--d:340">
+      <div class="c1">打包 4-bit MoE 后端</div>
+      <div>MXFP4 查表展开 ＋ 寄存器内解码的原生内核</div>
+      <div class="num">537 GB/s</div><div class="hl">自研</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr;--d:390">
+      <div class="c1">分块缩放 FP8 路径</div>
+      <div>定制 warp-specialized 内核 ＋ 原生单遍量化 ＋ 原地重缩放</div>
+      <div class="num">25.75→323.8</div><div class="hl">自研</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr;--d:440">
+      <div class="c1">低延迟归约</div>
+      <div>对称窗口 1-shot push 内核，超阈回退 MCCL</div>
+      <div class="num">3.63× @5 KB</div><div class="hl">自研</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr;--d:490">
+      <div class="c1">捕获期内集合通信</div>
+      <div>以 <span class="mono">allreduce(concat(zeros, x@r))</span> 等价替换 <span class="mono">all_gather</span></div>
+      <div class="num">图内可通信</div><div class="hl2">改写</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr;--d:540">
+      <div class="c1">平台判定遗漏</div>
+      <div>WAR 栅栏、投机门控等处的 <span class="mono">is_cuda()</span> 补 <span class="mono">is_musa()</span></div>
+      <div class="num">静默退化消除</div><div class="hl2">改写</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr;--d:590">
+      <div class="c1">Triton 配置表未覆盖</div>
+      <div>未命中调优表时强制 <span class="mono">num_stages=1</span>，避开越页预取</div>
+      <div class="num">崩溃 → 0 次</div><div class="hl2">改写</div>
+    </div>
+  </div>
+  <div class="caveat anim" style="--d:680">
+    <b>需要澄清的一点：</b>"平台缺少 4-bit 张量核指令"在本仓库内只有<strong>推断</strong>级证据，
+    且曾被同一份报告自行更正；可复现的事实是<strong>不存在能直接读取打包 4-bit 权重的后端与算子</strong>。
+  </div>
+  <div class="src anim" style="--d:740">来源：<b>patches/musa_graph_arena.py</b>:1-27,896-936 · <b>patches/musa_graph_alloc/*</b> ·
+    <b>REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md</b>:125-131,1008-1013,2020-2021 · <b>MUSA_PERF_PITFALLS.md</b>:495-499</div>
+</section>
+
+<!-- ===== P7 巧思一 · 零分配图捕获 ===== -->
+<section class="slide" id="s7" data-title="零分配图捕获" data-section="DESIGN 01">
+  <div class="kicker anim"><span class="bar"></span>DESIGN 01 / 图捕获</div>
+  <h2 class="anim" style="--d:80">捕获期禁止分配<span class="thin">，就把分配从捕获期里移走。</span></h2>
+  <div class="duo" style="margin-top:34px">
+    <div class="anim" style="--d:200">
+      <h3 style="font-size:20px">逐项隔离实验的结论</h3>
+      <div class="table" style="margin-top:20px">
+        <div class="tr head" style="grid-template-columns:1.6fr .7fr">
+          <div>捕获体内操作</div><div>结果</div>
+        </div>
+        <div class="tr" style="grid-template-columns:1.6fr .7fr;--d:260"><div class="c1"><span class="mono">torch.empty(4)</span> ／ 4 MB</div><div class="bad">失败</div></div>
+        <div class="tr" style="grid-template-columns:1.6fr .7fr;--d:300"><div class="c1"><span class="mono">F.linear</span>／<span class="mono">addmm</span>／<span class="mono">rms_norm</span></div><div class="bad">失败</div></div>
+        <div class="tr" style="grid-template-columns:1.6fr .7fr;--d:340"><div class="c1"><span class="mono">F.embedding</span>／<span class="mono">topk</span>（C++ 内部分配）</div><div class="bad">失败</div></div>
+        <div class="tr" style="grid-template-columns:1.6fr .7fr;--d:380"><div class="c1">预热分配器缓存后再分配／侧流捕获</div><div class="bad">失败</div></div>
+        <div class="tr" style="grid-template-columns:1.6fr .7fr;--d:420"><div class="c1"><span class="mono">mm(out=)</span>／<span class="mono">copy_</span>／Triton 预分配输出</div><div class="ok">可用</div></div>
+      </div>
+      <div class="note">限制位于 C++ 层，Python 侧无任何开关；<span class="mono">musaMallocAsync</span> 后端在本版本明确未支持。</div>
+    </div>
+    <div class="anim" style="--d:300">
+      <h3 style="font-size:20px">三层补件</h3>
+      <div class="card" style="margin-top:20px">
+        <div class="idx">PYTHON 垫片 · 1,063 行</div>
+        <p>将 <span class="mono">empty／zeros／full／like／cat／stack／gather／linear／to</span> 等构造入口
+           在捕获态重定向至预分配竞技场；<span class="mono">F.embedding</span> 因自行调用
+           <span class="mono">musaMalloc</span> 而替换为 <span class="mono">index_select(out=)</span>。</p>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <div class="idx">C 侧分配器 · 79 行</div>
+        <p>捕获态自竞技场基址做 512 对齐 bump 分配，非捕获态经 <span class="mono">dlsym</span> 转发至
+           <span class="mono">musaMalloc</span>；落在竞技场区间的指针不回收。状态全部经环境变量传递，
+           以适配 <span class="mono">.so</span> 多实例不共享静态变量的事实。</p>
+      </div>
+      <div class="card cy" style="margin-top:16px">
+        <div class="idx">注入方式 · 13 行</div>
+        <p>经 <span class="mono">sitecustomize.py</span> 在解释器启动时安装，故调度器子进程同样生效；
+           竞技场延迟至首次捕获时建立，避免每个进程白占显存。</p>
+      </div>
+    </div>
+  </div>
+  <div class="big-nums anim" style="--d:480">
+    <div><div class="n">4.36 → 1.50<small> ms</small></div><div class="l">48 层合成算子链，eager → 图重放</div><div class="d">probe/gcap_poc.py · 发射受限链</div></div>
+    <div><div class="n">2.90<small>×</small></div><div class="l">同一链的图收益</div><div class="d">真实服务内 GPU 占用已 95%，图收益天花板 ≈5%</div></div>
+    <div><div class="n">1…256</div><div class="l">整图覆盖的并发档位</div><div class="d">eager 发射 17.7 µs／kernel vs 图内 1.4–1.5 µs</div></div>
+    <div><div class="n">695.6 → 578.7<small> 已修</small></div><div class="l">早期 <span class="mono">max-bs=192</span> 使 256 档回退 eager</div><div class="d">改为显式档位列表后单调上升</div></div>
+  </div>
+  <div class="src anim" style="--d:620">来源：<b>REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md</b>:1234-1246（隔离矩阵）·<b>:933-936</b>（图收益天花板）·
+    <b>patches/musa_graph_arena.py</b>:24-27,896-913 · <b>patches/musa_graph_alloc/*</b> · <b>README.md</b> §1.2 第 2 条</div>
+</section>
+
+<!-- ===== P8 挑战 · 归约延迟解剖 ===== -->
+<section class="slide" id="s8" data-title="归约延迟解剖" data-section="ANATOMY">
+  <div class="kicker cyan anim" style="--d:60"><span class="bar"></span>ANATOMY / 通信</div>
+  <h2 class="anim" style="--d:80">延迟与消息规模无关<span class="thin">：一次归约的 99.6% 是固定开销。</span></h2>
+  <div class="curve anim" style="--d:200">
+    <svg viewBox="0 0 1200 320" width="1200" height="320">
+      <line class="grid-l" x1="90" y1="30" x2="1130" y2="30"/>
+      <line class="grid-l" x1="90" y1="130" x2="1130" y2="130"/>
+      <line class="grid-l" x1="90" y1="230" x2="1130" y2="230"/>
+      <line class="axis" x1="90" y1="280" x2="1130" y2="280"/>
+      <line class="axis" x1="90" y1="30" x2="90" y2="280"/>
+      <text class="lab" x="78" y="34" text-anchor="end">60 µs</text>
+      <text class="lab" x="78" y="134" text-anchor="end">36 µs</text>
+      <text class="lab" x="78" y="234" text-anchor="end">12 µs</text>
+      <polyline class="ser s1 draw" style="--d:500" points="90,279.3 239,278.0 387,276.4 536,274.8 684,273.1 833,270.0 981,266.8 1130,261.6"/>
+      <polyline class="ser s2 draw" style="--d:300" points="90,95.6 239,90.7 387,83.9 536,78.5 684,111.3 833,57.0 981,99.6 1130,88.5"/>
+      <line x1="90" y1="179.2" x2="1130" y2="179.2" stroke="#FF4D6D" stroke-width="1" stroke-dasharray="4 6" opacity=".7"/>
+      <text class="lab" x="96" y="172" fill="#FF4D6D">拟合截距 a = 24.2 µs</text>
+      <text class="lab am" x="900" y="52">MCCL 2.30.4 · 每步 98 次实测均值</text>
+      <text class="lab" x="900" y="256">纯数据搬运（B = 31.1 GB/s）0.17 – 7.9 µs</text>
+      <text class="lab" x="90" y="300" text-anchor="middle">5 KB</text>
+      <text class="lab" x="387" y="300" text-anchor="middle">41 KB</text>
+      <text class="lab" x="684" y="300" text-anchor="middle">82 KB</text>
+      <text class="lab" x="981" y="300" text-anchor="middle">164 KB</text>
+      <text class="lab" x="1130" y="300" text-anchor="middle">240 KB</text>
+    </svg>
+  </div>
+  <div class="trio anim" style="--d:420">
+    <div class="card rd">
+      <div class="idx">每步次数</div>
+      <h3>98 次 ／ 147 次</h3>
+      <p>TP=4 图内单步连续 98 次归约（48 层，hidden 2560 BF16，单 token 张量 5,120 B）；
+         早期 TP=2 干净栈为每步 147 次约 5 KB。两数属不同栈，不可互换。</p>
+      <div class="foot">合计 <b>3.97–5.25 ms</b> 每步仅用于归约</div>
+    </div>
+    <div class="card rd">
+      <div class="idx">延迟─带宽分解</div>
+      <h3><span class="mono">t = a + bytes/B</span></h3>
+      <p>截距由 41.8 µs 降至 24.2 µs（换栈），而渐近带宽恒为 31.1 GB/s；
+         16 MB 归约耗时 563 µs 亦仅得 31 GB/s。</p>
+      <div class="foot">P2P 直拷 31.1–35.4 GB/s，本地 D2D <b>670.8 GB/s</b></div>
+    </div>
+    <div class="card rd">
+      <div class="idx">后果</div>
+      <h3>并行度倒挂</h3>
+      <p>归约开销使 TP=4 单流（33.48）反慢于 TP=2（35.81 tok/s）；
+         早期栈上关闭归约可得 26.98 vs 18.5 tok/s，通信占单步约 43%。</p>
+      <div class="foot">拓扑探测告警 <span class="mono">TOPO Detect Failed</span>，链路未被使用</div>
+    </div>
+  </div>
+  <div class="src anim" style="--d:640">来源：<b>MCCL_LSA_ALLREDUCE_VENDOR_REPORT_2026-12-03.md</b>:9,55-56,140-147 ·
+    <b>RESEARCH_MCCL_AR_2026-11-23.md</b>:34-37,95,414-426 · <b>HISTORY.md</b>:26-37 · <b>README.md</b> §1.2 第 3–4 条</div>
+</section>
+
+<!-- ===== P9 巧思二 · 对称窗口单发归约 ===== -->
+<section class="slide" id="s9" data-title="单发归约内核" data-section="DESIGN 02">
+  <div class="kicker anim"><span class="bar"></span>DESIGN 02 / 通信</div>
+  <h2 class="anim" style="--d:80">绕过协议栈<span class="thin">：一次内核启动内完成推送、栅栏与规约。</span></h2>
+  <div class="arch anim" style="--d:180">
+    <svg viewBox="0 0 1400 200" width="1400" height="200">
+      <defs>
+        <marker id="arwB2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" fill="#FFB020"/></marker>
+        <marker id="arwC2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" fill="#3BD6D0"/></marker>
+      </defs>
+      <rect class="box acc" x="0" y="20" width="420" height="150"/>
+      <text class="t" x="24" y="52">① Posted Push</text>
+      <text class="ts" x="24" y="80">本地 <tspan class="mono">uint4</tspan> 读入 → 经对称窗口直写所有对端</text>
+      <text class="ts" x="24" y="102">跳过自身 rank；标量尾由末 CTA 独占推送</text>
+      <text class="ta" x="24" y="134">每 CTA 256 线程 · 16 B／次 · 256 B 不交叠切片</text>
+      <rect class="box cya" x="490" y="20" width="420" height="150"/>
+      <text class="t" x="514" y="52">② 跨卡栅栏</text>
+      <text class="ts" x="514" y="80">per-CTA barrier，作用域 <tspan class="mono">acq_rel</tspan></text>
+      <text class="ts" x="514" y="102">宽网格档在栅栏前插入一次 <tspan class="mono">__threadfence_system()</tspan></text>
+      <text class="tc" x="514" y="134">双缓冲 slot 由设备端步数驱动，无需主机步号</text>
+      <rect class="box" x="980" y="20" width="420" height="150"/>
+      <text class="t" x="1004" y="52">③ 本地规约</text>
+      <text class="ts" x="1004" y="80">自身直读原始输入（不绕窗口）＋ 对端本地指针</text>
+      <text class="ts" x="1004" y="102">FP32 累加后 <tspan class="mono">__float2bfloat16_rn</tspan> 写回</text>
+      <text class="ts" x="1004" y="124">支持 <tspan class="mono">in == out</tspan> 原地归约</text>
+      <path class="flow am" marker-end="url(#arwB2)" d="M424 95 H 486"/>
+      <path class="flow cya" marker-end="url(#arwC2)" d="M914 95 H 976"/>
+    </svg>
+  </div>
+  <div class="chart anim" style="--d:300">
+    <div class="yline" style="bottom:25%"><span>15</span></div>
+    <div class="yline" style="bottom:50%"><span>30</span></div>
+    <div class="yline" style="bottom:75%"><span>45</span></div>
+    <div class="grp" style="left:6.25%"><div class="bar b1 grow-y" style="height:177px"><span class="v">44.24</span></div><div class="bar b2 grow-y" style="height:49px;--d:400"><span class="v">12.18</span></div><div class="g-label"><em>3.63×</em> · 5 KB</div></div>
+    <div class="grp" style="left:18.75%"><div class="bar b1 grow-y" style="height:182px"><span class="v">45.43</span></div><div class="bar b2 grow-y" style="height:57px;--d:440"><span class="v">14.29</span></div><div class="g-label"><em>3.18×</em> · 20 KB</div></div>
+    <div class="grp" style="left:31.25%"><div class="bar b1 grow-y" style="height:188px"><span class="v">47.07</span></div><div class="bar b2 grow-y" style="height:84px;--d:480"><span class="v">20.99</span></div><div class="g-label"><em>2.24×</em> · 41 KB</div></div>
+    <div class="grp" style="left:43.75%"><div class="bar b1 grow-y" style="height:193px"><span class="v">48.35</span></div><div class="bar b2 grow-y" style="height:86px;--d:520"><span class="v">21.43</span></div><div class="g-label"><em>2.26×</em> · 61 KB</div></div>
+    <div class="grp" style="left:56.25%"><div class="bar b1 grow-y" style="height:162px"><span class="v">40.48</span></div><div class="bar b2 grow-y" style="height:120px;--d:560"><span class="v">30.08</span></div><div class="g-label"><em>1.35×</em> · 82 KB</div></div>
+    <div class="grp" style="left:68.75%"><div class="bar b1 grow-y" style="height:214px"><span class="v">53.53</span></div><div class="bar b2 grow-y" style="height:132px;--d:600"><span class="v">32.92</span></div><div class="g-label"><em>1.63×</em> · 123 KB</div></div>
+    <div class="grp" style="left:81.25%"><div class="bar b1 grow-y" style="height:173px"><span class="v">43.30</span></div><div class="bar b2 grow-y" style="height:143px;--d:640"><span class="v">35.80</span></div><div class="g-label"><em>1.21×</em> · 164 KB</div></div>
+    <div class="grp" style="left:93.75%"><div class="bar b1 grow-y" style="height:184px"><span class="v">45.97</span></div><div class="bar b2 grow-y" style="height:149px;--d:680"><span class="v">37.18</span></div><div class="g-label"><em>1.24×</em> · 240 KB</div></div>
+  </div>
+  <div class="legend anim" style="--d:760">
+    <span><i class="b1"></i>MCCL 2.30.4（µs／次）</span>
+    <span><i class="b2"></i>自研 LSA 1-shot（µs／次）</span>
+    <span class="d">4 卡 · 图内 98 次连发实测 · 2 卡对应 8.96–24.07 µs（1.68×–2.93×）</span>
+  </div>
+  <div class="src anim" style="--d:840">来源：<b>MCCL_LSA_ALLREDUCE_VENDOR_REPORT_2026-12-03.md</b>:80-107,140-167 ·
+    <b>probe/qfnmx_lsa_ar.mu</b>:91-164,349-386 · <b>README.md</b> §1.2 第 4 条</div>
+</section>
+
+<!-- ===== P10 一条 cacheline 引发的竞态 ===== -->
+<section class="slide" id="s10" data-title="对齐竞态与修复" data-section="CORRECTNESS">
+  <div class="kicker anim"><span class="bar"></span>CORRECTNESS / 缺陷复盘</div>
+  <h2 class="anim" style="--d:80">错误只出现在非 4 倍数的长度上<span class="thin">：一条 256 B  cacheline 的伪共享。</span></h2>
+  <div class="duo anim" style="--d:200">
+    <div class="card rd">
+      <div class="idx">症状</div>
+      <h3>长度 13／17／31／33 才复现</h3>
+      <p>98 次连发出现非确定性误差，微基准 <span class="mono">max_abs = 2.25</span>；
+         端到端确定性检查在 5 次中错 1–5 次。长度是 4 的整数倍时从不复现——
+         这正是最容易通过抽查的隐蔽形态。</p>
+      <div class="foot">命中长度集合 <b>L = 13, 17, 31, 33</b> · 与 4 的倍数互补</div>
+    </div>
+    <div class="card rd">
+      <div class="idx">根因</div>
+      <h3>per-CTA 栅栏不约束相邻 CTA</h3>
+      <p>按 <span class="mono">uint4</span> 均分时，<span class="mono">L % 4 ≠ 0</span>
+         使相邻 CTA 的处理区间落入同一条 L2 cacheline；两者之间没有任何同步关系，
+         无序写回相互覆盖。</p>
+      <div class="foot">同族问题：宽网格下对端 posted store 偶发不可见</div>
+    </div>
+  </div>
+  <div class="eq anim" style="--d:340">
+    <span class="d">修复为三重硬约束：</span>
+    <span class="hl">入口指针 <span class="mono">(in|out) &amp; 255 ≠ 0 ⇒ 立即回退</span></span>
+    <span class="op">·</span>
+    <span class="hl">切片以 <span class="mono">16 × uint4 = 256 B</span> 为单位互不交叠</span>
+    <span class="op">·</span>
+    <span class="hl">标量尾归末 CTA 独占</span>
+    <span class="note2">宽网格档另在栅栏之前插入一次 <span class="mono">__threadfence_system()</span>：头文件显示
+      <span class="mono">thread_scope_system</span> 的 release fence 与 device scope 下沉到同一内建，故不能依赖其跨卡可见性。</span>
+  </div>
+  <div class="stats anim" style="--d:470">
+    <div class="stat g"><div class="n" data-count="70560" data-decimals="0">70,560</div><div class="l">连发压测次数</div><div class="d">burst · 含非对齐与标量尾用例</div></div>
+    <div class="stat g"><div class="n">0.000e+00</div><div class="l">最大绝对误差</div><div class="d">4 卡 34 项 ＋ 2 卡 34 项全 PASS</div></div>
+    <div class="stat g"><div class="n">0 / 9</div><div class="l">19 档长度重复差异</div><div class="d">L = 12…127，每档 10 轮</div></div>
+    <div class="stat a"><div class="n">0<small> 次</small></div><div class="l">运行期回退到 MCCL</div><div class="d">服务全程无 runtime fallback 日志</div></div>
+  </div>
+  <div class="conclusion anim" style="--d:600">
+    <b>判据沉淀：</b>对称窗口内核的正确性不能靠"平均看起来对"，必须把<em>切片边界</em>与
+    <em> cacheline 边界</em>的关系写成可断言的约束；同时任何跨卡可见性都要显式栅栏，
+    不能假定作用域限定语在厂商实现中已经生效。
+  </div>
+  <div class="src anim" style="--d:700">来源：<b>MCCL_LSA_ALLREDUCE_VENDOR_REPORT_2026-12-03.md</b>:113-128,205,227-253 ·
+    <b>probe/qfnmx_lsa_ar.mu</b>:80-116,349</div>
+</section>
+
+<!-- ===== P11 能力标定 ===== -->
+<section class="slide" id="s11" data-title="能力标定" data-section="CALIBRATION">
+  <div class="kicker cyan anim" style="--d:60"><span class="bar"></span>CALIBRATION / 算力与带宽</div>
+  <h2 class="anim" style="--d:80">先把硬件的真实上限量清楚<span class="thin">，再判断慢在哪一层。</span></h2>
+  <div class="table anim" style="--d:190">
+    <div class="tr head" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr">
+      <div>路径</div><div>实测</div><div>条件</div><div>证据级</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr;--d:240">
+      <div class="c1">FP8 峰值</div><div class="num">1,000 TFLOPS</div><div>MTT S5000 · <span class="mono">mp_31</span></div><div class="d">厂商标称</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr;--d:280">
+      <div class="c1">厂商 FP8 GEMM</div><div class="num hl">703 TFLOPS</div><div>4096³，20 次均值 · 达峰值 70%</div><div class="ok">实测</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr;--d:320">
+      <div class="c1">厂商 BF16 GEMM</div><div class="num">374–397</div><div>同形状对照</div><div class="ok">实测</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr;--d:360">
+      <div class="c1">BF16 GEMV 带宽</div><div class="num">1,278–1,297 GB/s</div><div>扣除约 35 µs 固定开销后接近满带宽</div><div class="ok">实测</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr;--d:400">
+      <div class="c1">Triton <span class="mono">tl.dot</span> FP8／BF16</div><div class="num">74 ／ 90–95</div><div><span class="mono">num_stages=1</span>；≥3 触发非法访存</div><div class="ok">实测</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr;--d:440">
+      <div class="c1">其是否使用张量指令</div><div class="num">是</div><div>目标码内 <span class="mono">sqmma</span> 出现 7 次，无 cvt／fma 回退</div><div class="hl2">反汇编</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr;--d:480">
+      <div class="c1">TileLang FP8</div><div class="num">194–305</div><div>同机同形状，操作数预转换</div><div class="ok">实测</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1.9fr .8fr;--d:520">
+      <div class="c1">图内／eager 发射开销</div><div class="num">1.4–1.5 ／ 3.7 ／ 17.7 µs</div><div>图内每算子 · eager C 循环 · eager Triton</div><div class="ok">实测</div>
+    </div>
+  </div>
+  <div class="caveat anim" style="--d:610">
+    <b>方法教训（原样保留）：</b>曾先假定平台缺少相应指令，据此写下查表解包实现，
+    再用该实现得到的低数字"证明"硬件弱——这是自证循环。纠正它靠的是一手证据：
+    源码、反汇编与带宽标定，而不是更快的实现或更强的直觉。
+  </div>
+  <div class="src anim" style="--d:700">来源：<b>AGENTS.md</b> §3 能力表 · §4 方法纪律 · <b>probe/asm_probe.py</b> · <b>probe/tdot_sweep.py</b> ·
+    <b>probe/fp8_orient.py</b> · <b>probe/fp8_bw.py</b> · <b>REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md</b>:1003,1023-1028,1008-1016</div>
+</section>
+
+<!-- ===== P12 巧思三 · MXFP4 通路 ===== -->
+<section class="slide" id="s12" data-title="MXFP4 通路" data-section="DESIGN 03">
+  <div class="kicker anim"><span class="bar"></span>DESIGN 03 / 数值通路</div>
+  <h2 class="anim" style="--d:80">把 4-bit 权重留在原处<span class="thin">，只在寄存器里把它变成 FP8。</span></h2>
+  <div class="duo anim" style="--d:180">
+    <div class="anim" style="--d:240">
+      <h3 style="font-size:20px">上游后端在 MUSA 上的可用性</h3>
+      <div class="table" style="margin-top:18px">
+        <div class="tr head" style="grid-template-columns:1.2fr 1.4fr .6fr"><div>后端</div><div>可用条件</div><div>本平台</div></div>
+        <div class="tr" style="grid-template-columns:1.2fr 1.4fr .6fr;--d:280"><div class="c1">flashinfer / deep_gemm</div><div>SM90／SM100 专用</div><div class="bad">不可用</div></div>
+        <div class="tr" style="grid-template-columns:1.2fr 1.4fr .6fr;--d:320"><div class="c1">marlin / aiter</div><div>CUDA kernel ／ ROCm</div><div class="bad">不可用</div></div>
+        <div class="tr" style="grid-template-columns:1.2fr 1.4fr .6fr;--d:360"><div class="c1">triton</div><div>可运行，但加载期 <span class="mono">del</span> 打包权重</div><div class="bad">不可直读</div></div>
+      </div>
+      <div class="note">展开成 BF16 后每卡需 120 GiB，实测 dummy 装载即 77.45／79.91 GiB ⇒ 必 OOM。
+        Triton 解包路线穷尽后停在 <span class="mono">192 GB/s</span> 的地板；TileLang 三条表述全部失败。</div>
+    </div>
+    <div class="anim" style="--d:320">
+      <h3 style="font-size:20px">无损论证</h3>
+      <div class="card" style="margin-top:18px">
+        <div class="idx">CODEC 关系</div>
+        <p>E2M1 的 16 个取值全部是 E4M3 的可精确表示值；乘子为 <span class="mono">2^(s−127)</span>，
+           只平移指数，不舍入。真实权重的 scale 落在 <span class="mono">{119…122}</span>，
+           值域 ±0.1875 全部处于规格化区间 ⇒ 对这一份检查点是真无损。</p>
+        <div class="foot">6,553,600 元素逐元素比对 <b>0 差异</b> · 13.1M 元素独立复测 <b>0 差异</b></div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <div class="idx">失效边界</div>
+        <p>无损成立的前提是指数落在查表覆盖区 <span class="mono">k ∈ [−16, 16]</span> 且不溢出 FP8 范围；
+           建表处一律带 <span class="mono">clamp(−448, 448)</span>。</p>
+      </div>
+    </div>
+  </div>
+  <div class="big-nums anim" style="--d:480">
+    <div><div class="n">2 KB</div><div class="l">每 CTA 共享内存查找表</div><div class="d"><span class="mono">float2 lut[256]</span>，一次解 2 个 nibble</div></div>
+    <div><div class="n">16 B ↔ 32 元素</div><div class="l">合并加载恰好覆盖一个 E8M0 块</div><div class="d"><span class="mono">uint4</span> × 32 lane = 512 B／warp</div></div>
+    <div><div class="n">&lt;&lt; 23</div><div class="l">E8M0 换为浮点乘子</div><div class="d">无查表、无 <span class="mono">exp2f</span></div></div>
+    <div><div class="n">537<small> GB/s</small></div><div class="l">模型带宽（T=6, K=6）</div><div class="d">Triton 解包地板 192 GB/s，约 2.8×</div></div>
+  </div>
+  <div class="src anim" style="--d:640">来源：<b>tools/csrc/mp31_mxfp4_moe.mu</b>:6,14-28,100-132,187-197 · <b>probe/fp8_expand.py</b>:5-66 ·
+    <b>REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md</b>:125-158,803,949 · <b>DECODE_HOT_EXPERTS_PLAN.md</b>:1714-1730,1867-1886</div>
+</section>
+
+<!-- ===== P13 MXFP4 收益与静默缺陷 ===== -->
+<section class="slide" id="s13" data-title="槽位翻倍与静默缺陷" data-section="DESIGN 03 / DEFECTS">
+  <div class="kicker anim"><span class="bar"></span>DESIGN 03 / 收益与缺陷</div>
+  <h2 class="anim" style="--d:80">同一份预算，两倍的槽位<span class="thin">——以及两个静默缺陷。</span></h2>
+  <div class="table anim" style="--d:180">
+    <div class="tr head" style="grid-template-columns:1.5fr 1fr 1fr .9fr 1.2fr">
+      <div>单专家常驻构成</div><div>FP8 展开</div><div>MXFP4 打包</div><div>比例</div><div>同预算槽位数</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1fr .9fr 1.2fr;--d:230">
+      <div class="c1">权重 <span class="mono">w13 ＋ w2</span></div><div class="num">33.6 MiB</div><div class="num">16.8 MiB</div><div class="num hl2">2.00×</div><div class="d">payload 精确减半</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1fr 1fr .9fr 1.2fr;--d:280">
+      <div class="c1">E8M0 分块因子</div><div class="num">1.06 MiB</div><div class="num">1.06 MiB</div><div class="d">1.00×</div><div class="d">scale 不压缩</div>
+    </div>
+    <div class="tr total" style="grid-template-columns:1.5fr 1fr 1fr .9fr 1.2fr;--d:330">
+      <div class="c1">合计</div><div class="num">34.80 MiB</div><div class="num hl">17.95 MiB</div><div class="num">1.94×</div>
+      <div class="num">640 → <span class="hl">1,280</span> 槽</div>
+    </div>
+  </div>
+  <div class="duo anim" style="--d:420">
+    <div class="card rd">
+      <div class="idx">缺陷一 · 提交 9623458</div>
+      <h3>43% 权重被静默读错</h3>
+      <p>检查点权重是<strong>有符号 int8</strong>，内核把原值当查表下标使用：约 43% 的字节为负，
+         于是读到表基址之外的内存。不崩溃时也只是数值错。</p>
+      <div class="foot">修复：<span class="mono">.view(uint8)</span> ＋ <span class="mono">&amp; 0xFF</span> ＋ 建表 <span class="mono">clamp</span></div>
+    </div>
+    <div class="card rd">
+      <div class="idx">缺陷二 · 提交 34f4528</div>
+      <h3>40 层专家输出静默全零</h3>
+      <p>加载后的分块因子是 <strong>float32</strong> 形态的 UE8M0，旧实现按小端取首字节，
+         结果恒为 <span class="mono">0x00</span>：权重被整体清零，无报错、无崩溃。</p>
+      <div class="foot">修复：抽 IEEE-754 指数字段 <span class="mono">(view(int32) &gt;&gt; 23) &amp; 0xFF</span></div>
+    </div>
+  </div>
+  <div class="conclusion anim" style="--d:560">
+    <b>两条判据。</b>其一，展开路径必须先与精确反量化对拍，误差应在
+    <em>1e−5</em> 量级；若出现 <em>1e−1</em> 或整层输出为 0，第一步查数据类型与下标偏移，
+    而不是怀疑厂商内核。其二，凡与 scale 相关的单测<strong>必须使用非常数 scale</strong>——
+    常数 scale 恰好让缺陷二通过了全部单测。
+  </div>
+  <div class="src anim" style="--d:680">来源：<b>MUSA_PERF_PITFALLS.md</b> §26.2–§26.3（:455-456,483-484）· <b>tools/qfnmx_cpu_moe.py</b>:612-623,1267,1284-1386 ·
+    <b>DECODE_HOT_EXPERTS_PLAN.md</b>:2000 · git <b>9623458</b>／<b>34f4528</b></div>
+</section>
+
+<!-- ===== P14 巧思四 · FP8 通路完善 ===== -->
+<section class="slide" id="s14" data-title="FP8 通路完善" data-section="DESIGN 04">
+  <div class="kicker anim"><span class="bar"></span>DESIGN 04 / 数值通路</div>
+  <h2 class="anim" style="--d:80">同一条 FP8 路，重做之后快一个数量级<span class="thin">，并腾出 10.52 GB。</span></h2>
+  <div class="duo anim" style="--d:180">
+    <div class="anim" style="--d:230">
+      <h3 style="font-size:20px">性能层次对照</h3>
+      <div class="table" style="margin-top:18px">
+        <div class="tr head" style="grid-template-columns:1.5fr .8fr .9fr"><div>实现</div><div>TFLOPS</div><div>相对</div></div>
+        <div class="tr" style="grid-template-columns:1.5fr .8fr .9fr;--d:270"><div class="c1">上游 Triton 块缩放</div><div class="num bad">25.75</div><div class="num">1.0×</div></div>
+        <div class="tr" style="grid-template-columns:1.5fr .8fr .9fr;--d:310"><div class="c1">TileLang 改写</div><div class="num">194</div><div class="num">7.5×</div></div>
+        <div class="tr" style="grid-template-columns:1.5fr .8fr .9fr;--d:350"><div class="c1">自研 MP31 分块缩放内核</div><div class="num hl">323.8–603.3</div><div class="num">12.7–23.4×</div></div>
+        <div class="tr dim-row" style="grid-template-columns:1.5fr .8fr .9fr;--d:390"><div class="c1">厂商稠密 GEMM（上界）</div><div class="num">703</div><div class="d">峰值 70%</div></div>
+      </div>
+      <div class="note">逐项消融显示开销集中于访存与 scale 处理而非张量指令：权重逐元素标量读未获异步预取、
+        共享内存 scale 逐元素读、tile 过小造成结构性 5×（三者基线不同，不可相加）。
+        同形状 BF16 <span class="mono">F.linear</span> 为 331 TFLOPS，原路径只有其 1/13。</div>
+    </div>
+    <div class="anim" style="--d:300">
+      <h3 style="font-size:20px">三处重做</h3>
+      <div class="card" style="margin-top:18px">
+        <div class="idx">内核</div>
+        <p>把稳定的 warp-specialized 分块缩放内核泛化到任意
+           <span class="mono">ScalePromotionInterleave = GK / Tile_K</span>，
+           <span class="mono">GK ∈ {256, 512, 768, 1280}</span>；tile 固定 256×256×64、三级流水；
+           同时修正分组下标与 M/N 填充的越界访问。</p>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <div class="idx">量化</div>
+        <p>原量化两次读 HBM 并启动海量单行 CTA，耗时 100–391 µs；改写为一次
+           <span class="mono">uint4</span> 读入、warp 内 <span class="mono">shfl</span> 规约绝对值最大值、
+           硬件打包写出，并与 GEMM 合并为单次 C-ABI 调用。</p>
+      </div>
+      <div class="card cy" style="margin-top:16px">
+        <div class="idx">显存</div>
+        <p>把块因子由 [32,32] 语义<strong>原地</strong>改写为 [128, GK]，零字节权重副本；
+           由此消除为绕开慢路径而常驻的 BF16 反量化缓存。</p>
+      </div>
+    </div>
+  </div>
+  <div class="big-nums anim" style="--d:480">
+    <div><div class="n">603.3<small> TFLOPS</small></div><div class="l"><span class="mono">wq_b</span>，M=8192</div><div class="d">达厂商稠密 GEMM 的 86%</div></div>
+    <div><div class="n">243.3<small> ms</small></div><div class="l">40 层稠密投影，M=8192</div><div class="d">比常驻 BF16 缓存还快 15%</div></div>
+    <div><div class="n">65.4 → 22.4<small> ms</small></div><div class="l">解码 GEMV，M=1</div><div class="d">2.92×，图内无主机同步</div></div>
+    <div><div class="n">+10.52<small> GB</small></div><div class="l">图捕获后可用显存</div><div class="d">KV 容量 3,153,664 token 保持不变</div></div>
+  </div>
+  <div class="caveat anim" style="--d:620">
+    <b>两处必须限定的表述。</b>其一，在线端到端仅提升 0.6–3.0%：该阶段的墙钟由主机侧权重传输主导，
+    算子收益被遮蔽；其二，"原 Triton 路径未使用张量指令"在本仓库内属<strong>推断</strong>
+    （由性能差距反推），已归档的反汇编只证明朴素 <span class="mono">tl.dot</span> 确实发出张量指令。
+  </div>
+  <div class="src anim" style="--d:720">来源：<b>FP8_PREFILL_MUSA_MP31_REPORT.md</b>:8,15-16,25-35,49,53-63,67-78 ·
+    <b>tools/csrc/mp31_fp8_block_gemm.mu</b>:110-114,144-198,249-398 · <b>tools/fp8_prefill_gemm.py</b>:32-38,315-377 ·
+    <b>DECODE_HOT_EXPERTS_PLAN.md</b>:791-793,799-801</div>
+</section>
+
+<!-- ===== P15 后端缺陷与静默崩溃 ===== -->
+<section class="slide" id="s15" data-title="静默崩溃归因" data-section="ROOT CAUSE">
+  <div class="kicker cyan anim" style="--d:60"><span class="bar"></span>ROOT CAUSE / 一次异步崩溃</div>
+  <h2 class="anim" style="--d:80">崩溃点不在崩溃处<span class="thin">：一个默认流水级数引发的越页预取。</span></h2>
+  <div class="steps" style="grid-template-columns:repeat(4,1fr)">
+    <div class="step anim" style="--d:200">
+      <div class="no">现象</div><div class="t">只在长序列之后复现</div>
+      <div class="d">完成确定性、语义与对拍三项检查后的第一个基准请求必定非法访存；错误常被异步漂移到元数据构造处。</div>
+      <div class="v">错位报告位置 ≠ 故障位置</div>
+    </div>
+    <div class="step anim" style="--d:270">
+      <div class="no">定位</div><div class="t">强制同步发射</div>
+      <div class="d">以 <span class="mono">MUSA_LAUNCH_BLOCKING=1</span> 重跑，故障固定在第二层——全模型唯一的 PLE 层输出投影。</div>
+      <div class="v">48 层 → 1 层 → 1 算子</div>
+    </div>
+    <div class="step anim" style="--d:340">
+      <div class="no">根因</div><div class="t">未命中调优表</div>
+      <div class="d">本平台在配置查询处返回空，落到硬编码的三级流水；推断为内存布局贴近页边界时的越界预取。</div>
+      <div class="v">fp8_kernel.py:1461 · num_stages=3</div>
+    </div>
+    <div class="step here anim" style="--d:410">
+      <div class="no">修法</div><div class="t">按平台收敛</div>
+      <div class="d">本平台强制一级流水，另一处缩放算子收为二级；未达标前不得回退到默认值。</div>
+      <div class="v">崩溃 0 次 · 对拍 0.00000</div>
+    </div>
+  </div>
+  <div class="trio anim" style="--d:520">
+    <div class="card">
+      <div class="idx">同族缺陷一</div>
+      <h3>非连续视图被按连续解释</h3>
+      <p>分块缩放调用的 scale 切片是步长为 40 的视图，库内不报错而按连续内存读取，
+         结果静默偏差 29%。加一次 <span class="mono">contiguous()</span> 后相对误差回到 7.3e−6。</p>
+      <div class="foot">判据：误差 1e−1 量级 ⇒ 先查 dtype 与连续性</div>
+    </div>
+    <div class="card">
+      <div class="idx">同族缺陷二</div>
+      <h3>跨流分配静默写坏</h3>
+      <p>按流记账的分配器使另一条流复用未登记的内存，表现为路由命中的异常与吞吐反常升高；
+         缓冲缓存此后只增长、永不释放，并在消费流上分配、向生产流登记。</p>
+      <div class="foot">症状：数值塌陷但速度更快</div>
+    </div>
+    <div class="card">
+      <div class="idx">同族缺陷三</div>
+      <h3>非因果性检查漏检</h3>
+      <p>词表越界的基准语料导致 NaN；修复为按词表取模，并把因果性、确定性、
+         一致性三项做成不依赖参考模型的机器判据。</p>
+      <div class="foot">C1 = 0.0 · C2 &lt; 1e−4 · C3 &lt; 1e−3</div>
+    </div>
+  </div>
+  <div class="conclusion anim" style="--d:660">
+    <b>八处静默缺陷的共同结构：</b>错误不表现为异常，而表现为<em>可用的数字</em>。
+    因此本平台的项目把"先数值、后计时"写成流程约束——任何数值路径改动须先在对拍中达到
+    <em>1e−5</em> 量级，才允许产生任何速度数字。
+  </div>
+  <div class="src anim" style="--d:760">来源：<b>MUSA_PERF_PITFALLS.md</b> §26–§30（:452-506）· <b>QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md</b>:15-17 ·
+    <b>fp8_kernel.py</b>:1447,1461 · <b>fp8_utils.py</b>:2202 · <b>tools/ruler.py</b>:80-125</div>
+</section>
+
+<!-- ===== P16 巧思五 · 双算力域并行 ===== -->
+<section class="slide" id="s16" data-title="双算力域并行" data-section="DESIGN 05">
+  <div class="kicker anim"><span class="bar"></span>DESIGN 05 / 执行并行</div>
+  <h2 class="anim" style="--d:80">两个算力域在同一条等式上会合<span class="thin">，谁都不必等谁。</span></h2>
+  <div class="eq anim" style="--d:190">
+    <span class="hl">E<sub>gpu</sub> · r<sub>gpu</sub></span><span class="op">=</span>
+    <span class="hl2">(E − E<sub>gpu</sub>) · r<sub>cpu</sub></span><span class="op">+</span><span>t<sub>sync</sub></span>
+    <span class="op">⟹</span>
+    <span>f<sub>gpu</sub> =</span><span class="mono">(E·r<sub>cpu</sub> + t<sub>sync</sub>) / (E·(r<sub>gpu</sub> + r<sub>cpu</sub>))</span>
+    <span class="note2">引擎初始化时在 T ∈ {128, 512, 2048, 8192} 上标量测出两侧的单专家耗时与同步开销，解出均衡切分比；此后按长度插值，运行期不再判断。</span>
+  </div>
+  <div class="curve anim" style="--d:300">
+    <svg viewBox="0 0 1200 300" width="1200" height="212">
+      <line class="grid-l" x1="80" y1="30" x2="1120" y2="30"/>
+      <line class="grid-l" x1="80" y1="103" x2="1120" y2="103"/>
+      <line class="grid-l" x1="80" y1="176" x2="1120" y2="176"/>
+      <line class="grid-l" x1="80" y1="249" x2="1120" y2="249"/>
+      <line class="axis" x1="80" y1="280" x2="1120" y2="280"/>
+      <line class="axis" x1="80" y1="30" x2="80" y2="280"/>
+      <text class="lab" x="68" y="34" text-anchor="end">0.65</text>
+      <text class="lab" x="68" y="107" text-anchor="end">0.45</text>
+      <text class="lab" x="68" y="180" text-anchor="end">0.25</text>
+      <text class="lab" x="68" y="253" text-anchor="end">0.05</text>
+      <polyline class="ser s3 draw" style="--d:400" points="80,259 427,223 773,152 1120,40"/>
+      <polyline class="ser s2 draw" style="--d:480" points="80,257 427,207 773,130 1120,38"/>
+      <circle class="pt" cx="80" cy="259" r="4"/><circle class="pt" cx="427" cy="223" r="4"/>
+      <circle class="pt" cx="773" cy="152" r="4"/><circle class="pt" cx="1120" cy="40" r="4"/>
+      <text class="lab am" x="1030" y="60">TP0 标定曲线</text>
+      <text class="lab cy" x="1030" y="80">TP1 标定曲线</text>
+      <text class="lab" x="80" y="300" text-anchor="middle">T = 128</text>
+      <text class="lab" x="427" y="300" text-anchor="middle">512</text>
+      <text class="lab" x="773" y="300" text-anchor="middle">2048</text>
+      <text class="lab" x="1120" y="300" text-anchor="middle">8192</text>
+    </svg>
+  </div>
+  <div class="lanes anim" style="--d:520">
+    <div class="lane gpu">
+      <div class="hd"><span class="t">GPU 域 · 张量核 FP8 与命中专家 GEMV</span><span class="v">24.67 ms／层 @T=512</span></div>
+      <div class="trk"><i class="grow-x" style="--d:600"></i><span class="dot"></span></div>
+      <div class="cap">仅承担命中槽位与稠密计算；发射与主机解耦，整步在同一张图内重放</div>
+    </div>
+    <div class="lane cpu">
+      <div class="hd"><span class="t">CPU 域 · AVX-512 打包权重内核</span><span class="v">与 GPU 同时抵达</span></div>
+      <div class="trk"><i class="grow-x" style="--d:640"></i><span class="dot" style="animation-delay:.3s"></span></div>
+      <div class="cap">仅接收千字节级激活；未命中专家就地计算，权重不上卡</div>
+    </div>
+  </div>
+  <div class="conclusion anim" style="--d:720">
+    两条车道处理<strong>互不相交</strong>的专家集合，因此完全并发；单元验证
+    <b>3.72×</b> @T=512、<b>1.84×</b> @T=2048，余弦相似度 ≥ 0.9995；
+    汇合仅是一次加法，传输量为千字节级激活。
+  </div>
+<div class="src anim" style="--d:800">来源：<b>a100/cuda_hybrid_moe.py</b>:998-1133（标量均衡求解与日志）· <b>A100_DEPLOY_AND_PERF_REPORT.md</b>:43-46 ·
+    <b>tools/qfnmx_cpu_moe.py</b>:3100-3145（MUSA 侧并发发射与汇合）</div>
+</section>
+
+<!-- ===== P17 热专家与主机内核 ===== -->
+<section class="slide" id="s17" data-title="热专家与主机内核" data-section="DESIGN 05 / PLACEMENT">
+  <div class="kicker anim"><span class="bar"></span>DESIGN 05 / 放置策略</div>
+  <h2 class="anim" style="--d:80">命中率是一条需要实测的曲线<span class="thin">，不是一个开关。</span></h2>
+  <div class="duo anim" style="--d:180">
+    <div class="anim" style="--d:230">
+      <h3 style="font-size:20px">槽位—命中率（留出集五折）</h3>
+      <div class="table" style="margin-top:18px">
+        <div class="tr head" style="grid-template-columns:1fr 1fr 1.1fr .9fr"><div>每层槽位</div><div>占专家总数</div><div>常驻显存</div><div>命中率</div></div>
+        <div class="tr" style="grid-template-columns:1fr 1fr 1.1fr .9fr;--d:270"><div class="c1">4</div><div class="num">1.0%</div><div class="num">5.6 GiB</div><div class="num">31.7%</div></div>
+        <div class="tr" style="grid-template-columns:1fr 1fr 1.1fr .9fr;--d:310"><div class="c1">8</div><div class="num">2.1%</div><div class="num">11.1 GiB</div><div class="num">43.8%</div></div>
+        <div class="tr" style="grid-template-columns:1fr 1fr 1.1fr .9fr;--d:350"><div class="c1">12</div><div class="num">3.1%</div><div class="num">16.7 GiB</div><div class="num">51.4%</div></div>
+        <div class="tr total" style="grid-template-columns:1fr 1fr 1.1fr .9fr;--d:390"><div class="c1">16</div><div class="num">4.2%</div><div class="num">22.3 GiB</div><div class="num hl">57.0%</div></div>
+        <div class="tr" style="grid-template-columns:1fr 1fr 1.1fr .9fr;--d:430"><div class="c1">24</div><div class="num">6.3%</div><div class="num">33.4 GiB</div><div class="num">65.3%</div></div>
+      </div>
+      <div class="note">跳层共享的全局池更差（640 槽 48.5%，960 槽 66.8%），故坚持每层独立池；
+        预算分配器修掉"预算被首层吞掉"的缺陷后，贪心与均匀分配仅差 0.2 个百分点。</div>
+    </div>
+    <div class="anim" style="--d:300">
+      <h3>主机侧内核与带宽</h3>
+      <div class="card" style="margin-top:18px">
+        <div class="idx">分片与放置</div>
+        <p>缩放因子按插槽本地绑定，消除跨插槽访问；小批量时内联第三阶段。
+           与基线逐点比对 <span class="mono">max rel = 0.000e+00</span>，12 个采样点中 11 个更快。</p>
+        <div class="foot">单插槽钉核 327–333 GB/s · 双插槽并发合计 <b>≈600 GB/s</b></div>
+      </div>
+      <div class="card cy" style="margin-top:16px">
+        <div class="idx">并发上限的语义</div>
+        <p>每步交给 GPU 的专家对数量按批量分两档（默认 <span class="mono">6 : 24</span>，
+           对应单 token 与多 token）；超上限的对不阻塞，转交并发的主机内核。</p>
+        <div class="foot">全部命中时直接跳过主机调用，由断言校验</div>
+      </div>
+      <div class="card rd" style="margin-top:16px">
+        <div class="idx">仍未消除的代价</div>
+        <p>每层一次同步与三次主机回传合计 <span class="mono">0.82 ms／层</span>，
+           在单并发的一步中占 <span class="r">47%</span>——当前最大的单点差距。</p>
+      </div>
+    </div>
+  </div>
+  <div class="src anim" style="--d:560">来源：<b>DECODE_HOT_EXPERTS_PLAN.md</b>:262-289,982-1042 · <b>tools/hot_expert_pool.py</b>:1-19,1112-1117 ·
+    <b>tools/qfnmx_cpu_moe.py</b>:2893-2903,3084-3145 · <b>probe/verify_numa_variant.py</b> · <b>XTier_HYBRID_DECODE_REVIEW.md</b>:52,68</div>
+</section>
+
+<!-- ===== P18 显存分层与权重装载 ===== -->
+<section class="slide" id="s18" data-title="分层与装载" data-section="MEMORY HIERARCHY">
+  <div class="kicker cyan anim" style="--d:60"><span class="bar"></span>MEMORY / 分层与装载</div>
+  <h2 class="anim" style="--d:80">收益来自一次锁颠簸的修正<span class="thin">：常驻预算小于工作集时的隐藏成本。</span></h2>
+  <div class="duo anim" style="--d:190">
+    <div class="anim" style="--d:240">
+      <h3 style="font-size:20px">算账基线</h3>
+      <div class="card" style="margin-top:18px">
+        <div class="idx">结构事实</div>
+        <p>该模型为因果式编码器—解码器：预填充只走前 20 层，后 20 层仅在解码参与。
+           因此搬运量为 <span class="mono">20 × 6.9 GiB = 138 GiB</span>，
+           每层允许耗时在 1,000 tok/s 目标下为 410 ms。</p>
+        <div class="foot">以 53.1 GiB/s 线速计的纯拷贝下限 <b>2,372 ms</b></div>
+      </div>
+      <div class="card rd" style="margin-top:16px">
+        <div class="idx">锁颠簸</div>
+        <p>40 层锁页权重需 268.8 GiB，超出 200 GiB 预算，于是每轮请求淘汰约 11 层并重复执行阻塞式锁页。
+           把预算抬到 300 GiB（零额外显存）即消除颠簸。</p>
+        <div class="foot">1,284.1 → <b>1,839.7 tok/s</b> · 单轮 7.84 → 5.06 s</div>
+      </div>
+    </div>
+    <div class="anim" style="--d:320">
+      <h3 style="font-size:20px">常驻层的帕累托前沿</h3>
+      <div class="chart" style="height:260px;margin-top:24px">
+        <div class="yline" style="bottom:33%"><span>1,650</span></div>
+        <div class="yline" style="bottom:66%"><span>1,700</span></div>
+        <div class="yline" style="bottom:99%"><span>1,750</span></div>
+        <div class="grp" style="left:14%"><div class="bar b2 grow-y" style="height:172px"><span class="v">1,617</span></div><div class="g-label">RES=0 · <em>33.9 GiB</em></div></div>
+        <div class="grp" style="left:38%"><div class="bar b2 grow-y" style="height:181px;--d:440"><span class="v">1,682</span></div><div class="g-label">RES=2 · <em>50.8 GiB</em></div></div>
+        <div class="grp" style="left:62%"><div class="bar b2 grow-y" style="height:183px;--d:480"><span class="v">1,696</span></div><div class="g-label">RES=4 · <em>62.8 GiB</em></div></div>
+        <div class="grp" style="left:86%"><div class="bar b3 grow-y" style="height:189px;--d:520"><span class="v">1,734</span></div><div class="g-label">RES=6 · <em>74.4 GiB</em></div></div>
+      </div>
+      <div class="note" style="margin-top:44px">RES=6 只留 5.6 GiB 给解码，RES=7 直接溢出；工程取 RES=2：
+        换取 KV 3,036,160 token（&gt; 4×512K）与约 29 GiB 解码余量。</div>
+    </div>
+  </div>
+  <div class="big-nums anim" style="--d:560">
+    <div><div class="n">4.2%</div><div class="l">专家常驻比例换来 57% 命中</div><div class="d">384 专家／层 · 16 槽</div></div>
+    <div><div class="n">13.4<small> GiB</small></div><div class="l">交错常驻两层的代价</div><div class="d">为跨层预取打开窗口</div></div>
+    <div><div class="n">0.840<small> GiB</small></div><div class="l">瓦片环暂存，零搬运副本</div><div class="d">由 1.271 GiB 压缩而来</div></div>
+    <div><div class="n">4,660,224</div><div class="l">KV 容量（token）</div><div class="d">草稿块尺寸 5→3 与打包草稿共同换来</div></div>
+  </div>
+  <div class="src anim" style="--d:700">来源：<b>AGENTS.md</b> 铁律段（20 层口径）· <b>FP8_PREFILL_MUSA_MP31_REPORT.md</b>:82-98 ·
+    <b>DS41F_PREFILL_RESULT_V2.md</b>:9-14,37-38 · <b>DECODE_HOT_EXPERTS_PLAN.md</b>:2365-2436 · <b>MIGRATION_DS41F_PLAN.md</b>:33-49,122</div>
+</section>
+
+<!-- ===== P19 自适应投机解码 ===== -->
+<section class="slide" id="s19" data-title="自适应投机解码" data-section="SCHEDULING">
+  <div class="kicker anim"><span class="bar"></span>SCHEDULING / 投机解码</div>
+  <h2 class="anim" style="--d:80">固定步数在高并发时转负<span class="thin">，于是把步数变成批量的函数。</span></h2>
+  <div class="table anim" style="--d:190">
+    <div class="tr head" style="grid-template-columns:1.1fr .8fr 1.6fr 1.2fr .8fr">
+      <div>并发区间</div><div>草稿步数</div><div>执行形态</div><div>接受长度</div><div>净收益</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.1fr .8fr 1.6fr 1.2fr .8fr;--d:240">
+      <div class="c1">bs &lt; 16</div><div class="num hl">3</div>
+      <div>草稿扩展与验证均走整图</div><div class="num">4.00 ／ 2.88–3.50</div><div class="ok">显著</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.1fr .8fr 1.6fr 1.2fr .8fr;--d:290">
+      <div class="c1">16 ≤ bs &lt; 48</div><div class="num hl">1</div>
+      <div>验证行数 M = bs×4 超出打包内核上限，三级转为负收益</div><div class="num">1.75–1.94 ／ 1.72–1.78</div><div class="ok">转正</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.1fr .8fr 1.6fr 1.2fr .8fr;--d:340">
+      <div class="c1">bs ≥ 48</div><div class="num">0</div>
+      <div>原地解码，跳过草稿扩展</div><div class="num">1.00</div><div class="d">投机让位于批量</div>
+    </div>
+  </div>
+  <div class="trio anim" style="--d:420">
+    <div class="card">
+      <div class="idx">显存解锁</div>
+      <h3>54.8 GB → 6.96 GB</h3>
+      <p>判定三级为 0 的档位全部原地解码后，投机态的中间态上限由 256 剪枝到 32，
+         从而解锁 256 并发档并保留 477,504 个 KV token。</p>
+      <div class="foot">三态图显存 0.84 ／ 1.35 GB，差异可忽略</div>
+    </div>
+    <div class="card">
+      <div class="idx">图容量陷阱</div>
+      <h3>14.69 tok/s 的教训</h3>
+      <p>投机把每步行数放大为 <span class="mono">bs × 草稿数</span>；按请求数建的图容量不足即静默回退 eager，
+         慢 8.6 倍。修正为按行数建图。</p>
+      <div class="foot">并发档 <b>1…256</b> 全部有图，日志侧 100% 命中</div>
+    </div>
+    <div class="card rd">
+      <div class="idx">四卡挂死</div>
+      <h3>栅栏等待前序图</h3>
+      <p>中止栈显示四卡在投机工具处等待前序图完成；关闭草稿扩展图后彻底消除，
+         并同时覆盖 <span class="mono">bs = 1..256</span> 全程稳定。</p>
+      <div class="foot">同批修正：重叠调度栅栏的平台判定遗漏</div>
+    </div>
+  </div>
+  <div class="stats anim" style="--d:560">
+    <div class="stat a"><div class="n" data-count="9.06" data-decimals="2" data-suffix="×">9.06×</div><div class="l">门控循环内核（8 warp 重排）</div><div class="d">10.525 → 1.161 ms，相对误差 3.55e−5</div></div>
+    <div class="stat a"><div class="n">42.45 → 53.02</div><div class="l">打包内核上限修正后的单流 tok/s</div><div class="d">12 层稀疏注意力 3.502 ms（均值 291.82 µs）</div></div>
+    <div class="stat c"><div class="n">6.78<small> GB</small></div><div class="l">三层草稿常驻打包显存</div><div class="d">单 token 三步 0.38 ms（README 声明）</div></div>
+    <div class="stat r"><div class="n">583–655<small> ms</small></div><div class="l">草稿走 eager 时每 token 耗时</div><div class="d">同一模型的图路径为 56.5 ms／步</div></div>
+  </div>
+  <div class="src anim" style="--d:720">来源：<b>QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md</b>:87-128 · <b>tools/qfn_tp2_adaptive_mtp.json</b> ·
+    <b>DECODE_DSPARK_MUSA_FINDINGS.md</b>:5,12,20-48,65-80 · <b>JOURNAL.md</b>:5186-5228 · <b>MUSA_PERF_PITFALLS.md</b>:503-505</div>
+</section>
+
+<!-- ===== P20 案例一 · 全驻留形态 ===== -->
+<section class="slide" id="s20" data-title="案例一 · 全驻留" data-section="CASE 01">
+  <div class="kicker anim"><span class="bar"></span>CASE 01 / 权重全驻留 · TP=2 与 TP=4</div>
+  <h2 class="anim" style="--d:80">同一模型的两种并行度<span class="thin">：并发收益主要来自通信与投机的修正。</span></h2>
+  <div class="table anim" style="--d:180">
+    <div class="tr head" style="grid-template-columns:.7fr 1fr 1.2fr 1.2fr 1.4fr">
+      <div>载荷</div><div>TP=2 非投机</div><div>TP=2 自适应投机</div><div>TP=4 非投机</div><div>TP=4 自适应 + 宽窗归约</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.7fr 1fr 1.2fr 1.2fr 1.4fr;--d:220">
+      <div class="c1">1K</div><div class="num">2,351.7</div><div class="num">2,124.5</div><div class="num hl">2,904.3</div><div class="num">2,591.3</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.7fr 1fr 1.2fr 1.2fr 1.4fr;--d:260">
+      <div class="c1">4K</div><div class="num">3,573.1</div><div class="num">3,413.3</div><div class="num hl">5,302.5</div><div class="num">4,974.5</div>
+    </div>
+    <div class="tr total" style="grid-template-columns:.7fr 1fr 1.2fr 1.2fr 1.4fr;--d:300">
+      <div class="c1">16K</div><div class="num">3,997.8</div><div class="num">3,831.6</div><div class="num hl">5,838.3</div><div class="num">5,495.9</div>
+    </div>
+  </div>
+  <div class="curve anim" style="--d:380">
+    <svg viewBox="0 0 1200 300" width="1200" height="228">
+      <line class="grid-l" x1="80" y1="30" x2="1120" y2="30"/>
+      <line class="grid-l" x1="80" y1="113" x2="1120" y2="113"/>
+      <line class="grid-l" x1="80" y1="196" x2="1120" y2="196"/>
+      <line class="axis" x1="80" y1="280" x2="1120" y2="280"/>
+      <line class="axis" x1="80" y1="30" x2="80" y2="280"/>
+      <text class="lab" x="68" y="34" text-anchor="end">1,300</text>
+      <text class="lab" x="68" y="117" text-anchor="end">850</text>
+      <text class="lab" x="68" y="200" text-anchor="end">415</text>
+      <polyline class="ser s1 draw" style="--d:480" points="80,268 210,252 340,242 470,221 730,206 860,147 990,137 1120,100"/>
+      <polyline class="ser s2 draw" style="--d:560" points="80,272 210,245 340,243 470,215 600,188 730,184 860,110 990,94 1120,56"/>
+      <polyline class="ser s3 draw" style="--d:640" points="80,269 210,241 340,228 470,193 600,195 730,189 860,122 990,81 1120,39"/>
+      <circle class="pt" cx="1120" cy="39" r="4"/><text class="lab am" x="1040" y="30">1,253.3</text>
+      <text class="lab" x="80" y="300" text-anchor="middle">1</text><text class="lab" x="210" y="300" text-anchor="middle">8</text>
+      <text class="lab" x="340" y="300" text-anchor="middle">16</text><text class="lab" x="470" y="300" text-anchor="middle">32</text>
+      <text class="lab" x="600" y="300" text-anchor="middle">48</text><text class="lab" x="730" y="300" text-anchor="middle">64</text>
+      <text class="lab" x="860" y="300" text-anchor="middle">128</text><text class="lab" x="990" y="300" text-anchor="middle">192</text>
+      <text class="lab" x="1120" y="300" text-anchor="middle">256 · 并发档</text>
+    </svg>
+  </div>
+  <div class="legend anim" style="--d:700">
+    <span><i class="b1"></i>TP=2 自适应投机</span><span><i class="b3"></i>TP=4 非投机 · 窗宽 64 KB</span>
+    <span><i class="b2"></i>TP=4 自适应 + 宽窗 240 KB</span>
+    <span class="d">纯解码边际法（n=512, new=128, base=64，已扣除预填充）</span>
+  </div>
+  <div class="stats anim" style="--d:760">
+    <div class="stat a"><div class="n">35.81 → 52.80</div><div class="l">TP=2 单流 4K+128，tok/s</div><div class="d">+47.4%，预填充 3,611 → 3,424</div></div>
+    <div class="stat a"><div class="n">33.48 → 62.95</div><div class="l">TP=4 单流 4K+128，tok/s</div><div class="d">窗宽 +14.9%，叠加投机 +63.7%</div></div>
+    <div class="stat a"><div class="n">67.93</div><div class="l">TP=4 单流 16K+16，tok/s</div><div class="d">较同配置非投机 +87.1%</div></div>
+    <div class="stat r"><div class="n">444.2 &lt; 480.3</div><div class="l">bs=48 档的反常，尚未归因</div><div class="d">投机态在该档反而低于非投机</div></div>
+  </div>
+  <div class="src anim" style="--d:840">来源：<b>README.md</b> §1.1 三张表与 §1.2 第 1–4 条（全部为本机实测，口径见 <b>tools/bench.py</b>／<b>tools/bench_bs.py</b>）·
+    <b>QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md</b> §5</div>
+</section>
+
+<!-- ===== P21 案例二 · 单卡分层 ===== -->
+<section class="slide" id="s21" data-title="案例二 · 单卡分层" data-section="CASE 02">
+  <div class="kicker cyan anim" style="--d:60"><span class="bar"></span>CASE 02 / 单卡分层流式 · TP=1</div>
+  <h2 class="anim" style="--d:80">显存覆盖率 3.4% 的模型<span class="thin">，预填充被推到物理下限的 1.9 倍以内。</span></h2>
+  <div class="chart anim" style="--d:200" data-anim="ladder">
+    <div class="yline" style="bottom:33%"><span>1,000</span></div>
+    <div class="yline" style="bottom:60%"><span>1,400</span></div>
+    <div class="yline" style="bottom:87%"><span>1,800</span></div>
+    <div class="grp" style="left:9%"><div class="bar b1 grow-y" style="height:100px"><span class="v">908.5</span></div><div class="g-label"><em>数值修复后基线</em></div></div>
+    <div class="grp" style="left:25%"><div class="bar b1 grow-y" style="height:140px"><span class="v">1,275.8</span></div><div class="g-label">A · 去常驻缓存</div></div>
+    <div class="grp" style="left:41%"><div class="bar b2 grow-y" style="height:145px;--d:420"><span class="v">1,314.4</span></div><div class="g-label">B · FP8 通路</div></div>
+    <div class="grp" style="left:57%"><div class="bar b2 grow-y" style="height:178px;--d:460"><span class="v">1,617.4</span></div><div class="g-label">C · 热池＋草稿常驻</div></div>
+    <div class="grp" style="left:73%"><div class="bar b2 grow-y" style="height:185px;--d:500"><span class="v">1,682.0</span></div><div class="g-label">C · 常驻两层</div></div>
+    <div class="grp" style="left:90%"><div class="bar b3 grow-y" style="height:202px;--d:540"><span class="v">1,839.7</span></div><div class="g-label"><em>D · 锁页预算修正</em></div></div>
+  </div>
+  <div class="legend anim" style="--d:640">
+    <span><i class="b1"></i>修改前的自身基线</span><span><i class="b2"></i>通路改动</span><span><i class="b3"></i>装载策略改动</span>
+    <span class="d">T=8192 冷预填充 · 各档为不同配置，不可视作同一路径的连续加速比</span>
+  </div>
+  <div class="table anim" style="--d:700">
+    <div class="tr head" style="grid-template-columns:1.6fr 1fr 1fr 1fr 1.2fr .9fr">
+      <div>配置</div><div>预填充 tok/s</div><div>bs=1 tok/s</div><div>bs=4 tok/s</div><div>KV 容量</div><div>每步</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.6fr 1fr 1fr 1fr 1.2fr .9fr;--d:740">
+      <div class="c1">A · 基线</div><div class="num">1,275.8</div><div class="num">16.25</div><div class="num">44.24</div><div class="num">3,153,664</div><div class="num">61.5 ms</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.6fr 1fr 1fr 1fr 1.2fr .9fr;--d:780">
+      <div class="c1">B · FP8 预填充与 GEMV</div><div class="num">1,314.4</div><div class="num">18.43</div><div class="num">43.74</div><div class="num">3,153,664</div><div class="num">54.3 ms</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.6fr 1fr 1fr 1fr 1.2fr .9fr;--d:820">
+      <div class="c1">C · 热池 640 ＋ 三层草稿</div><div class="num">1,052.5</div><div class="num">18.37</div><div class="num bad">26.19</div><div class="num">4,660,224</div><div class="num">56.5 ms</div>
+    </div>
+    <div class="tr total" style="grid-template-columns:1.6fr 1fr 1fr 1fr 1.2fr .9fr;--d:860">
+      <div class="c1">D · 锁页预算 300 GiB</div><div class="num hl">1,839.7</div><div class="num">21.76</div><div class="num">40.43</div><div class="num hl2">4,660,224</div><div class="num">45.9 ms</div>
+    </div>
+  </div>
+  <div class="caveat anim" style="--d:920">
+    <b>两条诚实记录。</b>C 档把四并发从 43.74 拉低到 26.19 tok/s（草稿常驻挤占了并发档的解码图），
+    到 D 档才回到 40.43；单流 21.76 tok/s 与并发上限距离既定目标仍远，解码线尚未结案。
+  </div>
+  <div class="src anim" style="--d:980">来源：<b>README.md</b> 案例二四档里程碑表 · <b>DS41F_PREFILL_RESULT_V2.md</b>:9-24 ·
+    <b>FP8_PREFILL_MUSA_MP31_REPORT.md</b>:67-78,88-98 · <b>DECODE_HOT_EXPERTS_PLAN.md</b>:2365-2436</div>
+</section>
+
+<!-- ===== P22 案例三 · 跨平台交叉验证 ===== -->
+<section class="slide" id="s22" data-title="案例三 · 跨平台" data-section="CASE 03">
+  <div class="kicker anim"><span class="bar"></span>CASE 03 / CUDA 后端 · 2×A100-PCIe</div>
+  <h2 class="anim" style="--d:80">同一份引擎的第二条后端<span class="thin">：用来验证结论的可迁移性。</span></h2>
+  <p class="lead anim" style="--d:160">
+    该形态不使用任何兼容层：调度、内核与内存路径均为 CUDA 原生实现。
+    它的价值不在于与 MUSA 形态比较快慢，而在于检验同一批判断
+    （均衡切分、常驻策略、图容量）在另一种硬件约束下是否仍然成立。
+  </p>
+  <div class="duo anim" style="--d:280">
+    <div class="card">
+      <div class="idx">冷预填充（tok/s）</div>
+      <div class="table" style="margin-top:14px">
+        <div class="tr head" style="grid-template-columns:.6fr 1fr 1fr .8fr"><div>长度</div><div>基线</div><div>现状</div><div>倍数</div></div>
+        <div class="tr" style="grid-template-columns:.6fr 1fr 1fr .8fr;--d:320"><div class="c1">1K</div><div class="num">165.57</div><div class="num">805.87</div><div class="num hl">4.87×</div></div>
+        <div class="tr" style="grid-template-columns:.6fr 1fr 1fr .8fr;--d:350"><div class="c1">4K</div><div class="num">530.63</div><div class="num">1,812.10</div><div class="num hl">3.41×</div></div>
+        <div class="tr" style="grid-template-columns:.6fr 1fr 1fr .8fr;--d:380"><div class="c1">8K</div><div class="num">629.48</div><div class="num">2,520.73</div><div class="num hl">4.00×</div></div>
+        <div class="tr total" style="grid-template-columns:.6fr 1fr 1fr .8fr;--d:410"><div class="c1">16K</div><div class="num">760.50</div><div class="num">2,515.17</div><div class="num">3.31×</div></div>
+      </div>
+      <div class="foot">8K→16K 出现平台期（2,520.7 → 2,515.2）<b>已记录，未归因</b></div>
+    </div>
+    <div class="card cy">
+      <div class="idx">权重装载与常驻</div>
+      <p>交错常驻的预取把每步等待压入注意力计算窗口；瓦片环把每卡搬运副本压到最小。</p>
+      <div class="table" style="margin-top:14px">
+        <div class="tr" style="grid-template-columns:1.3fr 1fr .7fr;--d:440"><div class="c1">瓦片环收益</div><div class="num">11.92／7.15／6.15×</div><div class="d">按形状</div></div>
+        <div class="tr" style="grid-template-columns:1.3fr 1fr .7fr;--d:470"><div class="c1">每卡搬运副本</div><div class="num">1.271 → 0.840 GiB</div><div class="d">零副本</div></div>
+        <div class="tr" style="grid-template-columns:1.3fr 1fr .7fr;--d:500"><div class="c1">索引装载</div><div class="num">1,706.6 → 343–451 s</div><div class="d">绕过页缓存</div></div>
+      </div>
+    </div>
+  </div>
+  <div class="big-nums anim" style="--d:600">
+    <div><div class="n">56.59<small> ms</small></div><div class="l">单并发每步</div><div class="d">bs=2 79.00 · bs=4 92.38 · bs=8 61.9–63.5</div></div>
+    <div><div class="n">141.3<small> µs</small></div><div class="l">小批量专家内核</div><div class="d">399 GB/s，优于反量化路线的 152.6 µs</div></div>
+    <div><div class="n">133.8 → 172.2</div><div class="l">单流 tok/s，修正打包内核后</div><div class="d">同一实现，仅改内核上限</div></div>
+    <div><div class="n">0<small> 次</small></div><div class="l">溢出与错误日志</div><div class="d">64K 上下文 64 并发 · 173.77 GiB</div></div>
+  </div>
+  <div class="src anim" style="--d:740">来源：<b>A100_DEPLOY_AND_PERF_REPORT.md</b>:13-23,29-52,58-88 · <b>TECH_REPORT_2026-11-24.md</b> ·
+    <b>FINAL_REPORT_2026-11-24.md</b>:76-84 · <b>a100/cuda_hybrid_moe.py</b></div>
+</section>
+
+<!-- ===== P23 正确性工程 ===== -->
+<section class="slide" id="s23" data-title="正确性工程" data-section="VALIDATION">
+  <div class="kicker anim"><span class="bar"></span>VALIDATION / 正确性</div>
+  <h2 class="anim" style="--d:80">四道机器闸门<span class="thin">，任何速度数字都要先过它们。</span></h2>
+  <div class="table anim" style="--d:190">
+    <div class="tr head" style="grid-template-columns:.9fr 1.7fr 1.2fr 1.1fr">
+      <div>闸门</div><div>判据</div><div>实测</div><div>能抓什么</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.9fr 1.7fr 1.2fr 1.1fr;--d:230">
+      <div class="c1"><span class="mono">ruler</span></div>
+      <div>因果性 C1、确定性 C2、跨长度一致性 C3；不依赖参考模型</div>
+      <div class="num ok">0.0 ／ 0.0 ／ 1.4e−3</div><div>静默数值塌陷</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.9fr 1.7fr 1.2fr 1.1fr;--d:280">
+      <div class="c1"><span class="mono">semgate</span></div>
+      <div>真实源码续写须为合法程序（语法级语义校验）</div>
+      <div class="num ok">通过</div><div>数值未崩但语义已坏</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.9fr 1.7fr 1.2fr 1.1fr;--d:330">
+      <div class="c1"><span class="mono">cmp_truth</span></div>
+      <div>同 prompt、贪心解码、同长度，跨配置逐字符比对与对数概率差</div>
+      <div class="num ok">0.00000</div><div>通信与内核替换引入的偏差</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.9fr 1.7fr 1.2fr 1.1fr;--d:380">
+      <div class="c1"><span class="mono">diff_runs</span></div>
+      <div>19 档长度（L=12…127）×10 轮重复采样</div>
+      <div class="num ok">0／9</div><div>非确定性竞态</div>
+    </div>
+  </div>
+  <div class="trio anim" style="--d:460">
+    <div class="card rd">
+      <div class="idx">闸门会被糊弄</div>
+      <h3>单项通过不构成证据</h3>
+      <p>更换通信库、改变分块或引入自定义通信都可能让确定性检查看起来正常。
+         因此凡改动内核或通信，必须同时给出逐字符比对与困惑度对照。</p>
+      <div class="foot">困惑度 2.0467（n=511）／2.047598（n=512），压测前后一致</div>
+    </div>
+    <div class="card">
+      <div class="idx">分级规则</div>
+      <h3>按改动性质定标准</h3>
+      <p>同执行路径内替换内核或做融合 ⇒ 必须逐字符一致；改变批量形状或并行档位 ⇒
+         只要求三闸门通过、语义正确、加速比合理，并显式声明口径变化。</p>
+      <div class="foot">规则来源：<b>KERNEL_AB_TILELANG.md</b>:403-416</div>
+    </div>
+    <div class="card">
+      <div class="idx">运行期健康度</div>
+      <h3>把稳定性做成计数</h3>
+      <p>日志侧要求图命中 100%、错误计数为 0、运行期回退为 0、看门狗超时为 0；
+         任何一项非零则该轮性能数据作废。</p>
+      <div class="foot">双栈对拍：同一改动在两条软件栈上逐字符一致</div>
+    </div>
+  </div>
+  <div class="conclusion anim" style="--d:600">
+    这套闸门的价值在<em>否定</em>而非肯定：它能可靠地否掉一个错误的实现，
+    却不能证明一个实现正确。因此每条结论仍需给出理论下限与达成率，而不是只报闸门通过。
+  </div>
+  <div class="src anim" style="--d:700">来源：<b>tools/ruler.py</b> · <b>tools/semgate.py</b> · <b>README.md</b> §1.1 正确性段 ·
+    <b>QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md</b>:5-45 · <b>KERNEL_AB_TILELANG.md</b>:403-416</div>
+</section>
+
+<!-- ===== P24 测量口径与证据纪律 ===== -->
+<section class="slide" id="s24" data-title="口径与纪律" data-section="METHODOLOGY">
+  <div class="kicker cyan anim" style="--d:60"><span class="bar"></span>METHODOLOGY / 口径与证据</div>
+  <h2 class="anim" style="--d:80">同一台机器上的三个数字<span class="thin">，可能来自三条不可换算的口径。</span></h2>
+  <div class="trio anim" style="--d:190">
+    <div class="card">
+      <div class="idx">口径一 · 定长载荷</div>
+      <h3>协议 §2／§6</h3>
+      <p>15K 输入载荷，输出长度锁定，强制生成为指定 token 数，加盐与预热，
+         样本数不少于并发的 4 倍。用于跨日、跨配置的稳定比较。</p>
+      <div class="foot">适用：预填充与端到端总量</div>
+    </div>
+    <div class="card cy">
+      <div class="idx">口径二 · 边际法</div>
+      <h3>纯解码吞吐</h3>
+      <p>固定 512 条请求、每请求新增 128 token、基准 64，并从总耗时中扣除预填充，
+         得到解码的边际速率。本报告并发曲线全部采用此口径。</p>
+      <div class="foot">与口径一不可互相换算</div>
+    </div>
+    <div class="card">
+      <div class="idx">口径三 · 日志窗口</div>
+      <h3>服务端中位值</h3>
+      <p>直接取服务日志并发窗口的中位解码吞吐。它与前两者通常不同，
+         因为不扣除任何阶段耗时，且受请求到达过程影响。</p>
+      <div class="foot">只用于趋势与健康度判断</div>
+    </div>
+  </div>
+  <div class="table anim" style="--d:330">
+    <div class="tr head" style="grid-template-columns:.9fr 2fr 2.2fr">
+      <div>证据级</div><div>定义</div><div>在本报告中的使用限制</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.9fr 2fr 2.2fr;--d:370">
+      <div class="c1 hl">实测</div><div>本机脚本或端到端直接产出，附条件与脚本路径</div><div>可作为结论；必须带栈别与口径</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.9fr 2fr 2.2fr;--d:410">
+      <div class="c1">源码</div><div>读代码得到的事实，注明 <span class="mono">文件:行</span></div><div>可作结论，但不含性能含义</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.9fr 2fr 2.2fr;--d:450">
+      <div class="c1 hl2">反汇编</div><div>目标码内指令统计</div><div>只用于判定"是否发出某类指令"</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.9fr 2fr 2.2fr;--d:490">
+      <div class="c1 d">厂商标称</div><div>规格书数值</div><div>只作为上界参照，须给出达成率</div>
+    </div>
+    <div class="tr dim-row" style="grid-template-columns:.9fr 2fr 2.2fr;--d:530">
+      <div class="c1 r">推断</div><div>由间接现象导出</div><div class="bad">不得单独作为结论</div>
+    </div>
+  </div>
+  <div class="eq anim" style="--d:600">
+    <span class="d">计时前置四条（违反任一条，速度数字作废）：</span>
+    <span>循环须有墙钟预算</span><span class="op">·</span>
+    <span>先验证输出真的被改写</span><span class="op">·</span>
+    <span class="hl">设备张量置于计时循环之外</span><span class="op">·</span>
+    <span>数值对拍通过后才计时</span>
+    <span class="note2">真实代价示例：把设备搬运写进循环，使 52 µs 的内核被记为 5 ms；厂商设备侧断言只留一行警告，输出仍是旧内存。</span>
+  </div>
+  <div class="src anim" style="--d:700">来源：<b>dev-docs/BENCH_PROTOCOL.md</b> §2,§6 · <b>tools/bench.py</b>／<b>tools/bench_bs.py</b> ·
+    <b>AGENTS.md</b> §0.0.2 与 §4 · <b>IRON_RULES.md</b> W4–W5</div>
+</section>
+
+<!-- ===== P25 局限与开放问题 ===== -->
+<section class="slide" id="s25" data-title="局限" data-section="LIMITATIONS">
+  <div class="kicker anim" style="color:var(--red)"><span class="bar"></span>LIMITATIONS / 局限与开放问题</div>
+  <h2 class="anim" style="--d:80">尚未闭合的六处<span class="thin">，以及三处必须撤回或降级的表述。</span></h2>
+  <div class="duo anim" style="--d:190">
+    <div class="anim" style="--d:240">
+      <h3 style="font-size:20px">未闭合</h3>
+      <div class="table" style="margin-top:18px">
+        <div class="tr" style="grid-template-columns:1.5fr 1fr .8fr;--d:280">
+          <div class="c1">单流解码</div><div class="num">最高 67.93</div><div class="bad">目标 500</div>
+        </div>
+        <div class="tr" style="grid-template-columns:1.5fr 1fr .8fr;--d:310">
+          <div class="c1">分层形态并发</div><div class="num">21.76／40.43</div><div class="bad">未结案</div>
+        </div>
+        <div class="tr" style="grid-template-columns:1.5fr 1fr .8fr;--d:340">
+          <div class="c1">分层形态预填充</div><div class="num">1,839.7</div><div class="r">线 2,000</div>
+        </div>
+        <div class="tr" style="grid-template-columns:1.5fr 1fr .8fr;--d:370">
+          <div class="c1">常驻预算边界</div><div class="num">RES=6 剩 5.6 GiB</div><div class="r">RES=7 溢出</div>
+        </div>
+        <div class="tr" style="grid-template-columns:1.5fr 1fr .8fr;--d:400">
+          <div class="c1">bs=48 档反常</div><div class="num">444.2 &lt; 480.3</div><div class="r">未归因</div>
+        </div>
+        <div class="tr" style="grid-template-columns:1.5fr 1fr .8fr;--d:430">
+          <div class="c1">每层同步开销</div><div class="num">0.82 ms／层</div><div class="r">占单步 47%</div>
+        </div>
+      </div>
+      <div class="note">命中率随槽位的曲线只在每层独立池上实测；全局共享池在 640／960 槽为 48.5%／66.8%，
+        两套记法不可混用。</div>
+    </div>
+    <div class="anim" style="--d:320">
+      <h3 style="font-size:20px">需撤回或降级</h3>
+      <div class="card rd" style="margin-top:18px">
+        <div class="idx">降级为推断</div>
+        <p>"平台缺少 4-bit 张量核指令"仅由性能差距反推，且仓库内没有针对该内核的反汇编归档；
+           可复述的事实是<strong>没有可直接读取打包权重的后端</strong>。</p>
+      </div>
+      <div class="card rd" style="margin-top:16px">
+        <div class="idx">作废</div>
+        <p>早期"单进程归约 13.2–14.1 µs"取自不同调用序列，与当前内核不可比，已从结论中移除；
+           "两 token 起反超"缺乏归档数据，本报告不予引用。</p>
+      </div>
+      <div class="card rd" style="margin-top:16px">
+        <div class="idx">须带口径</div>
+        <p>同一 Triton 路径的四个吞吐数字分属两套软件栈与不同批量；
+           峰值 TFLOPS 与"快 N 倍"若不带形状即为误导。</p>
+      </div>
+    </div>
+  </div>
+  <div class="caveat anim" style="--d:520">
+    <b>方法论上的自认：</b>本项目至少三次由用户以一手证据纠正"自证循环"——
+    先假定平台缺能力，再写下低效实现，最后用其数字论证硬件弱。
+    这条路径上的每个结论都留下了可追溯的更正记录，本报告保留它们，而不是只保留修正后的结果。
+  </div>
+  <div class="src anim" style="--d:640">来源：<b>AGENTS.md</b> §1 与 §7 状态表 · <b>REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md</b>:1000-1016 ·
+    <b>MCCL_LSA_ALLREDUCE_VENDOR_REPORT_2026-12-03.md</b>:197 · <b>DECODE_HOT_EXPERTS_PLAN.md</b>:289,711-731</div>
+</section>
+
+<!-- ===== P26 结论 ===== -->
+<section class="slide" id="s26" data-title="结论" data-section="CONCLUSION">
+  <div class="kicker anim"><span class="bar"></span>CONCLUSION / 结论</div>
+  <h2 class="anim" style="--d:80">通路补齐之后<span class="thin">，硬件的账才开始算。</span></h2>
+  <div class="table anim" style="--d:190">
+    <div class="tr head" style="grid-template-columns:1.6fr 1.5fr 1.9fr">
+      <div>通路</div><div>闭合后的可验证后果</div><div>代价与边界</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.6fr 1.5fr 1.9fr;--d:230">
+      <div class="c1">零分配图捕获</div><div class="num">并发档 1…256 全图命中</div><div>真实服务内收益 ≈5%，价值在于避免回退</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.6fr 1.5fr 1.9fr;--d:270">
+      <div class="c1">对称窗口归约</div><div class="num">12.18–37.18 µs，1.21–3.63×</div><div>&gt;240 KB 回退；须 256 B 对齐</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.6fr 1.5fr 1.9fr;--d:310">
+      <div class="c1">MXFP4 通路</div><div class="num">0 误差 · 同预算槽位 1.94×</div><div>无损限于 scale 指数落在查表区间</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.6fr 1.5fr 1.9fr;--d:350">
+      <div class="c1">FP8 通路完善</div><div class="num">603.3 TFLOPS · +10.52 GB</div><div>端到端收益受主机侧传输遮蔽</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.6fr 1.5fr 1.9fr;--d:390">
+      <div class="c1">双算力域并行</div><div class="num">单元 3.72× · 并发 1,253.3 tok/s</div><div>每层同步占单步 47%</div>
+    </div>
+  </div>
+  <div class="trio anim" style="--d:480">
+    <div class="card">
+      <div class="idx">可迁移结论一</div>
+      <h3>先标定，再归因</h3>
+      <p>任何"慢"的判断必须先有峰值与带宽标定；自研实现的速度不是硬件能力的证据。</p>
+    </div>
+    <div class="card">
+      <div class="idx">可迁移结论二</div>
+      <h3>固定延迟优先于带宽</h3>
+      <p>在千 token 量级的解码步里，每步上百次的固定开销决定上限；
+         提升协议带宽几乎无效，绕开协议才有效。</p>
+    </div>
+    <div class="card">
+      <div class="idx">可迁移结论三</div>
+      <h3>把并行写进等式</h3>
+      <p>两个算力域的比例应由标定数据解出，而非人工调参；运行期不再做条件判断。</p>
+    </div>
+  </div>
+  <div class="conclusion anim" style="--d:600">
+    本项目是 <b>sglang-musa</b> 的 fork，在其上叠加约 517 个新增与修改文件；
+    复现入口为 <span class="mono">INSTALL.md</span>、<span class="mono">tools/</span>、
+    <span class="mono">probe/</span>、<span class="mono">patches/</span> 与 <span class="mono">dev-docs/</span> 的 30 条平台陷阱清单。
+    下一步按优先级为：单流解码的固定延迟、分层形态的并发线、以及把每层同步压入计算窗口。
+  </div>
+  <div class="chips anim" style="--d:700">
+    <span class="tag"><span class="dot"></span>MUSA 5.2.0 · MP_31</span>
+    <span class="tag tc"><span class="dot"></span>MUSA 4.3.5 · Triton 3.2</span>
+    <span class="tag"><span class="dot"></span>CUDA SM80</span>
+    <span class="tag td"><span class="dot"></span>MCCL 2.4.0（设备端 API 2.30.4）</span>
+    <span class="tag tg"><span class="dot"></span>非法访存 0 次 · 图命中 100%</span>
+  </div>
+  <div class="src anim" style="--d:760">全部数字来源已在各页脚注逐条标注；未标注出处的句子不含性能断言。
+    本报告不与其他实现作横向比较，所有百分比的分母均为本项目同一栈、同一口径下的前一状态。</div>
+  <div class="colophon anim" style="--d:840">本文档的撰写、排版与全部版式校验，均由运行在 MUSA（MTT S5000）之上的
+    <b>Qwen3.8-Flash-Next</b> 独立完成；所引性能数字取自项目既有实测记录，未在撰写过程中重测。</div>
+</section>
+</div></div>
+<div id="hud">
+  <div id="brand">XIAOTU-SGLANG · TECH REPORT · 2026-12</div>
+  <div id="crumb"></div>
+  <div id="counter"></div>
+  <div id="hint">← → 翻页 · F 全屏 · O 总览 · R 重放本页 · Esc 关闭</div>
+</div>
+<div id="overview"><h4>全 27 页 · 目录</h4><div id="ovList"></div></div>
+<script>
+/* ============================================================
+   xiaotu-sglang · report runtime
+   工程契约与 vllm-xtu-moe deck 同源：
+     唯一状态源 slides[k].classList('active')；
+     入场动画 = .anim + --d(ms)，循环动画挂在裸 class；
+     导出 window.__deck 供版式量测脚本使用。
+   相对 deck-2026-10 的四点修正：
+     1) 页内动画全部由 CSS class + --d 承担，不保留页 id 硬编码的 JS ticker；
+     2) 播放头一类量测若需引入，用 offsetLeft/offsetWidth（局部坐标），避免 transform:scale 下二次缩放；
+     3) 不保留未使用的 keyframes / 组件死代码；
+     4) .thin 有定义。
+   ============================================================ */
+(function () {
+  'use strict';
+
+  const $ = (s, r) => (r || document).querySelector(s);
+  const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+  const reduced = () => window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const STATIC = /[?&]static=1\b/.test(location.search);   // 打印 / 归档模式
+  const stage = $('#stage');
+  const slides = $$('.slide');
+  const total = slides.length;
+  let cur = 0;
+
+  /* ---------- 等比缩放：1600×900 逻辑画布 ---------- */
+  function fit() {
+    if (STATIC) { stage.style.setProperty('--s', 1); return; }
+    const s = Math.min(innerWidth / 1600, innerHeight / 900);
+    stage.style.setProperty('--s', s);
+  }
+  addEventListener('resize', fit);
+  fit();
+
+  /* ---------- 数字滚动 ---------- */
+  function animateCounters(slide) {
+    if (!slide) return;
+    $$('[data-count]', slide).forEach(el => {
+      const target = parseFloat(el.dataset.count);
+      if (!Number.isFinite(target)) return;
+      const dec = parseInt(el.dataset.decimals || '0', 10);
+      const pre = el.dataset.prefix || '', suf = el.dataset.suffix || '';
+      const put = v => {
+        const t = Math.abs(v) >= 1000
+          ? v.toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec })
+          : v.toFixed(dec);
+        el.textContent = pre + t + suf;
+      };
+      if (reduced() || STATIC) { put(target); return; }
+      const t0 = performance.now(), dur = 900;
+      put(0);
+      const step = now => {
+        const p = Math.min(1, (now - t0) / dur);
+        put(target * (1 - Math.pow(1 - p, 3)));
+        if (p < 1) requestAnimationFrame(step); else put(target);
+      };
+      requestAnimationFrame(step);
+    });
+  }
+
+  /* ---------- 装配 ---------- */
+  const overview = $('#overview');
+  let ovBuilt = false;
+
+  function show(i, opts) {
+    i = Math.max(0, Math.min(total - 1, i));
+    if (i === cur && !(opts && opts.force)) return;
+    slides.forEach((s, k) => s.classList.toggle('active', k === i));
+    cur = i;
+    const s = slides[i];
+    $('#progress').style.width = ((i + 1) / total * 100) + '%';
+    $('#counter').textContent = String(i + 1).padStart(2, '0') + ' / ' + total;
+    $('#crumb').textContent = s.dataset.title || '';
+    history.replaceState(null, '', '#p' + i);
+    if (!reduced()) animateCounters(s);
+    if (opts && opts.focus) s.focus();
+  }
+  const next = () => show(cur + 1);
+  const prev = () => show(cur - 1);
+  function replay() {
+    const s = slides[cur];
+    s.classList.remove('active');
+    void s.offsetWidth;              // 强制 reflow 以重启动画
+    s.classList.add('active');
+    animateCounters(s);
+  }
+  function toggleFull() {
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen && document.documentElement.requestFullscreen();
+    else document.exitFullscreen && document.exitFullscreen();
+  }
+  function toggleOverview() {
+    if (!overview) return;
+    if (!ovBuilt) {
+      const list = $('#ovList');
+      slides.forEach((s, i) => {
+        const d = document.createElement('div');
+        d.className = 'it';
+        d.innerHTML = '<span class="n">' + String(i + 1).padStart(2, '0') +
+                      '</span><span class="t">' + (s.dataset.title || '') +
+                      '</span><span class="sec">' + (s.dataset.section || '') + '</span>';
+        d.addEventListener('click', () => { show(i); overview.classList.remove('open'); });
+        list.appendChild(d);
+      });
+      ovBuilt = true;
+    }
+    overview.classList.toggle('open');
+  }
+
+  document.addEventListener('keydown', e => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    switch (e.key) {
+      case 'ArrowRight': case 'PageDown': case ' ': e.preventDefault(); next(); break;
+      case 'ArrowLeft': case 'PageUp': e.preventDefault(); prev(); break;
+      case 'Home': e.preventDefault(); show(0); break;
+      case 'End': e.preventDefault(); show(total - 1); break;
+      case 'f': case 'F': e.preventDefault(); toggleFull(); break;
+      case 'o': case 'O': e.preventDefault(); toggleOverview(); break;
+      case 'r': case 'R': e.preventDefault(); replay(); break;
+      case 'Escape': overview && overview.classList.remove('open'); break;
+    }
+  });
+
+  /* 指针 / 触摸：左 28% 后退 */
+  stage.addEventListener('click', e => {
+    if (e.target.closest('a,button,input')) return;
+    const r = stage.getBoundingClientRect();
+    (e.clientX - r.left) / r.width < 0.28 ? prev() : next();
+  });
+  let tx = 0, ty = 0;
+  stage.addEventListener('touchstart', e => { const t = e.changedTouches[0]; tx = t.clientX; ty = t.clientY; }, { passive: true });
+  stage.addEventListener('touchend', e => {
+    const t = e.changedTouches[0], dx = t.clientX - tx, dy = t.clientY - ty;
+    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) (dx < 0 ? next : prev)();
+  }, { passive: true });
+
+  function boot() {
+    if (STATIC) {
+      document.body.classList.add('static');
+      slides.forEach(s => s.classList.add('active'));
+      animateCounters(document);
+      return;
+    }
+    const h = parseInt((location.hash || '').replace('#p', ''), 10);
+    show(Number.isFinite(h) ? h : 0, { force: true });
+  }
+
+  window.__deck = {
+    show, next, prev, replay, toggleFull, toggleOverview, total
+  };
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
+})();
+</script>
+</body>
+</html>

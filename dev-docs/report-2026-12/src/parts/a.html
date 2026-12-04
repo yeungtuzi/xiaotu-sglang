@@ -1,0 +1,366 @@
+<!-- ===== P0 封面 ===== -->
+<section class="slide cover no-rule" id="s0" data-title="封面" data-section="COVER">
+  <div class="cv-bg">
+    <div class="glow"></div><div class="glow2"></div>
+    <div class="sweep"></div>
+    <div class="rule" style="top:212px"></div>
+    <div class="rule" style="top:688px;opacity:.45"></div>
+  </div>
+
+  <div class="orbits">
+    <svg viewBox="0 0 760 760" width="760" height="760">
+      <defs>
+        <radialGradient id="core"><stop offset="0%" stop-color="#FFB020" stop-opacity=".85"/>
+          <stop offset="60%" stop-color="#FF8A00" stop-opacity=".22"/><stop offset="100%" stop-color="#FF8A00" stop-opacity="0"/></radialGradient>
+      </defs>
+      <circle class="guide" cx="380" cy="380" r="340"/>
+      <circle class="guide" cx="380" cy="380" r="256"/>
+      <circle class="guide" cx="380" cy="380" r="150"/>
+      <g class="ring r-outer">
+        <circle class="arc cyan" cx="380" cy="380" r="340"/>
+        <g transform="translate(380,40)"><rect class="tile cy" x="-13" y="-13" width="26" height="26"/></g>
+        <g transform="translate(620,140)"><rect class="tile cy" x="-13" y="-13" width="26" height="26"/></g>
+        <g transform="translate(720,380)"><rect class="tile cy" x="-13" y="-13" width="26" height="26"/></g>
+        <g transform="translate(620,620)"><rect class="tile cy" x="-13" y="-13" width="26" height="26"/></g>
+        <g transform="translate(380,720)"><rect class="tile cy" x="-13" y="-13" width="26" height="26"/></g>
+        <g transform="translate(140,620)"><rect class="tile cy" x="-13" y="-13" width="26" height="26"/></g>
+        <g transform="translate(40,380)"><rect class="tile cy" x="-13" y="-13" width="26" height="26"/></g>
+        <g transform="translate(140,140)"><rect class="tile cy" x="-13" y="-13" width="26" height="26"/></g>
+      </g>
+      <g class="ring r-inner">
+        <circle class="arc amber" cx="380" cy="380" r="256"/>
+        <g transform="translate(380,124)"><rect class="tile am" x="-15" y="-15" width="30" height="30"/></g>
+        <g transform="translate(561,199)"><rect class="tile am" x="-15" y="-15" width="30" height="30"/></g>
+        <g transform="translate(636,380)"><rect class="tile am" x="-15" y="-15" width="30" height="30"/></g>
+        <g transform="translate(561,561)"><rect class="tile am" x="-15" y="-15" width="30" height="30"/></g>
+        <g transform="translate(380,636)"><rect class="tile am" x="-15" y="-15" width="30" height="30"/></g>
+        <g transform="translate(199,561)"><rect class="tile am" x="-15" y="-15" width="30" height="30"/></g>
+        <g transform="translate(124,380)"><rect class="tile am" x="-15" y="-15" width="30" height="30"/></g>
+        <g transform="translate(199,199)"><rect class="tile am" x="-15" y="-15" width="30" height="30"/></g>
+      </g>
+      <circle cx="380" cy="380" r="120" fill="url(#core)"/>
+      <g class="core-diamond"><rect class="core-box" x="324" y="324" width="112" height="112"/></g>
+      <text class="core-t" x="380" y="372">GPU</text>
+      <text class="core-t cy2" x="380" y="404">CPU</text>
+      <line class="tick" x1="40" y1="380" x2="120" y2="380"/>
+      <line class="tick" x1="640" y1="380" x2="720" y2="380"/>
+      <line class="tick" x1="380" y1="40" x2="380" y2="120"/>
+      <line class="tick" x1="380" y1="640" x2="380" y2="720"/>
+    </svg>
+  </div>
+
+  <div class="wrap">
+    <div>
+      <div class="kicker anim" style="--d:60"><span class="bar"></span>XIAOTU-SGLANG · TECHNICAL REPORT · 2026-12</div>
+      <h1 class="anim" style="--d:160">在 MUSA 之上<br/>重建一条推理通路</h1>
+      <div class="sub anim" style="--d:300">
+        面向摩尔线程 MTT S5000 的 SGLang 引擎适配与优化：
+        自研零分配图捕获、低延迟对称窗口归约、MXFP4 与 FP8 数值通路，
+        并以 GPU／CPU 双算力域并行执行突破单一访存边界。
+      </div>
+    </div>
+    <div>
+      <div class="nums anim" style="--d:520">
+        <div class="it"><div class="n" data-count="5838.3" data-decimals="1">5,838.3</div><div class="l">PREFILL TOK/S · 16K · TP=4</div></div>
+        <div class="it"><div class="n" data-count="1253.3" data-decimals="1">1,253.3</div><div class="l">并发解码 TOK/S · BS=256</div></div>
+        <div class="it"><div class="n" data-count="1839.7" data-decimals="1">1,839.7</div><div class="l">475 GIB 模型 PREFILL TOK/S</div></div>
+        <div class="it"><div class="n" data-count="0" data-decimals="0" data-suffix=" 次">0 次</div><div class="l">非法访存 / 崩溃 · 全量验收</div></div>
+      </div>
+      <div class="meta anim" style="--d:660;margin-top:44px">
+        <div class="l">MTT S5000 80 GiB × 8 · MUSA 5.2.0 · MP_31<br/>2× AMD EPYC 9T34 · 255 逻辑核 · 2 NUMA（NPS1）</div>
+        <div class="r">SGLANG-MUSA FORK · CUDA／MUSA 双后端<br/>全部数字为单机实测，标注口径与出处</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ===== P1 摘要 ===== -->
+<section class="slide" id="s1" data-title="摘要" data-section="ABSTRACT">
+  <div class="kicker anim"><span class="bar"></span>ABSTRACT / 摘要</div>
+  <h2 class="anim" style="--d:80">在缺少成熟算子生态的加速器上，瓶颈往往不是硬件<span class="thin">，而是通路本身。</span></h2>
+  <p class="lead anim" style="--d:180">
+    本报告记录 <em>xiaotu-sglang</em> 在摩尔线程 MTT S5000 上的完整工程过程。工作从一个结构性事实出发：
+    目标平台上<strong>不存在</strong>可直接读取打包 4-bit 权重的混合专家后端，图捕获期间禁止动态分配，
+    集合通信的固定延迟与消息规模几乎无关。因此优化并未始于算法替换，而始于<strong>通路的自建</strong>——
+    把缺失的每一层逐个补全，再在其上重建执行调度。
+  </p>
+  <div class="duo anim" style="--d:300">
+    <div class="card">
+      <div class="idx">四条主线</div>
+      <h3>通路 · 通信 · 并行 · 装载</h3>
+      <p>数值通路（MXFP4 无损展开与 FP8 完备化）、通信通路（对称窗口单发归约）、
+         执行并行（GPU 张量核与 CPU AVX-512 在同一层内同时抵达）、
+         权重装载（分层常驻与热专家池）。</p>
+      <div class="foot">全部改动均经 <b>ruler／semgate／cmp_truth／PPL</b> 四道闸门验收</div>
+    </div>
+    <div class="card cy">
+      <div class="idx">三项方法</div>
+      <h3>口径 · 证据分级 · 归因</h3>
+      <p>性能数字一律标注测量口径与来源等级（实测／源码／反汇编／厂商标称／推断）；
+         任何"慢若干倍"的判断须同时给出实测值、理论下限与达成率；
+         自研实现的性能不得反推硬件能力。</p>
+      <div class="foot"><b>MUSA_PERF_PITFALLS</b> 的 <b>§1–§30</b> 编号条目，与 <b>8</b> 处静默正确性 / 非法访存缺陷的根治记录</div>
+    </div>
+  </div>
+  <div class="big-nums anim" style="--d:420">
+    <div><div class="n">3<small>类</small></div><div class="l">部署形态</div><div class="d">GPU 全驻留／单卡分层／CUDA 交叉验证</div></div>
+    <div><div class="n">2<small>套</small></div><div class="l">后端栈</div><div class="d">MUSA 5.2.0 与 CUDA SM80 同源实现</div></div>
+    <div><div class="n">1.21–3.63<small>×</small></div><div class="l">归约延迟改善</div><div class="d">4 卡 5 KB–240 KB，相对 MCCL</div></div>
+    <div><div class="n">0<small>误差</small></div><div class="l">MXFP4→FP8 展开</div><div class="d">6,553,600 元素逐元素比对</div></div>
+  </div>
+  <div class="src anim" style="--d:560">来源：<b>README.md</b> 摘要与三案例表 · <b>AGENTS.md</b> §3–§4 · 各条线结案报告（P15–P18）</div>
+</section>
+
+<!-- ===== P2 谱系与定位 ===== -->
+<section class="slide" id="s2" data-title="谱系与定位" data-section="POSITION">
+  <div class="kicker anim"><span class="bar"></span>POSITION / 定位</div>
+  <h2 class="anim" style="--d:80">一条路线的两种实现<span class="thin">：同一批约束，两套执行栈。</span></h2>
+  <p class="lead anim" style="--d:170">
+    本项目是 <em>sglang-musa</em> 分支（基线 <span class="mono">musa/v0.5.16</span>，合并点
+    <span class="mono">0becf8ba8</span>）的 fork，在其上叠加约 <strong>517</strong> 个新增与修改文件；
+    混合推理与显存分层的思路来自同工作区的 <span class="mono">Xiaotu-LLM</span>，
+    但执行栈、调度模型与算子实现均为独立重写。
+  </p>
+  <div class="trio anim" style="--d:280">
+    <div class="card">
+      <div class="idx">形态一 · 全驻留</div>
+      <h3>qfn-mxfp4</h3>
+      <p>权重全部驻留显存，计算完全发生在 GPU；TP=2 与 TP=4 两种并行度。
+         该形态用于检验通信与投机解码的极限。</p>
+      <div class="foot">117 GB · 48 层 · 512 专家／top-10 · hidden 2560</div>
+    </div>
+    <div class="card cy">
+      <div class="idx">形态二 · 分层流式</div>
+      <h3>ds41f</h3>
+      <p>单卡 TP=1，权重 475.1 GiB 远超 80 GiB 显存，依 causal encoder-decoder 结构
+         仅在前 20 层流式上卡，其余由主机侧承担。</p>
+      <div class="foot">专家权重 277.1 GiB · 显存覆盖率约 <b>3.4%</b></div>
+    </div>
+    <div class="card">
+      <div class="idx">形态三 · 交叉验证</div>
+      <h3>CUDA / SM80</h3>
+      <p>同一引擎在 2×A100-PCIe 上的原生实现，用作跨平台一致性检验，
+         不用于任何跨项目性能比较。</p>
+      <div class="foot">SM80 原生路径 · <span class="cy">零 MUSA 兼容层</span></div>
+    </div>
+  </div>
+  <div class="conclusion anim" style="--d:430">
+    <b>报告的比较对象只有一个：本项目自身的基线。</b>
+    所有百分比均以同一栈、同一载荷、同一口径下的前一状态为分母；
+    文档中出现的任何外部数字均在原处标注为参照，不进入结论。
+  </div>
+  <div class="src anim" style="--d:520">来源：<b>INSTALL.md</b>:10-16（上游基线与增量层规模）· <b>AGENTS.md</b> 项目定位段 · <b>m1000/M1000_COMPAT_REPORT.md</b>:94</div>
+</section>
+
+<!-- ===== P3 约束分析 ===== -->
+<section class="slide" id="s3" data-title="四类约束" data-section="CONSTRAINTS">
+  <div class="kicker anim"><span class="bar"></span>CONSTRAINTS / 问题设定</div>
+  <h2 class="anim" style="--d:80">四类约束决定了可行解的形状<span class="thin">：先量清边界，再谈优化。</span></h2>
+  <div class="table anim" style="--d:200">
+    <div class="tr head" style="grid-template-columns:1.5fr 1.1fr 1.2fr 1.5fr">
+      <div>约束</div><div>实测边界</div><div>理论下限</div><div>由此排除的解</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1.1fr 1.2fr 1.5fr;--d:260">
+      <div class="c1">权重体量 ≫ 显存</div>
+      <div class="num">475.1 GiB vs 80 GiB<span class="sub">覆盖率 3.4%</span></div>
+      <div class="num">53 GiB/s<span class="sub">pinned→MUSA 线速</span></div>
+      <div>整体常驻；任何"全量搬运"式方案</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1.1fr 1.2fr 1.5fr;--d:320">
+      <div class="c1">归约固定延迟</div>
+      <div class="num">40.5–53.5 µs<span class="sub">5 KB–240 KB 近乎恒定</span></div>
+      <div class="num">0.17 µs<span class="sub">5 KB 纯数据搬运</span></div>
+      <div>依赖协议内部优化；提高带宽利用率</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1.1fr 1.2fr 1.5fr;--d:380">
+      <div class="c1">算子生态缺口</div>
+      <div class="num">22–32 TFLOPS<span class="sub">Triton 块缩放 FP8</span></div>
+      <div class="num">703 TFLOPS<span class="sub">厂商 GEMM 实测</span></div>
+      <div>以 Triton 性能推断硬件能力</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.5fr 1.1fr 1.2fr 1.5fr;--d:440">
+      <div class="c1">图捕获期禁止分配</div>
+      <div class="num">连 <span class="mono">empty(4)</span> 亦失败<span class="sub">任意规模、预热后亦然</span></div>
+      <div class="num">1.39–1.54 µs<span class="sub">图内单算子固定开销</span></div>
+      <div>沿用上游以分配器缓存为前提的图路径</div>
+    </div>
+  </div>
+  <div class="conclusion anim" style="--d:540">
+    四条约束彼此独立，却共同指向同一个结论：
+    <b>可用算力与物理带宽都还在，缺的是把它们接到模型上的通路。</b>
+    后文每一项工作都可回溯到其中一条约束。
+  </div>
+  <div class="src anim" style="--d:620">来源：<b>dev-docs/MIGRATION_DS41F_PLAN.md</b>:33-38,49（体量清单）· <b>MUSA_PERF_PITFALLS.md</b>:198（线速）·
+    <b>MCCL_LSA_ALLREDUCE_VENDOR_REPORT_2026-12-03.md</b>:55,140-147 · <b>FP8_PREFILL_MUSA_MP31_REPORT.md</b>:8 · <b>REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md</b>:1234-1246</div>
+</section>
+
+<!-- ===== P4 方法总览 ===== -->
+<section class="slide" id="s4" data-title="五项设计" data-section="DESIGN">
+  <div class="kicker anim"><span class="bar"></span>DESIGN / 方法总览</div>
+  <h2 class="anim" style="--d:80">五项设计，各自封堵一条约束<span class="thin">，合起来构成完整通路。</span></h2>
+  <div class="steps" style="grid-template-columns:repeat(5,1fr)">
+    <div class="step anim" style="--d:200">
+      <div class="no">01</div><div class="t">零分配图捕获</div>
+      <div class="d">以竞技场分配器接管捕获期全部张量构造，使整步解码可被完整图化。</div>
+      <div class="v">4.36 → 1.50 ms<br/>2.90×（合成链）</div>
+    </div>
+    <div class="step anim" style="--d:260">
+      <div class="no">02</div><div class="t">对称窗口归约</div>
+      <div class="d">单发 push 内核直写对端显存，以 256 B 对齐切片消除栅栏竞态。</div>
+      <div class="v">12.18–37.18 µs<br/>1.21–3.63×</div>
+    </div>
+    <div class="step anim" style="--d:320">
+      <div class="no">03</div><div class="t">MXFP4 无损通路</div>
+      <div class="d">查表展开保持 4-bit 驻留，原生内核在寄存器内完成解码与点积。</div>
+      <div class="v">0 误差 · 17.95 MiB<br/>537 GB/s</div>
+    </div>
+    <div class="step anim" style="--d:380">
+      <div class="no">04</div><div class="t">FP8 通路完备化</div>
+      <div class="d">定制 warp-specialized 分块缩放内核与原生量化，修正被低估的算力。</div>
+      <div class="v">603.3 TFLOPS<br/>释放 10.52 GB</div>
+    </div>
+    <div class="step anim" style="--d:440">
+      <div class="no">05</div><div class="t">双算力域并行</div>
+      <div class="d">同一层内 GPU 与 CPU 处理不相交的专家集合，按标定比例同时抵达。</div>
+      <div class="v">命中即 GPU<br/>未命中即 CPU</div>
+    </div>
+  </div>
+  <div class="eq anim" style="--d:560">
+    <span class="d">收益不是相加而是相乘的前提：</span>
+    <span class="hl">正确性闸门</span><span class="op">先于</span><span>计时</span>
+    <span class="op">·</span>
+    <span class="hl2">micro bench</span><span class="op">先于</span><span>端到端</span>
+    <span class="op">·</span>
+    <span>单变量改动</span><span class="op">＋</span><span>可回滚路径</span>
+    <span class="note2">任何跳过前置闸门的速度数字在本项目中不予采信；该纪律在 §19 给出三次真实失效的复盘。</span>
+  </div>
+  <div class="src anim" style="--d:660">来源：<b>probe/gcap_poc.py</b> 与 <b>REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md</b>:893-899 ·
+    <b>MCCL_LSA_ALLREDUCE_VENDOR_REPORT_2026-12-03.md</b>:140-147 · <b>tools/csrc/mp31_mxfp4_moe.mu</b> · <b>FP8_PREFILL_MUSA_MP31_REPORT.md</b>:63 · <b>a100/cuda_hybrid_moe.py</b>:1100-1101</div>
+</section>
+
+<!-- ===== P5 系统结构 ===== -->
+<section class="slide" id="s5" data-title="系统结构" data-section="ARCHITECTURE">
+  <div class="kicker anim"><span class="bar"></span>ARCHITECTURE / 执行通路</div>
+  <h2 class="anim" style="--d:80">一步解码的完整通路<span class="thin">：请求进入之后发生了什么。</span></h2>
+  <div class="arch anim" style="--d:180">
+    <svg viewBox="0 0 1400 470" width="1400" height="470">
+      <defs>
+        <marker id="arw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" fill="#6B7480"/></marker>
+        <marker id="arwA" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" fill="#FFB020"/></marker>
+        <marker id="arwC" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" fill="#3BD6D0"/></marker>
+      </defs>
+      <rect class="box" x="0" y="188" width="170" height="92" rx="2"/>
+      <text class="t" x="22" y="222">请求与调度</text>
+      <text class="ts" x="22" y="246">chunked prefill</text>
+      <text class="ts" x="22" y="264">MTP 接受长度</text>
+
+      <rect class="box acc" x="230" y="120" width="230" height="228" rx="2"/>
+      <text class="t" x="252" y="152">GPU 执行域 · MP_31</text>
+      <rect class="box" x="252" y="170" width="186" height="42"/>
+      <text class="ts" x="264" y="196">注意力 · 稠密投影 FP8</text>
+      <rect class="box" x="252" y="222" width="186" height="42"/>
+      <text class="ts" x="264" y="248">热专家 GEMV（命中）</text>
+      <rect class="box" x="252" y="274" width="186" height="42"/>
+      <text class="ts" x="264" y="300">草稿层常驻 3 层</text>
+      <text class="ta" x="252" y="336">MUSA Graph · bs 1…256</text>
+
+      <rect class="box cya" x="530" y="120" width="230" height="228" rx="2"/>
+      <text class="t" x="552" y="152">CPU 执行域 · EPYC</text>
+      <rect class="box" x="552" y="170" width="186" height="42"/>
+      <text class="ts" x="564" y="196">AVX-512 MoE 内核</text>
+      <rect class="box" x="552" y="222" width="186" height="42"/>
+      <text class="ts" x="564" y="248">NUMA 本地分片</text>
+      <rect class="box" x="552" y="274" width="186" height="42"/>
+      <text class="ts" x="564" y="300">打包权重驻留</text>
+      <text class="tc" x="552" y="336">≈600 GB/s 聚合带宽</text>
+
+      <rect class="box rd" x="830" y="188" width="200" height="92" rx="2"/>
+      <text class="t" x="852" y="222">汇合与归约</text>
+      <text class="ts" x="852" y="246">out = CPU + GPU + shared</text>
+      <text class="ts" x="852" y="264">LSA 1-shot AllReduce</text>
+
+      <rect class="box" x="1100" y="188" width="300" height="92" rx="2"/>
+      <text class="t" x="1122" y="222">采样与输出</text>
+      <text class="ts" x="1122" y="246">投机验证 · 接受长度统计</text>
+      <text class="ts" x="1122" y="264">下一步图重放</text>
+
+      <path class="flow" marker-end="url(#arw)" d="M170 234 H 226"/>
+      <path class="flow am" marker-end="url(#arwA)" d="M460 200 H 500 V 150 H 526"/>
+      <path class="flow cya" marker-end="url(#arwC)" d="M460 268 H 496 V 320 H 526"/>
+      <path class="flow am" marker-end="url(#arwA)" d="M760 200 H 800 V 224 H 826"/>
+      <path class="flow cya" marker-end="url(#arwC)" d="M760 268 H 800 V 246 H 826"/>
+      <path class="flow" marker-end="url(#arw)" d="M1030 234 H 1096"/>
+      <path class="flow slow" d="M1250 280 V 400 H 100 V 284" marker-end="url(#arw)"/>
+      <text class="ts" x="600" y="422">KV 与路由统计回流 · 热池 LFU 刷新</text>
+
+      <text class="ts" x="252" y="112">① 图内执行，无主机同步</text>
+      <text class="ts" x="552" y="112">② 仅接收 10 KB 级激活</text>
+      <text class="ts" x="852" y="176">③ 单发内核，无协议栈</text>
+    </svg>
+  </div>
+  <div class="conclusion anim" style="--d:400">
+    同一步解码被拆入两个算力域：GPU 承担命中专家与全部稠密计算，CPU 承担未命中专家；
+    两者处理<strong>互不相交</strong>的专家集合，因此可以完全并发，代价仅为千字节量级的激活传输。
+  </div>
+  <div class="src anim" style="--d:520">来源：<b>tools/qfnmx_cpu_moe.py</b>:3100-3220（并发发射与汇合）· <b>tools/hot_expert_pool.py</b>:1-19 · <b>probe/qfnmx_lsa_ar.mu</b>:91-164</div>
+</section>
+
+<!-- ===== P6 MUSA 生态缺口清单 ===== -->
+<section class="slide" id="s6" data-title="生态缺口清单" data-section="GAP ANALYSIS">
+  <div class="kicker cyan anim" style="--d:60"><span class="bar"></span>GAP ANALYSIS / 平台适配</div>
+  <h2 class="anim" style="--d:80">必须先补的八层地面<span class="thin">：上游没有、平台没有、只能自己写。</span></h2>
+  <div class="table anim" style="--d:190">
+    <div class="tr head" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr">
+      <div>缺口</div><div>补齐方式</div><div>可验证后果</div><div>性质</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr;--d:240">
+      <div class="c1">捕获期动态分配</div>
+      <div>竞技场分配器：Python 垫片 1,063 行 ＋ C 侧 79 行 ＋ <span class="mono">sitecustomize</span> 注入</div>
+      <div class="num">整图可重放</div><div class="hl">自研</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr;--d:290">
+      <div class="c1">捕获期流未解析</div>
+      <div>发射现场取流，不在库加载期缓存句柄</div>
+      <div class="num">空图 → 有效图</div><div class="hl">自研</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr;--d:340">
+      <div class="c1">打包 4-bit MoE 后端</div>
+      <div>MXFP4 查表展开 ＋ 寄存器内解码的原生内核</div>
+      <div class="num">537 GB/s</div><div class="hl">自研</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr;--d:390">
+      <div class="c1">分块缩放 FP8 路径</div>
+      <div>定制 warp-specialized 内核 ＋ 原生单遍量化 ＋ 原地重缩放</div>
+      <div class="num">25.75→323.8</div><div class="hl">自研</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr;--d:440">
+      <div class="c1">低延迟归约</div>
+      <div>对称窗口 1-shot push 内核，超阈回退 MCCL</div>
+      <div class="num">3.63× @5 KB</div><div class="hl">自研</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr;--d:490">
+      <div class="c1">捕获期内集合通信</div>
+      <div>以 <span class="mono">allreduce(concat(zeros, x@r))</span> 等价替换 <span class="mono">all_gather</span></div>
+      <div class="num">图内可通信</div><div class="hl2">改写</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr;--d:540">
+      <div class="c1">平台判定遗漏</div>
+      <div>WAR 栅栏、投机门控等处的 <span class="mono">is_cuda()</span> 补 <span class="mono">is_musa()</span></div>
+      <div class="num">静默退化消除</div><div class="hl2">改写</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.7fr 2.2fr 1.1fr .8fr;--d:590">
+      <div class="c1">Triton 配置表未覆盖</div>
+      <div>未命中调优表时强制 <span class="mono">num_stages=1</span>，避开越页预取</div>
+      <div class="num">崩溃 → 0 次</div><div class="hl2">改写</div>
+    </div>
+  </div>
+  <div class="caveat anim" style="--d:680">
+    <b>需要澄清的一点：</b>"平台缺少 4-bit 张量核指令"在本仓库内只有<strong>推断</strong>级证据，
+    且曾被同一份报告自行更正；可复现的事实是<strong>不存在能直接读取打包 4-bit 权重的后端与算子</strong>。
+  </div>
+  <div class="src anim" style="--d:740">来源：<b>patches/musa_graph_arena.py</b>:1-27,896-936 · <b>patches/musa_graph_alloc/*</b> ·
+    <b>REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md</b>:125-131,1008-1013,2020-2021 · <b>MUSA_PERF_PITFALLS.md</b>:495-499</div>
+</section>

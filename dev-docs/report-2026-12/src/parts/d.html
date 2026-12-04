@@ -1,0 +1,376 @@
+<!-- ===== P20 案例一 · 全驻留形态 ===== -->
+<section class="slide" id="s20" data-title="案例一 · 全驻留" data-section="CASE 01">
+  <div class="kicker anim"><span class="bar"></span>CASE 01 / 权重全驻留 · TP=2 与 TP=4</div>
+  <h2 class="anim" style="--d:80">同一模型的两种并行度<span class="thin">：并发收益主要来自通信与投机的修正。</span></h2>
+  <div class="table anim" style="--d:180">
+    <div class="tr head" style="grid-template-columns:.7fr 1fr 1.2fr 1.2fr 1.4fr">
+      <div>载荷</div><div>TP=2 非投机</div><div>TP=2 自适应投机</div><div>TP=4 非投机</div><div>TP=4 自适应 + 宽窗归约</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.7fr 1fr 1.2fr 1.2fr 1.4fr;--d:220">
+      <div class="c1">1K</div><div class="num">2,351.7</div><div class="num">2,124.5</div><div class="num hl">2,904.3</div><div class="num">2,591.3</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.7fr 1fr 1.2fr 1.2fr 1.4fr;--d:260">
+      <div class="c1">4K</div><div class="num">3,573.1</div><div class="num">3,413.3</div><div class="num hl">5,302.5</div><div class="num">4,974.5</div>
+    </div>
+    <div class="tr total" style="grid-template-columns:.7fr 1fr 1.2fr 1.2fr 1.4fr;--d:300">
+      <div class="c1">16K</div><div class="num">3,997.8</div><div class="num">3,831.6</div><div class="num hl">5,838.3</div><div class="num">5,495.9</div>
+    </div>
+  </div>
+  <div class="curve anim" style="--d:380">
+    <svg viewBox="0 0 1200 300" width="1200" height="228">
+      <line class="grid-l" x1="80" y1="30" x2="1120" y2="30"/>
+      <line class="grid-l" x1="80" y1="113" x2="1120" y2="113"/>
+      <line class="grid-l" x1="80" y1="196" x2="1120" y2="196"/>
+      <line class="axis" x1="80" y1="280" x2="1120" y2="280"/>
+      <line class="axis" x1="80" y1="30" x2="80" y2="280"/>
+      <text class="lab" x="68" y="34" text-anchor="end">1,300</text>
+      <text class="lab" x="68" y="117" text-anchor="end">850</text>
+      <text class="lab" x="68" y="200" text-anchor="end">415</text>
+      <polyline class="ser s1 draw" style="--d:480" points="80,268 210,252 340,242 470,221 730,206 860,147 990,137 1120,100"/>
+      <polyline class="ser s2 draw" style="--d:560" points="80,272 210,245 340,243 470,215 600,188 730,184 860,110 990,94 1120,56"/>
+      <polyline class="ser s3 draw" style="--d:640" points="80,269 210,241 340,228 470,193 600,195 730,189 860,122 990,81 1120,39"/>
+      <circle class="pt" cx="1120" cy="39" r="4"/><text class="lab am" x="1040" y="30">1,253.3</text>
+      <text class="lab" x="80" y="300" text-anchor="middle">1</text><text class="lab" x="210" y="300" text-anchor="middle">8</text>
+      <text class="lab" x="340" y="300" text-anchor="middle">16</text><text class="lab" x="470" y="300" text-anchor="middle">32</text>
+      <text class="lab" x="600" y="300" text-anchor="middle">48</text><text class="lab" x="730" y="300" text-anchor="middle">64</text>
+      <text class="lab" x="860" y="300" text-anchor="middle">128</text><text class="lab" x="990" y="300" text-anchor="middle">192</text>
+      <text class="lab" x="1120" y="300" text-anchor="middle">256 · 并发档</text>
+    </svg>
+  </div>
+  <div class="legend anim" style="--d:700">
+    <span><i class="b1"></i>TP=2 自适应投机</span><span><i class="b3"></i>TP=4 非投机 · 窗宽 64 KB</span>
+    <span><i class="b2"></i>TP=4 自适应 + 宽窗 240 KB</span>
+    <span class="d">纯解码边际法（n=512, new=128, base=64，已扣除预填充）</span>
+  </div>
+  <div class="stats anim" style="--d:760">
+    <div class="stat a"><div class="n">35.81 → 52.80</div><div class="l">TP=2 单流 4K+128，tok/s</div><div class="d">+47.4%，预填充 3,611 → 3,424</div></div>
+    <div class="stat a"><div class="n">33.48 → 62.95</div><div class="l">TP=4 单流 4K+128，tok/s</div><div class="d">窗宽 +14.9%，叠加投机 +63.7%</div></div>
+    <div class="stat a"><div class="n">67.93</div><div class="l">TP=4 单流 16K+16，tok/s</div><div class="d">较同配置非投机 +87.1%</div></div>
+    <div class="stat r"><div class="n">444.2 &lt; 480.3</div><div class="l">bs=48 档的反常，尚未归因</div><div class="d">投机态在该档反而低于非投机</div></div>
+  </div>
+  <div class="src anim" style="--d:840">来源：<b>README.md</b> §1.1 三张表与 §1.2 第 1–4 条（全部为本机实测，口径见 <b>tools/bench.py</b>／<b>tools/bench_bs.py</b>）·
+    <b>QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md</b> §5</div>
+</section>
+
+<!-- ===== P21 案例二 · 单卡分层 ===== -->
+<section class="slide" id="s21" data-title="案例二 · 单卡分层" data-section="CASE 02">
+  <div class="kicker cyan anim" style="--d:60"><span class="bar"></span>CASE 02 / 单卡分层流式 · TP=1</div>
+  <h2 class="anim" style="--d:80">显存覆盖率 3.4% 的模型<span class="thin">，预填充被推到物理下限的 1.9 倍以内。</span></h2>
+  <div class="chart anim" style="--d:200" data-anim="ladder">
+    <div class="yline" style="bottom:33%"><span>1,000</span></div>
+    <div class="yline" style="bottom:60%"><span>1,400</span></div>
+    <div class="yline" style="bottom:87%"><span>1,800</span></div>
+    <div class="grp" style="left:9%"><div class="bar b1 grow-y" style="height:100px"><span class="v">908.5</span></div><div class="g-label"><em>数值修复后基线</em></div></div>
+    <div class="grp" style="left:25%"><div class="bar b1 grow-y" style="height:140px"><span class="v">1,275.8</span></div><div class="g-label">A · 去常驻缓存</div></div>
+    <div class="grp" style="left:41%"><div class="bar b2 grow-y" style="height:145px;--d:420"><span class="v">1,314.4</span></div><div class="g-label">B · FP8 通路</div></div>
+    <div class="grp" style="left:57%"><div class="bar b2 grow-y" style="height:178px;--d:460"><span class="v">1,617.4</span></div><div class="g-label">C · 热池＋草稿常驻</div></div>
+    <div class="grp" style="left:73%"><div class="bar b2 grow-y" style="height:185px;--d:500"><span class="v">1,682.0</span></div><div class="g-label">C · 常驻两层</div></div>
+    <div class="grp" style="left:90%"><div class="bar b3 grow-y" style="height:202px;--d:540"><span class="v">1,839.7</span></div><div class="g-label"><em>D · 锁页预算修正</em></div></div>
+  </div>
+  <div class="legend anim" style="--d:640">
+    <span><i class="b1"></i>修改前的自身基线</span><span><i class="b2"></i>通路改动</span><span><i class="b3"></i>装载策略改动</span>
+    <span class="d">T=8192 冷预填充 · 各档为不同配置，不可视作同一路径的连续加速比</span>
+  </div>
+  <div class="table anim" style="--d:700">
+    <div class="tr head" style="grid-template-columns:1.6fr 1fr 1fr 1fr 1.2fr .9fr">
+      <div>配置</div><div>预填充 tok/s</div><div>bs=1 tok/s</div><div>bs=4 tok/s</div><div>KV 容量</div><div>每步</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.6fr 1fr 1fr 1fr 1.2fr .9fr;--d:740">
+      <div class="c1">A · 基线</div><div class="num">1,275.8</div><div class="num">16.25</div><div class="num">44.24</div><div class="num">3,153,664</div><div class="num">61.5 ms</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.6fr 1fr 1fr 1fr 1.2fr .9fr;--d:780">
+      <div class="c1">B · FP8 预填充与 GEMV</div><div class="num">1,314.4</div><div class="num">18.43</div><div class="num">43.74</div><div class="num">3,153,664</div><div class="num">54.3 ms</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.6fr 1fr 1fr 1fr 1.2fr .9fr;--d:820">
+      <div class="c1">C · 热池 640 ＋ 三层草稿</div><div class="num">1,052.5</div><div class="num">18.37</div><div class="num bad">26.19</div><div class="num">4,660,224</div><div class="num">56.5 ms</div>
+    </div>
+    <div class="tr total" style="grid-template-columns:1.6fr 1fr 1fr 1fr 1.2fr .9fr;--d:860">
+      <div class="c1">D · 锁页预算 300 GiB</div><div class="num hl">1,839.7</div><div class="num">21.76</div><div class="num">40.43</div><div class="num hl2">4,660,224</div><div class="num">45.9 ms</div>
+    </div>
+  </div>
+  <div class="caveat anim" style="--d:920">
+    <b>两条诚实记录。</b>C 档把四并发从 43.74 拉低到 26.19 tok/s（草稿常驻挤占了并发档的解码图），
+    到 D 档才回到 40.43；单流 21.76 tok/s 与并发上限距离既定目标仍远，解码线尚未结案。
+  </div>
+  <div class="src anim" style="--d:980">来源：<b>README.md</b> 案例二四档里程碑表 · <b>DS41F_PREFILL_RESULT_V2.md</b>:9-24 ·
+    <b>FP8_PREFILL_MUSA_MP31_REPORT.md</b>:67-78,88-98 · <b>DECODE_HOT_EXPERTS_PLAN.md</b>:2365-2436</div>
+</section>
+
+<!-- ===== P22 案例三 · 跨平台交叉验证 ===== -->
+<section class="slide" id="s22" data-title="案例三 · 跨平台" data-section="CASE 03">
+  <div class="kicker anim"><span class="bar"></span>CASE 03 / CUDA 后端 · 2×A100-PCIe</div>
+  <h2 class="anim" style="--d:80">同一份引擎的第二条后端<span class="thin">：用来验证结论的可迁移性。</span></h2>
+  <p class="lead anim" style="--d:160">
+    该形态不使用任何兼容层：调度、内核与内存路径均为 CUDA 原生实现。
+    它的价值不在于与 MUSA 形态比较快慢，而在于检验同一批判断
+    （均衡切分、常驻策略、图容量）在另一种硬件约束下是否仍然成立。
+  </p>
+  <div class="duo anim" style="--d:280">
+    <div class="card">
+      <div class="idx">冷预填充（tok/s）</div>
+      <div class="table" style="margin-top:14px">
+        <div class="tr head" style="grid-template-columns:.6fr 1fr 1fr .8fr"><div>长度</div><div>基线</div><div>现状</div><div>倍数</div></div>
+        <div class="tr" style="grid-template-columns:.6fr 1fr 1fr .8fr;--d:320"><div class="c1">1K</div><div class="num">165.57</div><div class="num">805.87</div><div class="num hl">4.87×</div></div>
+        <div class="tr" style="grid-template-columns:.6fr 1fr 1fr .8fr;--d:350"><div class="c1">4K</div><div class="num">530.63</div><div class="num">1,812.10</div><div class="num hl">3.41×</div></div>
+        <div class="tr" style="grid-template-columns:.6fr 1fr 1fr .8fr;--d:380"><div class="c1">8K</div><div class="num">629.48</div><div class="num">2,520.73</div><div class="num hl">4.00×</div></div>
+        <div class="tr total" style="grid-template-columns:.6fr 1fr 1fr .8fr;--d:410"><div class="c1">16K</div><div class="num">760.50</div><div class="num">2,515.17</div><div class="num">3.31×</div></div>
+      </div>
+      <div class="foot">8K→16K 出现平台期（2,520.7 → 2,515.2）<b>已记录，未归因</b></div>
+    </div>
+    <div class="card cy">
+      <div class="idx">权重装载与常驻</div>
+      <p>交错常驻的预取把每步等待压入注意力计算窗口；瓦片环把每卡搬运副本压到最小。</p>
+      <div class="table" style="margin-top:14px">
+        <div class="tr" style="grid-template-columns:1.3fr 1fr .7fr;--d:440"><div class="c1">瓦片环收益</div><div class="num">11.92／7.15／6.15×</div><div class="d">按形状</div></div>
+        <div class="tr" style="grid-template-columns:1.3fr 1fr .7fr;--d:470"><div class="c1">每卡搬运副本</div><div class="num">1.271 → 0.840 GiB</div><div class="d">零副本</div></div>
+        <div class="tr" style="grid-template-columns:1.3fr 1fr .7fr;--d:500"><div class="c1">索引装载</div><div class="num">1,706.6 → 343–451 s</div><div class="d">绕过页缓存</div></div>
+      </div>
+    </div>
+  </div>
+  <div class="big-nums anim" style="--d:600">
+    <div><div class="n">56.59<small> ms</small></div><div class="l">单并发每步</div><div class="d">bs=2 79.00 · bs=4 92.38 · bs=8 61.9–63.5</div></div>
+    <div><div class="n">141.3<small> µs</small></div><div class="l">小批量专家内核</div><div class="d">399 GB/s，优于反量化路线的 152.6 µs</div></div>
+    <div><div class="n">133.8 → 172.2</div><div class="l">单流 tok/s，修正打包内核后</div><div class="d">同一实现，仅改内核上限</div></div>
+    <div><div class="n">0<small> 次</small></div><div class="l">溢出与错误日志</div><div class="d">64K 上下文 64 并发 · 173.77 GiB</div></div>
+  </div>
+  <div class="src anim" style="--d:740">来源：<b>A100_DEPLOY_AND_PERF_REPORT.md</b>:13-23,29-52,58-88 · <b>TECH_REPORT_2026-11-24.md</b> ·
+    <b>FINAL_REPORT_2026-11-24.md</b>:76-84 · <b>a100/cuda_hybrid_moe.py</b></div>
+</section>
+
+<!-- ===== P23 正确性工程 ===== -->
+<section class="slide" id="s23" data-title="正确性工程" data-section="VALIDATION">
+  <div class="kicker anim"><span class="bar"></span>VALIDATION / 正确性</div>
+  <h2 class="anim" style="--d:80">四道机器闸门<span class="thin">，任何速度数字都要先过它们。</span></h2>
+  <div class="table anim" style="--d:190">
+    <div class="tr head" style="grid-template-columns:.9fr 1.7fr 1.2fr 1.1fr">
+      <div>闸门</div><div>判据</div><div>实测</div><div>能抓什么</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.9fr 1.7fr 1.2fr 1.1fr;--d:230">
+      <div class="c1"><span class="mono">ruler</span></div>
+      <div>因果性 C1、确定性 C2、跨长度一致性 C3；不依赖参考模型</div>
+      <div class="num ok">0.0 ／ 0.0 ／ 1.4e−3</div><div>静默数值塌陷</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.9fr 1.7fr 1.2fr 1.1fr;--d:280">
+      <div class="c1"><span class="mono">semgate</span></div>
+      <div>真实源码续写须为合法程序（语法级语义校验）</div>
+      <div class="num ok">通过</div><div>数值未崩但语义已坏</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.9fr 1.7fr 1.2fr 1.1fr;--d:330">
+      <div class="c1"><span class="mono">cmp_truth</span></div>
+      <div>同 prompt、贪心解码、同长度，跨配置逐字符比对与对数概率差</div>
+      <div class="num ok">0.00000</div><div>通信与内核替换引入的偏差</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.9fr 1.7fr 1.2fr 1.1fr;--d:380">
+      <div class="c1"><span class="mono">diff_runs</span></div>
+      <div>19 档长度（L=12…127）×10 轮重复采样</div>
+      <div class="num ok">0／9</div><div>非确定性竞态</div>
+    </div>
+  </div>
+  <div class="trio anim" style="--d:460">
+    <div class="card rd">
+      <div class="idx">闸门会被糊弄</div>
+      <h3>单项通过不构成证据</h3>
+      <p>更换通信库、改变分块或引入自定义通信都可能让确定性检查看起来正常。
+         因此凡改动内核或通信，必须同时给出逐字符比对与困惑度对照。</p>
+      <div class="foot">困惑度 2.0467（n=511）／2.047598（n=512），压测前后一致</div>
+    </div>
+    <div class="card">
+      <div class="idx">分级规则</div>
+      <h3>按改动性质定标准</h3>
+      <p>同执行路径内替换内核或做融合 ⇒ 必须逐字符一致；改变批量形状或并行档位 ⇒
+         只要求三闸门通过、语义正确、加速比合理，并显式声明口径变化。</p>
+      <div class="foot">规则来源：<b>KERNEL_AB_TILELANG.md</b>:403-416</div>
+    </div>
+    <div class="card">
+      <div class="idx">运行期健康度</div>
+      <h3>把稳定性做成计数</h3>
+      <p>日志侧要求图命中 100%、错误计数为 0、运行期回退为 0、看门狗超时为 0；
+         任何一项非零则该轮性能数据作废。</p>
+      <div class="foot">双栈对拍：同一改动在两条软件栈上逐字符一致</div>
+    </div>
+  </div>
+  <div class="conclusion anim" style="--d:600">
+    这套闸门的价值在<em>否定</em>而非肯定：它能可靠地否掉一个错误的实现，
+    却不能证明一个实现正确。因此每条结论仍需给出理论下限与达成率，而不是只报闸门通过。
+  </div>
+  <div class="src anim" style="--d:700">来源：<b>tools/ruler.py</b> · <b>tools/semgate.py</b> · <b>README.md</b> §1.1 正确性段 ·
+    <b>QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md</b>:5-45 · <b>KERNEL_AB_TILELANG.md</b>:403-416</div>
+</section>
+
+<!-- ===== P24 测量口径与证据纪律 ===== -->
+<section class="slide" id="s24" data-title="口径与纪律" data-section="METHODOLOGY">
+  <div class="kicker cyan anim" style="--d:60"><span class="bar"></span>METHODOLOGY / 口径与证据</div>
+  <h2 class="anim" style="--d:80">同一台机器上的三个数字<span class="thin">，可能来自三条不可换算的口径。</span></h2>
+  <div class="trio anim" style="--d:190">
+    <div class="card">
+      <div class="idx">口径一 · 定长载荷</div>
+      <h3>协议 §2／§6</h3>
+      <p>15K 输入载荷，输出长度锁定，强制生成为指定 token 数，加盐与预热，
+         样本数不少于并发的 4 倍。用于跨日、跨配置的稳定比较。</p>
+      <div class="foot">适用：预填充与端到端总量</div>
+    </div>
+    <div class="card cy">
+      <div class="idx">口径二 · 边际法</div>
+      <h3>纯解码吞吐</h3>
+      <p>固定 512 条请求、每请求新增 128 token、基准 64，并从总耗时中扣除预填充，
+         得到解码的边际速率。本报告并发曲线全部采用此口径。</p>
+      <div class="foot">与口径一不可互相换算</div>
+    </div>
+    <div class="card">
+      <div class="idx">口径三 · 日志窗口</div>
+      <h3>服务端中位值</h3>
+      <p>直接取服务日志并发窗口的中位解码吞吐。它与前两者通常不同，
+         因为不扣除任何阶段耗时，且受请求到达过程影响。</p>
+      <div class="foot">只用于趋势与健康度判断</div>
+    </div>
+  </div>
+  <div class="table anim" style="--d:330">
+    <div class="tr head" style="grid-template-columns:.9fr 2fr 2.2fr">
+      <div>证据级</div><div>定义</div><div>在本报告中的使用限制</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.9fr 2fr 2.2fr;--d:370">
+      <div class="c1 hl">实测</div><div>本机脚本或端到端直接产出，附条件与脚本路径</div><div>可作为结论；必须带栈别与口径</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.9fr 2fr 2.2fr;--d:410">
+      <div class="c1">源码</div><div>读代码得到的事实，注明 <span class="mono">文件:行</span></div><div>可作结论，但不含性能含义</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.9fr 2fr 2.2fr;--d:450">
+      <div class="c1 hl2">反汇编</div><div>目标码内指令统计</div><div>只用于判定"是否发出某类指令"</div>
+    </div>
+    <div class="tr" style="grid-template-columns:.9fr 2fr 2.2fr;--d:490">
+      <div class="c1 d">厂商标称</div><div>规格书数值</div><div>只作为上界参照，须给出达成率</div>
+    </div>
+    <div class="tr dim-row" style="grid-template-columns:.9fr 2fr 2.2fr;--d:530">
+      <div class="c1 r">推断</div><div>由间接现象导出</div><div class="bad">不得单独作为结论</div>
+    </div>
+  </div>
+  <div class="eq anim" style="--d:600">
+    <span class="d">计时前置四条（违反任一条，速度数字作废）：</span>
+    <span>循环须有墙钟预算</span><span class="op">·</span>
+    <span>先验证输出真的被改写</span><span class="op">·</span>
+    <span class="hl">设备张量置于计时循环之外</span><span class="op">·</span>
+    <span>数值对拍通过后才计时</span>
+    <span class="note2">真实代价示例：把设备搬运写进循环，使 52 µs 的内核被记为 5 ms；厂商设备侧断言只留一行警告，输出仍是旧内存。</span>
+  </div>
+  <div class="src anim" style="--d:700">来源：<b>dev-docs/BENCH_PROTOCOL.md</b> §2,§6 · <b>tools/bench.py</b>／<b>tools/bench_bs.py</b> ·
+    <b>AGENTS.md</b> §0.0.2 与 §4 · <b>IRON_RULES.md</b> W4–W5</div>
+</section>
+
+<!-- ===== P25 局限与开放问题 ===== -->
+<section class="slide" id="s25" data-title="局限" data-section="LIMITATIONS">
+  <div class="kicker anim" style="color:var(--red)"><span class="bar"></span>LIMITATIONS / 局限与开放问题</div>
+  <h2 class="anim" style="--d:80">尚未闭合的六处<span class="thin">，以及三处必须撤回或降级的表述。</span></h2>
+  <div class="duo anim" style="--d:190">
+    <div class="anim" style="--d:240">
+      <h3 style="font-size:20px">未闭合</h3>
+      <div class="table" style="margin-top:18px">
+        <div class="tr" style="grid-template-columns:1.5fr 1fr .8fr;--d:280">
+          <div class="c1">单流解码</div><div class="num">最高 67.93</div><div class="bad">目标 500</div>
+        </div>
+        <div class="tr" style="grid-template-columns:1.5fr 1fr .8fr;--d:310">
+          <div class="c1">分层形态并发</div><div class="num">21.76／40.43</div><div class="bad">未结案</div>
+        </div>
+        <div class="tr" style="grid-template-columns:1.5fr 1fr .8fr;--d:340">
+          <div class="c1">分层形态预填充</div><div class="num">1,839.7</div><div class="r">线 2,000</div>
+        </div>
+        <div class="tr" style="grid-template-columns:1.5fr 1fr .8fr;--d:370">
+          <div class="c1">常驻预算边界</div><div class="num">RES=6 剩 5.6 GiB</div><div class="r">RES=7 溢出</div>
+        </div>
+        <div class="tr" style="grid-template-columns:1.5fr 1fr .8fr;--d:400">
+          <div class="c1">bs=48 档反常</div><div class="num">444.2 &lt; 480.3</div><div class="r">未归因</div>
+        </div>
+        <div class="tr" style="grid-template-columns:1.5fr 1fr .8fr;--d:430">
+          <div class="c1">每层同步开销</div><div class="num">0.82 ms／层</div><div class="r">占单步 47%</div>
+        </div>
+      </div>
+      <div class="note">命中率随槽位的曲线只在每层独立池上实测；全局共享池在 640／960 槽为 48.5%／66.8%，
+        两套记法不可混用。</div>
+    </div>
+    <div class="anim" style="--d:320">
+      <h3 style="font-size:20px">需撤回或降级</h3>
+      <div class="card rd" style="margin-top:18px">
+        <div class="idx">降级为推断</div>
+        <p>"平台缺少 4-bit 张量核指令"仅由性能差距反推，且仓库内没有针对该内核的反汇编归档；
+           可复述的事实是<strong>没有可直接读取打包权重的后端</strong>。</p>
+      </div>
+      <div class="card rd" style="margin-top:16px">
+        <div class="idx">作废</div>
+        <p>早期"单进程归约 13.2–14.1 µs"取自不同调用序列，与当前内核不可比，已从结论中移除；
+           "两 token 起反超"缺乏归档数据，本报告不予引用。</p>
+      </div>
+      <div class="card rd" style="margin-top:16px">
+        <div class="idx">须带口径</div>
+        <p>同一 Triton 路径的四个吞吐数字分属两套软件栈与不同批量；
+           峰值 TFLOPS 与"快 N 倍"若不带形状即为误导。</p>
+      </div>
+    </div>
+  </div>
+  <div class="caveat anim" style="--d:520">
+    <b>方法论上的自认：</b>本项目至少三次由用户以一手证据纠正"自证循环"——
+    先假定平台缺能力，再写下低效实现，最后用其数字论证硬件弱。
+    这条路径上的每个结论都留下了可追溯的更正记录，本报告保留它们，而不是只保留修正后的结果。
+  </div>
+  <div class="src anim" style="--d:640">来源：<b>AGENTS.md</b> §1 与 §7 状态表 · <b>REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md</b>:1000-1016 ·
+    <b>MCCL_LSA_ALLREDUCE_VENDOR_REPORT_2026-12-03.md</b>:197 · <b>DECODE_HOT_EXPERTS_PLAN.md</b>:289,711-731</div>
+</section>
+
+<!-- ===== P26 结论 ===== -->
+<section class="slide" id="s26" data-title="结论" data-section="CONCLUSION">
+  <div class="kicker anim"><span class="bar"></span>CONCLUSION / 结论</div>
+  <h2 class="anim" style="--d:80">通路补齐之后<span class="thin">，硬件的账才开始算。</span></h2>
+  <div class="table anim" style="--d:190">
+    <div class="tr head" style="grid-template-columns:1.6fr 1.5fr 1.9fr">
+      <div>通路</div><div>闭合后的可验证后果</div><div>代价与边界</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.6fr 1.5fr 1.9fr;--d:230">
+      <div class="c1">零分配图捕获</div><div class="num">并发档 1…256 全图命中</div><div>真实服务内收益 ≈5%，价值在于避免回退</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.6fr 1.5fr 1.9fr;--d:270">
+      <div class="c1">对称窗口归约</div><div class="num">12.18–37.18 µs，1.21–3.63×</div><div>&gt;240 KB 回退；须 256 B 对齐</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.6fr 1.5fr 1.9fr;--d:310">
+      <div class="c1">MXFP4 通路</div><div class="num">0 误差 · 同预算槽位 1.94×</div><div>无损限于 scale 指数落在查表区间</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.6fr 1.5fr 1.9fr;--d:350">
+      <div class="c1">FP8 通路完善</div><div class="num">603.3 TFLOPS · +10.52 GB</div><div>端到端收益受主机侧传输遮蔽</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.6fr 1.5fr 1.9fr;--d:390">
+      <div class="c1">双算力域并行</div><div class="num">单元 3.72× · 并发 1,253.3 tok/s</div><div>每层同步占单步 47%</div>
+    </div>
+  </div>
+  <div class="trio anim" style="--d:480">
+    <div class="card">
+      <div class="idx">可迁移结论一</div>
+      <h3>先标定，再归因</h3>
+      <p>任何"慢"的判断必须先有峰值与带宽标定；自研实现的速度不是硬件能力的证据。</p>
+    </div>
+    <div class="card">
+      <div class="idx">可迁移结论二</div>
+      <h3>固定延迟优先于带宽</h3>
+      <p>在千 token 量级的解码步里，每步上百次的固定开销决定上限；
+         提升协议带宽几乎无效，绕开协议才有效。</p>
+    </div>
+    <div class="card">
+      <div class="idx">可迁移结论三</div>
+      <h3>把并行写进等式</h3>
+      <p>两个算力域的比例应由标定数据解出，而非人工调参；运行期不再做条件判断。</p>
+    </div>
+  </div>
+  <div class="conclusion anim" style="--d:600">
+    本项目是 <b>sglang-musa</b> 的 fork，在其上叠加约 517 个新增与修改文件；
+    复现入口为 <span class="mono">INSTALL.md</span>、<span class="mono">tools/</span>、
+    <span class="mono">probe/</span>、<span class="mono">patches/</span> 与 <span class="mono">dev-docs/</span> 的 30 条平台陷阱清单。
+    下一步按优先级为：单流解码的固定延迟、分层形态的并发线、以及把每层同步压入计算窗口。
+  </div>
+  <div class="chips anim" style="--d:700">
+    <span class="tag"><span class="dot"></span>MUSA 5.2.0 · MP_31</span>
+    <span class="tag tc"><span class="dot"></span>MUSA 4.3.5 · Triton 3.2</span>
+    <span class="tag"><span class="dot"></span>CUDA SM80</span>
+    <span class="tag td"><span class="dot"></span>MCCL 2.4.0（设备端 API 2.30.4）</span>
+    <span class="tag tg"><span class="dot"></span>非法访存 0 次 · 图命中 100%</span>
+  </div>
+  <div class="src anim" style="--d:760">全部数字来源已在各页脚注逐条标注；未标注出处的句子不含性能断言。
+    本报告不与其他实现作横向比较，所有百分比的分母均为本项目同一栈、同一口径下的前一状态。</div>
+  <div class="colophon anim" style="--d:840">本文档的撰写、排版与全部版式校验，均由运行在 MUSA（MTT S5000）之上的
+    <b>Qwen3.8-Flash-Next</b> 独立完成；所引性能数字取自项目既有实测记录，未在撰写过程中重测。</div>
+</section>

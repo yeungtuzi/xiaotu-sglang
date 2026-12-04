@@ -1,0 +1,312 @@
+<!-- ===== P14 巧思四 · FP8 通路完善 ===== -->
+<section class="slide" id="s14" data-title="FP8 通路完善" data-section="DESIGN 04">
+  <div class="kicker anim"><span class="bar"></span>DESIGN 04 / 数值通路</div>
+  <h2 class="anim" style="--d:80">同一条 FP8 路，重做之后快一个数量级<span class="thin">，并腾出 10.52 GB。</span></h2>
+  <div class="duo anim" style="--d:180">
+    <div class="anim" style="--d:230">
+      <h3 style="font-size:20px">性能层次对照</h3>
+      <div class="table" style="margin-top:18px">
+        <div class="tr head" style="grid-template-columns:1.5fr .8fr .9fr"><div>实现</div><div>TFLOPS</div><div>相对</div></div>
+        <div class="tr" style="grid-template-columns:1.5fr .8fr .9fr;--d:270"><div class="c1">上游 Triton 块缩放</div><div class="num bad">25.75</div><div class="num">1.0×</div></div>
+        <div class="tr" style="grid-template-columns:1.5fr .8fr .9fr;--d:310"><div class="c1">TileLang 改写</div><div class="num">194</div><div class="num">7.5×</div></div>
+        <div class="tr" style="grid-template-columns:1.5fr .8fr .9fr;--d:350"><div class="c1">自研 MP31 分块缩放内核</div><div class="num hl">323.8–603.3</div><div class="num">12.7–23.4×</div></div>
+        <div class="tr dim-row" style="grid-template-columns:1.5fr .8fr .9fr;--d:390"><div class="c1">厂商稠密 GEMM（上界）</div><div class="num">703</div><div class="d">峰值 70%</div></div>
+      </div>
+      <div class="note">逐项消融显示开销集中于访存与 scale 处理而非张量指令：权重逐元素标量读未获异步预取、
+        共享内存 scale 逐元素读、tile 过小造成结构性 5×（三者基线不同，不可相加）。
+        同形状 BF16 <span class="mono">F.linear</span> 为 331 TFLOPS，原路径只有其 1/13。</div>
+    </div>
+    <div class="anim" style="--d:300">
+      <h3 style="font-size:20px">三处重做</h3>
+      <div class="card" style="margin-top:18px">
+        <div class="idx">内核</div>
+        <p>把稳定的 warp-specialized 分块缩放内核泛化到任意
+           <span class="mono">ScalePromotionInterleave = GK / Tile_K</span>，
+           <span class="mono">GK ∈ {256, 512, 768, 1280}</span>；tile 固定 256×256×64、三级流水；
+           同时修正分组下标与 M/N 填充的越界访问。</p>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <div class="idx">量化</div>
+        <p>原量化两次读 HBM 并启动海量单行 CTA，耗时 100–391 µs；改写为一次
+           <span class="mono">uint4</span> 读入、warp 内 <span class="mono">shfl</span> 规约绝对值最大值、
+           硬件打包写出，并与 GEMM 合并为单次 C-ABI 调用。</p>
+      </div>
+      <div class="card cy" style="margin-top:16px">
+        <div class="idx">显存</div>
+        <p>把块因子由 [32,32] 语义<strong>原地</strong>改写为 [128, GK]，零字节权重副本；
+           由此消除为绕开慢路径而常驻的 BF16 反量化缓存。</p>
+      </div>
+    </div>
+  </div>
+  <div class="big-nums anim" style="--d:480">
+    <div><div class="n">603.3<small> TFLOPS</small></div><div class="l"><span class="mono">wq_b</span>，M=8192</div><div class="d">达厂商稠密 GEMM 的 86%</div></div>
+    <div><div class="n">243.3<small> ms</small></div><div class="l">40 层稠密投影，M=8192</div><div class="d">比常驻 BF16 缓存还快 15%</div></div>
+    <div><div class="n">65.4 → 22.4<small> ms</small></div><div class="l">解码 GEMV，M=1</div><div class="d">2.92×，图内无主机同步</div></div>
+    <div><div class="n">+10.52<small> GB</small></div><div class="l">图捕获后可用显存</div><div class="d">KV 容量 3,153,664 token 保持不变</div></div>
+  </div>
+  <div class="caveat anim" style="--d:620">
+    <b>两处必须限定的表述。</b>其一，在线端到端仅提升 0.6–3.0%：该阶段的墙钟由主机侧权重传输主导，
+    算子收益被遮蔽；其二，"原 Triton 路径未使用张量指令"在本仓库内属<strong>推断</strong>
+    （由性能差距反推），已归档的反汇编只证明朴素 <span class="mono">tl.dot</span> 确实发出张量指令。
+  </div>
+  <div class="src anim" style="--d:720">来源：<b>FP8_PREFILL_MUSA_MP31_REPORT.md</b>:8,15-16,25-35,49,53-63,67-78 ·
+    <b>tools/csrc/mp31_fp8_block_gemm.mu</b>:110-114,144-198,249-398 · <b>tools/fp8_prefill_gemm.py</b>:32-38,315-377 ·
+    <b>DECODE_HOT_EXPERTS_PLAN.md</b>:791-793,799-801</div>
+</section>
+
+<!-- ===== P15 后端缺陷与静默崩溃 ===== -->
+<section class="slide" id="s15" data-title="静默崩溃归因" data-section="ROOT CAUSE">
+  <div class="kicker cyan anim" style="--d:60"><span class="bar"></span>ROOT CAUSE / 一次异步崩溃</div>
+  <h2 class="anim" style="--d:80">崩溃点不在崩溃处<span class="thin">：一个默认流水级数引发的越页预取。</span></h2>
+  <div class="steps" style="grid-template-columns:repeat(4,1fr)">
+    <div class="step anim" style="--d:200">
+      <div class="no">现象</div><div class="t">只在长序列之后复现</div>
+      <div class="d">完成确定性、语义与对拍三项检查后的第一个基准请求必定非法访存；错误常被异步漂移到元数据构造处。</div>
+      <div class="v">错位报告位置 ≠ 故障位置</div>
+    </div>
+    <div class="step anim" style="--d:270">
+      <div class="no">定位</div><div class="t">强制同步发射</div>
+      <div class="d">以 <span class="mono">MUSA_LAUNCH_BLOCKING=1</span> 重跑，故障固定在第二层——全模型唯一的 PLE 层输出投影。</div>
+      <div class="v">48 层 → 1 层 → 1 算子</div>
+    </div>
+    <div class="step anim" style="--d:340">
+      <div class="no">根因</div><div class="t">未命中调优表</div>
+      <div class="d">本平台在配置查询处返回空，落到硬编码的三级流水；推断为内存布局贴近页边界时的越界预取。</div>
+      <div class="v">fp8_kernel.py:1461 · num_stages=3</div>
+    </div>
+    <div class="step here anim" style="--d:410">
+      <div class="no">修法</div><div class="t">按平台收敛</div>
+      <div class="d">本平台强制一级流水，另一处缩放算子收为二级；未达标前不得回退到默认值。</div>
+      <div class="v">崩溃 0 次 · 对拍 0.00000</div>
+    </div>
+  </div>
+  <div class="trio anim" style="--d:520">
+    <div class="card">
+      <div class="idx">同族缺陷一</div>
+      <h3>非连续视图被按连续解释</h3>
+      <p>分块缩放调用的 scale 切片是步长为 40 的视图，库内不报错而按连续内存读取，
+         结果静默偏差 29%。加一次 <span class="mono">contiguous()</span> 后相对误差回到 7.3e−6。</p>
+      <div class="foot">判据：误差 1e−1 量级 ⇒ 先查 dtype 与连续性</div>
+    </div>
+    <div class="card">
+      <div class="idx">同族缺陷二</div>
+      <h3>跨流分配静默写坏</h3>
+      <p>按流记账的分配器使另一条流复用未登记的内存，表现为路由命中的异常与吞吐反常升高；
+         缓冲缓存此后只增长、永不释放，并在消费流上分配、向生产流登记。</p>
+      <div class="foot">症状：数值塌陷但速度更快</div>
+    </div>
+    <div class="card">
+      <div class="idx">同族缺陷三</div>
+      <h3>非因果性检查漏检</h3>
+      <p>词表越界的基准语料导致 NaN；修复为按词表取模，并把因果性、确定性、
+         一致性三项做成不依赖参考模型的机器判据。</p>
+      <div class="foot">C1 = 0.0 · C2 &lt; 1e−4 · C3 &lt; 1e−3</div>
+    </div>
+  </div>
+  <div class="conclusion anim" style="--d:660">
+    <b>八处静默缺陷的共同结构：</b>错误不表现为异常，而表现为<em>可用的数字</em>。
+    因此本平台的项目把"先数值、后计时"写成流程约束——任何数值路径改动须先在对拍中达到
+    <em>1e−5</em> 量级，才允许产生任何速度数字。
+  </div>
+  <div class="src anim" style="--d:760">来源：<b>MUSA_PERF_PITFALLS.md</b> §26–§30（:452-506）· <b>QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md</b>:15-17 ·
+    <b>fp8_kernel.py</b>:1447,1461 · <b>fp8_utils.py</b>:2202 · <b>tools/ruler.py</b>:80-125</div>
+</section>
+
+<!-- ===== P16 巧思五 · 双算力域并行 ===== -->
+<section class="slide" id="s16" data-title="双算力域并行" data-section="DESIGN 05">
+  <div class="kicker anim"><span class="bar"></span>DESIGN 05 / 执行并行</div>
+  <h2 class="anim" style="--d:80">两个算力域在同一条等式上会合<span class="thin">，谁都不必等谁。</span></h2>
+  <div class="eq anim" style="--d:190">
+    <span class="hl">E<sub>gpu</sub> · r<sub>gpu</sub></span><span class="op">=</span>
+    <span class="hl2">(E − E<sub>gpu</sub>) · r<sub>cpu</sub></span><span class="op">+</span><span>t<sub>sync</sub></span>
+    <span class="op">⟹</span>
+    <span>f<sub>gpu</sub> =</span><span class="mono">(E·r<sub>cpu</sub> + t<sub>sync</sub>) / (E·(r<sub>gpu</sub> + r<sub>cpu</sub>))</span>
+    <span class="note2">引擎初始化时在 T ∈ {128, 512, 2048, 8192} 上标量测出两侧的单专家耗时与同步开销，解出均衡切分比；此后按长度插值，运行期不再判断。</span>
+  </div>
+  <div class="curve anim" style="--d:300">
+    <svg viewBox="0 0 1200 300" width="1200" height="212">
+      <line class="grid-l" x1="80" y1="30" x2="1120" y2="30"/>
+      <line class="grid-l" x1="80" y1="103" x2="1120" y2="103"/>
+      <line class="grid-l" x1="80" y1="176" x2="1120" y2="176"/>
+      <line class="grid-l" x1="80" y1="249" x2="1120" y2="249"/>
+      <line class="axis" x1="80" y1="280" x2="1120" y2="280"/>
+      <line class="axis" x1="80" y1="30" x2="80" y2="280"/>
+      <text class="lab" x="68" y="34" text-anchor="end">0.65</text>
+      <text class="lab" x="68" y="107" text-anchor="end">0.45</text>
+      <text class="lab" x="68" y="180" text-anchor="end">0.25</text>
+      <text class="lab" x="68" y="253" text-anchor="end">0.05</text>
+      <polyline class="ser s3 draw" style="--d:400" points="80,259 427,223 773,152 1120,40"/>
+      <polyline class="ser s2 draw" style="--d:480" points="80,257 427,207 773,130 1120,38"/>
+      <circle class="pt" cx="80" cy="259" r="4"/><circle class="pt" cx="427" cy="223" r="4"/>
+      <circle class="pt" cx="773" cy="152" r="4"/><circle class="pt" cx="1120" cy="40" r="4"/>
+      <text class="lab am" x="1030" y="60">TP0 标定曲线</text>
+      <text class="lab cy" x="1030" y="80">TP1 标定曲线</text>
+      <text class="lab" x="80" y="300" text-anchor="middle">T = 128</text>
+      <text class="lab" x="427" y="300" text-anchor="middle">512</text>
+      <text class="lab" x="773" y="300" text-anchor="middle">2048</text>
+      <text class="lab" x="1120" y="300" text-anchor="middle">8192</text>
+    </svg>
+  </div>
+  <div class="lanes anim" style="--d:520">
+    <div class="lane gpu">
+      <div class="hd"><span class="t">GPU 域 · 张量核 FP8 与命中专家 GEMV</span><span class="v">24.67 ms／层 @T=512</span></div>
+      <div class="trk"><i class="grow-x" style="--d:600"></i><span class="dot"></span></div>
+      <div class="cap">仅承担命中槽位与稠密计算；发射与主机解耦，整步在同一张图内重放</div>
+    </div>
+    <div class="lane cpu">
+      <div class="hd"><span class="t">CPU 域 · AVX-512 打包权重内核</span><span class="v">与 GPU 同时抵达</span></div>
+      <div class="trk"><i class="grow-x" style="--d:640"></i><span class="dot" style="animation-delay:.3s"></span></div>
+      <div class="cap">仅接收千字节级激活；未命中专家就地计算，权重不上卡</div>
+    </div>
+  </div>
+  <div class="conclusion anim" style="--d:720">
+    两条车道处理<strong>互不相交</strong>的专家集合，因此完全并发；单元验证
+    <b>3.72×</b> @T=512、<b>1.84×</b> @T=2048，余弦相似度 ≥ 0.9995；
+    汇合仅是一次加法，传输量为千字节级激活。
+  </div>
+<div class="src anim" style="--d:800">来源：<b>a100/cuda_hybrid_moe.py</b>:998-1133（标量均衡求解与日志）· <b>A100_DEPLOY_AND_PERF_REPORT.md</b>:43-46 ·
+    <b>tools/qfnmx_cpu_moe.py</b>:3100-3145（MUSA 侧并发发射与汇合）</div>
+</section>
+
+<!-- ===== P17 热专家与主机内核 ===== -->
+<section class="slide" id="s17" data-title="热专家与主机内核" data-section="DESIGN 05 / PLACEMENT">
+  <div class="kicker anim"><span class="bar"></span>DESIGN 05 / 放置策略</div>
+  <h2 class="anim" style="--d:80">命中率是一条需要实测的曲线<span class="thin">，不是一个开关。</span></h2>
+  <div class="duo anim" style="--d:180">
+    <div class="anim" style="--d:230">
+      <h3 style="font-size:20px">槽位—命中率（留出集五折）</h3>
+      <div class="table" style="margin-top:18px">
+        <div class="tr head" style="grid-template-columns:1fr 1fr 1.1fr .9fr"><div>每层槽位</div><div>占专家总数</div><div>常驻显存</div><div>命中率</div></div>
+        <div class="tr" style="grid-template-columns:1fr 1fr 1.1fr .9fr;--d:270"><div class="c1">4</div><div class="num">1.0%</div><div class="num">5.6 GiB</div><div class="num">31.7%</div></div>
+        <div class="tr" style="grid-template-columns:1fr 1fr 1.1fr .9fr;--d:310"><div class="c1">8</div><div class="num">2.1%</div><div class="num">11.1 GiB</div><div class="num">43.8%</div></div>
+        <div class="tr" style="grid-template-columns:1fr 1fr 1.1fr .9fr;--d:350"><div class="c1">12</div><div class="num">3.1%</div><div class="num">16.7 GiB</div><div class="num">51.4%</div></div>
+        <div class="tr total" style="grid-template-columns:1fr 1fr 1.1fr .9fr;--d:390"><div class="c1">16</div><div class="num">4.2%</div><div class="num">22.3 GiB</div><div class="num hl">57.0%</div></div>
+        <div class="tr" style="grid-template-columns:1fr 1fr 1.1fr .9fr;--d:430"><div class="c1">24</div><div class="num">6.3%</div><div class="num">33.4 GiB</div><div class="num">65.3%</div></div>
+      </div>
+      <div class="note">跳层共享的全局池更差（640 槽 48.5%，960 槽 66.8%），故坚持每层独立池；
+        预算分配器修掉"预算被首层吞掉"的缺陷后，贪心与均匀分配仅差 0.2 个百分点。</div>
+    </div>
+    <div class="anim" style="--d:300">
+      <h3>主机侧内核与带宽</h3>
+      <div class="card" style="margin-top:18px">
+        <div class="idx">分片与放置</div>
+        <p>缩放因子按插槽本地绑定，消除跨插槽访问；小批量时内联第三阶段。
+           与基线逐点比对 <span class="mono">max rel = 0.000e+00</span>，12 个采样点中 11 个更快。</p>
+        <div class="foot">单插槽钉核 327–333 GB/s · 双插槽并发合计 <b>≈600 GB/s</b></div>
+      </div>
+      <div class="card cy" style="margin-top:16px">
+        <div class="idx">并发上限的语义</div>
+        <p>每步交给 GPU 的专家对数量按批量分两档（默认 <span class="mono">6 : 24</span>，
+           对应单 token 与多 token）；超上限的对不阻塞，转交并发的主机内核。</p>
+        <div class="foot">全部命中时直接跳过主机调用，由断言校验</div>
+      </div>
+      <div class="card rd" style="margin-top:16px">
+        <div class="idx">仍未消除的代价</div>
+        <p>每层一次同步与三次主机回传合计 <span class="mono">0.82 ms／层</span>，
+           在单并发的一步中占 <span class="r">47%</span>——当前最大的单点差距。</p>
+      </div>
+    </div>
+  </div>
+  <div class="src anim" style="--d:560">来源：<b>DECODE_HOT_EXPERTS_PLAN.md</b>:262-289,982-1042 · <b>tools/hot_expert_pool.py</b>:1-19,1112-1117 ·
+    <b>tools/qfnmx_cpu_moe.py</b>:2893-2903,3084-3145 · <b>probe/verify_numa_variant.py</b> · <b>XTier_HYBRID_DECODE_REVIEW.md</b>:52,68</div>
+</section>
+
+<!-- ===== P18 显存分层与权重装载 ===== -->
+<section class="slide" id="s18" data-title="分层与装载" data-section="MEMORY HIERARCHY">
+  <div class="kicker cyan anim" style="--d:60"><span class="bar"></span>MEMORY / 分层与装载</div>
+  <h2 class="anim" style="--d:80">收益来自一次锁颠簸的修正<span class="thin">：常驻预算小于工作集时的隐藏成本。</span></h2>
+  <div class="duo anim" style="--d:190">
+    <div class="anim" style="--d:240">
+      <h3 style="font-size:20px">算账基线</h3>
+      <div class="card" style="margin-top:18px">
+        <div class="idx">结构事实</div>
+        <p>该模型为因果式编码器—解码器：预填充只走前 20 层，后 20 层仅在解码参与。
+           因此搬运量为 <span class="mono">20 × 6.9 GiB = 138 GiB</span>，
+           每层允许耗时在 1,000 tok/s 目标下为 410 ms。</p>
+        <div class="foot">以 53.1 GiB/s 线速计的纯拷贝下限 <b>2,372 ms</b></div>
+      </div>
+      <div class="card rd" style="margin-top:16px">
+        <div class="idx">锁颠簸</div>
+        <p>40 层锁页权重需 268.8 GiB，超出 200 GiB 预算，于是每轮请求淘汰约 11 层并重复执行阻塞式锁页。
+           把预算抬到 300 GiB（零额外显存）即消除颠簸。</p>
+        <div class="foot">1,284.1 → <b>1,839.7 tok/s</b> · 单轮 7.84 → 5.06 s</div>
+      </div>
+    </div>
+    <div class="anim" style="--d:320">
+      <h3 style="font-size:20px">常驻层的帕累托前沿</h3>
+      <div class="chart" style="height:260px;margin-top:24px">
+        <div class="yline" style="bottom:33%"><span>1,650</span></div>
+        <div class="yline" style="bottom:66%"><span>1,700</span></div>
+        <div class="yline" style="bottom:99%"><span>1,750</span></div>
+        <div class="grp" style="left:14%"><div class="bar b2 grow-y" style="height:172px"><span class="v">1,617</span></div><div class="g-label">RES=0 · <em>33.9 GiB</em></div></div>
+        <div class="grp" style="left:38%"><div class="bar b2 grow-y" style="height:181px;--d:440"><span class="v">1,682</span></div><div class="g-label">RES=2 · <em>50.8 GiB</em></div></div>
+        <div class="grp" style="left:62%"><div class="bar b2 grow-y" style="height:183px;--d:480"><span class="v">1,696</span></div><div class="g-label">RES=4 · <em>62.8 GiB</em></div></div>
+        <div class="grp" style="left:86%"><div class="bar b3 grow-y" style="height:189px;--d:520"><span class="v">1,734</span></div><div class="g-label">RES=6 · <em>74.4 GiB</em></div></div>
+      </div>
+      <div class="note" style="margin-top:44px">RES=6 只留 5.6 GiB 给解码，RES=7 直接溢出；工程取 RES=2：
+        换取 KV 3,036,160 token（&gt; 4×512K）与约 29 GiB 解码余量。</div>
+    </div>
+  </div>
+  <div class="big-nums anim" style="--d:560">
+    <div><div class="n">4.2%</div><div class="l">专家常驻比例换来 57% 命中</div><div class="d">384 专家／层 · 16 槽</div></div>
+    <div><div class="n">13.4<small> GiB</small></div><div class="l">交错常驻两层的代价</div><div class="d">为跨层预取打开窗口</div></div>
+    <div><div class="n">0.840<small> GiB</small></div><div class="l">瓦片环暂存，零搬运副本</div><div class="d">由 1.271 GiB 压缩而来</div></div>
+    <div><div class="n">4,660,224</div><div class="l">KV 容量（token）</div><div class="d">草稿块尺寸 5→3 与打包草稿共同换来</div></div>
+  </div>
+  <div class="src anim" style="--d:700">来源：<b>AGENTS.md</b> 铁律段（20 层口径）· <b>FP8_PREFILL_MUSA_MP31_REPORT.md</b>:82-98 ·
+    <b>DS41F_PREFILL_RESULT_V2.md</b>:9-14,37-38 · <b>DECODE_HOT_EXPERTS_PLAN.md</b>:2365-2436 · <b>MIGRATION_DS41F_PLAN.md</b>:33-49,122</div>
+</section>
+
+<!-- ===== P19 自适应投机解码 ===== -->
+<section class="slide" id="s19" data-title="自适应投机解码" data-section="SCHEDULING">
+  <div class="kicker anim"><span class="bar"></span>SCHEDULING / 投机解码</div>
+  <h2 class="anim" style="--d:80">固定步数在高并发时转负<span class="thin">，于是把步数变成批量的函数。</span></h2>
+  <div class="table anim" style="--d:190">
+    <div class="tr head" style="grid-template-columns:1.1fr .8fr 1.6fr 1.2fr .8fr">
+      <div>并发区间</div><div>草稿步数</div><div>执行形态</div><div>接受长度</div><div>净收益</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.1fr .8fr 1.6fr 1.2fr .8fr;--d:240">
+      <div class="c1">bs &lt; 16</div><div class="num hl">3</div>
+      <div>草稿扩展与验证均走整图</div><div class="num">4.00 ／ 2.88–3.50</div><div class="ok">显著</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.1fr .8fr 1.6fr 1.2fr .8fr;--d:290">
+      <div class="c1">16 ≤ bs &lt; 48</div><div class="num hl">1</div>
+      <div>验证行数 M = bs×4 超出打包内核上限，三级转为负收益</div><div class="num">1.75–1.94 ／ 1.72–1.78</div><div class="ok">转正</div>
+    </div>
+    <div class="tr" style="grid-template-columns:1.1fr .8fr 1.6fr 1.2fr .8fr;--d:340">
+      <div class="c1">bs ≥ 48</div><div class="num">0</div>
+      <div>原地解码，跳过草稿扩展</div><div class="num">1.00</div><div class="d">投机让位于批量</div>
+    </div>
+  </div>
+  <div class="trio anim" style="--d:420">
+    <div class="card">
+      <div class="idx">显存解锁</div>
+      <h3>54.8 GB → 6.96 GB</h3>
+      <p>判定三级为 0 的档位全部原地解码后，投机态的中间态上限由 256 剪枝到 32，
+         从而解锁 256 并发档并保留 477,504 个 KV token。</p>
+      <div class="foot">三态图显存 0.84 ／ 1.35 GB，差异可忽略</div>
+    </div>
+    <div class="card">
+      <div class="idx">图容量陷阱</div>
+      <h3>14.69 tok/s 的教训</h3>
+      <p>投机把每步行数放大为 <span class="mono">bs × 草稿数</span>；按请求数建的图容量不足即静默回退 eager，
+         慢 8.6 倍。修正为按行数建图。</p>
+      <div class="foot">并发档 <b>1…256</b> 全部有图，日志侧 100% 命中</div>
+    </div>
+    <div class="card rd">
+      <div class="idx">四卡挂死</div>
+      <h3>栅栏等待前序图</h3>
+      <p>中止栈显示四卡在投机工具处等待前序图完成；关闭草稿扩展图后彻底消除，
+         并同时覆盖 <span class="mono">bs = 1..256</span> 全程稳定。</p>
+      <div class="foot">同批修正：重叠调度栅栏的平台判定遗漏</div>
+    </div>
+  </div>
+  <div class="stats anim" style="--d:560">
+    <div class="stat a"><div class="n" data-count="9.06" data-decimals="2" data-suffix="×">9.06×</div><div class="l">门控循环内核（8 warp 重排）</div><div class="d">10.525 → 1.161 ms，相对误差 3.55e−5</div></div>
+    <div class="stat a"><div class="n">42.45 → 53.02</div><div class="l">打包内核上限修正后的单流 tok/s</div><div class="d">12 层稀疏注意力 3.502 ms（均值 291.82 µs）</div></div>
+    <div class="stat c"><div class="n">6.78<small> GB</small></div><div class="l">三层草稿常驻打包显存</div><div class="d">单 token 三步 0.38 ms（README 声明）</div></div>
+    <div class="stat r"><div class="n">583–655<small> ms</small></div><div class="l">草稿走 eager 时每 token 耗时</div><div class="d">同一模型的图路径为 56.5 ms／步</div></div>
+  </div>
+  <div class="src anim" style="--d:720">来源：<b>QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md</b>:87-128 · <b>tools/qfn_tp2_adaptive_mtp.json</b> ·
+    <b>DECODE_DSPARK_MUSA_FINDINGS.md</b>:5,12,20-48,65-80 · <b>JOURNAL.md</b>:5186-5228 · <b>MUSA_PERF_PITFALLS.md</b>:503-505</div>
+</section>

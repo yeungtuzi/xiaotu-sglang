@@ -12,3 +12,6 @@ __pycache__/
 probe/out/
 probe/*.npy
 probe/*.pt
+
+# 报告构建产物（python3 build.py / bash tools/print.sh 可重建）
+dev-docs/report-2026-12/build/
