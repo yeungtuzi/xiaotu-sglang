@@ -2,6 +2,47 @@
 
 遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
+## [0.2.0] - 2026-12-05
+
+首个跨平台多模型基线版本：在统一 SGLang 分支上覆盖 **MUSA（MTT S5000 `MP31` / MTT M1000 `MP22`）与 CUDA（2× NVIDIA A100 PCIe 40GB `SM80`）** 双后端、GPU 全驻留与 GPU+CPU 分层混合两类推理形态，以及 `Qwen3.8-Flash-Next-MXFP4`、`DeepSeek-V4.1-Flash-1017`、`Qwen4-35B-A3B-NVFP4` 三款模型。
+
+### 新增（Added）
+
+- **案例一（MTT S5000 全驻留 `qfn-mxfp4`，TP=2 / TP=4）**：
+  - 三档 256B 对齐 1-shot Wide LSA All-Reduce（`libqfnmx_lsa_ar.so`，`<= 240 KB` 覆盖 `bs<=48`，4 卡 Graph-98 延迟 `12.18–37.18 µs/AR`，较 MCCL 2.30.4 快 `1.21×–3.63×`）。
+  - 三档 BS 自适应 MTP（`tools/qfn_tp2_adaptive_mtp.json`：`bs<16→3`、`16≤bs<48→1`、`bs≥48→0`）。
+  - Multi-row QSA Split-K、GDN `warps=8`、FP8/BF16 GEMV 与 HC Fused 算子，以及 TP=4 全套启动脚本与正确性/并发验证。
+- **案例二（MTT S5000 单卡分层 `ds41f`，TP=1，PR #1）**：
+  - 零分配 MUSA Graph Arena（`patches/musa_graph_arena.py`、`patches/musa_graph_alloc/`）。
+  - 两遍零溢出稀疏 MLA；自研 MP31 FP8 Prefill（MUTLASS，单算子峰值 `wq_b 603.3 TFLOPS`）与原生 `M=1..8` FP8 Decode GEMV。
+  - 原生 4-bit MXFP4 GPU MoE 内核（`17.95 MiB/专家`，`537 GB/s`）与 1,280 槽 Hot-Pool v3。
+  - 严格 NUMA 本地化 CPU MoE（`avx512_bf16_vbmi_mr4nr4_numa`）、3 层 GPU 常驻 DSPARK 草稿（`6.78 GB`）及 `XTS_PIN_WEIGHTS_GB=300` 消除 40 层 pinned LRU 颠簸。
+- **案例三（2× NVIDIA A100 PCIe 40GB CUDA `ds41f`，TP=2，PR #2）**：
+  - `a100/` 独立 SM80 优化栈（40 项幂等 SGLang 补丁）、原生 SM80 BF16 宽度 4-bit MXFP4 Large-M/Small-M TC 内核与 `0.840 GiB/rank` 零暂存 Row-Major Tile-Ring。
+  - Zen4 AVX512-VNNI `xiaotu-moe`、半静态 CPU+GPU Co-Prefill、36 槽/层热专家池、`O_DIRECT` Engram 极速加载（目标权重加载 `1,706.55 s → 343–451 s`）及三档 BS 自适应动态 DSPARK（`k=6→4→1 bypass`）。
+- **新平台与模型支持（MTT M1000 `MP22` & `Qwen4-35B-A3B-NVFP4`，PR #3 / PR #4）**：
+  - 支持 MTT M1000（aarch64 30.06 GiB 统一内存）及 MUSA `MP31`/`MP22` 运行时自动检测。
+  - 在 CUDA（A100 GPU0）、MTT M1000 与 MTT S5000（GPU4）全线适配官方未修改版 `Qwen4-35B-A3B-NVFP4`（含原生 `libmusa_nvfp4_moe.so`、128 分片 PLE 零拷贝加载、VL/reasoning/tool-call 解析器及 A100 GPU0 测速脚本 `a100/bench_qwen4_gpu0.py`）。
+- **文档与报告**：新增 [`INSTALL.md`](INSTALL.md)、MCCL 2.30.4 vs LSA 原厂技术报告（`dev-docs/MCCL_LSA_ALLREDUCE_VENDOR_REPORT_2026-12-03.md`）、A100/M1000/S5000 Qwen4 专项报告及 27 页离线单文件 HTML 技术报告（`dev-docs/report-2026-12/`）。
+
+### 修复（Fixed）
+
+- Triton FP8 `num_stages=1` 修复 MUSA 页边界非法访存（Layer 2 IMA）；MUSA Overlap Scheduler 补齐 WAR 栅栏。
+- 将 `bs=256` 纳入 `--cuda-graph-bs-decode` 图捕获，消除高并发回落。
+- 修复 TP=4 非 4 倍数长度 LSA 相邻 CTA cacheline 竞态与 `bs=32` 图挂死（`QFNMX_QSA_EXTEND_GRAPH=0`）。
+- 根治 `ds41f` 8 处静默正确性/IMA 缺陷与 `bs=3` verify 填充断言。
+- A100 GPU0 `a100/launch_a100_gpu0_aux.sh` 补齐 `--chat-template`、`--mm-attention-backend sdpa` 与 `--max-mamba-cache-size 128`。
+
+### 性能摘要（各案例同环境实测）
+
+| 案例 / 模型 / 平台 | 关键指标（实测） |
+|---|---|
+| 案例一 `qfn-mxfp4`（S5000 TP=2） | `4K+128` Decode `52.80 tok/s`；纯解码 `bs=256` `988.0 tok/s`；`16K` Prefill `3,997.8 tok/s` |
+| 案例一 `qfn-mxfp4`（S5000 TP=4） | `4K+128` Decode `62.95 tok/s`、`16K+16` `67.93 tok/s`；纯解码 `bs=256` `1,253.3 tok/s`；`16K` Prefill `5,838.3 tok/s` |
+| 案例二 `ds41f`（S5000 TP=1） | `T=8192` 冷 Prefill `1,839.7 tok/s`（`4.453 s`）；Milestone D Decode `BS=1 21.76 tok/s`、`BS=4 40.43 tok/s`；KV `4.66M` tokens |
+| 案例三 `ds41f`（2× A100 40GB TP=2） | 冷 Prefill `8K 2,520.73 tok/s`、`16K 2,515.17 tok/s`；Decode `BS=1 44.98–50.16 tok/s`（`56.59 ms/step`）、`BS=4 100.86 tok/s`、`BS=8 129.32 tok/s`；KV `2.51M` tokens |
+| `Qwen4-35B-A3B-NVFP4`（S5000 GPU4） | Decode `bs=1 41.6–42.0 tok/s`、`bs=8 95.7 tok/s`；Prefill `~2.1k tok/s` |
+
 ## [0.1.0] - 2026-11-24
 
 首个可用版本：在 2×MTT S5000（MUSA）上用 SGLang 跑通 **Qwen3.8-Flash-Next-MXFP4**
@@ -71,4 +112,5 @@ docker exec sgl52run bash -c "cd /h && python3.10 bench_bs.py 31004 /h/transfer/
 
 构建细节见 `README.md`「MUSA 5.2.0 + MCCL 2.4.0 升级」；逐轮实验记录见 `dev-docs/JOURNAL.md`（J1–J152）。
 
+[0.2.0]: https://github.com/yeungtuzi/xiaotu-sglang/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/yeungtuzi/xiaotu-sglang/releases/tag/v0.1.0
