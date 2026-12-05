@@ -156,6 +156,9 @@ _do_start() {
         --tool-call-parser qwen3_coder
         --api-key "$api_key"
     )
+    if [ "${XTS_SLEEP_ON_IDLE:-1}" = "0" ]; then
+        SERVER_ARGS+=(--no-sleep-on-idle)
+    fi
 
     echo "[aux-gpu0] launching model=$SERVED_MODEL gpu=0 port=$PORT log=$LOG_FILE"
     : > "$LOG_FILE"

@@ -238,6 +238,10 @@ _do_start() {
         fi
     fi
 
+    if [ "${XTS_SLEEP_ON_IDLE:-1}" = "0" ]; then
+        SERVER_ARGS+=(--no-sleep-on-idle)
+    fi
+
     if [ ${#EXTRA_ARGS[@]} -gt 0 ]; then
         SERVER_ARGS+=("${EXTRA_ARGS[@]}")
     fi

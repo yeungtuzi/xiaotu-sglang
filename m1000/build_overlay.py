@@ -659,6 +659,41 @@ def attn_cp_interleave_gather(hidden_states):
     )
     patched.append(p)
 
+    # 12. srt/arg_groups/fields/device.py (default sleep_on_idle=True with opt-out)
+    p = overlay / "srt/arg_groups/fields/device.py"
+    if p.is_file():
+        text = p.read_text(encoding="utf-8")
+        orig_text = text
+        if "from sglang.srt.arg_groups.arg_utils import A, Derived" in text:
+            if "\nimport argparse\n" not in text:
+                text = text.replace(
+                    "from typing import (",
+                    "import argparse\nfrom typing import (",
+                    1,
+                )
+            text = text.replace(
+                "from sglang.srt.arg_groups.arg_utils import A, Derived",
+                "from sglang.srt.arg_groups.arg_utils import A, Arg, Derived",
+                1,
+            )
+        old_sleep = (
+            '    sleep_on_idle: A[bool, "Reduce CPU usage when sglang is idle."] = False'
+        )
+        new_sleep = (
+            "    sleep_on_idle: A[\n"
+            "        bool,\n"
+            "        Arg(\n"
+            '            help="Reduce CPU usage when sglang is idle (enabled by default in xiaotu-sglang; pass --no-sleep-on-idle to disable).",\n'
+            "            action=argparse.BooleanOptionalAction,\n"
+            "        ),\n"
+            "    ] = True"
+        )
+        if old_sleep in text:
+            text = text.replace(old_sleep, new_sleep, 1)
+        if text != orig_text:
+            p.write_text(text, encoding="utf-8")
+            patched.append(p)
+
     return patched
 
 

@@ -1704,6 +1704,51 @@ PATCHES: list[PatchEntry] = [
             "    )\n"
         ),
     ),
+    # Patch 38: Import argparse in Device arg group for BooleanOptionalAction.
+    PatchEntry(
+        name="device_sleep_on_idle_imports",
+        rel_path="srt/arg_groups/fields/device.py",
+        marker="from sglang.srt.arg_groups.arg_utils import A, Arg, Derived",
+        old=(
+            "from __future__ import annotations\n\n"
+            "from typing import (\n"
+            "    Callable,\n"
+            "    List,\n"
+            "    Optional,\n"
+            ")\n\n"
+            "import msgspec\n\n"
+            "from sglang.srt.arg_groups.arg_utils import A, Derived\n"
+        ),
+        new=(
+            "from __future__ import annotations\n\n"
+            "import argparse\n"
+            "from typing import (\n"
+            "    Callable,\n"
+            "    List,\n"
+            "    Optional,\n"
+            ")\n\n"
+            "import msgspec\n\n"
+            "from sglang.srt.arg_groups.arg_utils import A, Arg, Derived\n"
+        ),
+    ),
+    # Patch 39: Default sleep_on_idle=True project-wide with --no-sleep-on-idle opt-out.
+    PatchEntry(
+        name="device_sleep_on_idle_default_true",
+        rel_path="srt/arg_groups/fields/device.py",
+        marker="action=argparse.BooleanOptionalAction",
+        old=(
+            '    sleep_on_idle: A[bool, "Reduce CPU usage when sglang is idle."] = False\n'
+        ),
+        new=(
+            "    sleep_on_idle: A[\n"
+            "        bool,\n"
+            "        Arg(\n"
+            '            help="Reduce CPU usage when sglang is idle (enabled by default in xiaotu-sglang; pass --no-sleep-on-idle to disable).",\n'
+            "            action=argparse.BooleanOptionalAction,\n"
+            "        ),\n"
+            "    ] = True\n"
+        ),
+    ),
 ]
 
 
