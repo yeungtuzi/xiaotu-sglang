@@ -444,6 +444,142 @@ def test_speculative_sampling_jit() -> None:
     print("  PASS test 5 (speculative sampling JIT + FlashInfer 0.6.17 sampling ops)")
 
 
+def test_qwen4_vision_and_thinking() -> None:
+    from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+    from sglang.srt.entrypoints.openai.serving_chat import (
+        _normalize_qwen4_thinking_request,
+    )
+    from sglang.srt.layers.attention.vision import VisionSdpaAttention
+    from sglang.srt.parser.jinja_template_utils import (
+        process_content_for_template_format,
+    )
+
+    print("[test 6] Qwen4 VisionSdpaAttention + thinking normalization + tokenizer/processor...")
+    # 1. VisionSdpaAttention on SM110 with Qwen4 ViT dims (16 heads, head_dim=72)
+    q = torch.randn(256, 16, 72, dtype=torch.bfloat16, device=dev)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    cu = torch.tensor([0, 256], dtype=torch.int32, device=dev)
+    attn = VisionSdpaAttention(
+        head_dim=72,
+        num_heads=16,
+        num_kv_heads=16,
+        dropout=0.0,
+        flatten_batch=True,
+        softmax_in_single_precision=False,
+        softmax_scale=None,
+        use_data_parallel=False,
+        workspace_buffer=None,
+    )
+    out = attn(q=q, k=k, v=v, bsz=1, cu_seqlens=cu)
+    torch.cuda.synchronize()
+    assert out.shape == (256, 16, 72) and out.dtype == torch.bfloat16
+    assert torch.isfinite(out).all()
+
+    model_dir = "/models/Qwen4-35B-A3B-NVFP4"
+    if not os.path.isdir(model_dir):
+        print(f"  PASS test 6 (ViT SDPA only; {model_dir} not mounted)")
+        return
+
+    import PIL.Image
+    from transformers import AutoProcessor, AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+    proc = AutoProcessor.from_pretrained(model_dir, trust_remote_code=True)
+
+    def render_normalized(extra_body: dict) -> tuple[str, ChatCompletionRequest]:
+        req = ChatCompletionRequest(
+            model="Qwen4-35B-A3B-NVFP4",
+            messages=[{"role": "user", "content": "Hi"}],
+            **extra_body,
+        )
+        _normalize_qwen4_thinking_request(req)
+        kwargs = dict(req.chat_template_kwargs or {})
+        if req.reasoning_effort is not None:
+            kwargs["reasoning_effort"] = req.reasoning_effort
+        txt = tok.apply_chat_template(
+            [{"role": "user", "content": "Hi"}],
+            add_generation_prompt=True,
+            tokenize=False,
+            **kwargs,
+        )
+        return txt, req
+
+    txt_def, _ = render_normalized({})
+    assert "Reasoning effort is set to high." in txt_def and txt_def.endswith("<think>")
+
+    for off_body in (
+        {"thinking": {"type": "disabled"}},
+        {"thinking": False},
+        {"enable_thinking": False},
+        {"chat_template_kwargs": {"enable_thinking": False}},
+        {"reasoning_effort": "none"},
+        {"reasoning_effort": "off"},
+        {"reasoning_effort": 0.0},
+    ):
+        txt_off, req_off = render_normalized(off_body)
+        assert "Reasoning effort is set to off." in txt_off, f"{off_body} -> {txt_off!r}"
+        assert txt_off.endswith("<think></think>"), f"{off_body} -> {txt_off!r}"
+        assert (req_off.chat_template_kwargs or {}).get("enable_thinking") is False
+
+    for low_body in (
+        {"thinking": {"type": "enabled", "effort": "low"}},
+        {"reasoning_effort": "minimal"},
+        {"reasoning_effort": "low"},
+        {"reasoning_effort": 0.25},
+    ):
+        txt_low, _ = render_normalized(low_body)
+        assert "Reasoning effort is set to low." in txt_low and txt_low.endswith("<think>")
+
+    for high_body in (
+        {"thinking": {"type": "adaptive"}},
+        {"reasoning_effort": "medium"},
+        {"reasoning_effort": "high"},
+    ):
+        txt_hi, _ = render_normalized(high_body)
+        assert "Reasoning effort is set to high." in txt_hi and txt_hi.endswith("<think>")
+
+    for xhigh_body in (
+        {"reasoning_effort": "xhigh"},
+        {"reasoning_effort": "max"},
+        {"reasoning_effort": "ultra"},
+        {"reasoning_effort": 0.95},
+    ):
+        txt_xh, _ = render_normalized(xhigh_body)
+        assert "Reasoning effort is set to xhigh." in txt_xh and txt_xh.endswith("<think>")
+
+    txt_pt, req_pt = render_normalized(
+        {"chat_template_kwargs": {"task_budget": 1000, "preserve_thinking": False}}
+    )
+    assert req_pt.chat_template_kwargs == {"preserve_thinking": False}
+    assert "Reasoning effort is set to high." in txt_pt
+
+    # 3. Multimodal OpenAI -> Qwen4Tokenizer -> Qwen4VLProcessor
+    img_data, vid_data, aud_data, mods = [], [], [], []
+    mm_msg = process_content_for_template_format(
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "text", "text": "What color?"},
+            ],
+        },
+        "openai",
+        img_data,
+        vid_data,
+        aud_data,
+        mods,
+    )
+    mm_rendered = tok.apply_chat_template([mm_msg], add_generation_prompt=True, tokenize=False)
+    assert "<|vision_start|><|image_pad|><|vision_end|>" in mm_rendered
+    img = PIL.Image.new("RGB", (64, 64), (220, 20, 20))
+    proc_out = proc(text=[mm_rendered], images=[img], return_tensors="pt")
+    assert int((proc_out["input_ids"] == 248056).sum().item()) > 1
+    assert torch.isfinite(proc_out["pixel_values"]).all()
+    assert tuple(proc_out["image_grid_thw"].shape) == (1, 3)
+    print("  PASS test 6 (VisionSdpa + thinking normalization + Qwen4VLProcessor)")
+
+
 if __name__ == "__main__":
     print(f"Device: {torch.cuda.get_device_name(0)} cap={torch.cuda.get_device_capability(0)}")
     test_rowwise_fp8_linear_and_cudagraph()
@@ -451,4 +587,5 @@ if __name__ == "__main__":
     test_mock_qwen4_dense_filter()
     test_flashinfer_gdn_verify()
     test_speculative_sampling_jit()
+    test_qwen4_vision_and_thinking()
     print("ALL SM110 UNIT TESTS PASSED")

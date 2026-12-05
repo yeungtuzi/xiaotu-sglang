@@ -538,6 +538,300 @@ template <""",
         last_valid_index,
         &temp_storage);""",
         ),
+        (
+            "compat.template_manager_qwen4_openai_format",
+            "srt/parser/template_manager.py",
+            """                else:
+                    # Default to string content format if no template was found
+                    self._jinja_template_content_format = "string"
+                    logger.info(
+                        "No chat template found, defaulting to 'string' content format"
+                    )""",
+            """                else:
+                    hf_cfg = getattr(tokenizer_manager.model_config, "hf_config", None)
+                    mt = getattr(hf_cfg, "model_type", None)
+                    tok_cls = (
+                        type(tokenizer_manager.tokenizer).__name__
+                        if tokenizer_manager.tokenizer
+                        else ""
+                    )
+                    if mt in ("qwen4_exp", "qwen4_moe") or tok_cls == "Qwen4Tokenizer":
+                        self._jinja_template_content_format = "openai"
+                        logger.info(
+                            "Detected Qwen4 Python chat encoder without Jinja template; using 'openai' content format"
+                        )
+                    else:
+                        # Default to string content format if no template was found
+                        self._jinja_template_content_format = "string"
+                        logger.info(
+                            "No chat template found, defaulting to 'string' content format"
+                        )""",
+        ),
+        (
+            "compat.mm_schedule_qwen4",
+            "srt/managers/mm_schedule.py",
+            """        "Qwen3_5MoeForConditionalGeneration",
+        "KimiK25ForConditionalGeneration",""",
+            """        "Qwen3_5MoeForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
+        "KimiK25ForConditionalGeneration",""",
+        ),
+        (
+            "compat.protocol_qwen4_thinking_inputs",
+            "srt/entrypoints/openai/protocol.py",
+            """    @model_validator(mode="before")
+    @classmethod
+    def normalize_reasoning_inputs(cls, values: Dict):
+        r = values.get("reasoning")
+        thinking = None
+
+        if r is not None and isinstance(r, dict):
+            effort = r.get("effort")
+            if effort is None:
+                effort = r.get("reasoning_effort")
+            if effort is not None:
+                values["reasoning_effort"] = _parse_effort(effort, "reasoning effort")
+
+            enabled = (
+                r.get("enabled")
+                if r.get("enabled") is not None
+                else r.get("enable", False)
+            )
+            if isinstance(enabled, str):
+                enabled = enabled.strip().lower() in {"1", "true", "yes", "y", "on"}
+            if enabled:
+                thinking = True
+
+        # thinking.effort outranks reasoning.effort and reasoning_effort;
+        # chat_template_kwargs still wins, since renderers only fill unset keys.
+        thinking_type = None
+        thinking_config = values.get("thinking")
+        if isinstance(thinking_config, dict):
+            thinking_effort = thinking_config.get("effort")
+            if thinking_effort is not None:
+                values["reasoning_effort"] = _parse_effort(
+                    thinking_effort, "thinking effort"
+                )
+            thinking_type = thinking_config.get("type")
+
+        effort = values.get("reasoning_effort")
+        if effort is not None:
+            thinking = effort != "none"
+        if thinking_type is not None:
+            thinking = thinking_type != "disabled"
+        elif isinstance(thinking_config, dict) and thinking is None:
+            thinking = True
+
+        if thinking is not None:
+            ctk = values.get("chat_template_kwargs")
+            if not isinstance(ctk, dict):
+                ctk = {}
+            # different models check different keys:
+            # - "thinking" for deepseek-v3, kimi_k2
+            # - "enable_thinking" for qwen3, glm45, nemotron_3, interns1
+            ctk.setdefault("thinking", thinking)
+            ctk.setdefault("enable_thinking", thinking)
+            values["chat_template_kwargs"] = ctk
+
+        return values""",
+            """    @model_validator(mode="before")
+    @classmethod
+    def normalize_reasoning_inputs(cls, values: Dict):
+        def _coerce_off_effort(val):
+            return "none" if isinstance(val, str) and val.strip().lower() == "off" else val
+
+        if "reasoning_effort" in values and values["reasoning_effort"] is not None:
+            values["reasoning_effort"] = _coerce_off_effort(values["reasoning_effort"])
+
+        r = values.get("reasoning")
+        thinking = None
+
+        if r is not None and isinstance(r, dict):
+            effort = r.get("effort")
+            if effort is None:
+                effort = r.get("reasoning_effort")
+            if effort is not None:
+                values["reasoning_effort"] = _parse_effort(
+                    _coerce_off_effort(effort), "reasoning effort"
+                )
+
+            enabled = (
+                r.get("enabled")
+                if r.get("enabled") is not None
+                else r.get("enable", False)
+            )
+            if isinstance(enabled, str):
+                enabled = enabled.strip().lower() in {"1", "true", "yes", "y", "on"}
+            if enabled:
+                thinking = True
+
+        raw_enable_thinking = values.pop("enable_thinking", None)
+
+        # thinking.effort outranks reasoning.effort and reasoning_effort;
+        # chat_template_kwargs still wins, since renderers only fill unset keys.
+        thinking_type = None
+        thinking_config = values.get("thinking")
+        if isinstance(thinking_config, dict):
+            thinking_effort = thinking_config.get("effort")
+            if thinking_effort is not None:
+                values["reasoning_effort"] = _parse_effort(
+                    _coerce_off_effort(thinking_effort), "thinking effort"
+                )
+            thinking_type = thinking_config.get("type")
+        elif isinstance(thinking_config, bool):
+            thinking = thinking_config
+
+        effort = values.get("reasoning_effort")
+        if effort is not None:
+            thinking = effort != "none"
+        if thinking_type is not None:
+            thinking = thinking_type != "disabled"
+        elif isinstance(thinking_config, dict) and thinking is None:
+            thinking = True
+
+        if isinstance(raw_enable_thinking, bool):
+            ctk = values.get("chat_template_kwargs")
+            if not isinstance(ctk, dict):
+                ctk = {}
+            ctk.setdefault("enable_thinking", raw_enable_thinking)
+            values["chat_template_kwargs"] = ctk
+            if thinking is None:
+                thinking = raw_enable_thinking
+
+        if thinking is not None:
+            ctk = values.get("chat_template_kwargs")
+            if not isinstance(ctk, dict):
+                ctk = {}
+            # different models check different keys:
+            # - "thinking" for deepseek-v3, kimi_k2
+            # - "enable_thinking" for qwen3, glm45, nemotron_3, interns1
+            ctk.setdefault("thinking", thinking)
+            ctk.setdefault("enable_thinking", thinking)
+            values["chat_template_kwargs"] = ctk
+
+        return values""",
+        ),
+        (
+            "compat.serving_chat_qwen4_helper",
+            "srt/entrypoints/openai/serving_chat.py",
+            """    request.reasoning_effort = effort if effort in _M3_REASONING_EFFORTS else None
+    request.chat_template_kwargs = template_kwargs
+
+
+def _extract_video_question(""",
+            """    request.reasoning_effort = effort if effort in _M3_REASONING_EFFORTS else None
+    request.chat_template_kwargs = template_kwargs
+
+
+_QWEN4_ALLOWED_TEMPLATE_KWARGS = frozenset({"enable_thinking", "preserve_thinking"})
+
+
+def _normalize_qwen4_thinking_request(request: ChatCompletionRequest) -> None:
+    \"\"\"Normalize OpenAI/Anthropic thinking params onto Qwen4 template kwargs/efforts.\"\"\"
+    ctk = dict(request.chat_template_kwargs or {})
+    ctk_thinking = ctk.pop("thinking", None)
+    effort = request.reasoning_effort
+    if effort is None:
+        effort = ctk.pop("reasoning_effort", None)
+    else:
+        ctk.pop("reasoning_effort", None)
+
+    thinking_cfg = request.thinking if request.thinking is not None else ctk_thinking
+    if isinstance(thinking_cfg, dict) and effort is None:
+        effort = thinking_cfg.get("effort")
+
+    mapped_effort = None
+    if isinstance(effort, str):
+        e_low = effort.strip().lower()
+        if e_low in ("none", "off", "no_think", "disabled"):
+            mapped_effort = "off"
+        elif e_low in ("minimal", "low"):
+            mapped_effort = "low"
+        elif e_low in ("medium", "high"):
+            mapped_effort = "high"
+        elif e_low in ("xhigh", "max", "ultra"):
+            mapped_effort = "xhigh"
+        else:
+            mapped_effort = effort
+    elif isinstance(effort, (int, float)) and not isinstance(effort, bool):
+        if effort <= 0.0:
+            mapped_effort = "off"
+        elif effort <= 0.4:
+            mapped_effort = "low"
+        elif effort <= 0.85:
+            mapped_effort = "high"
+        else:
+            mapped_effort = "xhigh"
+
+    enable_thinking = ctk.get("enable_thinking")
+    explicit_disabled = (
+        (isinstance(thinking_cfg, dict) and thinking_cfg.get("type") == "disabled")
+        or thinking_cfg is False
+        or enable_thinking is False
+    )
+    if explicit_disabled:
+        enable_thinking = False
+        mapped_effort = "off"
+    elif mapped_effort == "off":
+        enable_thinking = False
+    elif isinstance(thinking_cfg, dict) or isinstance(thinking_cfg, bool):
+        if enable_thinking is None:
+            enable_thinking = True
+    elif mapped_effort is not None and enable_thinking is None:
+        enable_thinking = True
+
+    filtered_ctk = {
+        k: v for k, v in ctk.items() if k in _QWEN4_ALLOWED_TEMPLATE_KWARGS
+    }
+    if enable_thinking is not None:
+        filtered_ctk["enable_thinking"] = enable_thinking
+    request.chat_template_kwargs = filtered_ctk or None
+    request.reasoning_effort = mapped_effort
+
+
+def _extract_video_question(""",
+        ),
+        (
+            "compat.serving_chat_qwen4_init",
+            "srt/entrypoints/openai/serving_chat.py",
+            """        self.is_minimax_m3 = (
+            hasattr(self.tokenizer_manager.model_config, "hf_config")
+            and hasattr(self.tokenizer_manager.model_config.hf_config, "model_type")
+            and self.tokenizer_manager.model_config.hf_config.model_type
+            == "minimax_m3_vl"
+        )""",
+            """        self.is_minimax_m3 = (
+            hasattr(self.tokenizer_manager.model_config, "hf_config")
+            and hasattr(self.tokenizer_manager.model_config.hf_config, "model_type")
+            and self.tokenizer_manager.model_config.hf_config.model_type
+            == "minimax_m3_vl"
+        )
+        self.is_qwen4 = (
+            hasattr(self.tokenizer_manager.model_config, "hf_config")
+            and getattr(
+                self.tokenizer_manager.model_config.hf_config, "model_type", None
+            )
+            in ("qwen4_exp", "qwen4_moe")
+        ) or (
+            type(self.tokenizer_manager.tokenizer).__name__ == "Qwen4Tokenizer"
+        )""",
+        ),
+        (
+            "compat.serving_chat_qwen4_call",
+            "srt/entrypoints/openai/serving_chat.py",
+            """        if self.is_minimax_m3:
+            _normalize_minimax_m3_request(request)
+
+        normalize_hunyuan_reasoning_effort(""",
+            """        if self.is_minimax_m3:
+            _normalize_minimax_m3_request(request)
+
+        if self.is_qwen4:
+            _normalize_qwen4_thinking_request(request)
+
+        normalize_hunyuan_reasoning_effort(""",
+        ),
     ]
 
 
