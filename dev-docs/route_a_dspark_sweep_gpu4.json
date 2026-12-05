@@ -1,0 +1,639 @@
+{
+  "hardware": "S5000 GPU 4 (MTHREADS_VISIBLE_DEVICES=4, MUSA_VISIBLE_DEVICES=0, NUMA 1, GPUs 0-3 untouched)",
+  "model": "/data/models/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "checkpoint_dspark_config": {
+    "dspark_block_size": 5,
+    "num_nextn_predict_layers": 3,
+    "dspark_markov_rank": 256,
+    "dspark_noise_token_id": 128799,
+    "dspark_target_layer_ids": [
+      37,
+      38,
+      39
+    ],
+    "dspark_n_routed_experts": 128,
+    "dspark_num_experts_per_tok": 3
+  },
+  "runtime_env": {
+    "hot_experts_plan_json": "/h/probe/route_a_p2_e2e/ds41f_balanced_1280.json",
+    "budget_slots": 1280,
+    "decode_mailbox": 0,
+    "hot_experts_max_gpu": "6:24",
+    "hot_experts_max_t": 32,
+    "dspark_draft_gpu_moe": 1,
+    "hot_pool_mxfp4": 1,
+    "xts_dspark_draft_graph": 1
+  },
+  "runs": {
+    "runC_dp": {
+      "tag": "runC_dp",
+      "warm_dt_s": 0.845,
+      "warm_tokens": 8,
+      "warm_text": " Paris. The population is 2.",
+      "bs1_tps_rounds": [
+        18.135,
+        17.959,
+        17.896
+      ],
+      "bs1_ms_tok_rounds": [
+        55.141,
+        55.682,
+        55.879
+      ],
+      "bs1_median_tps": 17.959,
+      "bs1_median_ms_tok": 55.682,
+      "bs1_r0_text": " fetch, decode, rename, dispatch, issue, execute, writeback, retire. Include the role of the reorder buffer (ROB), reservation stations (RS), register renaming, and precise exceptions. Also explain how branch prediction and speculative execution interact with retirement, and how memory disambiguation and load/store queues work",
+      "bs1_r0_sha1": "efe7a6dcb0cfe1da",
+      "bs4_agg_tps_rounds": [
+        42.826,
+        45.851,
+        44.462
+      ],
+      "bs4_median_agg_tps": 44.462,
+      "bs4_r0_req0_text": " (1) instruction fetch, (2) decode, (3) register renaming, (4) dispatch, (5) issue, (6) execute, (7) memory access, (8) write-back, (9) commit. Also explain how the reorder buffer (ROB) and reservation stations",
+      "bs4_r0_req0_sha1": "c1ca3b192cf37e2a"
+    },
+    "runD_peak_dspark": {
+      "tag": "runD_peak_dspark",
+      "warm_dt_s": 0.803,
+      "warm_tokens": 8,
+      "warm_text": " Paris. The population is 2.",
+      "bs1_tps_rounds": [
+        20.541,
+        20.381,
+        20.548
+      ],
+      "bs1_ms_tok_rounds": [
+        48.683,
+        49.065,
+        48.666
+      ],
+      "bs1_median_tps": 20.541,
+      "bs1_median_ms_tok": 48.683,
+      "bs1_r0_text": " fetch, decode, rename, dispatch, issue, execute, writeback, retire. Include the role of the reorder buffer (ROB), reservation stations, register renaming, and precise exceptions. Also explain how speculative execution and branch prediction interact with these mechanisms, and how memory ordering is preserved. Provide concrete examples and",
+      "bs1_r0_sha1": "2a7e54b077836c4b",
+      "bs4_agg_tps_rounds": [
+        33.683,
+        33.6,
+        39.124
+      ],
+      "bs4_median_agg_tps": 33.683,
+      "bs4_r0_req0_text": " (1) instruction fetch, (2) instruction decode, (3) instruction issue, (4) instruction execution, (5) instruction commit. Also explain the key hardware components involved in each stage and how they interact to maintain correctness and performance. (30 points)",
+      "bs4_r0_req0_sha1": "94b955e387c87c01"
+    },
+    "runE_dspark5": {
+      "tag": "runE_dspark5",
+      "warm_dt_s": 0.952,
+      "warm_tokens": 8,
+      "warm_text": " Paris. The population is 2.",
+      "bs1_tps_rounds": [
+        18.334,
+        18.418,
+        18.756
+      ],
+      "bs1_ms_tok_rounds": [
+        54.544,
+        54.295,
+        53.318
+      ],
+      "bs1_median_tps": 18.418,
+      "bs1_median_ms_tok": 54.295,
+      "bs1_r0_text": " fetch, decode, rename, dispatch, issue, execute, writeback, retire. Include the role of the reorder buffer (ROB), reservation stations, register renaming, and precise exceptions. Also explain how speculative execution and branch prediction interact with these mechanisms, and how memory ordering is preserved. Provide concrete examples and",
+      "bs1_r0_sha1": "2a7e54b077836c4b",
+      "bs4_agg_tps_rounds": [
+        31.835,
+        34.819,
+        36.825
+      ],
+      "bs4_median_agg_tps": 34.819,
+      "bs4_r0_req0_text": " (1) instruction fetch, (2) decode, (3) register renaming, (4) dispatch, (5) issue, (6) execute, (7) memory access, (8) writeback, and (9) commit. Also explain how the reorder buffer (ROB) and reservation",
+      "bs4_r0_req0_sha1": "f4725b7eec6debb5"
+    },
+    "runF_dspark7": {
+      "tag": "runF_dspark7",
+      "warm_dt_s": 1.294,
+      "warm_tokens": 8,
+      "warm_text": " Paris. The population is 2.",
+      "bs1_tps_rounds": [
+        16.351,
+        16.605,
+        16.787
+      ],
+      "bs1_ms_tok_rounds": [
+        61.159,
+        60.224,
+        59.568
+      ],
+      "bs1_median_tps": 16.605,
+      "bs1_median_ms_tok": 60.224,
+      "bs1_r0_text": " fetch, decode, rename, dispatch, issue, execute, writeback, retire. Include the role of the reorder buffer (ROB), reservation stations, register renaming, and precise exceptions. Also explain how speculative execution and branch prediction interact with these mechanisms, and how memory ordering is preserved. Provide concrete examples and",
+      "bs1_r0_sha1": "2a7e54b077836c4b",
+      "bs4_agg_tps_rounds": [
+        27.47,
+        28.147,
+        27.15
+      ],
+      "bs4_median_agg_tps": 27.47,
+      "bs4_r0_req0_text": " (1) instruction fetch, (2) instruction decode, (3) instruction issue, (4) instruction execution, (5) instruction commit. Also explain the key hardware components involved in each stage. (10 points)",
+      "bs4_r0_req0_sha1": "85346ba8180b8eb5"
+    }
+  },
+  "code_probes": {
+    "runE_dspark5": {
+      "tag": "runE_dspark5",
+      "port": 31040,
+      "max_tokens": 160,
+      "results": [
+        {
+          "name": "code_sort",
+          "completion_tokens": 160,
+          "wall_s": 4.768,
+          "tps": 33.56,
+          "sha256_10": "822d7d29e7",
+          "preview_120": "import doctest\n\n\ndef binary_search(arr: List[int], target: int) -> int:\n    \"\"\"\n    Binary search algorithm.\n\n    Args:\n",
+          "text": "import doctest\n\n\ndef binary_search(arr: List[int], target: int) -> int:\n    \"\"\"\n    Binary search algorithm.\n\n    Args:\n        arr: List[int] - sorted list of integers.\n        target: int - target value to search.\n\n    Returns:\n        int - index of target value in arr, or -1 if not found.\n\n    Examples:\n        >>> binary_search([1, 2, 3, 4, 5], 3)\n        2\n        >>> binary_search([1, 2, 3, 4, 5], 6)\n        -1\n    \"\"\"\n    low, high = 0, len(arr) - 1\n    while low <= high:\n        mid = (low + high) // 2\n"
+        },
+        {
+          "name": "json_squares",
+          "completion_tokens": 160,
+          "wall_s": 3.618,
+          "tps": 44.228,
+          "sha256_10": "4127e1deaf",
+          "preview_120": "  {\"index\": 1, \"square\": 1},\n  {\"index\": 2, \"square\": 4},\n  {\"index\": 3, \"square\": 9},\n  {\"index\": 4, \"square\": 16},\n  {",
+          "text": "  {\"index\": 1, \"square\": 1},\n  {\"index\": 2, \"square\": 4},\n  {\"index\": 3, \"square\": 9},\n  {\"index\": 4, \"square\": 16},\n  {\"index\": 5, \"square\": 25},\n  {\"index\": 6, \"square\": 36},\n  {\"index\": 7, \"square\": 49},\n  {\"index\": 8, \"square\": 64},\n  {\"index\": 9, \"square\": 81},\n  {\"index\": 10, \"square\": 100},\n  {\"index\": 11, \"square\": 121},\n  {\"index\": 12, \"square\": 144},\n  {\"index\":"
+        }
+      ]
+    },
+    "runF_dspark7": {
+      "tag": "runF_dspark7",
+      "port": 31040,
+      "max_tokens": 160,
+      "results": [
+        {
+          "name": "code_sort",
+          "completion_tokens": 160,
+          "wall_s": 4.704,
+          "tps": 34.015,
+          "sha256_10": "11b8ed91f1",
+          "preview_120": "import doctest\n\n\ndef binary_search(arr: List[int], target: int) -> int:\n    \"\"\"\n    Binary search algorithm.\n\n    Args:\n",
+          "text": "import doctest\n\n\ndef binary_search(arr: List[int], target: int) -> int:\n    \"\"\"\n    Binary search algorithm.\n\n    Args:\n        arr: List[int] - sorted list of integers.\n        target: int - target value to search.\n\n    Returns:\n        int - index of target value in arr, or -1 if not found.\n\n    Examples:\n        >>> binary_search([1, 2, 3, 4, 5], 3)\n        2\n        >>> binary_search([1, 2, 3, 4, 5], 6)\n        -1\n    \"\"\"\n    left, right = 0, len(arr) - 1\n    while left <= right:\n        mid = (left + right) // 2\n"
+        },
+        {
+          "name": "json_squares",
+          "completion_tokens": 160,
+          "wall_s": 3.398,
+          "tps": 47.085,
+          "sha256_10": "4127e1deaf",
+          "preview_120": "  {\"index\": 1, \"square\": 1},\n  {\"index\": 2, \"square\": 4},\n  {\"index\": 3, \"square\": 9},\n  {\"index\": 4, \"square\": 16},\n  {",
+          "text": "  {\"index\": 1, \"square\": 1},\n  {\"index\": 2, \"square\": 4},\n  {\"index\": 3, \"square\": 9},\n  {\"index\": 4, \"square\": 16},\n  {\"index\": 5, \"square\": 25},\n  {\"index\": 6, \"square\": 36},\n  {\"index\": 7, \"square\": 49},\n  {\"index\": 8, \"square\": 64},\n  {\"index\": 9, \"square\": 81},\n  {\"index\": 10, \"square\": 100},\n  {\"index\": 11, \"square\": 121},\n  {\"index\": 12, \"square\": 144},\n  {\"index\":"
+        }
+      ]
+    }
+  },
+  "log_stats": {
+    "runD_peak_dspark": {
+      "max_total_num_tokens": 4660224,
+      "context_len": 1048576,
+      "available_gpu_mem_gb": 18.02,
+      "dspark_init": "attention_backend=dsv4, model=DeepseekV4ForCausalLMDSpark, gamma=3, verify_num_draft_tokens=4, query_token_num=3, sample_from_anchor=True, mask_token_id=128799, markov_head=DSparkV4MarkovHead",
+      "mismatch_warning": "using gamma=3 (from speculative_num_draft_tokens=4) but draft config block_size=5.",
+      "target_verify_capture": "bs=[1, 2, 3, 4], elapsed=124.14 s, mem usage=25.35 GB, avail mem=24.71 GB.",
+      "draft_verify_capture": "bs=[1, 2, 3, 4], elapsed=2.17 s, mem usage=6.69 GB, avail mem=18.02 GB.",
+      "decode_batches": [
+        {
+          "bs": 1,
+          "accept_len": 2.44,
+          "accept_rate": 0.48,
+          "gen_tps": 0.15
+        },
+        {
+          "bs": 1,
+          "accept_len": 1.88,
+          "accept_rate": 0.29,
+          "gen_tps": 19.6
+        },
+        {
+          "bs": 1,
+          "accept_len": 2.44,
+          "accept_rate": 0.48,
+          "gen_tps": 21.43
+        },
+        {
+          "bs": 1,
+          "accept_len": 2.0,
+          "accept_rate": 0.33,
+          "gen_tps": 16.97
+        },
+        {
+          "bs": 1,
+          "accept_len": 2.31,
+          "accept_rate": 0.44,
+          "gen_tps": 23.5
+        },
+        {
+          "bs": 4,
+          "accept_len": 2.1,
+          "accept_rate": 0.37,
+          "gen_tps": 19.45
+        },
+        {
+          "bs": 4,
+          "accept_len": 1.98,
+          "accept_rate": 0.33,
+          "gen_tps": 44.85
+        },
+        {
+          "bs": 4,
+          "accept_len": 1.82,
+          "accept_rate": 0.27,
+          "gen_tps": 24.33
+        },
+        {
+          "bs": 4,
+          "accept_len": 2.17,
+          "accept_rate": 0.39,
+          "gen_tps": 49.36
+        },
+        {
+          "bs": 1,
+          "accept_len": 1.87,
+          "accept_rate": 0.29,
+          "gen_tps": 36.37
+        },
+        {
+          "bs": 4,
+          "accept_len": 2.37,
+          "accept_rate": 0.46,
+          "gen_tps": 31.05
+        },
+        {
+          "bs": 3,
+          "accept_len": 2.07,
+          "accept_rate": 0.36,
+          "gen_tps": 42.91
+        }
+      ],
+      "hot_stats_samples": [
+        "calls=200 pairs=15360 hits=2240 (14.6%) gpu_pairs_last=0 T=8 slots=36 swaps=0",
+        "calls=400 pairs=20640 hits=3169 (15.4%) gpu_pairs_last=4 T=5 slots=36 swaps=0",
+        "calls=600 pairs=28320 hits=4945 (17.5%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=800 pairs=33120 hits=7178 (21.7%) gpu_pairs_last=11 T=4 slots=36 swaps=0",
+        "calls=1000 pairs=37920 hits=9636 (25.4%) gpu_pairs_last=5 T=4 slots=36 swaps=0",
+        "calls=1200 pairs=42720 hits=12041 (28.2%) gpu_pairs_last=13 T=4 slots=36 swaps=0",
+        "calls=1400 pairs=47520 hits=14761 (31.1%) gpu_pairs_last=12 T=4 slots=36 swaps=0",
+        "calls=1600 pairs=52320 hits=17244 (33.0%) gpu_pairs_last=14 T=4 slots=36 swaps=0",
+        "calls=1800 pairs=60000 hits=20440 (34.1%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=2000 pairs=64800 hits=22673 (35.0%) gpu_pairs_last=11 T=4 slots=36 swaps=0",
+        "calls=2200 pairs=69600 hits=25131 (36.1%) gpu_pairs_last=5 T=4 slots=36 swaps=0",
+        "calls=2400 pairs=74400 hits=27536 (37.0%) gpu_pairs_last=13 T=4 slots=36 swaps=0",
+        "calls=2600 pairs=79200 hits=30256 (38.2%) gpu_pairs_last=12 T=4 slots=36 swaps=0",
+        "calls=2800 pairs=84000 hits=32739 (39.0%) gpu_pairs_last=14 T=4 slots=36 swaps=0",
+        "calls=3000 pairs=91680 hits=35935 (39.2%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=3200 pairs=96480 hits=38168 (39.6%) gpu_pairs_last=11 T=4 slots=36 swaps=0",
+        "calls=3400 pairs=101280 hits=40626 (40.1%) gpu_pairs_last=5 T=4 slots=36 swaps=0",
+        "calls=3600 pairs=106080 hits=43031 (40.6%) gpu_pairs_last=13 T=4 slots=36 swaps=0",
+        "calls=3800 pairs=110880 hits=45751 (41.3%) gpu_pairs_last=12 T=4 slots=36 swaps=0",
+        "calls=4000 pairs=115680 hits=48234 (41.7%) gpu_pairs_last=14 T=4 slots=36 swaps=0",
+        "calls=4200 pairs=124320 hits=51437 (41.4%) gpu_pairs_last=24 T=20 slots=36 swaps=0",
+        "calls=4400 pairs=146400 hits=56199 (38.4%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=4600 pairs=165600 hits=60939 (36.8%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=4800 pairs=184800 hits=65690 (35.5%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=5000 pairs=204000 hits=70417 (34.5%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=5200 pairs=223200 hits=75139 (33.7%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=5400 pairs=242400 hits=79917 (33.0%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=5600 pairs=256800 hits=84701 (33.0%) gpu_pairs_last=24 T=12 slots=36 swaps=0",
+        "calls=5800 pairs=269280 hits=89052 (33.1%) gpu_pairs_last=24 T=20 slots=36 swaps=0",
+        "calls=6000 pairs=291360 hits=93812 (32.2%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=6200 pairs=310560 hits=98549 (31.7%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=6400 pairs=329760 hits=103300 (31.3%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=6600 pairs=348960 hits=108016 (31.0%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=6800 pairs=368160 hits=112760 (30.6%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=7000 pairs=387360 hits=117541 (30.3%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=7200 pairs=400800 hits=121348 (30.3%) gpu_pairs_last=11 T=4 slots=36 swaps=0",
+        "calls=7400 pairs=405600 hits=123736 (30.5%) gpu_pairs_last=11 T=4 slots=36 swaps=0",
+        "calls=7600 pairs=421920 hits=127575 (30.2%) gpu_pairs_last=24 T=20 slots=36 swaps=0",
+        "calls=7800 pairs=442080 hits=132308 (29.9%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=8000 pairs=461280 hits=137051 (29.7%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=8200 pairs=480480 hits=141789 (29.5%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=8400 pairs=499680 hits=146505 (29.3%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=8600 pairs=516960 hits=151222 (29.3%) gpu_pairs_last=24 T=12 slots=36 swaps=0",
+        "calls=8800 pairs=530400 hits=155878 (29.4%) gpu_pairs_last=24 T=8 slots=36 swaps=0"
+      ]
+    },
+    "runE_dspark5": {
+      "max_total_num_tokens": 3720960,
+      "context_len": 1048576,
+      "available_gpu_mem_gb": 17.96,
+      "dspark_init": "attention_backend=dsv4, model=DeepseekV4ForCausalLMDSpark, gamma=5, verify_num_draft_tokens=6, query_token_num=5, sample_from_anchor=True, mask_token_id=128799, markov_head=DSparkV4MarkovHead",
+      "mismatch_warning": null,
+      "target_verify_capture": "bs=[1, 2, 3, 4], elapsed=270.93 s, mem usage=25.38 GB, avail mem=24.65 GB.",
+      "draft_verify_capture": "bs=[1, 2, 3, 4], elapsed=1.69 s, mem usage=6.69 GB, avail mem=17.96 GB.",
+      "decode_batches": [
+        {
+          "bs": 1,
+          "accept_len": 2.44,
+          "accept_rate": 0.29,
+          "gen_tps": 0.33
+        },
+        {
+          "bs": 1,
+          "accept_len": 2.0,
+          "accept_rate": 0.2,
+          "gen_tps": 18.28
+        },
+        {
+          "bs": 1,
+          "accept_len": 2.38,
+          "accept_rate": 0.28,
+          "gen_tps": 18.52
+        },
+        {
+          "bs": 1,
+          "accept_len": 2.31,
+          "accept_rate": 0.26,
+          "gen_tps": 17.31
+        },
+        {
+          "bs": 1,
+          "accept_len": 2.25,
+          "accept_rate": 0.25,
+          "gen_tps": 20.1
+        },
+        {
+          "bs": 4,
+          "accept_len": 2.58,
+          "accept_rate": 0.32,
+          "gen_tps": 25.03
+        },
+        {
+          "bs": 3,
+          "accept_len": 2.52,
+          "accept_rate": 0.3,
+          "gen_tps": 41.71
+        },
+        {
+          "bs": 4,
+          "accept_len": 2.33,
+          "accept_rate": 0.27,
+          "gen_tps": 24.29
+        },
+        {
+          "bs": 4,
+          "accept_len": 2.27,
+          "accept_rate": 0.25,
+          "gen_tps": 39.54
+        },
+        {
+          "bs": 4,
+          "accept_len": 2.94,
+          "accept_rate": 0.39,
+          "gen_tps": 33.91
+        },
+        {
+          "bs": 3,
+          "accept_len": 2.32,
+          "accept_rate": 0.26,
+          "gen_tps": 41.69
+        },
+        {
+          "bs": 1,
+          "accept_len": 3.57,
+          "accept_rate": 0.51,
+          "gen_tps": 5.71
+        },
+        {
+          "bs": 1,
+          "accept_len": 4.62,
+          "accept_rate": 0.72,
+          "gen_tps": 39.8
+        },
+        {
+          "bs": 1,
+          "accept_len": 5.81,
+          "accept_rate": 0.96,
+          "gen_tps": 43.04
+        },
+        {
+          "bs": 1,
+          "accept_len": 6.0,
+          "accept_rate": 1.0,
+          "gen_tps": 49.23
+        }
+      ],
+      "hot_stats_samples": [
+        "calls=200 pairs=23040 hits=2712 (11.8%) gpu_pairs_last=0 T=12 slots=36 swaps=0",
+        "calls=400 pairs=30240 hits=3937 (13.0%) gpu_pairs_last=4 T=5 slots=36 swaps=0",
+        "calls=600 pairs=39840 hits=6082 (15.3%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=800 pairs=47040 hits=9329 (19.8%) gpu_pairs_last=17 T=6 slots=36 swaps=0",
+        "calls=1000 pairs=54240 hits=12986 (23.9%) gpu_pairs_last=12 T=6 slots=36 swaps=0",
+        "calls=1200 pairs=61440 hits=16512 (26.9%) gpu_pairs_last=18 T=6 slots=36 swaps=0",
+        "calls=1400 pairs=68640 hits=20379 (29.7%) gpu_pairs_last=12 T=6 slots=36 swaps=0",
+        "calls=1600 pairs=75840 hits=24087 (31.8%) gpu_pairs_last=8 T=6 slots=36 swaps=0",
+        "calls=1800 pairs=85440 hits=27967 (32.7%) gpu_pairs_last=14 T=6 slots=36 swaps=0",
+        "calls=2000 pairs=92640 hits=31250 (33.7%) gpu_pairs_last=13 T=6 slots=36 swaps=0",
+        "calls=2200 pairs=99840 hits=34905 (35.0%) gpu_pairs_last=24 T=6 slots=36 swaps=0",
+        "calls=2400 pairs=107040 hits=38497 (36.0%) gpu_pairs_last=20 T=6 slots=36 swaps=0",
+        "calls=2600 pairs=114240 hits=42375 (37.1%) gpu_pairs_last=18 T=6 slots=36 swaps=0",
+        "calls=2800 pairs=121440 hits=45918 (37.8%) gpu_pairs_last=5 T=6 slots=36 swaps=0",
+        "calls=3000 pairs=131040 hits=49803 (38.0%) gpu_pairs_last=19 T=6 slots=36 swaps=0",
+        "calls=3200 pairs=138240 hits=53252 (38.5%) gpu_pairs_last=24 T=6 slots=36 swaps=0",
+        "calls=3400 pairs=145440 hits=56763 (39.0%) gpu_pairs_last=16 T=6 slots=36 swaps=0",
+        "calls=3600 pairs=152640 hits=60532 (39.7%) gpu_pairs_last=19 T=6 slots=36 swaps=0",
+        "calls=3800 pairs=159840 hits=64328 (40.2%) gpu_pairs_last=21 T=6 slots=36 swaps=0",
+        "calls=4000 pairs=167040 hits=67960 (40.7%) gpu_pairs_last=21 T=6 slots=36 swaps=0",
+        "calls=4200 pairs=187680 hits=72580 (38.7%) gpu_pairs_last=24 T=20 slots=36 swaps=0",
+        "calls=4400 pairs=216480 hits=77355 (35.7%) gpu_pairs_last=24 T=24 slots=36 swaps=0",
+        "calls=4600 pairs=245280 hits=82142 (33.5%) gpu_pairs_last=24 T=24 slots=36 swaps=0",
+        "calls=4800 pairs=274080 hits=86905 (31.7%) gpu_pairs_last=24 T=24 slots=36 swaps=0",
+        "calls=5000 pairs=297120 hits=91647 (30.8%) gpu_pairs_last=24 T=18 slots=36 swaps=0",
+        "calls=5200 pairs=318720 hits=96442 (30.3%) gpu_pairs_last=24 T=18 slots=36 swaps=0",
+        "calls=5400 pairs=331680 hits=100959 (30.4%) gpu_pairs_last=17 T=6 slots=36 swaps=0",
+        "calls=5600 pairs=342240 hits=104630 (30.6%) gpu_pairs_last=24 T=20 slots=36 swaps=0",
+        "calls=5800 pairs=368160 hits=109412 (29.7%) gpu_pairs_last=24 T=24 slots=36 swaps=0",
+        "calls=6000 pairs=396960 hits=114197 (28.8%) gpu_pairs_last=24 T=24 slots=36 swaps=0",
+        "calls=6200 pairs=425760 hits=118976 (27.9%) gpu_pairs_last=24 T=24 slots=36 swaps=0",
+        "calls=6400 pairs=454560 hits=123773 (27.2%) gpu_pairs_last=24 T=24 slots=36 swaps=0",
+        "calls=6600 pairs=483360 hits=128573 (26.6%) gpu_pairs_last=24 T=24 slots=36 swaps=0",
+        "calls=6800 pairs=502080 hits=133182 (26.5%) gpu_pairs_last=23 T=6 slots=36 swaps=0",
+        "calls=7000 pairs=516000 hits=137125 (26.6%) gpu_pairs_last=24 T=20 slots=36 swaps=0",
+        "calls=7200 pairs=542880 hits=141902 (26.1%) gpu_pairs_last=24 T=24 slots=36 swaps=0",
+        "calls=7400 pairs=571680 hits=146692 (25.7%) gpu_pairs_last=24 T=24 slots=36 swaps=0",
+        "calls=7600 pairs=600480 hits=151467 (25.2%) gpu_pairs_last=24 T=24 slots=36 swaps=0",
+        "calls=7800 pairs=629280 hits=156253 (24.8%) gpu_pairs_last=24 T=24 slots=36 swaps=0",
+        "calls=8000 pairs=658080 hits=161051 (24.5%) gpu_pairs_last=24 T=24 slots=36 swaps=0",
+        "calls=8200 pairs=681360 hits=165814 (24.3%) gpu_pairs_last=24 T=31 slots=36 swaps=0",
+        "calls=8400 pairs=688560 hits=167420 (24.3%) gpu_pairs_last=3 T=6 slots=36 swaps=0",
+        "calls=8600 pairs=695760 hits=169063 (24.3%) gpu_pairs_last=10 T=6 slots=36 swaps=0",
+        "calls=8800 pairs=702960 hits=170426 (24.2%) gpu_pairs_last=11 T=6 slots=36 swaps=0",
+        "calls=9000 pairs=710160 hits=171922 (24.2%) gpu_pairs_last=7 T=6 slots=36 swaps=0",
+        "calls=9200 pairs=717360 hits=173312 (24.2%) gpu_pairs_last=3 T=6 slots=36 swaps=0",
+        "calls=9400 pairs=724560 hits=174544 (24.1%) gpu_pairs_last=7 T=6 slots=36 swaps=0",
+        "calls=9600 pairs=731760 hits=175936 (24.0%) gpu_pairs_last=4 T=6 slots=36 swaps=0",
+        "calls=9800 pairs=741840 hits=177756 (24.0%) gpu_pairs_last=0 T=6 slots=36 swaps=0",
+        "calls=10000 pairs=749040 hits=179118 (23.9%) gpu_pairs_last=0 T=6 slots=36 swaps=0",
+        "calls=10200 pairs=756240 hits=180412 (23.9%) gpu_pairs_last=1 T=6 slots=36 swaps=0",
+        "calls=10400 pairs=763440 hits=181885 (23.8%) gpu_pairs_last=3 T=6 slots=36 swaps=0",
+        "calls=10600 pairs=770640 hits=183168 (23.8%) gpu_pairs_last=1 T=6 slots=36 swaps=0",
+        "calls=10800 pairs=777840 hits=184402 (23.7%) gpu_pairs_last=1 T=6 slots=36 swaps=0"
+      ]
+    },
+    "runF_dspark7": {
+      "max_total_num_tokens": 2766336,
+      "context_len": 1048576,
+      "available_gpu_mem_gb": 17.83,
+      "dspark_init": "attention_backend=dsv4, model=DeepseekV4ForCausalLMDSpark, gamma=7, verify_num_draft_tokens=8, query_token_num=7, sample_from_anchor=True, mask_token_id=128799, markov_head=DSparkV4MarkovHead",
+      "mismatch_warning": "using gamma=7 (from speculative_num_draft_tokens=8) but draft config block_size=5.",
+      "target_verify_capture": "bs=[1, 2, 3, 4], elapsed=170.30 s, mem usage=25.41 GB, avail mem=24.52 GB.",
+      "draft_verify_capture": "bs=[1, 2, 3, 4], elapsed=2.13 s, mem usage=6.69 GB, avail mem=17.83 GB.",
+      "decode_batches": [
+        {
+          "bs": 1,
+          "accept_len": 2.44,
+          "accept_rate": 0.21,
+          "gen_tps": 0.21
+        },
+        {
+          "bs": 1,
+          "accept_len": 2.0,
+          "accept_rate": 0.14,
+          "gen_tps": 15.66
+        },
+        {
+          "bs": 1,
+          "accept_len": 2.38,
+          "accept_rate": 0.2,
+          "gen_tps": 16.53
+        },
+        {
+          "bs": 1,
+          "accept_len": 2.31,
+          "accept_rate": 0.19,
+          "gen_tps": 15.9
+        },
+        {
+          "bs": 1,
+          "accept_len": 2.25,
+          "accept_rate": 0.18,
+          "gen_tps": 18.02
+        },
+        {
+          "bs": 4,
+          "accept_len": 2.5,
+          "accept_rate": 0.21,
+          "gen_tps": 22.26
+        },
+        {
+          "bs": 4,
+          "accept_len": 2.03,
+          "accept_rate": 0.15,
+          "gen_tps": 32.24
+        },
+        {
+          "bs": 4,
+          "accept_len": 2.35,
+          "accept_rate": 0.19,
+          "gen_tps": 22.83
+        },
+        {
+          "bs": 4,
+          "accept_len": 2.12,
+          "accept_rate": 0.16,
+          "gen_tps": 33.51
+        },
+        {
+          "bs": 4,
+          "accept_len": 2.21,
+          "accept_rate": 0.17,
+          "gen_tps": 20.9
+        },
+        {
+          "bs": 4,
+          "accept_len": 2.41,
+          "accept_rate": 0.2,
+          "gen_tps": 39.66
+        },
+        {
+          "bs": 1,
+          "accept_len": 1.65,
+          "accept_rate": 0.09,
+          "gen_tps": 18.23
+        },
+        {
+          "bs": 1,
+          "accept_len": 3.31,
+          "accept_rate": 0.33,
+          "gen_tps": 6.21
+        },
+        {
+          "bs": 1,
+          "accept_len": 5.75,
+          "accept_rate": 0.68,
+          "gen_tps": 42.5
+        },
+        {
+          "bs": 1,
+          "accept_len": 7.19,
+          "accept_rate": 0.88,
+          "gen_tps": 44.57
+        }
+      ],
+      "hot_stats_samples": [
+        "calls=200 pairs=30720 hits=2904 (9.5%) gpu_pairs_last=0 T=16 slots=36 swaps=0",
+        "calls=400 pairs=39840 hits=4337 (10.9%) gpu_pairs_last=4 T=5 slots=36 swaps=0",
+        "calls=600 pairs=51360 hits=6930 (13.5%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=800 pairs=60960 hits=11082 (18.2%) gpu_pairs_last=24 T=8 slots=36 swaps=0",
+        "calls=1000 pairs=70560 hits=15363 (21.8%) gpu_pairs_last=20 T=8 slots=36 swaps=0",
+        "calls=1200 pairs=80160 hits=19580 (24.4%) gpu_pairs_last=24 T=8 slots=36 swaps=0",
+        "calls=1400 pairs=89760 hits=23942 (26.7%) gpu_pairs_last=13 T=8 slots=36 swaps=0",
+        "calls=1600 pairs=99360 hits=28194 (28.4%) gpu_pairs_last=9 T=8 slots=36 swaps=0",
+        "calls=1800 pairs=110880 hits=32538 (29.3%) gpu_pairs_last=18 T=8 slots=36 swaps=0",
+        "calls=2000 pairs=120480 hits=36694 (30.5%) gpu_pairs_last=19 T=8 slots=36 swaps=0",
+        "calls=2200 pairs=130080 hits=40988 (31.5%) gpu_pairs_last=24 T=8 slots=36 swaps=0",
+        "calls=2400 pairs=139680 hits=45245 (32.4%) gpu_pairs_last=24 T=8 slots=36 swaps=0",
+        "calls=2600 pairs=149280 hits=49559 (33.2%) gpu_pairs_last=21 T=8 slots=36 swaps=0",
+        "calls=2800 pairs=158880 hits=53716 (33.8%) gpu_pairs_last=6 T=8 slots=36 swaps=0",
+        "calls=3000 pairs=170400 hits=58107 (34.1%) gpu_pairs_last=24 T=8 slots=36 swaps=0",
+        "calls=3200 pairs=180000 hits=62332 (34.6%) gpu_pairs_last=24 T=8 slots=36 swaps=0",
+        "calls=3400 pairs=189600 hits=66554 (35.1%) gpu_pairs_last=17 T=8 slots=36 swaps=0",
+        "calls=3600 pairs=199200 hits=70905 (35.6%) gpu_pairs_last=24 T=8 slots=36 swaps=0",
+        "calls=3800 pairs=208800 hits=75197 (36.0%) gpu_pairs_last=24 T=8 slots=36 swaps=0",
+        "calls=4000 pairs=218400 hits=79392 (36.4%) gpu_pairs_last=24 T=8 slots=36 swaps=0",
+        "calls=4200 pairs=239520 hits=84114 (35.1%) gpu_pairs_last=24 T=20 slots=36 swaps=0",
+        "calls=4400 pairs=277920 hits=88913 (32.0%) gpu_pairs_last=24 T=32 slots=36 swaps=0",
+        "calls=4600 pairs=316320 hits=93713 (29.6%) gpu_pairs_last=24 T=32 slots=36 swaps=0",
+        "calls=4800 pairs=354720 hits=98513 (27.8%) gpu_pairs_last=24 T=32 slots=36 swaps=0",
+        "calls=5000 pairs=393120 hits=103313 (26.3%) gpu_pairs_last=24 T=32 slots=36 swaps=0",
+        "calls=5200 pairs=431520 hits=108113 (25.1%) gpu_pairs_last=24 T=32 slots=36 swaps=0",
+        "calls=5400 pairs=452640 hits=112798 (24.9%) gpu_pairs_last=22 T=8 slots=36 swaps=0",
+        "calls=5600 pairs=465120 hits=117190 (25.2%) gpu_pairs_last=24 T=20 slots=36 swaps=0",
+        "calls=5800 pairs=494880 hits=121983 (24.6%) gpu_pairs_last=24 T=32 slots=36 swaps=0",
+        "calls=6000 pairs=533280 hits=126782 (23.8%) gpu_pairs_last=24 T=32 slots=36 swaps=0",
+        "calls=6200 pairs=571680 hits=131582 (23.0%) gpu_pairs_last=24 T=32 slots=36 swaps=0",
+        "calls=6400 pairs=610080 hits=136382 (22.4%) gpu_pairs_last=24 T=32 slots=36 swaps=0",
+        "calls=6600 pairs=648480 hits=141182 (21.8%) gpu_pairs_last=24 T=32 slots=36 swaps=0",
+        "calls=6800 pairs=683040 hits=145977 (21.4%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=7000 pairs=696480 hits=150449 (21.6%) gpu_pairs_last=23 T=8 slots=36 swaps=0",
+        "calls=7200 pairs=714720 hits=155056 (21.7%) gpu_pairs_last=24 T=20 slots=36 swaps=0",
+        "calls=7400 pairs=750240 hits=159848 (21.3%) gpu_pairs_last=24 T=32 slots=36 swaps=0",
+        "calls=7600 pairs=788640 hits=164641 (20.9%) gpu_pairs_last=24 T=32 slots=36 swaps=0",
+        "calls=7800 pairs=827040 hits=169434 (20.5%) gpu_pairs_last=24 T=32 slots=36 swaps=0",
+        "calls=8000 pairs=865440 hits=174230 (20.1%) gpu_pairs_last=24 T=32 slots=36 swaps=0",
+        "calls=8200 pairs=900000 hits=179030 (19.9%) gpu_pairs_last=24 T=24 slots=36 swaps=0",
+        "calls=8400 pairs=924960 hits=183824 (19.9%) gpu_pairs_last=24 T=16 slots=36 swaps=0",
+        "calls=8600 pairs=934560 hits=188097 (20.1%) gpu_pairs_last=22 T=8 slots=36 swaps=0",
+        "calls=8800 pairs=944160 hits=192187 (20.4%) gpu_pairs_last=15 T=8 slots=36 swaps=0",
+        "calls=9000 pairs=959280 hits=194944 (20.3%) gpu_pairs_last=4 T=8 slots=36 swaps=0",
+        "calls=9200 pairs=968880 hits=197053 (20.3%) gpu_pairs_last=6 T=8 slots=36 swaps=0",
+        "calls=9400 pairs=978480 hits=198774 (20.3%) gpu_pairs_last=12 T=8 slots=36 swaps=0",
+        "calls=9600 pairs=988080 hits=200824 (20.3%) gpu_pairs_last=12 T=8 slots=36 swaps=0",
+        "calls=9800 pairs=997680 hits=202557 (20.3%) gpu_pairs_last=8 T=8 slots=36 swaps=0",
+        "calls=10000 pairs=1007280 hits=204283 (20.3%) gpu_pairs_last=3 T=8 slots=36 swaps=0",
+        "calls=10200 pairs=1019280 hits=206548 (20.3%) gpu_pairs_last=0 T=8 slots=36 swaps=0",
+        "calls=10400 pairs=1028880 hits=208252 (20.2%) gpu_pairs_last=1 T=8 slots=36 swaps=0",
+        "calls=10600 pairs=1038480 hits=209924 (20.2%) gpu_pairs_last=1 T=8 slots=36 swaps=0",
+        "calls=10800 pairs=1048080 hits=211900 (20.2%) gpu_pairs_last=2 T=8 slots=36 swaps=0",
+        "calls=11000 pairs=1057680 hits=213458 (20.2%) gpu_pairs_last=0 T=8 slots=36 swaps=0"
+      ]
+    }
+  }
+}

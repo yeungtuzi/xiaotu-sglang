@@ -112,3 +112,8 @@ python3 probe/expert_profile.py /path/to/rdump.bin \
 - **场景化最佳性能推荐**：
   - `ds41f` **单并发低延迟首选（Run D）**：`DECODE_MAILBOX=0 + ds41f_balanced_1280.json + DSPARK block=3` -> **`20.54 tok/s`（`48.68 ms/tok`，较基线快 `+15.0%`）**；
   - `ds41f` **多并发吞吐首选（Run C）**：`DECODE_MAILBOX=0 + ds41f_balanced_1280.json`（关闭 DSPARK，避免 verify `T=16` 超出 `HOT_EXPERTS_MAX_GPU=6:24` 上限压低命中率至 `29.4%`）-> **`44.46 tok/s`（稳态 decode 峰值 `58.39 tok/s`）**。
+
+### 6.3 DSPARK `block_size=3 / 5 / 7` 窗口扫频补充结论（2026-12-05）`[实测]`
+同口径在 GPU 4 + `ds41f_balanced_1280.json` 下补测原生 `block=5`（`runE_dspark5`）与外推 `block=7`（`runF_dspark7`，触发 `dspark_config.py:136` mismatch warning 但可完整双图运行），详见专项报告 [`dev-docs/DSPARK_BLOCK_SIZE_FEASIBILITY_2026-12.md`](DSPARK_BLOCK_SIZE_FEASIBILITY_2026-12.md) 与原始数据 [`dev-docs/route_a_dspark_sweep_gpu4.json`](route_a_dspark_sweep_gpu4.json)：
+- **通用英文生成随 `block_size` 单调变慢**：`block=3`（`20.54 tok/s`）> `block=5`（`18.42 tok/s`）> `block=7`（`16.61 tok/s`，比无 DSPARK 的 Run C 慢 `-7.5%`），原因在于英文 `accept len` 停滞在 `2.00–2.44`，但 verify 行数翻倍且 `HOT_EXPERTS_MAX_GPU=6:24` 截断导致 `bs=4` 热池命中率从 `29.4%` 跌至 `20.1%`（同时 KV 上限从 `4,660,224` 降至 `2,766,336`）。
+- **结构化/高可预测模板存在局部正收益**：`json_squares`（160 tok）下 `block=7` 达到 `accept len=7.19`（突破 `block=5` 的 `6.00` 上限），提速至 `47.08 tok/s`（vs `block=5` `44.23 tok/s`）；生产通用配置仍锁定单并发 `block_size=3`、多并发关闭 DSPARK。

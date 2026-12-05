@@ -1,6 +1,9 @@
 # DSPARK 推测解码在 MUSA 上的可行性验证（2026-11-30）
 
-> 结论先行：**当前不宜作为 P0 推进**。DSPARK（checkpoint 内置 3 层 MTP）在 MUSA 上可以通过
+> [!NOTE]
+> **2026-12-05 状态更新**：MUSA 上 DSPARK 双图捕获与全权重推理均已跑通（见 `tools/patch_dspark_musa.py` 与 MXFP4 热专家池），并已在 S5000 GPU 4 上完成 `block_size=3 / 5 / 7` 的同口径实测扫频。结果证实 `block_size=3` 在 `bs=1` 达到 `20.54 tok/s`（优于基线 `+15.0%`），而原生 `block=5`（`18.42 tok/s`）与外推 `block=7`（`16.61 tok/s`）在常规文本上均不如 `block=3`。完整代码机制分析与数据见 [`DSPARK_BLOCK_SIZE_FEASIBILITY_2026-12.md`](DSPARK_BLOCK_SIZE_FEASIBILITY_2026-12.md)。
+
+> 结论先行（2026-11-30 初始阻断状态记录）：**当前不宜作为 P0 推进**。DSPARK（checkpoint 内置 3 层 MTP）在 MUSA 上可以通过
 > 参数校验并完整加载 draft，但**无法进入 decode 图捕获**；退化为 eager 后单 token 耗时
 > `583–655 ms`（基线 `dec10` 为 `56.5 ms/step`），且 KV 容量从 `3,153,664` 掉到 `164,352`。
 > 三项叠加后，收益为负。下文记录全部实测证据与修复路径。
