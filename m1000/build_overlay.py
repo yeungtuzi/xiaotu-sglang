@@ -1556,6 +1556,7 @@ import regex as re
 import torch""",
         """import ctypes
 import logging
+import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import regex as re
@@ -1759,6 +1760,98 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):""",
     )
     must_replace(
         p,
+        """        # GEMM 1
+        num_shards = 2 if layer.moe_runner_config.is_gated else 1""",
+        """        # GEMM 1
+        num_shards = 2 if layer.moe_runner_config.is_gated else 1
+        if self._use_musa_nvfp4 and os.environ.get("XIAOTU_EXPERT_PAGING", "0") == "1":
+            import re as _re_pg
+            from sglang.srt.layers.moe.nvfp4_expert_pager import create_paged_expert_cache
+
+            _lid = getattr(layer, "layer_id", -1)
+            if not isinstance(_lid, int) or _lid < 0:
+                _m_lid = _re_pg.search(r"\\.layers\\.(\\d+)\\.", getattr(layer, "layer_name", "") or "")
+                _lid = int(_m_lid.group(1)) if _m_lid else 0
+            layer._nvfp4_paged_cache = create_paged_expert_cache(
+                layer_id=_lid,
+                num_experts=int(layer.num_local_experts),
+                hidden_size=int(hidden_size),
+                intermediate_size=int(intermediate_size_per_partition),
+                device=torch.empty(0).device,
+            )
+            _noop_loader = lambda *a, **kw: None
+            _ph_dev = torch.empty(0).device
+            layer.register_parameter(
+                "w13_weight",
+                ModelWeightParameter(
+                    data=torch.empty((1, 1, 1), dtype=weight_dtype, device=_ph_dev),
+                    input_dim=1,
+                    output_dim=2,
+                    weight_loader=_noop_loader,
+                ),
+            )
+            layer.register_parameter(
+                "w2_weight",
+                ModelWeightParameter(
+                    data=torch.empty((1, 1, 1), dtype=weight_dtype, device=_ph_dev),
+                    input_dim=1,
+                    output_dim=2,
+                    weight_loader=_noop_loader,
+                ),
+            )
+            layer.register_parameter(
+                "w13_weight_scale",
+                ModelWeightParameter(
+                    data=torch.empty((1, 1, 1), dtype=weight_scale_dtype, device=_ph_dev),
+                    input_dim=1,
+                    output_dim=2,
+                    weight_loader=_noop_loader,
+                ),
+            )
+            layer.register_parameter(
+                "w2_weight_scale",
+                ModelWeightParameter(
+                    data=torch.empty((1, 1, 1), dtype=weight_scale_dtype, device=_ph_dev),
+                    input_dim=1,
+                    output_dim=2,
+                    weight_loader=_noop_loader,
+                ),
+            )
+            layer.w13_blockscale_swizzled = None
+            layer.w2_blockscale_swizzled = None
+            layer.register_parameter(
+                "w13_weight_scale_2",
+                PerTensorScaleParameter(
+                    data=torch.empty((1, num_shards), dtype=torch.float32, device=_ph_dev),
+                    weight_loader=_noop_loader,
+                ),
+            )
+            layer.register_parameter(
+                "w2_weight_scale_2",
+                PerTensorScaleParameter(
+                    data=torch.empty((1,), dtype=torch.float32, device=_ph_dev),
+                    weight_loader=_noop_loader,
+                ),
+            )
+            layer.register_parameter(
+                "w13_input_scale",
+                PerTensorScaleParameter(
+                    data=torch.ones((1, num_shards), dtype=torch.float32, device=_ph_dev),
+                    weight_loader=_noop_loader,
+                ),
+            )
+            layer.register_parameter(
+                "w2_input_scale",
+                PerTensorScaleParameter(
+                    data=torch.ones((1,), dtype=torch.float32, device=_ph_dev),
+                    weight_loader=_noop_loader,
+                ),
+            )
+            return""",
+        "modelopt_quant.paged_create_weights",
+    )
+    must_replace(
+        p,
         """        w13_weight_scale = ModelWeightParameter(
             data=torch.empty(
                 layer.num_local_experts,
@@ -1850,6 +1943,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):""",
         """            layer._w13_deinterleaved = True
 
         if self._use_musa_nvfp4:
+            if getattr(layer, "_nvfp4_paged_cache", None) is not None:
+                return
             layer.w13_weight.data = layer.w13_weight.data.contiguous()
             layer.w2_weight.data = layer.w2_weight.data.contiguous()
             w13_sc = layer.w13_weight_scale.data
@@ -1954,6 +2049,29 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):""",
         lib = _get_musa_nvfp4_moe_lib()
         cur_s = torch.musa.current_stream(x.device)
         stream_ptr = int(getattr(cur_s, "musa_stream", getattr(cur_s, "cuda_stream", 0)))
+
+        _paged_cache = getattr(layer, "_nvfp4_paged_cache", None)
+        if _paged_cache is not None:
+            def _run_paged(_x, _ids, _wts):
+                return _paged_cache.apply_musa_nvfp4(
+                    _x, _ids, _wts, lib, stream_ptr, _MUSA_NVFP4_MOE_STATE
+                )
+
+            try:
+                from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+                    eager_on_graph,
+                    is_in_breakable_cuda_graph,
+                )
+
+                if is_in_breakable_cuda_graph():
+                    _run_paged = eager_on_graph(
+                        enable=True,
+                        capture_stub=lambda _x, _ids, _wts: torch.zeros_like(_x),
+                    )(_run_paged)
+            except Exception:
+                pass
+            out = _run_paged(x, topk_ids, topk_weights)
+            return StandardCombineInput(hidden_states=out)
 
         if M <= 16:
             buf_key = (x.device, I)
@@ -2162,6 +2280,97 @@ if not hasattr(GDNAttnBackend, "state_tracking_indices"):
     )
     patched.append(p)
 
+    # 16. srt/model_loader/weight_utils.py (skip routed experts during checkpoint load when XIAOTU_EXPERT_PAGING=1)
+    p = overlay / "srt/model_loader/weight_utils.py"
+    must_replace(
+        p,
+        """        if disable_mmap:
+            with open(st_file, "rb") as f:
+                result = safetensors.torch.load(f.read())
+                for name in sorted(result.keys()):
+                    yield name, result[name]
+        else:
+            with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
+                for name in f.keys():
+                    yield name, f.get_tensor(name)""",
+        """        _skip_experts = __import__("os").environ.get("XIAOTU_EXPERT_PAGING", "0") == "1"
+        if disable_mmap:
+            with open(st_file, "rb") as f:
+                result = safetensors.torch.load(f.read())
+                for name in sorted(result.keys()):
+                    if _skip_experts and ".mlp.experts." in name:
+                        continue
+                    yield name, result[name]
+        else:
+            with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
+                for name in f.keys():
+                    if _skip_experts and ".mlp.experts." in name:
+                        continue
+                    yield name, f.get_tensor(name)""",
+        "weight_utils.skip_paged_experts",
+    )
+    patched.append(p)
+
+    # 17. srt/models/qwen4_exp.py (predictive zero-weight lookahead prefetch + load skip)
+    p = overlay / "srt/models/qwen4_exp.py"
+    must_replace(
+        p,
+        "        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)\n",
+        """        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        _pf_tgt = getattr(self, "_next_paged_prefetch_target", None)
+        if _pf_tgt is not None and 0 < hidden_states.shape[0] <= 16:
+            _nxt_gate, _nxt_exp = _pf_tgt
+            _nxt_cache = getattr(_nxt_exp, "_nvfp4_paged_cache", None)
+            if _nxt_cache is not None:
+                _pred_out = _nxt_gate(hidden_states)
+                _pred_logits = _pred_out[0] if isinstance(_pred_out, tuple) else _pred_out
+                _pf_k = min(
+                    int(_pred_logits.shape[-1]),
+                    int(__import__("os").environ.get("XIAOTU_EXPERT_PREFETCH_TOPK", "8") or 8),
+                )
+                if _pf_k > 0:
+                    _pred_ids = torch.topk(_pred_logits, k=_pf_k, dim=-1).indices
+                    _nxt_cache.prefetch_async(_pred_ids.reshape(-1).tolist())
+""",
+        "qwen4_exp.predictive_expert_prefetch",
+    )
+    must_replace(
+        p,
+        "        for i in range(self.start_layer, self.end_layer):\n",
+        """        if (
+            not getattr(self, "_xtn4_prefetch_wired", False)
+            and __import__("os").environ.get("XIAOTU_EXPERT_PAGING", "0") == "1"
+            and __import__("os").environ.get("XIAOTU_EXPERT_PREFETCH", "1") == "1"
+        ):
+            self._xtn4_prefetch_wired = True
+            for _li in range(self.start_layer, self.end_layer - 1):
+                _cur_l = self.layers[_li]
+                _nxt_l = self.layers[_li + 1]
+                _nxt_mlp = getattr(_nxt_l, "mlp", None)
+                _nxt_gate = getattr(_nxt_mlp, "gate", None) if _nxt_mlp is not None else None
+                _nxt_exp = getattr(_nxt_mlp, "experts", None) if _nxt_mlp is not None else None
+                if (
+                    _nxt_gate is not None
+                    and _nxt_exp is not None
+                    and getattr(_nxt_exp, "_nvfp4_paged_cache", None) is not None
+                ):
+                    _cur_l._next_paged_prefetch_target = (_nxt_gate, _nxt_exp)
+        for i in range(self.start_layer, self.end_layer):
+""",
+        "qwen4_exp.wire_next_prefetch_targets",
+    )
+    must_replace(
+        p,
+        """        for name, loaded_weight in weights:
+            if "rotary_emb.inv_freq" in name:""",
+        """        for name, loaded_weight in weights:
+            if __import__("os").environ.get("XIAOTU_EXPERT_PAGING", "0") == "1" and ".mlp.experts." in name:
+                continue
+            if "rotary_emb.inv_freq" in name:""",
+        "qwen4_exp.skip_paged_experts_load",
+    )
+    patched.append(p)
+
     return patched
 
 
@@ -2171,6 +2380,12 @@ def build_overlay(vendor_src: Path, xiaotu_src: Path, overlay_root: Path) -> Non
     copy_clean_tree(vendor_src, overlay_sglang)
 
     copied = overlay_new_files(xiaotu_src, vendor_src, overlay_sglang)
+    pager_src = Path(__file__).resolve().with_name("nvfp4_expert_pager.py")
+    if pager_src.is_file():
+        pager_dst = overlay_sglang / "srt" / "layers" / "moe" / "nvfp4_expert_pager.py"
+        pager_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(pager_src, pager_dst)
+        copied.append(pager_dst)
     print(f"[overlay] copied {len(copied)} new/override files from xiaotu-sglang", flush=True)
 
     shim_files = patch_additive_shims(overlay_sglang)

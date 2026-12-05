@@ -529,12 +529,212 @@ def test_modelopt_nvfp4_moe_method(ma):
         assert c1 > 0.9999 and c2 > 0.9999 and rel1 < 0.02 and rel2 < 0.02
 
 
+def test_nvfp4_extent_paging_and_prefetch(ma):
+    print("\n=== 5. TEST 4K NVFP4 EXTENT PAGING, LRU EVICTION, PREFETCH & MUSAGRAPH ===", flush=True)
+    import shutil
+    import tempfile
+
+    m1000_dir = Path(__file__).resolve().parent
+    if str(m1000_dir) not in sys.path:
+        sys.path.insert(0, str(m1000_dir))
+    import nvfp4_expert_pager as pager
+    import pack_nvfp4_extents as packer
+
+    so_path = ma.resolve_musa_so("libmusa_nvfp4_moe.so")
+    lib = ctypes.CDLL(so_path)
+    lib.musa_nvfp4_moe_forward.argtypes = [ctypes.c_uint64] * 12 + [ctypes.c_int] * 6
+    lib.musa_nvfp4_moe_forward.restype = ctypes.c_int
+    lib.musa_nvfp4_dequant_mat.argtypes = [
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_float,
+        ctypes.c_uint64,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    lib.musa_nvfp4_dequant_mat.restype = ctypes.c_int
+
+    tmp_pack = Path(tempfile.mkdtemp(prefix="xtn4_unit_"))
+    try:
+        packer.pack_layers(MODEL_DIR, tmp_pack, layers=[0, 1], drop_cache=False)
+        verified_n = packer.verify_packed_extents(MODEL_DIR, tmp_pack, sample_count=8)
+        assert verified_n == 8
+
+        E_ALL, H, I, topk = 256, 2048, 512, 8
+        rss0 = _proc_rss_mb()
+        cache = pager.Nvfp4PagedExpertCache(
+            layer_id=0,
+            pack_dir=tmp_pack,
+            num_slots=16,
+            device_index=0,
+            io_workers=4,
+            max_decode_m=16,
+            top_k=topk,
+        )
+        rss1 = _proc_rss_mb()
+        rss_delta = rss1 - rss0
+        print(f"  created L0 S=16 mapped cache ({cache.bank.total_bytes / (1<<20):.2f} MiB), RSS delta={rss_delta:.1f} MiB", flush=True)
+        assert rss_delta < 150.0, f"Paged cache RSS jump too large: {rss_delta:.1f} MiB"
+
+        # Load real weights ONLY for experts touched in this unit test (up to e=63) to compute reference.
+        ref_exps = {}
+        with safe_open(SHARD6_PATH, framework="pt", device="cpu") as f:
+            for e in range(64):
+                p = f"model.language_model.layers.0.mlp.experts.{e}"
+                gw = f.get_tensor(f"{p}.gate_proj.weight")
+                uw = f.get_tensor(f"{p}.up_proj.weight")
+                dw = f.get_tensor(f"{p}.down_proj.weight")
+                gs = f.get_tensor(f"{p}.gate_proj.weight_scale").view(torch.uint8)
+                us = f.get_tensor(f"{p}.up_proj.weight_scale").view(torch.uint8)
+                ds = f.get_tensor(f"{p}.down_proj.weight_scale").view(torch.uint8)
+                g_gs = f.get_tensor(f"{p}.gate_proj.weight_scale_2").float()
+                u_gs = f.get_tensor(f"{p}.up_proj.weight_scale_2").float()
+                d_gs = f.get_tensor(f"{p}.down_proj.weight_scale_2").float()
+                ref_exps[e] = (
+                    _dequant_nvfp4_cpu(gw, gs, g_gs),
+                    _dequant_nvfp4_cpu(uw, us, u_gs),
+                    _dequant_nvfp4_cpu(dw, ds, d_gs),
+                )
+
+        def ref_moe_subset(x_cpu, ids_cpu, wts_cpu):
+            y = torch.zeros_like(x_cpu, dtype=torch.float32)
+            for t in range(x_cpu.shape[0]):
+                xt = x_cpu[t].float()
+                for k in range(ids_cpu.shape[1]):
+                    e = int(ids_cpu[t, k].item())
+                    wg, wu, wd = ref_exps[e]
+                    g = torch.mv(wg, xt)
+                    u = torch.mv(wu, xt)
+                    a = F.silu(g) * u
+                    y[t] += float(wts_cpu[t, k].item()) * torch.mv(wd, a)
+            return y
+
+        dev = torch.device("musa:0")
+        cur_s = torch.musa.current_stream()
+        stream_ptr = int(getattr(cur_s, "musa_stream", getattr(cur_s, "cuda_stream", 0)))
+        state = {"act_buf": {}, "w13_scratch": {}, "w2_scratch": {}}
+
+        torch.manual_seed(42)
+        for M, e_pool in ((1, 8), (4, 14), (32, 48)):
+            x1 = torch.randn(M, H, device=dev, dtype=torch.bfloat16) * 0.4
+            x2 = torch.randn(M, H, device=dev, dtype=torch.bfloat16) * 0.6 - 0.15
+            if M == 32:
+                # Guarantee >= 48 unique experts (> 16 slots) to stress eviction & batched refill.
+                flat = torch.arange(M * topk, dtype=torch.int32) % e_pool
+                ids_cpu = flat.reshape(M, topk)
+            else:
+                ids_cpu = torch.stack([torch.arange(topk, dtype=torch.int32) + (r % max(1, e_pool - topk + 1)) for r in range(M)])
+            wts_cpu = F.softmax(torch.randn(M, topk), dim=-1).float()
+            ids_d = ids_cpu.to(dev)
+            wts_d = wts_cpu.to(dev)
+
+            o1 = cache.apply_musa_nvfp4(x1, ids_d, wts_d, lib, stream_ptr, state).cpu().float()
+            o2 = cache.apply_musa_nvfp4(x2, ids_d, wts_d, lib, stream_ptr, state).cpu().float()
+            torch.musa.synchronize()
+            assert not torch.allclose(o1, o2), f"Paged M={M} identical output for distinct inputs"
+            r1 = ref_moe_subset(x1.cpu(), ids_cpu, wts_cpu)
+            r2 = ref_moe_subset(x2.cpu(), ids_cpu, wts_cpu)
+            c1 = float(F.cosine_similarity(o1.flatten(), r1.flatten(), dim=0))
+            c2 = float(F.cosine_similarity(o2.flatten(), r2.flatten(), dim=0))
+            rel1 = float((o1 - r1).abs().max() / r1.abs().max().clamp(min=1e-6))
+            rel2 = float((o2 - r2).abs().max() / r2.abs().max().clamp(min=1e-6))
+            print(f"  Paged MoE M={M:2d} (pool={e_pool:2d}/16) PASS: cos=({c1:.6f},{c2:.6f}) rel=({rel1:.5f},{rel2:.5f})", flush=True)
+            assert c1 > 0.9999 and c2 > 0.9999 and rel1 < 0.02 and rel2 < 0.02
+
+        st_ev = cache.stats()
+        assert st_ev["evictions"] > 0 and st_ev["hits"] > 0, f"Expected evictions & hits, got {st_ev}"
+
+        # Predictive prefetch test on 4 guaranteed-uncached experts in [50..63]
+        uncached = [e for e in range(50, 64) if cache.lru.peek(e) is None][:4]
+        assert len(uncached) == 4
+        submitted = cache.prefetch_async(uncached, max_prefetch=4)
+        assert submitted == 4, f"Expected 4 prefetched experts, got {submitted}"
+        pf_before = cache.lru.prefetch_hits
+        miss_before = cache.lru.misses
+        ids_pf = torch.tensor([uncached + uncached], dtype=torch.int32, device=dev)
+        _ = cache.resolve_and_fetch(ids_pf)
+        assert cache.lru.misses == miss_before, "Prefetched experts caused unexpected demand misses"
+        assert cache.lru.prefetch_hits >= pf_before + 4, f"Expected prefetch_hits delta>=4: before={pf_before}, after={cache.lru.prefetch_hits}"
+
+        # MUSAGraph capture + dual-input replay over musaHostAllocMapped slot banks
+        ids_g = torch.tensor([[uncached[0], uncached[1], uncached[2], uncached[3], uncached[0], uncached[1], uncached[2], uncached[3]]], dtype=torch.int32, device=dev)
+        slot_ids_g = cache.resolve_and_fetch(ids_g)
+        wts_g = torch.full((1, topk), 1.0 / topk, device=dev, dtype=torch.float32)
+        x_in_g = torch.empty((1, H), device=dev, dtype=torch.bfloat16)
+        act_g = torch.empty((topk, I), device=dev, dtype=torch.float32)
+        out_g = torch.empty((1, H), device=dev, dtype=torch.bfloat16)
+
+        def _graph_fn():
+            cap_s = torch.musa.current_stream()
+            cap_ptr = int(getattr(cap_s, "musa_stream", getattr(cap_s, "cuda_stream", 0)))
+            rc = lib.musa_nvfp4_moe_forward(
+                cap_ptr,
+                x_in_g.data_ptr(),
+                cache.bank.w13.data_ptr(),
+                cache.bank.s13.data_ptr(),
+                cache.bank.gs13.data_ptr(),
+                cache.bank.w2.data_ptr(),
+                cache.bank.s2.data_ptr(),
+                cache.bank.gs2.data_ptr(),
+                slot_ids_g.data_ptr(),
+                wts_g.data_ptr(),
+                act_g.data_ptr(),
+                out_g.data_ptr(),
+                1,
+                H,
+                I,
+                topk,
+                0,
+                0,
+            )
+            assert rc == 0
+
+        gx1 = torch.randn(1, H, device=dev, dtype=torch.bfloat16) * 0.5
+        gx2 = torch.randn(1, H, device=dev, dtype=torch.bfloat16) * -0.7 + 0.2
+        x_in_g.copy_(gx1)
+        side = torch.musa.Stream()
+        side.wait_stream(torch.musa.current_stream())
+        with torch.musa.stream(side):
+            for _ in range(2):
+                _graph_fn()
+        torch.musa.current_stream().wait_stream(side)
+        torch.musa.synchronize()
+        eager_1 = out_g.cpu().clone()
+
+        graph = torch.musa.MUSAGraph()
+        with torch.musa.graph(graph):
+            _graph_fn()
+        torch.musa.synchronize()
+
+        x_in_g.copy_(gx1)
+        graph.replay()
+        torch.musa.synchronize()
+        rep_1 = out_g.cpu().clone()
+
+        x_in_g.copy_(gx2)
+        graph.replay()
+        torch.musa.synchronize()
+        rep_2 = out_g.cpu().clone()
+
+        g_err1 = float((rep_1.float() - eager_1.float()).abs().max().item())
+        assert not torch.equal(rep_1, rep_2), "MUSAGraph replay produced identical output on distinct inputs"
+        assert g_err1 == 0.0, f"MUSAGraph replay mismatch vs eager: {g_err1}"
+        print(f"  Mapped-bank MUSAGraph replay PASS: g_err1={g_err1:.1f}, differ=True, stats={cache.stats()}", flush=True)
+        del graph
+        cache.close()
+        cache.reader.close()
+    finally:
+        shutil.rmtree(tmp_pack, ignore_errors=True)
+
+
 def main():
     ma = _load_musa_arch()
     test_musa_arch_autodetect(ma)
     test_real_nvfp4_moe(ma)
     test_real_ple_gather(ma)
     test_modelopt_nvfp4_moe_method(ma)
+    test_nvfp4_extent_paging_and_prefetch(ma)
     print("\nALL_UNIT_TESTS_PASSED", flush=True)
 
 
