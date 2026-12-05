@@ -2913,15 +2913,32 @@ _HOT_TABLE_PLAN = None
 
 
 def _hot_table_plan() -> dict:
-    """Load the XTUP pin table once and split a global slot budget per layer.
+    """Load the balanced quota JSON (HOT_EXPERTS_PLAN_JSON) or XTUP pin table once.
 
     Falls back to an empty plan (uniform ``HOT_EXPERTS_PER_LAYER``, no seeds)
-    when no table is configured or the file is unusable, so a missing/stale
-    table degrades to the old behaviour instead of failing the server.
+    when no plan/table is configured or the file is unusable, so a missing/stale
+    file degrades to the old behaviour instead of failing the server.
     """
     global _HOT_TABLE_PLAN
     if _HOT_TABLE_PLAN is not None:
         return _HOT_TABLE_PLAN
+    plan_json = str(_env("HOT_EXPERTS_PLAN_JSON", "") or "")
+    if plan_json:
+        try:
+            try:
+                from sglang.srt.layers.moe.hot_expert_table import load_quota_plan
+            except ImportError:
+                from hot_expert_table import load_quota_plan
+
+            _HOT_TABLE_PLAN = load_quota_plan(plan_json)
+            print(
+                f"[qfnmx hot] loaded balanced quota plan {plan_json!r}: "
+                f"{len(_HOT_TABLE_PLAN)} layers, {sum(v[0] for v in _HOT_TABLE_PLAN.values())} slots",
+                flush=True,
+            )
+            return _HOT_TABLE_PLAN
+        except Exception as exc:  # noqa: BLE001 - never fail the server on a bad plan
+            print(f"[qfnmx hot] WARN: quota plan {plan_json!r} unusable: {type(exc).__name__}: {exc}")
     path = str(_env("HOT_EXPERTS_TABLE", "") or "")
     if not path:
         _HOT_TABLE_PLAN = {}
@@ -3056,6 +3073,71 @@ def _record_hot_stats(pool, T: int, K: int, n_hit: int):
         )
 
 
+_DECODE_MAILBOXES: dict = {}
+_DECODE_MAILBOX_FAILED = False
+
+
+def _get_decode_mailbox(H: int, K: int, max_t: int):
+    """Lazily initialize the MUSA lock-free ring mailbox when XTS_DECODE_MAILBOX=1."""
+    global _DECODE_MAILBOX_FAILED
+    if _DECODE_MAILBOX_FAILED or _env("XTS_DECODE_MAILBOX", "0") != "1":
+        return None
+    key = (int(H), int(K), int(max_t))
+    existing = _DECODE_MAILBOXES.get(key)
+    if existing is not None:
+        return existing
+    if hasattr(torch, "musa") and hasattr(torch.musa, "is_current_stream_capturing"):
+        try:
+            if torch.musa.is_current_stream_capturing():
+                return None
+        except Exception:
+            pass
+    try:
+        import ctypes
+
+        try:
+            from sglang.srt.layers.moe.musa_moe_mailbox import MusaMoeMailbox
+        except ImportError:
+            from musa_moe_mailbox import MusaMoeMailbox
+
+        mb = MusaMoeMailbox(num_slots=64, max_tokens=max_t, hidden_size=H, top_k=K)
+
+        def _mb_cpu_cb(layer_id, t_cb, k_cb, _n_miss, ids_p, wts_p, x_p, out_p, _user_ctx):
+            eng_l = _ENGINES.get(int(layer_id))
+            if eng_l is None:
+                return
+            eng_l.cpu_prefill(
+                int(t_cb),
+                int(k_cb),
+                int(ctypes.cast(ids_p, ctypes.c_void_p).value or 0),
+                int(ctypes.cast(wts_p, ctypes.c_void_p).value or 0),
+                int(ctypes.cast(x_p, ctypes.c_void_p).value or 0),
+                int(ctypes.cast(out_p, ctypes.c_void_p).value or 0),
+            )
+
+        mb.set_callback(_mb_cpu_cb)
+        _DECODE_MAILBOXES[key] = mb
+        print(
+            f"[qfnmx mailbox] initialized XTS_DECODE_MAILBOX=1 H={H} K={K} max_t={max_t}",
+            flush=True,
+        )
+        return mb
+    except Exception as exc:  # noqa: BLE001 - safe fallback to default eager-sync path
+        _DECODE_MAILBOX_FAILED = True
+        print(f"[qfnmx mailbox] WARN: disabled due to init failure: {type(exc).__name__}: {exc}", flush=True)
+        return None
+
+
+def _use_decode_mailbox_for(hidden_states: torch.Tensor) -> bool:
+    if _DECODE_MAILBOX_FAILED or _env("XTS_DECODE_MAILBOX", "0") != "1":
+        return False
+    H = int(hidden_states.shape[-1])
+    if H <= 0:
+        return False
+    T = int(hidden_states.numel()) // H
+    return 0 < T <= int(_env("HOT_EXPERTS_MAX_T", "32"))
+
+
 def _engine_decode(
     layer,
     hidden_states: torch.Tensor,
@@ -3100,6 +3182,84 @@ def _engine_decode(
         and _max_gpu_cfg != 0
         and not _cap_active
     )
+
+    _max_t_mb = int(_env("HOT_EXPERTS_MAX_T", "32"))
+    if (
+        _env("XTS_DECODE_MAILBOX", "0") == "1"
+        and T <= _max_t_mb
+        and not _cap_active
+        and _env("ENG_VERIFY", "0") != "1"
+    ):
+        _mb = _get_decode_mailbox(H, K, _max_t_mb)
+        if _mb is not None:
+            x_c = x if (x.is_contiguous() and x.dtype == torch.bfloat16) else x.to(torch.bfloat16).contiguous()
+            dst_dtype = hidden_states.dtype if hidden_states.dtype in (torch.bfloat16, torch.float32) else torch.bfloat16
+            if out is not None and out.is_contiguous() and out.dtype == dst_dtype:
+                dst = out.reshape(T, H)
+            else:
+                dst = torch.empty((T, H), dtype=dst_dtype, device=device)
+            slot_idx = int(layer_id) % _mb.num_slots
+            if _use_v3:
+                from sglang.srt.layers.moe.hot_expert_pool import (
+                    split_hot_cold_and_d2h,
+                    launch_gpu_hot_experts_direct,
+                )
+
+                st, _p, _blk, wts_flat = split_hot_cold_and_d2h(
+                    pool,
+                    x_c,
+                    topk_output.topk_ids,
+                    topk_output.topk_weights,
+                    T,
+                    K,
+                    b["ids"],
+                    b["wts"],
+                    b["x"],
+                    max_gpu=_max_gpu_cfg,
+                    do_d2h=False,
+                )
+                _mb.submit(
+                    slot_idx,
+                    int(layer_id),
+                    x_c,
+                    st["cpu_ids_gpu"][:_p].reshape(T, K),
+                    st["cpu_wts_gpu"][:_p].reshape(T, K),
+                    st["counts_gpu"][:2],
+                )
+                shared_out = shared_fn(hidden_states) if shared_fn is not None else None
+                _lim = 10.0 if _env("SWIGLU_CLAMP", "1") == "1" else 0.0
+                out_gpu_res = launch_gpu_hot_experts_direct(
+                    pool, st, x_c, wts_flat, T, K, swiglu_limit=_lim
+                )
+            else:
+                ids_i32 = topk_output.topk_ids.reshape(T, K)
+                if ids_i32.dtype != torch.int32 or not ids_i32.is_contiguous():
+                    ids_i32 = ids_i32.to(torch.int32).contiguous()
+                wts_f32 = topk_output.topk_weights.reshape(T, K)
+                if wts_f32.dtype != torch.float32 or not wts_f32.is_contiguous():
+                    wts_f32 = wts_f32.to(torch.float32).contiguous()
+                _mb.submit(slot_idx, int(layer_id), x_c, ids_i32, wts_f32, None)
+                shared_out = shared_fn(hidden_states) if shared_fn is not None else None
+                out_gpu_res = None
+
+            shared_flat = None
+            if shared_out is not None:
+                shared_flat = shared_out.reshape(T, H)
+                if shared_flat.dtype != torch.bfloat16 or not shared_flat.is_contiguous():
+                    shared_flat = shared_flat.to(torch.bfloat16).contiguous()
+            _mb.wait_and_merge(
+                slot_idx,
+                T,
+                H,
+                dst,
+                hot_gpu_f32=out_gpu_res,
+                shared_bf16=shared_flat,
+            )
+            if out is not None:
+                if dst.data_ptr() != out.data_ptr():
+                    out.reshape(T, H).copy_(dst.to(out.dtype))
+                return out
+            return dst.reshape(hidden_states.shape)
 
     out_gpu_res = None
     hot_done_ev = None
@@ -3436,6 +3596,8 @@ def cpu_moe_forward(layer, hidden_states: torch.Tensor, topk_output):
     _draft_out = _maybe_draft_gpu_moe(layer, hidden_states, topk_output)
     if _draft_out is not None:
         return _draft_out
+    if _use_decode_mailbox_for(hidden_states):
+        return _cpu_moe_forward_body(layer, hidden_states, topk_output)
     if not _GRAPH_BREAK_INIT:
         _GRAPH_BREAK_INIT = True
         _GRAPH_BREAK_MOE = _make_graph_break_moe()
@@ -3487,6 +3649,13 @@ def cpu_moe_forward_with_shared(layer, moe_obj, hidden_states: torch.Tensor, top
     )
     if _draft_out is not None:
         return _draft_out
+    if _use_decode_mailbox_for(hidden_states):
+        return _cpu_moe_forward_body(
+            layer,
+            hidden_states,
+            topk_output,
+            shared_fn=lambda hs: moe_obj._forward_shared_experts(hs, None),
+        )
     if not _GRAPH_BREAK_SHARED_INIT:
         _GRAPH_BREAK_SHARED_INIT = True
         _GRAPH_BREAK_MOE_SHARED = _make_graph_break_moe_shared()

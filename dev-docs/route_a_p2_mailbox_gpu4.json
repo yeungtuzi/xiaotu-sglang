@@ -1,0 +1,109 @@
+{
+  "meta": {
+    "timestamp": "2026-12-05T11:48:08+0800",
+    "device_name": "MTT S5000",
+    "capability": "3.1",
+    "torch_version": "2.11.0.post2+musa5.2.0",
+    "budget_s": 1.5,
+    "total_runtime_s": 5.9
+  },
+  "test1_coherence_200replay": [
+    {
+      "bs": 1,
+      "replays": 200,
+      "differ": true,
+      "eager_max_abs_err": 7.6e-05,
+      "graph_200replay_max_abs_err": 7.6e-05,
+      "stats": {
+        "submitted_cmds": 8000,
+        "completed_cmds": 8000,
+        "skipped_zero_miss_cmds": 0,
+        "timeout_errors": 0,
+        "worker_state": 1,
+        "last_error": 0
+      }
+    },
+    {
+      "bs": 4,
+      "replays": 200,
+      "differ": true,
+      "eager_max_abs_err": 0.000107,
+      "graph_200replay_max_abs_err": 0.000107,
+      "stats": {
+        "submitted_cmds": 8000,
+        "completed_cmds": 8000,
+        "skipped_zero_miss_cmds": 0,
+        "timeout_errors": 0,
+        "worker_state": 1,
+        "last_error": 0
+      }
+    }
+  ],
+  "test2_zero_miss_fastpath": {
+    "bs": 4,
+    "replays": 11,
+    "delta_skipped_zero_miss_cmds": 220,
+    "delta_completed_cmds": 220,
+    "differ": true,
+    "max_abs_err": 0.0,
+    "timeout_errors": 0
+  },
+  "test3_latency_comparison": [
+    {
+      "bs": 1,
+      "baseline_mode_a_stream_sync_ms": 6.253,
+      "baseline_mode_b_event_overlap_ms": 4.149,
+      "mailbox_graph_batch_ms": 2.267,
+      "mailbox_graph_sync_ms": 2.528,
+      "mailbox_graph_gpu_event_ms": 2.45,
+      "mailbox_graph_gpu_p99_ms": 2.545,
+      "speedup_vs_mode_a": 2.47,
+      "speedup_vs_mode_b": 1.64,
+      "saved_vs_mode_a_ms": 3.725,
+      "saved_vs_mode_b_ms": 1.621,
+      "overlap_probe": {
+        "gpu_heavy_only_ms": 3.245,
+        "cpu_sim_150us_x40_ms": 6.0,
+        "mailbox_overlap_sync_ms": 7.13,
+        "mailbox_overlap_gpu_ms": 7.056,
+        "serialized_sum_ms": 9.245,
+        "overlap_ratio_vs_serial": 1.3
+      },
+      "iters": {
+        "mode_a": 50,
+        "mode_b": 50,
+        "mb_batch": 60,
+        "mb_event": 50
+      },
+      "timeout_errors": 0
+    },
+    {
+      "bs": 4,
+      "baseline_mode_a_stream_sync_ms": 6.157,
+      "baseline_mode_b_event_overlap_ms": 4.227,
+      "mailbox_graph_batch_ms": 2.562,
+      "mailbox_graph_sync_ms": 2.779,
+      "mailbox_graph_gpu_event_ms": 2.71,
+      "mailbox_graph_gpu_p99_ms": 2.727,
+      "speedup_vs_mode_a": 2.22,
+      "speedup_vs_mode_b": 1.52,
+      "saved_vs_mode_a_ms": 3.378,
+      "saved_vs_mode_b_ms": 1.448,
+      "overlap_probe": {
+        "gpu_heavy_only_ms": 3.24,
+        "cpu_sim_150us_x40_ms": 6.0,
+        "mailbox_overlap_sync_ms": 7.365,
+        "mailbox_overlap_gpu_ms": 7.298,
+        "serialized_sum_ms": 9.24,
+        "overlap_ratio_vs_serial": 1.25
+      },
+      "iters": {
+        "mode_a": 50,
+        "mode_b": 50,
+        "mb_batch": 60,
+        "mb_event": 50
+      },
+      "timeout_errors": 0
+    }
+  ]
+}
