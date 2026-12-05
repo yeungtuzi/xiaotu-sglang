@@ -1,0 +1,128 @@
+{
+  "hardware": "S5000 GPU 4 (MTHREADS_VISIBLE_DEVICES=4, MUSA_VISIBLE_DEVICES=0, NUMA 1)",
+  "model": "/data/models/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "budget_slots": 1280,
+  "offline_planner_route_multi": {
+    "records": 19080,
+    "layers": 40,
+    "balanced_step_us": 5253.39,
+    "uniform_step_us": 5319.21,
+    "greedy_freq_step_us": 5320.94,
+    "hit_rate_pct": 57.8,
+    "avg_imbalance_us": 22.01
+  },
+  "runs": {
+    "runA_base": {
+      "tag": "runA_base",
+      "warm_dt_s": 0.85,
+      "warm_tokens": 8,
+      "warm_text": " Paris. The population is 2.",
+      "bs1_tps_rounds": [
+        17.856,
+        17.984,
+        17.38
+      ],
+      "bs1_ms_tok_rounds": [
+        56.004,
+        55.605,
+        57.538
+      ],
+      "bs1_median_tps": 17.856,
+      "bs1_median_ms_tok": 56.004,
+      "bs1_r0_text": " fetch, decode, rename, dispatch, issue, execute, writeback, retire. Include the role of the reorder buffer (ROB), reservation stations (RS), register renaming, and how precise exceptions are maintained. Also explain how memory disambiguation and speculative execution are handled, and how branch prediction interacts with the",
+      "bs1_r0_sha1": "3404d78a2a63f641",
+      "bs4_agg_tps_rounds": [
+        43.818,
+        44.482,
+        43.359
+      ],
+      "bs4_median_agg_tps": 43.818,
+      "bs4_r0_req0_text": " (1) instruction fetch, (2) decode, (3) register renaming, (4) dispatch, (5) issue, (6) execute, (7) memory access, (8) writeback, and (9) commit. Also explain how the reorder buffer (ROB) and reservation",
+      "bs4_r0_req0_sha1": "f4725b7eec6debb5"
+    },
+    "runB_mb": {
+      "tag": "runB_mb",
+      "warm_dt_s": 1.198,
+      "warm_tokens": 8,
+      "warm_text": " Paris. The population is 2.",
+      "bs1_tps_rounds": [
+        12.498,
+        12.709,
+        12.714
+      ],
+      "bs1_ms_tok_rounds": [
+        80.014,
+        78.686,
+        78.654
+      ],
+      "bs1_median_tps": 12.709,
+      "bs1_median_ms_tok": 78.686,
+      "bs1_r0_text": " fetch, decode, rename, dispatch, issue, execute, writeback, retire. Include the role of the reorder buffer (ROB), reservation stations (RS), register renaming, and how precise exceptions are maintained. Also explain how memory disambiguation and speculative execution are handled, and how branch prediction interacts with the",
+      "bs1_r0_sha1": "3404d78a2a63f641",
+      "bs4_agg_tps_rounds": [
+        31.204,
+        32.566,
+        32.476
+      ],
+      "bs4_median_agg_tps": 32.476,
+      "bs4_r0_req0_text": " (1) instruction fetch, (2) decode, (3) register renaming, (4) dispatch, (5) issue, (6) execute, (7) memory access, (8) writeback, and (9) commit. Also explain how the reorder buffer (ROB) and reservation",
+      "bs4_r0_req0_sha1": "f4725b7eec6debb5"
+    },
+    "runC_dp": {
+      "tag": "runC_dp",
+      "warm_dt_s": 0.845,
+      "warm_tokens": 8,
+      "warm_text": " Paris. The population is 2.",
+      "bs1_tps_rounds": [
+        18.135,
+        17.959,
+        17.896
+      ],
+      "bs1_ms_tok_rounds": [
+        55.141,
+        55.682,
+        55.879
+      ],
+      "bs1_median_tps": 17.959,
+      "bs1_median_ms_tok": 55.682,
+      "bs1_r0_text": " fetch, decode, rename, dispatch, issue, execute, writeback, retire. Include the role of the reorder buffer (ROB), reservation stations (RS), register renaming, and precise exceptions. Also explain how branch prediction and speculative execution interact with retirement, and how memory disambiguation and load/store queues work",
+      "bs1_r0_sha1": "efe7a6dcb0cfe1da",
+      "bs4_agg_tps_rounds": [
+        42.826,
+        45.851,
+        44.462
+      ],
+      "bs4_median_agg_tps": 44.462,
+      "bs4_r0_req0_text": " (1) instruction fetch, (2) decode, (3) register renaming, (4) dispatch, (5) issue, (6) execute, (7) memory access, (8) write-back, (9) commit. Also explain how the reorder buffer (ROB) and reservation stations",
+      "bs4_r0_req0_sha1": "c1ca3b192cf37e2a"
+    },
+    "runD_peak_dspark": {
+      "tag": "runD_peak_dspark",
+      "warm_dt_s": 0.803,
+      "warm_tokens": 8,
+      "warm_text": " Paris. The population is 2.",
+      "bs1_tps_rounds": [
+        20.541,
+        20.381,
+        20.548
+      ],
+      "bs1_ms_tok_rounds": [
+        48.683,
+        49.065,
+        48.666
+      ],
+      "bs1_median_tps": 20.541,
+      "bs1_median_ms_tok": 48.683,
+      "bs1_r0_text": " fetch, decode, rename, dispatch, issue, execute, writeback, retire. Include the role of the reorder buffer (ROB), reservation stations, register renaming, and precise exceptions. Also explain how speculative execution and branch prediction interact with these mechanisms, and how memory ordering is preserved. Provide concrete examples and",
+      "bs1_r0_sha1": "2a7e54b077836c4b",
+      "bs4_agg_tps_rounds": [
+        33.683,
+        33.6,
+        39.124
+      ],
+      "bs4_median_agg_tps": 33.683,
+      "bs4_r0_req0_text": " (1) instruction fetch, (2) instruction decode, (3) instruction issue, (4) instruction execution, (5) instruction commit. Also explain the key hardware components involved in each stage and how they interact to maintain correctness and performance. (30 points)",
+      "bs4_r0_req0_sha1": "94b955e387c87c01"
+    }
+  }
+}

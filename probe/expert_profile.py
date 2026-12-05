@@ -316,6 +316,18 @@ def main() -> int:
                          "dump tags records with the engine pointer and this maps the "
                          "discovery order back to real model layer ids")
     ap.add_argument("--layers", type=int, default=40)
+    ap.add_argument("--plan-balanced", default="",
+                    help="write balanced hot-slot JSON quota plan minimizing sum_l max(T_gpu, T_cpu)")
+    ap.add_argument("--budget", type=int, default=0,
+                    help="global hot-expert slot budget for --plan-balanced (default: layers * 16)")
+    ap.add_argument("--min-slots", type=int, default=1)
+    ap.add_argument("--max-slots-per-layer", type=int, default=0,
+                    help="optional per-layer slot cap for --plan-balanced (0 = unlimited)")
+    ap.add_argument("--top-k", type=int, default=6)
+    ap.add_argument("--t-gpu-base", type=float, default=40.0)
+    ap.add_argument("--t-gpu-per-expert", type=float, default=20.0)
+    ap.add_argument("--t-cpu-base", type=float, default=30.0)
+    ap.add_argument("--t-cpu-per-expert", type=float, default=40.0)
     args = ap.parse_args()
 
     if args.selftest:
@@ -340,6 +352,69 @@ def main() -> int:
         if _map:
             print(f"layer map applied: {len(_map)} entries from {args.map_log}")
         print(f"\nwrote {n} entries to {args.emit_table}")
+    if args.plan_balanced:
+        from pathlib import Path
+
+        tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from hot_expert_table import LayerCostModel, allocate_slots_balanced, save_quota_plan
+
+        _map = read_layer_map(args.map_log) if args.map_log else None
+        per_layer_counts = {l: collections.Counter() for l in range(args.layers)}
+        for l, _, ids in recs:
+            lid = int(_map.get(l, l)) if _map else int(l)
+            if 0 <= lid < args.layers:
+                per_layer_counts[lid].update(ids)
+        budget = args.budget if args.budget > 0 else args.layers * 16
+        max_per_layer = args.max_slots_per_layer if args.max_slots_per_layer > 0 else None
+        cost_model = LayerCostModel(
+            top_k=args.top_k,
+            t_gpu_base_us=args.t_gpu_base,
+            t_gpu_per_expert_us=args.t_gpu_per_expert,
+            t_cpu_base_us=args.t_cpu_base,
+            t_cpu_per_expert_us=args.t_cpu_per_expert,
+        )
+        alloc, summary = allocate_slots_balanced(
+            per_layer_counts,
+            args.layers,
+            budget,
+            cost_model=cost_model,
+            min_slots=args.min_slots,
+            max_slots_per_layer=max_per_layer,
+        )
+        seeds = {
+            l: [
+                e
+                for e, _ in sorted(
+                    per_layer_counts.get(l, {}).items(), key=lambda kv: (-kv[1], kv[0])
+                )[: alloc.get(l, 0)]
+            ]
+            for l in range(args.layers)
+        }
+        save_quota_plan(
+            args.plan_balanced,
+            alloc,
+            seeds,
+            meta={"source": args.dump, "summary": summary},
+        )
+        b = summary["balanced"]
+        u = summary["uniform"]
+        g = summary["greedy_freq"]
+        print(f"\n[balanced planner] budget={budget} used={summary['total_slots_used']}")
+        print(
+            f"  balanced   : step={b['step_us']:.2f} us  hit={b['hit_rate']*100:.1f}%  "
+            f"avg_imbal={b['avg_imbalance_us']:.2f} us"
+        )
+        print(
+            f"  uniform    : step={u['step_us']:.2f} us  hit={u['hit_rate']*100:.1f}%  "
+            f"(balanced {summary['speedup_vs_uniform']:.2f}x faster)"
+        )
+        print(
+            f"  greedy_freq: step={g['step_us']:.2f} us  hit={g['hit_rate']*100:.1f}%  "
+            f"(balanced {summary['speedup_vs_greedy']:.2f}x faster)"
+        )
+        print(f"wrote balanced quota plan to {args.plan_balanced}")
     return 0
 
 

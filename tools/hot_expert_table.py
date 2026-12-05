@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import argparse
 import collections
+from dataclasses import asdict, dataclass
 import heapq
+import json
 import os
 import struct
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -214,6 +216,261 @@ def plan_from_table(
         if alloc[layer] > 0 and layer in num_experts_by_layer
     }
     return alloc, seeds
+
+
+@dataclass(frozen=True)
+class LayerCostModel:
+    """Empirical per-layer GPU hot vs CPU cold MoE execution cost model."""
+
+    top_k: int = 6
+    t_gpu_base_us: float = 40.0
+    t_gpu_per_expert_us: float = 20.0
+    t_cpu_base_us: float = 30.0
+    t_cpu_per_expert_us: float = 40.0
+
+
+def layer_step_cost_us(hit_rate: float, model: LayerCostModel) -> Tuple[float, float, float]:
+    """Return `(t_gpu_us, t_cpu_us, max(t_gpu_us, t_cpu_us))` for a given layer hit rate."""
+    hr = max(0.0, min(1.0, float(hit_rate)))
+    gpu_experts = hr * float(model.top_k)
+    cpu_experts = (1.0 - hr) * float(model.top_k)
+    t_gpu = (
+        model.t_gpu_base_us + gpu_experts * model.t_gpu_per_expert_us
+        if gpu_experts > 1e-9
+        else 0.0
+    )
+    t_cpu = (
+        model.t_cpu_base_us + cpu_experts * model.t_cpu_per_expert_us
+        if cpu_experts > 1e-9
+        else 0.0
+    )
+    return t_gpu, t_cpu, max(t_gpu, t_cpu)
+
+
+def _evaluate_alloc_cost(
+    per_layer_counts: Dict[int, Dict[int, int]],
+    alloc: Dict[int, int],
+    n_layers: int,
+    model: LayerCostModel,
+) -> Tuple[float, float, float]:
+    """Compute `(total_step_us, weighted_hit_rate, avg_abs_imbalance_us)` for an allocation."""
+    sorted_counts = {
+        l: sorted(per_layer_counts.get(l, {}).values(), reverse=True)
+        for l in range(n_layers)
+    }
+    total_step_us = 0.0
+    hit_num = 0.0
+    hit_den = 0.0
+    imbal_sum = 0.0
+    for l in range(n_layers):
+        sc = sorted_counts[l]
+        tot = float(sum(sc))
+        s = max(0, min(int(alloc.get(l, 0)), len(sc)))
+        hits = float(sum(sc[:s]))
+        hr = (hits / tot) if tot > 0 else 0.0
+        tg, tc, tmax = layer_step_cost_us(hr, model)
+        total_step_us += tmax
+        imbal_sum += abs(tg - tc)
+        hit_num += hits
+        hit_den += tot
+    return (
+        total_step_us,
+        (hit_num / hit_den) if hit_den > 0 else 0.0,
+        imbal_sum / max(1, n_layers),
+    )
+
+
+def allocate_slots_balanced(
+    per_layer_counts: Dict[int, Dict[int, int]],
+    n_layers: int,
+    total_slots: int,
+    *,
+    cost_model: Optional[LayerCostModel] = None,
+    min_slots: int = 0,
+    max_slots_per_layer: Optional[int] = None,
+) -> Tuple[Dict[int, int], dict]:
+    """Allocate hot-expert slots across layers minimizing sum_l max(T_gpu(l), T_cpu(l)).
+
+    Uses exact 1D dynamic programming over layers with pruning at each layer's local
+    equilibrium optimum `argmin_s max(T_gpu, T_cpu)`.
+    """
+    model = cost_model or LayerCostModel()
+    if n_layers <= 0 or total_slots <= 0:
+        empty_alloc = {l: 0 for l in range(max(0, n_layers))}
+        tot_us, hr, imb = _evaluate_alloc_cost(per_layer_counts, empty_alloc, max(0, n_layers), model)
+        return empty_alloc, {
+            "total_slots_requested": int(total_slots),
+            "total_slots_used": 0,
+            "balanced": {"step_us": round(tot_us, 2), "hit_rate": round(hr, 6), "avg_imbalance_us": round(imb, 2)},
+            "uniform": {"step_us": round(tot_us, 2), "hit_rate": round(hr, 6), "avg_imbalance_us": round(imb, 2)},
+            "greedy_freq": {"step_us": round(tot_us, 2), "hit_rate": round(hr, 6), "avg_imbalance_us": round(imb, 2)},
+        }
+
+    caps: Dict[int, int] = {}
+    prefix_hits: Dict[int, List[float]] = {}
+    totals: Dict[int, float] = {}
+    for l in range(n_layers):
+        sc = sorted(per_layer_counts.get(l, {}).values(), reverse=True)
+        cap = len(sc)
+        if max_slots_per_layer is not None:
+            cap = min(cap, int(max_slots_per_layer))
+        caps[l] = cap
+        pref = [0.0]
+        acc = 0.0
+        for v in sc[:cap]:
+            acc += float(v)
+            pref.append(acc)
+        prefix_hits[l] = pref
+        totals[l] = float(sum(sc))
+
+    eff_min = max(0, int(min_slots))
+    if eff_min * n_layers > total_slots:
+        eff_min = total_slots // n_layers
+
+    lo_slots = {l: min(eff_min, caps[l]) for l in range(n_layers)}
+    rem_budget = max(0, int(total_slots) - sum(lo_slots.values()))
+
+    # Coarsen step only for very large budgets to keep DP runtime bounded.
+    step = 1 if rem_budget <= 4096 else max(1, rem_budget // 2048)
+    cap_units = rem_budget // step
+
+    # Build pruned (delta_units, cost) options per layer up to argmin_s cost(l, s).
+    options: List[List[Tuple[int, float]]] = []
+    for l in range(n_layers):
+        lo = lo_slots[l]
+        cap = caps[l]
+        tot = totals[l]
+        pref = prefix_hits[l]
+        best_cost = float("inf")
+        best_s = lo
+        raw_costs: List[Tuple[int, float]] = []
+        for s in range(lo, cap + 1):
+            hr = (pref[s] / tot) if tot > 0 else 0.0
+            c = layer_step_cost_us(hr, model)[2]
+            raw_costs.append((s, c))
+            if c + 1e-9 < best_cost:
+                best_cost = c
+                best_s = s
+        layer_opts: List[Tuple[int, float]] = []
+        last_c = float("inf")
+        max_u = min(cap_units, (cap - lo) // step)
+        target_best_u = (best_s - lo + step - 1) // step
+        limit_u = min(max_u, target_best_u)
+        for u in range(limit_u + 1):
+            s_grid = lo + u * step
+            c_grid = raw_costs[s_grid - lo][1]
+            if u == 0 or c_grid + 1e-9 < last_c:
+                layer_opts.append((u, c_grid))
+                last_c = c_grid
+        if not layer_opts:
+            layer_opts = [(0, raw_costs[0][1])]
+        options.append(layer_opts)
+
+    INF = float("inf")
+    dp = [INF] * (cap_units + 1)
+    dp[0] = 0.0
+    backtrack: List[List[int]] = []
+    cur_max = 0
+
+    for l in range(n_layers):
+        opts = options[l]
+        max_add = max(u for u, _ in opts)
+        next_max = min(cap_units, cur_max + max_add)
+        ndp = [INF] * (cap_units + 1)
+        choice = [0] * (next_max + 1)
+        for u, cost_u in opts:
+            limit = min(cur_max, cap_units - u)
+            for prev_b in range(limit + 1):
+                base_val = dp[prev_b]
+                if base_val >= INF:
+                    continue
+                nb = prev_b + u
+                cand = base_val + cost_u
+                if cand < ndp[nb]:
+                    ndp[nb] = cand
+                    choice[nb] = u
+        dp = ndp
+        cur_max = next_max
+        backtrack.append(choice)
+
+    # Pick minimum cost within <= cap_units (using more slots only if strictly better or tied)
+    best_u = min(range(cur_max + 1), key=lambda u: (dp[u], u))
+    alloc = dict(lo_slots)
+    rem_u = best_u
+    for l in range(n_layers - 1, -1, -1):
+        chosen_u = backtrack[l][rem_u]
+        alloc[l] += chosen_u * step
+        rem_u -= chosen_u
+
+    # Compare against uniform and greedy-frequency baselines on the same budget & caps
+    ranking = {
+        l: [e for e, _ in sorted(per_layer_counts.get(l, {}).items(), key=lambda kv: (-kv[1], kv[0]))[: caps[l]]]
+        for l in range(n_layers)
+    }
+    global_pairs = sorted(
+        ((c, l, e) for l in range(n_layers) for e, c in per_layer_counts.get(l, {}).items() if e in set(ranking[l])),
+        key=lambda item: (-item[0], item[1], item[2]),
+    )
+    priority = [(l, e) for _, l, e in global_pairs]
+    uniform_alloc = allocate_slots(ranking, n_layers, total_slots, min_slots=eff_min, priority=None)
+    greedy_alloc = allocate_slots(ranking, n_layers, total_slots, min_slots=eff_min, priority=priority)
+
+    bal_us, bal_hr, bal_imb = _evaluate_alloc_cost(per_layer_counts, alloc, n_layers, model)
+    uni_us, uni_hr, uni_imb = _evaluate_alloc_cost(per_layer_counts, uniform_alloc, n_layers, model)
+    grd_us, grd_hr, grd_imb = _evaluate_alloc_cost(per_layer_counts, greedy_alloc, n_layers, model)
+
+    summary = {
+        "total_slots_requested": int(total_slots),
+        "total_slots_used": int(sum(alloc.values())),
+        "cost_model": asdict(model),
+        "balanced": {"step_us": round(bal_us, 2), "hit_rate": round(bal_hr, 6), "avg_imbalance_us": round(bal_imb, 2)},
+        "uniform": {"step_us": round(uni_us, 2), "hit_rate": round(uni_hr, 6), "avg_imbalance_us": round(uni_imb, 2)},
+        "greedy_freq": {"step_us": round(grd_us, 2), "hit_rate": round(grd_hr, 6), "avg_imbalance_us": round(grd_imb, 2)},
+        "speedup_vs_uniform": round(uni_us / max(1e-9, bal_us), 4),
+        "speedup_vs_greedy": round(grd_us / max(1e-9, bal_us), 4),
+    }
+    return alloc, summary
+
+
+def save_quota_plan(
+    out_path: str,
+    alloc: Dict[int, int],
+    seeds: Dict[int, List[int]],
+    meta: Optional[dict] = None,
+) -> None:
+    """Persist per-layer slot quotas & expert seeds to a JSON sidecar plan."""
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    payload = {
+        "version": 1,
+        "n_layers": len(alloc),
+        "layers": {
+            str(int(l)): {
+                "slots": int(alloc[l]),
+                "seed": [int(e) for e in seeds.get(l, [])[: int(alloc[l])]],
+            }
+            for l in sorted(alloc)
+        },
+        "meta": meta or {},
+    }
+    tmp = out_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, out_path)
+
+
+def load_quota_plan(path: str) -> Dict[int, Tuple[int, List[int]]]:
+    """Load a balanced quota JSON sidecar into `{layer_id: (num_slots, seed_experts)}`."""
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("layers"), dict):
+        raise ValueError(f"{path}: invalid balanced quota plan schema")
+    plan: Dict[int, Tuple[int, List[int]]] = {}
+    for k, entry in data["layers"].items():
+        lid = int(k)
+        slots = int(entry["slots"])
+        seed = [int(e) for e in entry.get("seed", [])][:slots]
+        plan[lid] = (slots, seed)
+    return plan
 
 
 def read_capture_bin(

@@ -1108,8 +1108,10 @@ def split_hot_cold_and_d2h(
     wts_cpu: torch.Tensor,
     x_cpu: torch.Tensor,
     max_gpu: int = -1,
+    *,
+    do_d2h: bool = True,
 ) -> Tuple[dict, int, int, torch.Tensor]:
-    """GPU split + async D2H of cold ids/wts, inputs, and hit/miss counts.
+    """GPU split + optional async D2H of cold ids/wts, inputs, and hit/miss counts.
 
     ``max_gpu < 0`` means unlimited GPU hits; ``max_gpu > 0`` caps resident GPU hits
     to at most ``max_gpu`` pairs (sending overflow to concurrent CPU MoE);
@@ -1137,10 +1139,11 @@ def split_hot_cold_and_d2h(
         block,
         num_warps=4 if block >= 64 else 1,
     )
-    ids_cpu.reshape(-1)[:P].copy_(st["cpu_ids_gpu"][:P], non_blocking=True)
-    wts_cpu.reshape(-1)[:P].copy_(st["cpu_wts_gpu"][:P], non_blocking=True)
-    x_cpu.view(torch.bfloat16).reshape(T, -1).copy_(x, non_blocking=True)
-    st["counts_cpu"].copy_(st["counts_gpu"][:2], non_blocking=True)
+    if do_d2h:
+        ids_cpu.reshape(-1)[:P].copy_(st["cpu_ids_gpu"][:P], non_blocking=True)
+        wts_cpu.reshape(-1)[:P].copy_(st["cpu_wts_gpu"][:P], non_blocking=True)
+        x_cpu.view(torch.bfloat16).reshape(T, -1).copy_(x, non_blocking=True)
+        st["counts_cpu"].copy_(st["counts_gpu"][:2], non_blocking=True)
     return st, P, block, wts_flat
 
 
