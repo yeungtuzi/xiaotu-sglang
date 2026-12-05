@@ -1749,6 +1749,83 @@ PATCHES: list[PatchEntry] = [
             "    ] = True\n"
         ),
     ),
+    # Patch 40: trusted-llm-service origin response-signing flags (serving ns).
+    # Adds five CLI-derivable fields to the existing `serving` namespace so no
+    # new namespace file / _INPUT_NAMESPACES / runtime_context get_serving() patch
+    # is needed. Flags off => byte-identical regression path.
+    PatchEntry(
+        name="serving_llm_signing_fields",
+        rel_path="srt/arg_groups/fields/serving.py",
+        marker="XTS_A100_LLM_SIGNING_FIELDS",
+        old=(
+            "    enable_cache_report: A[\n"
+            "        bool,\n"
+            '        "Return number of cached tokens in usage.prompt_tokens_details for each openai request.",\n'
+            "    ] = False\n"
+        ),
+        new=(
+            "    enable_cache_report: A[\n"
+            "        bool,\n"
+            '        "Return number of cached tokens in usage.prompt_tokens_details for each openai request.",\n'
+            "    ] = False\n"
+            "    # XTS_A100_LLM_SIGNING_FIELDS: trusted-llm-service origin response signing.\n"
+            "    # The signature rides only on the X-LLM-Signature header; body untouched.\n"
+            "    enable_response_signing: A[\n"
+            "        bool,\n"
+            '        "Enable Ed25519 response signing for non-streaming OpenAI chat completions. The signature is delivered only via the X-LLM-Signature response header (the body is never modified). Requires --signing-key.",\n'
+            "    ] = False\n"
+            "    signing_key: A[\n"
+            "        Optional[str],\n"
+            '        "Path to the Ed25519 private key (PKCS#8 PEM) used to sign responses. Required when --enable-response-signing is set.",\n'
+            "    ] = None\n"
+            "    signing_cert: A[\n"
+            "        Optional[str],\n"
+            '        "Optional path to the deployment public key / certificate (SPKI PEM) for registry publication. Not required for signing.",\n'
+            "    ] = None\n"
+            "    signing_deployment_id: A[\n"
+            "        Optional[str],\n"
+            '        "Deployment identifier embedded in every origin envelope (registry key binding).",\n'
+            "    ] = None\n"
+            "    signing_model_id: A[\n"
+            "        Optional[str],\n"
+            '        "Model identifier embedded in the origin envelope; defaults to the served model when omitted.",\n'
+            "    ] = None\n"
+        ),
+    ),
+    # Patch 41: sign non-streaming chat completions at the origin. The glue lives
+    # in llm_signing_hook.py (synced separately); this patch is a one-line call so
+    # signing failures degrade to an unsigned response and never break the path.
+    PatchEntry(
+        name="serving_chat_llm_signing_inject",
+        rel_path="srt/entrypoints/openai/serving_chat.py",
+        marker="XTS_A100_LLM_SIGNING_INJECT",
+        old=(
+            "        response = self._build_chat_response(\n"
+            "            request,\n"
+            "            ret,\n"
+            "            int(time.time()),\n"
+            "        )\n"
+            "\n"
+            "        return response\n"
+        ),
+        new=(
+            "        response = self._build_chat_response(\n"
+            "            request,\n"
+            "            ret,\n"
+            "            int(time.time()),\n"
+            "        )\n"
+            "\n"
+            "        # XTS_A100_LLM_SIGNING_INJECT: trusted-llm-service origin response signing.\n"
+            "        from sglang.srt.entrypoints.openai.llm_signing_hook import (\n"
+            "            sign_non_streaming_chat_response,\n"
+            "        )\n"
+            "\n"
+            "        response = await sign_non_streaming_chat_response(\n"
+            "            response, request, raw_request\n"
+            "        )\n"
+            "        return response\n"
+        ),
+    ),
 ]
 
 
