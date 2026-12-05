@@ -1826,6 +1826,50 @@ PATCHES: list[PatchEntry] = [
             "        return response\n"
         ),
     ),
+    # Patch 42: `--device cpu` must activate the CPU engine. Ported from upstream
+    # sgl-project/sglang PR #50227 ("[Fix] cpu: wire --device cpu to the CPU-engine
+    # platform selection"), which is still open upstream — this is its fix, not ours.
+    #
+    # Symptom without it: platform selection and layer-level dispatch gate on the
+    # SGLANG_USE_CPU_ENGINE env var while the scheduler reads args.device="cpu", so
+    # the two disagree. CUDA-graph config then resolves against the CUDA platform
+    # (prefill backend tc_piecewise, decode full) and prefill capture executes a
+    # CUDA-only custom op on a CPU host:
+    #   NotImplementedError: Could not run 'sglang::unified_attention_with_output'
+    #   with arguments from the 'CPU' backend.
+    # Two constraints in the upstream fix are load-bearing:
+    #   1. is_cpu() is @lru_cache and scheduler children are fork()ed mp.Process,
+    #      so the var must be set AND the cache cleared in the launcher before fork;
+    #   2. setting the var flips the platform to CpuSRTPlatform, whose
+    #      support_cuda_graph()/support_piecewise_cuda_graph() are False, so the
+    #      CUDA-graph hooks never reach the capture path at all.
+    PatchEntry(
+        name="cpu_engine_activate_on_device_cpu",
+        rel_path="srt/arg_groups/platform_hook.py",
+        marker="XTS_A100_CPU_ENGINE_ACTIVATE",
+        old=(
+            "def handle_cpu_backends(server_args: Any):\n"
+            "    cfg = resolving_view(server_args)\n"
+            '    if cfg.device == "cpu":\n'
+            "        if cfg.attention_backend is None:\n"
+        ),
+        new=(
+            "def handle_cpu_backends(server_args: Any):\n"
+            "    cfg = resolving_view(server_args)\n"
+            '    if cfg.device == "cpu":\n'
+            "        # XTS_A100_CPU_ENGINE_ACTIVATE: upstream sglang PR #50227.\n"
+            "        # `--device cpu` must fully activate the CPU engine, otherwise\n"
+            "        # the scheduler reports device='cpu' while the platform layer\n"
+            "        # still resolves CUDA and the prefill CUDA-graph path runs a\n"
+            "        # CUDA-only custom op on the CPU host.\n"
+            '        if os.getenv("SGLANG_USE_CPU_ENGINE", "0") != "1":\n'
+            '            os.environ["SGLANG_USE_CPU_ENGINE"] = "1"\n'
+            "            from sglang.srt.utils.common import is_cpu\n"
+            "\n"
+            "            is_cpu.cache_clear()\n"
+            "        if cfg.attention_backend is None:\n"
+        ),
+    ),
 ]
 
 

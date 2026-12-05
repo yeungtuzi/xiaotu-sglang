@@ -32,6 +32,27 @@ _NONCE_HEADER = "X-LLM-Nonce"
 _REQUEST_DIGEST_HEADER = "X-LLM-Request-Digest"
 
 
+def _to_plain_dict(obj):
+    """Convert a response object to plain JSON-ready builtins.
+
+    The OpenAI responses this hook signs are pydantic ``BaseModel`` instances
+    (``ChatCompletionResponse``), not msgspec structs: ``msgspec_to_builtins``
+    is a pass-through for them and ``orjson.dumps`` then raises
+    ``Type is not JSON serializable``. Pydantic models also carry
+    ``@model_serializer(mode="wrap")`` hooks that drop ``None`` fields (e.g.
+    ``sglext``), so ``model_dump()`` — not a field walk — is the correct
+    conversion: it is what ``ORJSONResponse`` ends up serializing anyway.
+
+    msgspec structs are still handled for forward compatibility.
+    """
+    model_dump = getattr(obj, "model_dump", None)
+    if callable(model_dump):
+        return model_dump()
+    from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
+
+    return msgspec_to_builtins(obj)
+
+
 async def sign_non_streaming_chat_response(response, request, raw_request):
     """Sign a non-streaming chat response, or return it unchanged.
 
@@ -64,7 +85,7 @@ async def sign_non_streaming_chat_response(response, request, raw_request):
         # Request binding: the origin signs over the bytes it actually received.
         request_body = await raw_request.body()
         # Wire serialization: sign exactly the bytes that will go on the wire.
-        body_dict = msgspec_to_builtins(response)
+        body_dict = _to_plain_dict(response)
         body_bytes = dumps_json(body_dict)
 
         with open(key_path, "rb") as fh:
