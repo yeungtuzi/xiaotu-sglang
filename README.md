@@ -6,6 +6,9 @@
 
 > **新增平台与模型支持**：支持 **MTT M1000（`MP22`）** 平台（aarch64 统一内存架构），并在 **CUDA / MTT M1000 / MTT S5000（`MP31`）** 全线适配官方未修改版 **`Qwen4-35B-A3B-NVFP4`**（含原生 `libmusa_nvfp4_moe.so` 融合算子、128 分片 PLE Pinned/Mmap 零拷贝加载、QSA 稀疏注意力及 S5000/M1000 自动检测；M1000 详见 [`m1000/M1000_COMPAT_REPORT.md`](m1000/M1000_COMPAT_REPORT.md) 与 [`m1000/launch_qwen4_nvfp4.sh`](m1000/launch_qwen4_nvfp4.sh)；MTT S5000 单卡实测 Decode `bs=1` `41.6–42.0 tok/s`、`bs=8` `95.7 tok/s`、Prefill `~2.1k tok/s`，详见 [`dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md`](dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md)）。
 
+> **最近更新**：
+> - **NVIDIA Jetson AGX Thor（`sm_110`）`Qwen4-35B-A3B-NVFP4` 优化**：PLE 放 SSD（mmap 2 GiB RSS 上限）+ Rowwise FP8 稠密层/Target `lm_head` + NVFP4 W4A16 Draft `lm_head` + MXFP8 HC Mix + FlashInfer BF16 GDN（MTP NEXTN），实测 **Prefill ~3,700 tok/s**、**单流 Decode 70–100 tok/s**（`bs=2` 并发聚合 `98.2 tok/s`，系统保留 `~69–70 GiB` 可用内存），详见 [`thor/SM110_OPTIMIZATION_REPORT.md`](thor/SM110_OPTIMIZATION_REPORT.md) 与 [`thor/run_qwen4.sh`](thor/run_qwen4.sh)。
+
 项目以三类部署形态作为验证案例：**案例一** 为 MUSA 单机多卡（TP=2 / TP=4）、权重全驻留 GPU 的典型 GPU 推理；
 **案例二** 为 MUSA 单卡、权重分层的典型 GPU+CPU 混合推理；**案例三** 为 `2× NVIDIA A100 PCIe 40GB`
 CUDA 后端上同款 `ds41f` 模型的 TP=2 混合推理参照，用以印证本项目在同一引擎代码库上同时支持
@@ -230,6 +233,7 @@ GPU 热专家池、NUMA 本地化 CPU MoE 与 DSPARK 3 层 GPU 常驻草稿，�
 | `src/` | 引擎源码（SGLang 分支） |
 | `a100/` | CUDA SM80（A100）独立优化栈：4-bit MXFP4 CUDA 算子、`O_DIRECT` 加载、自适应 DSPARK 补丁与运维脚本 |
 | `m1000/` | MTT M1000（`MP22`）平台适配与兼容报告（[`M1000_COMPAT_REPORT.md`](m1000/M1000_COMPAT_REPORT.md)）、`Qwen4-35B-A3B-NVFP4` overlay 构建、启动与单测脚本 |
+| `thor/` | NVIDIA Jetson AGX Thor（`sm_110`）`Qwen4-35B-A3B-NVFP4` 优化栈：Rowwise FP8 稠密层/Head、NVFP4 Draft Head、FlashInfer GDN 补丁、单测、启动脚本与报告（[`SM110_OPTIMIZATION_REPORT.md`](thor/SM110_OPTIMIZATION_REPORT.md)） |
 | [`dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md`](dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md) | 官方版 `Qwen4-35B-A3B-NVFP4` 在 MTT S5000 GPU 4（`MP31`）适配、补丁脚本（[`tools/patch_sglang_qwen4_s5000.py`](tools/patch_sglang_qwen4_s5000.py)）、启动与实测报告（[`tools/run52_qwen4_nvfp4_gpu4.sh`](tools/run52_qwen4_nvfp4_gpu4.sh)） |
 | [`dev-docs/A100_DEPLOY_AND_PERF_REPORT.md`](dev-docs/A100_DEPLOY_AND_PERF_REPORT.md) | 案例三（2× A100 PCIe 40GB）完整部署与性能报告 |
 | `patches/` | 对上游的 diff 与新增文件 |

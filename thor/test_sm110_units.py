@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""GPU unit tests for SM110 (Jetson AGX Thor) rowwise FP8, NVFP4 draft head, and FlashInfer GDN."""
+from __future__ import annotations
+
+import os
+import sys
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+dev = torch.device("cuda")
+
+
+def rel_err(a: torch.Tensor, b: torch.Tensor) -> float:
+    return float((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-12))
+
+
+def assert_outputs_distinct(fn, x_static: torch.Tensor, k: int, tag: str) -> None:
+    """Verify kernel writes fresh output rather than stale memory."""
+    x_static.copy_(torch.randn_like(x_static))
+    y1 = fn().clone()
+    x_static.copy_(torch.randn_like(x_static))
+    y2 = fn().clone()
+    assert not torch.equal(y1, y2), f"[{tag}] output did not change on distinct input"
+    assert torch.isfinite(y1).all() and torch.isfinite(y2).all(), f"[{tag}] non-finite output"
+
+
+def test_rowwise_fp8_linear_and_cudagraph() -> None:
+    from sglang.srt.layers.sm110_fp8_dense import (
+        Sm110Fp8RowwiseLinearMethod,
+        quantize_linear_to_fp8_rowwise,
+    )
+
+    print("[test 1] Sm110Fp8RowwiseLinearMethod shapes, M-values, 3D/non-contig/bias, CUDAGraph...")
+    torch.manual_seed(42)
+    shapes = [
+        (248320, 2048),
+        (12288, 2048),
+        (9216, 2048),
+        (2048, 4096),
+        (1024, 2048),
+        (2048, 512),
+    ]
+    for N, K in shapes:
+        w = (torch.randn(N, K, dtype=torch.bfloat16, device=dev) * 0.02).contiguous()
+        lin = nn.Linear(K, N, bias=False, device=dev, dtype=torch.bfloat16)
+        lin.weight.data.copy_(w)
+        ok = quantize_linear_to_fp8_rowwise(lin)
+        assert ok, f"quantize failed on ({N}, {K})"
+        assert isinstance(lin.quant_method, Sm110Fp8RowwiseLinearMethod)
+        assert lin.weight.dtype == torch.float8_e4m3fn
+        assert tuple(lin.weight_channel_scale.shape) == (1, N)
+
+        m_list = [0, 1, 2, 4, 8, 512] if N == 248320 else [0, 1, 2, 3, 4, 7, 8, 17, 129, 512]
+        for M in m_list:
+            x = torch.randn(M, K, dtype=torch.bfloat16, device=dev)
+            y = lin.quant_method.apply(lin, x, None)
+            ref = F.linear(x, w)
+            assert y.shape == (M, N) and y.dtype == torch.bfloat16
+            if M > 0:
+                err = rel_err(y, ref)
+                assert err < 0.05, f"rel_err={err} too high at ({N},{K},M={M})"
+                assert torch.isfinite(y).all()
+
+        # 3D, non-contiguous slice, and bias test
+        if N <= 12288:
+            x_full = torch.randn(2, 4, K + 64, dtype=torch.bfloat16, device=dev)
+            x_nc = x_full[:, :, :K]  # non-contiguous
+            bias = torch.randn(N, dtype=torch.bfloat16, device=dev) * 0.1
+            y_nc = lin.quant_method.apply(lin, x_nc, bias)
+            ref_nc = F.linear(x_nc, w, bias)
+            assert y_nc.shape == (2, 4, N)
+            err_nc = rel_err(y_nc, ref_nc)
+            assert err_nc < 0.05, f"non-contig+bias err={err_nc}"
+
+            # CUDAGraph capture & replay for M=1,2,4,8
+            for M in (1, 2, 4, 8):
+                xs = torch.randn(M, K, dtype=torch.bfloat16, device=dev)
+                # warmup
+                _ = lin.quant_method.apply(lin, xs, None)
+                torch.cuda.synchronize()
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    ys = lin.quant_method.apply(lin, xs, None)
+                assert_outputs_distinct(lambda: (g.replay(), ys)[1], xs, K, f"cg_{N}_{K}_M{M}")
+                eager_y = lin.quant_method.apply(lin, xs, None)
+                assert rel_err(ys, eager_y) < 1e-4
+
+        del lin, w
+        torch.cuda.empty_cache()
+    print("  PASS test 1")
+
+
+def test_target_fp8_to_draft_nvfp4_lm_head() -> None:
+    from sglang.srt.layers.fp8_lm_head import quantize_lm_head_to_fp8_block128
+    from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+    from sglang.srt.layers.nvfp4_draft_head import build_nvfp4_draft_head
+
+    print("[test 2] Target FP8 lm_head -> Draft NVFP4 W4A16 lm_head handoff + CUDAGraph...")
+    torch.manual_seed(7)
+    N, K = 32768, 2048
+    target = nn.Module()
+    w = (torch.randn(N, K, dtype=torch.bfloat16, device=dev) * 0.02).contiguous()
+    # Create peaked rows so top-1 agreement is realistic
+    for r in range(8):
+        w[r * 1024] *= 5.0
+    target.weight = nn.Parameter(w, requires_grad=False)
+    target.output_size_per_partition = N
+    target.input_size_per_partition = K
+    target.params_dtype = torch.bfloat16
+    target.num_embeddings = N
+    target.embedding_dim = K
+
+    assert quantize_lm_head_to_fp8_block128(target) is True
+    assert target.weight.dtype == torch.float8_e4m3fn
+    assert hasattr(target, "weight_channel_scale")
+    assert should_apply_lm_head_quant_method(target, target.quant_method) is True
+
+    draft = build_nvfp4_draft_head(target)
+    assert draft is not None, "build_nvfp4_draft_head returned None"
+    assert should_apply_lm_head_quant_method(draft, draft.quant_method) is True
+
+    top1_hits = 0
+    for M in (1, 2, 4, 8):
+        x = torch.randn(M, K, dtype=torch.bfloat16, device=dev)
+        # Spike correlation on one vocab row per batch row
+        for m in range(M):
+            idx = ((m * 1024) % N)
+            x[m] += w[idx] * 2.0
+        ref_t = F.linear(x, w)
+        y_t = target.quant_method.apply(target, x, None)
+        y_d = draft.quant_method.apply(draft, x, None)
+        assert rel_err(y_t, ref_t) < 0.05
+        assert rel_err(y_d, ref_t) < 0.12
+        top1_hits += int((y_t.argmax(-1) == y_d.argmax(-1)).sum().item())
+
+    # Capture & replay both heads in CUDAGraph
+    xs = torch.randn(4, K, dtype=torch.bfloat16, device=dev)
+    _ = target.quant_method.apply(target, xs, None)
+    _ = draft.quant_method.apply(draft, xs, None)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        yt = target.quant_method.apply(target, xs, None)
+        yd = draft.quant_method.apply(draft, xs, None)
+    assert_outputs_distinct(lambda: (g.replay(), yd)[1], xs, K, "cg_lm_heads")
+    assert torch.isfinite(yt).all()
+    print(f"  PASS test 2 (peaked top1_hits={top1_hits}/15)")
+
+
+def test_mock_qwen4_dense_filter() -> None:
+    from sglang.srt.layers.sm110_fp8_dense import quantize_qwen4_dense_fp8_sm110
+
+    print("[test 3] quantize_qwen4_dense_fp8_sm110 module selection filter...")
+
+    class MockModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.embed_tokens = nn.Linear(2048, 2048, bias=False)
+            self.model.layers = nn.ModuleList([nn.Module(), nn.Module()])
+            # Layer 0: GDN + shared_expert + HC + gate
+            l0 = self.model.layers[0]
+            l0.linear_attn = nn.Module()
+            l0.linear_attn.in_proj_qkvz = nn.Linear(2048, 12288, bias=False)
+            l0.linear_attn.in_proj_ba = nn.Linear(2048, 64, bias=False)
+            l0.linear_attn.out_proj = nn.Linear(4096, 2048, bias=False)
+            l0.mlp = nn.Module()
+            l0.mlp.gate = nn.Linear(2048, 256, bias=False)
+            l0.mlp.shared_expert = nn.Module()
+            l0.mlp.shared_expert.gate_up_proj = nn.Linear(2048, 1024, bias=False)
+            l0.mlp.shared_expert.down_proj = nn.Linear(512, 2048, bias=False)
+            l0.mlp.shared_expert_gate = nn.Linear(2048, 16, bias=False)
+            l0.attn_hyper_connection = nn.Module()
+            l0.attn_hyper_connection.input_mix_weight_down = nn.Linear(8192, 256, bias=False)
+            # Layer 1: QSA full_attention
+            l1 = self.model.layers[1]
+            l1.qkv_proj = nn.Linear(2048, 9216, bias=False)
+            l1.o_proj = nn.Linear(4096, 2048, bias=False)
+            l1.indexer = nn.Module()
+            l1.indexer.index_qk_proj = nn.Linear(2048, 640, bias=False)
+            # Visual encoder (must NOT be touched)
+            self.visual = nn.Module()
+            self.visual.qkv_proj = nn.Linear(1024, 3072, bias=False)
+
+    m = MockModel().to(device=dev, dtype=torch.bfloat16)
+    cnt = quantize_qwen4_dense_fp8_sm110(m, include_shared_expert=False)
+    assert cnt == 4, f"expected 4 (qkvz, out_proj, qkv_proj, o_proj), got {cnt}"
+    assert m.model.layers[0].linear_attn.in_proj_qkvz.weight.dtype == torch.float8_e4m3fn
+    assert m.model.layers[0].linear_attn.out_proj.weight.dtype == torch.float8_e4m3fn
+    assert m.model.layers[1].qkv_proj.weight.dtype == torch.float8_e4m3fn
+    assert m.model.layers[1].o_proj.weight.dtype == torch.float8_e4m3fn
+    # Untouched BF16 checks:
+    for mod in (
+        m.model.embed_tokens,
+        m.model.layers[0].linear_attn.in_proj_ba,
+        m.model.layers[0].mlp.gate,
+        m.model.layers[0].mlp.shared_expert_gate,
+        m.model.layers[0].mlp.shared_expert.gate_up_proj,
+        m.model.layers[0].attn_hyper_connection.input_mix_weight_down,
+        m.model.layers[1].indexer.index_qk_proj,
+        m.visual.qkv_proj,
+    ):
+        assert mod.weight.dtype == torch.bfloat16
+
+    cnt2 = quantize_qwen4_dense_fp8_sm110(m, include_shared_expert=True)
+    assert cnt2 == 2, f"expected 2 remaining shared_expert projections, got {cnt2}"
+    print("  PASS test 3")
+
+
+def test_flashinfer_gdn_verify() -> None:
+    from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+        FlashInferGDNKernel,
+    )
+    from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
+
+    print("[test 4] FlashInferGDNKernel supports_target_verify + BF16 verify parity + CUDAGraph...")
+    fi = FlashInferGDNKernel()
+    tk = TritonGDNKernel()
+    assert fi.use_state_pool is True
+    assert fi.supports_target_verify is True, "supports_target_verify must be True on sm_110"
+
+    torch.manual_seed(99)
+    B, T, H, HV, D = 2, 4, 16, 32, 128
+    q = torch.randn(1, B * T, H, D, dtype=torch.bfloat16, device=dev) * 0.2
+    k = torch.randn(1, B * T, H, D, dtype=torch.bfloat16, device=dev) * 0.2
+    v = torch.randn(1, B * T, HV, D, dtype=torch.bfloat16, device=dev) * 0.2
+    a = torch.randn(1, B * T, HV, dtype=torch.bfloat16, device=dev) * 0.2
+    b = torch.randn(1, B * T, HV, dtype=torch.bfloat16, device=dev) * 0.2
+    A_log = torch.randn(HV, dtype=torch.float32, device=dev) * 0.2
+    dt_bias = torch.randn(HV, dtype=torch.float32, device=dev) * 0.2
+
+    st_fi = torch.randn(16, HV, D, D, dtype=torch.bfloat16, device=dev) * 0.05
+    st_tr = st_fi.clone()
+    interm_fi = torch.zeros(16, T, HV, D, D, dtype=torch.bfloat16, device=dev)
+    interm_tr = torch.zeros_like(interm_fi)
+    # Test int64 cache_indices as well (verifies int32 coercion guard)
+    idx_i64 = torch.tensor([0, 1], dtype=torch.int64, device=dev)
+    idx_i32 = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+    qsl = torch.arange(0, (B + 1) * T, T, dtype=torch.int32, device=dev)
+
+    out_fi = fi.target_verify(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        ssm_states=st_fi,
+        cache_indices=idx_i64,
+        query_start_loc=qsl,
+        intermediate_states_buffer=interm_fi,
+        intermediate_state_indices=idx_i32,
+        cache_steps=T,
+        retrieve_parent_token=None,
+    )
+    out_tr = tk.target_verify(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        ssm_states=st_tr,
+        cache_indices=idx_i32,
+        query_start_loc=qsl,
+        intermediate_states_buffer=interm_tr,
+        intermediate_state_indices=idx_i32,
+        cache_steps=T,
+        retrieve_parent_token=None,
+        spec_step_id=0,
+        num_accepted_tokens=None,
+    )
+    err_out = rel_err(out_fi, out_tr)
+    err_st = rel_err(interm_fi[:B], interm_tr[:B])
+    assert err_out < 0.02, f"GDN verify out rel_err={err_out}"
+    assert err_st < 0.02, f"GDN verify intermediate state rel_err={err_st}"
+
+    # Verify decode CUDAGraph capture & replay
+    qd = torch.randn(1, B, H, D, dtype=torch.bfloat16, device=dev) * 0.2
+    kd = torch.randn(1, B, H, D, dtype=torch.bfloat16, device=dev) * 0.2
+    vd = torch.randn(1, B, HV, D, dtype=torch.bfloat16, device=dev) * 0.2
+    ad = torch.randn(1, B, HV, dtype=torch.bfloat16, device=dev) * 0.2
+    bd = torch.randn(1, B, HV, dtype=torch.bfloat16, device=dev) * 0.2
+    qsld = torch.arange(0, B + 1, dtype=torch.int32, device=dev)
+    _ = fi.decode(
+        qd, kd, vd, ad, bd, A_log=A_log, dt_bias=dt_bias,
+        ssm_states=st_fi, cache_indices=idx_i64, query_start_loc=qsld,
+    )
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        yd = fi.decode(
+            qd, kd, vd, ad, bd, A_log=A_log, dt_bias=dt_bias,
+            ssm_states=st_fi, cache_indices=idx_i64, query_start_loc=qsld,
+        )
+    qd.copy_(torch.randn_like(qd) * 0.2)
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.isfinite(yd).all()
+    print(f"  PASS test 4 (out rel_err={err_out:.5f}, state rel_err={err_st:.5f})")
+
+
+if __name__ == "__main__":
+    print(f"Device: {torch.cuda.get_device_name(0)} cap={torch.cuda.get_device_capability(0)}")
+    test_rowwise_fp8_linear_and_cudagraph()
+    test_target_fp8_to_draft_nvfp4_lm_head()
+    test_mock_qwen4_dense_filter()
+    test_flashinfer_gdn_verify()
+    print("ALL SM110 UNIT TESTS PASSED")
