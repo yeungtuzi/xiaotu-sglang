@@ -459,6 +459,85 @@ EntryClass = [Qwen4ExpForCausalLMMTP, Qwen4MoeForCausalLMMTP]''',
             '            autotune_v2(mode="tune", persistent_cache=False),',
             '            (\n                autotune_v2(mode="tune", persistent_cache=False)\n                if autotune_v2 is not None\n                else empty_context()\n            ),',
         ),
+        (
+            "compat.speculative_sampling_fi0617_helper",
+            "kernels/jit/include/sgl_kernel/speculative/sampling.cuh",
+            "using namespace flashinfer::sampling;\nusing namespace cub;\n\ntemplate <",
+            """using namespace flashinfer::sampling;
+using namespace cub;
+
+template <
+    uint32_t VEC_SIZE,
+    uint32_t BLOCK_THREADS,
+    BlockScanAlgorithm SCAN_ALGORITHM,
+    BlockReduceAlgorithm REDUCE_ALGORITHM,
+    bool DETERMINISTIC,
+    typename Predicate,
+    typename DType>
+__device__ __forceinline__ auto DeviceSamplingFromProbCompat(
+    int,
+    uint32_t i,
+    uint32_t d,
+    Predicate pred,
+    DType u,
+    vec_t<DType, VEC_SIZE> prob_vec,
+    DType& aggregate,
+    int& last_valid_index,
+    SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>* temp_storage)
+    -> decltype(DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, DETERMINISTIC>(
+        i, d, pred, u, prob_vec, aggregate, last_valid_index, temp_storage)) {
+  DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, DETERMINISTIC>(
+      i, d, pred, u, prob_vec, aggregate, last_valid_index, temp_storage);
+}
+
+template <
+    uint32_t VEC_SIZE,
+    uint32_t BLOCK_THREADS,
+    BlockScanAlgorithm SCAN_ALGORITHM,
+    BlockReduceAlgorithm REDUCE_ALGORITHM,
+    bool DETERMINISTIC,
+    typename Predicate,
+    typename DType>
+__device__ __forceinline__ void DeviceSamplingFromProbCompat(
+    long,
+    uint32_t i,
+    uint32_t d,
+    Predicate pred,
+    DType u,
+    vec_t<DType, VEC_SIZE> prob_vec,
+    DType& aggregate,
+    int& last_valid_index,
+    SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>* temp_storage) {
+  (void)last_valid_index;
+  DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, DETERMINISTIC>(
+      i, d, pred, u, prob_vec, aggregate, temp_storage);
+}
+
+template <""",
+        ),
+        (
+            "compat.speculative_sampling_fi0617_call",
+            "kernels/jit/include/sgl_kernel/speculative/sampling.cuh",
+            """    DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, DETERMINISTIC>(
+        i,
+        d,
+        [&](DType x) { return x > 0; },
+        u,
+        relu_q_minus_p_vec,
+        aggregate_relu_q_minus_p,
+        last_valid_index,
+        &temp_storage);""",
+            """    DeviceSamplingFromProbCompat<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, DETERMINISTIC>(
+        0,
+        i,
+        d,
+        [&](DType x) { return x > 0; },
+        u,
+        relu_q_minus_p_vec,
+        aggregate_relu_q_minus_p,
+        last_valid_index,
+        &temp_storage);""",
+        ),
     ]
 
 

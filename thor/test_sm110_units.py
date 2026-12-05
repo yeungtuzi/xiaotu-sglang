@@ -303,10 +303,152 @@ def test_flashinfer_gdn_verify() -> None:
     print(f"  PASS test 4 (out rel_err={err_out:.5f}, state rel_err={err_st:.5f})")
 
 
+def test_speculative_sampling_jit() -> None:
+    import flashinfer
+    import flashinfer.sampling as fi_sampling
+    from sglang.kernels.ops.sampling import softmax as sampling_softmax
+    from sglang.kernels.ops.speculative.sampling import (
+        tree_speculative_sampling_target_only,
+    )
+
+    print("[test 5] Speculative sampling JIT (deterministic=True/False) & FlashInfer 0.6.17 sampling ops...")
+    vocab_size = 248320
+    bs = 2
+    num_spec_tokens = 4
+    num_draft_tokens = 4
+
+    for deterministic in (True, False):
+        candidates = torch.tensor(
+            [[10, 11, 12, 13], [20, 21, 22, 23]], dtype=torch.int64, device=dev
+        )
+        retrive_index = torch.tensor(
+            [[0, 1, 2, 3], [4, 5, 6, 7]], dtype=torch.int64, device=dev
+        )
+        retrive_next_token = torch.tensor(
+            [[1, 2, 3, -1], [1, 2, 3, -1]], dtype=torch.int64, device=dev
+        )
+        retrive_next_sibling = torch.full(
+            (bs, num_draft_tokens), -1, dtype=torch.int64, device=dev
+        )
+        predicts = torch.full(
+            (bs * num_draft_tokens,), -1, dtype=torch.int32, device=dev
+        )
+        accept_index = torch.full(
+            (bs, num_spec_tokens), -1, dtype=torch.int32, device=dev
+        )
+        accept_token_num = torch.zeros((bs,), dtype=torch.int32, device=dev)
+
+        target_probs = torch.zeros(
+            (bs, num_draft_tokens, vocab_size), dtype=torch.float32, device=dev
+        )
+        # Case A (row 0): accept all 3 drafts (11, 12, 13) + sample bonus 12345
+        target_probs[0, 0, 11] = 1.0
+        target_probs[0, 1, 12] = 1.0
+        target_probs[0, 2, 13] = 1.0
+        target_probs[0, 3, 12345] = 1.0
+        # Case B (row 1): reject draft 21 at step 0, resample token 200001
+        target_probs[1, 0, 200001] = 1.0
+
+        draft_probs = torch.zeros_like(target_probs)
+        uniform_samples = torch.full(
+            (bs, num_draft_tokens), 0.1, dtype=torch.float32, device=dev
+        )
+        uniform_samples_for_final = torch.full(
+            (bs,), 0.5, dtype=torch.float32, device=dev
+        )
+
+        tree_speculative_sampling_target_only(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_token_num,
+            candidates=candidates,
+            retrive_index=retrive_index,
+            retrive_next_token=retrive_next_token,
+            retrive_next_sibling=retrive_next_sibling,
+            uniform_samples=uniform_samples,
+            uniform_samples_for_final_sampling=uniform_samples_for_final,
+            target_probs=target_probs,
+            draft_probs=draft_probs,
+            threshold_single=1.0,
+            threshold_acc=1.0,
+            deterministic=deterministic,
+        )
+        torch.cuda.synchronize()
+
+        assert int(accept_token_num[0].item()) == 3, (
+            f"det={deterministic}: expected accept_token_num[0]==3, got {accept_token_num.tolist()}"
+        )
+        assert predicts[:4].tolist() == [11, 12, 13, 12345], (
+            f"det={deterministic}: unexpected predicts[0:4]={predicts[:4].tolist()}"
+        )
+        assert int(accept_token_num[1].item()) == 0, (
+            f"det={deterministic}: expected accept_token_num[1]==0, got {accept_token_num.tolist()}"
+        )
+        assert int(predicts[4].item()) == 200001, (
+            f"det={deterministic}: unexpected predicts[4]={predicts[4].item()}"
+        )
+
+        # Case C: coin==1.0 exercises temp_storage.last_valid_id fallback
+        target_probs_c = torch.zeros((1, 2, vocab_size), dtype=torch.float32, device=dev)
+        target_probs_c[0, 0, 248315] = 0.25
+        target_probs_c[0, 0, 248316] = 0.0
+        predicts_c = torch.full((2,), -1, dtype=torch.int32, device=dev)
+        accept_idx_c = torch.full((1, 2), -1, dtype=torch.int32, device=dev)
+        accept_cnt_c = torch.zeros((1,), dtype=torch.int32, device=dev)
+        tree_speculative_sampling_target_only(
+            predicts=predicts_c,
+            accept_index=accept_idx_c,
+            accept_token_num=accept_cnt_c,
+            candidates=torch.tensor([[1, 2]], dtype=torch.int64, device=dev),
+            retrive_index=torch.tensor([[0, 1]], dtype=torch.int64, device=dev),
+            retrive_next_token=torch.tensor([[1, -1]], dtype=torch.int64, device=dev),
+            retrive_next_sibling=torch.tensor([[-1, -1]], dtype=torch.int64, device=dev),
+            uniform_samples=torch.tensor([[0.5, 0.5]], dtype=torch.float32, device=dev),
+            uniform_samples_for_final_sampling=torch.tensor(
+                [1.0], dtype=torch.float32, device=dev
+            ),
+            target_probs=target_probs_c,
+            draft_probs=torch.zeros_like(target_probs_c),
+            deterministic=deterministic,
+        )
+        torch.cuda.synchronize()
+        tok_c = int(predicts_c[0].item())
+        assert tok_c == 248315, (
+            f"det={deterministic}: last_valid_id fallback expected 248315, got {tok_c}"
+        )
+
+    # Also exercise FlashInfer 0.6.17 sampling & renorm primitives at vocab_size=248320
+    torch.manual_seed(123)
+    logits = torch.randn(bs, vocab_size, dtype=torch.float32, device=dev)
+    temps = torch.tensor([[0.7], [0.8]], dtype=torch.float32, device=dev)
+    probs = sampling_softmax(logits, temperatures=temps)
+    assert probs.shape == (bs, vocab_size) and torch.isfinite(probs).all()
+
+    top_ps = torch.tensor([0.9, 0.95], dtype=torch.float32, device=dev)
+    top_ks = torch.tensor([20, 200], dtype=torch.int32, device=dev)
+    probs_p = fi_sampling.top_p_renorm_probs(probs, top_ps)
+    probs_pk = fi_sampling.top_k_renorm_probs(probs_p, top_ks)
+    toks_joint = fi_sampling.top_k_top_p_sampling_from_probs(
+        probs.contiguous(), top_ks, top_ps, filter_apply_order="joint"
+    )
+    toks_minp = fi_sampling.min_p_sampling_from_probs(
+        probs_pk, torch.tensor([0.05, 0.05], dtype=torch.float32, device=dev)
+    )
+    topk_vals, topk_ids = flashinfer.top_k(
+        logits.contiguous(), 20, sorted=True, deterministic=False
+    )
+    torch.cuda.synchronize()
+    for t in (toks_joint, toks_minp, topk_ids):
+        assert ((t >= 0) & (t < vocab_size)).all(), f"out-of-bounds token ids: {t}"
+    assert torch.isfinite(topk_vals).all()
+    print("  PASS test 5 (speculative sampling JIT + FlashInfer 0.6.17 sampling ops)")
+
+
 if __name__ == "__main__":
     print(f"Device: {torch.cuda.get_device_name(0)} cap={torch.cuda.get_device_capability(0)}")
     test_rowwise_fp8_linear_and_cudagraph()
     test_target_fp8_to_draft_nvfp4_lm_head()
     test_mock_qwen4_dense_filter()
     test_flashinfer_gdn_verify()
+    test_speculative_sampling_jit()
     print("ALL SM110 UNIT TESTS PASSED")
