@@ -6,6 +6,7 @@ set -euo pipefail
 # - KV cache capped at 2 x 256K (524,288 tokens), mem-fraction-static=0.42
 # - Max concurrency capped at 2 (overflow requests queue), Mamba slots = 16
 # - MTP (NEXTN) speculative decoding (3 steps, topk=1, 4 draft tokens)
+# - Multimodal Vision (SDPA) + Thinking/Reasoning + Qwen3Coder tool parsing
 # - SM110 bandwidth & GDN optimizations:
 #   * SGLANG_SM110_FP8_DENSE=1: rowwise FP8 W8A8 for GDN/QSA projections (1.55-1.84x)
 #   * --lm-head-dtype fp8_e4m3: target lm_head rowwise FP8 (2.04x)
@@ -57,6 +58,10 @@ exec docker run -d --name "${CONTAINER_NAME}" \
     --served-model-name Qwen4-35B-A3B-NVFP4 \
     --host 0.0.0.0 --port "${PORT}" \
     --tp 1 --trust-remote-code \
+    --chat-template "${CHAT_TEMPLATE:-/models/Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja}" \
+    --mm-attention-backend "${MM_ATTN_BACKEND:-sdpa}" \
+    --reasoning-parser "${REASONING_PARSER:-qwen3}" \
+    --tool-call-parser "${TOOL_CALL_PARSER:-qwen3_coder}" \
     --moe-runner-backend flashinfer_cutlass \
     --mem-fraction-static 0.42 \
     --context-length 524288 \

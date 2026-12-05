@@ -303,10 +303,289 @@ def test_flashinfer_gdn_verify() -> None:
     print(f"  PASS test 4 (out rel_err={err_out:.5f}, state rel_err={err_st:.5f})")
 
 
+def test_speculative_sampling_jit() -> None:
+    import flashinfer
+    import flashinfer.sampling as fi_sampling
+    from sglang.kernels.ops.sampling import softmax as sampling_softmax
+    from sglang.kernels.ops.speculative.sampling import (
+        tree_speculative_sampling_target_only,
+    )
+
+    print("[test 5] Speculative sampling JIT (deterministic=True/False) & FlashInfer 0.6.17 sampling ops...")
+    vocab_size = 248320
+    bs = 2
+    num_spec_tokens = 4
+    num_draft_tokens = 4
+
+    for deterministic in (True, False):
+        candidates = torch.tensor(
+            [[10, 11, 12, 13], [20, 21, 22, 23]], dtype=torch.int64, device=dev
+        )
+        retrive_index = torch.tensor(
+            [[0, 1, 2, 3], [4, 5, 6, 7]], dtype=torch.int64, device=dev
+        )
+        retrive_next_token = torch.tensor(
+            [[1, 2, 3, -1], [1, 2, 3, -1]], dtype=torch.int64, device=dev
+        )
+        retrive_next_sibling = torch.full(
+            (bs, num_draft_tokens), -1, dtype=torch.int64, device=dev
+        )
+        predicts = torch.full(
+            (bs * num_draft_tokens,), -1, dtype=torch.int32, device=dev
+        )
+        accept_index = torch.full(
+            (bs, num_spec_tokens), -1, dtype=torch.int32, device=dev
+        )
+        accept_token_num = torch.zeros((bs,), dtype=torch.int32, device=dev)
+
+        target_probs = torch.zeros(
+            (bs, num_draft_tokens, vocab_size), dtype=torch.float32, device=dev
+        )
+        # Case A (row 0): accept all 3 drafts (11, 12, 13) + sample bonus 12345
+        target_probs[0, 0, 11] = 1.0
+        target_probs[0, 1, 12] = 1.0
+        target_probs[0, 2, 13] = 1.0
+        target_probs[0, 3, 12345] = 1.0
+        # Case B (row 1): reject draft 21 at step 0, resample token 200001
+        target_probs[1, 0, 200001] = 1.0
+
+        draft_probs = torch.zeros_like(target_probs)
+        uniform_samples = torch.full(
+            (bs, num_draft_tokens), 0.1, dtype=torch.float32, device=dev
+        )
+        uniform_samples_for_final = torch.full(
+            (bs,), 0.5, dtype=torch.float32, device=dev
+        )
+
+        tree_speculative_sampling_target_only(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_token_num,
+            candidates=candidates,
+            retrive_index=retrive_index,
+            retrive_next_token=retrive_next_token,
+            retrive_next_sibling=retrive_next_sibling,
+            uniform_samples=uniform_samples,
+            uniform_samples_for_final_sampling=uniform_samples_for_final,
+            target_probs=target_probs,
+            draft_probs=draft_probs,
+            threshold_single=1.0,
+            threshold_acc=1.0,
+            deterministic=deterministic,
+        )
+        torch.cuda.synchronize()
+
+        assert int(accept_token_num[0].item()) == 3, (
+            f"det={deterministic}: expected accept_token_num[0]==3, got {accept_token_num.tolist()}"
+        )
+        assert predicts[:4].tolist() == [11, 12, 13, 12345], (
+            f"det={deterministic}: unexpected predicts[0:4]={predicts[:4].tolist()}"
+        )
+        assert int(accept_token_num[1].item()) == 0, (
+            f"det={deterministic}: expected accept_token_num[1]==0, got {accept_token_num.tolist()}"
+        )
+        assert int(predicts[4].item()) == 200001, (
+            f"det={deterministic}: unexpected predicts[4]={predicts[4].item()}"
+        )
+
+        # Case C: coin==1.0 exercises temp_storage.last_valid_id fallback
+        target_probs_c = torch.zeros((1, 2, vocab_size), dtype=torch.float32, device=dev)
+        target_probs_c[0, 0, 248315] = 0.25
+        target_probs_c[0, 0, 248316] = 0.0
+        predicts_c = torch.full((2,), -1, dtype=torch.int32, device=dev)
+        accept_idx_c = torch.full((1, 2), -1, dtype=torch.int32, device=dev)
+        accept_cnt_c = torch.zeros((1,), dtype=torch.int32, device=dev)
+        tree_speculative_sampling_target_only(
+            predicts=predicts_c,
+            accept_index=accept_idx_c,
+            accept_token_num=accept_cnt_c,
+            candidates=torch.tensor([[1, 2]], dtype=torch.int64, device=dev),
+            retrive_index=torch.tensor([[0, 1]], dtype=torch.int64, device=dev),
+            retrive_next_token=torch.tensor([[1, -1]], dtype=torch.int64, device=dev),
+            retrive_next_sibling=torch.tensor([[-1, -1]], dtype=torch.int64, device=dev),
+            uniform_samples=torch.tensor([[0.5, 0.5]], dtype=torch.float32, device=dev),
+            uniform_samples_for_final_sampling=torch.tensor(
+                [1.0], dtype=torch.float32, device=dev
+            ),
+            target_probs=target_probs_c,
+            draft_probs=torch.zeros_like(target_probs_c),
+            deterministic=deterministic,
+        )
+        torch.cuda.synchronize()
+        tok_c = int(predicts_c[0].item())
+        assert tok_c == 248315, (
+            f"det={deterministic}: last_valid_id fallback expected 248315, got {tok_c}"
+        )
+
+    # Also exercise FlashInfer 0.6.17 sampling & renorm primitives at vocab_size=248320
+    torch.manual_seed(123)
+    logits = torch.randn(bs, vocab_size, dtype=torch.float32, device=dev)
+    temps = torch.tensor([[0.7], [0.8]], dtype=torch.float32, device=dev)
+    probs = sampling_softmax(logits, temperatures=temps)
+    assert probs.shape == (bs, vocab_size) and torch.isfinite(probs).all()
+
+    top_ps = torch.tensor([0.9, 0.95], dtype=torch.float32, device=dev)
+    top_ks = torch.tensor([20, 200], dtype=torch.int32, device=dev)
+    probs_p = fi_sampling.top_p_renorm_probs(probs, top_ps)
+    probs_pk = fi_sampling.top_k_renorm_probs(probs_p, top_ks)
+    toks_joint = fi_sampling.top_k_top_p_sampling_from_probs(
+        probs.contiguous(), top_ks, top_ps, filter_apply_order="joint"
+    )
+    toks_minp = fi_sampling.min_p_sampling_from_probs(
+        probs_pk, torch.tensor([0.05, 0.05], dtype=torch.float32, device=dev)
+    )
+    topk_vals, topk_ids = flashinfer.top_k(
+        logits.contiguous(), 20, sorted=True, deterministic=False
+    )
+    torch.cuda.synchronize()
+    for t in (toks_joint, toks_minp, topk_ids):
+        assert ((t >= 0) & (t < vocab_size)).all(), f"out-of-bounds token ids: {t}"
+    assert torch.isfinite(topk_vals).all()
+    print("  PASS test 5 (speculative sampling JIT + FlashInfer 0.6.17 sampling ops)")
+
+
+def test_qwen4_vision_and_thinking() -> None:
+    from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+    from sglang.srt.entrypoints.openai.serving_chat import (
+        _normalize_qwen4_thinking_request,
+    )
+    from sglang.srt.layers.attention.vision import VisionSdpaAttention
+    from sglang.srt.parser.jinja_template_utils import (
+        process_content_for_template_format,
+    )
+
+    print("[test 6] Qwen4 VisionSdpaAttention + thinking normalization + tokenizer/processor...")
+    # 1. VisionSdpaAttention on SM110 with Qwen4 ViT dims (16 heads, head_dim=72)
+    q = torch.randn(256, 16, 72, dtype=torch.bfloat16, device=dev)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    cu = torch.tensor([0, 256], dtype=torch.int32, device=dev)
+    attn = VisionSdpaAttention(
+        head_dim=72,
+        num_heads=16,
+        num_kv_heads=16,
+        dropout=0.0,
+        flatten_batch=True,
+        softmax_in_single_precision=False,
+        softmax_scale=None,
+        use_data_parallel=False,
+        workspace_buffer=None,
+    )
+    out = attn(q=q, k=k, v=v, bsz=1, cu_seqlens=cu)
+    torch.cuda.synchronize()
+    assert out.shape == (256, 16, 72) and out.dtype == torch.bfloat16
+    assert torch.isfinite(out).all()
+
+    model_dir = "/models/Qwen4-35B-A3B-NVFP4"
+    if not os.path.isdir(model_dir):
+        print(f"  PASS test 6 (ViT SDPA only; {model_dir} not mounted)")
+        return
+
+    import PIL.Image
+    from transformers import AutoProcessor, AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+    proc = AutoProcessor.from_pretrained(model_dir, trust_remote_code=True)
+
+    def render_normalized(extra_body: dict) -> tuple[str, ChatCompletionRequest]:
+        req = ChatCompletionRequest(
+            model="Qwen4-35B-A3B-NVFP4",
+            messages=[{"role": "user", "content": "Hi"}],
+            **extra_body,
+        )
+        _normalize_qwen4_thinking_request(req)
+        kwargs = dict(req.chat_template_kwargs or {})
+        if req.reasoning_effort is not None:
+            kwargs["reasoning_effort"] = req.reasoning_effort
+        txt = tok.apply_chat_template(
+            [{"role": "user", "content": "Hi"}],
+            add_generation_prompt=True,
+            tokenize=False,
+            **kwargs,
+        )
+        return txt, req
+
+    txt_def, _ = render_normalized({})
+    assert "Reasoning effort is set to high." in txt_def and txt_def.endswith("<think>")
+
+    for off_body in (
+        {"thinking": {"type": "disabled"}},
+        {"thinking": False},
+        {"enable_thinking": False},
+        {"chat_template_kwargs": {"enable_thinking": False}},
+        {"reasoning_effort": "none"},
+        {"reasoning_effort": "off"},
+        {"reasoning_effort": 0.0},
+    ):
+        txt_off, req_off = render_normalized(off_body)
+        assert "Reasoning effort is set to off." in txt_off, f"{off_body} -> {txt_off!r}"
+        assert txt_off.endswith("<think></think>"), f"{off_body} -> {txt_off!r}"
+        assert (req_off.chat_template_kwargs or {}).get("enable_thinking") is False
+
+    for low_body in (
+        {"thinking": {"type": "enabled", "effort": "low"}},
+        {"reasoning_effort": "minimal"},
+        {"reasoning_effort": "low"},
+        {"reasoning_effort": 0.25},
+    ):
+        txt_low, _ = render_normalized(low_body)
+        assert "Reasoning effort is set to low." in txt_low and txt_low.endswith("<think>")
+
+    for high_body in (
+        {"thinking": {"type": "adaptive"}},
+        {"reasoning_effort": "medium"},
+        {"reasoning_effort": "high"},
+    ):
+        txt_hi, _ = render_normalized(high_body)
+        assert "Reasoning effort is set to high." in txt_hi and txt_hi.endswith("<think>")
+
+    for xhigh_body in (
+        {"reasoning_effort": "xhigh"},
+        {"reasoning_effort": "max"},
+        {"reasoning_effort": "ultra"},
+        {"reasoning_effort": 0.95},
+    ):
+        txt_xh, _ = render_normalized(xhigh_body)
+        assert "Reasoning effort is set to xhigh." in txt_xh and txt_xh.endswith("<think>")
+
+    txt_pt, req_pt = render_normalized(
+        {"chat_template_kwargs": {"task_budget": 1000, "preserve_thinking": False}}
+    )
+    assert req_pt.chat_template_kwargs == {"preserve_thinking": False}
+    assert "Reasoning effort is set to high." in txt_pt
+
+    # 3. Multimodal OpenAI -> Qwen4Tokenizer -> Qwen4VLProcessor
+    img_data, vid_data, aud_data, mods = [], [], [], []
+    mm_msg = process_content_for_template_format(
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "text", "text": "What color?"},
+            ],
+        },
+        "openai",
+        img_data,
+        vid_data,
+        aud_data,
+        mods,
+    )
+    mm_rendered = tok.apply_chat_template([mm_msg], add_generation_prompt=True, tokenize=False)
+    assert "<|vision_start|><|image_pad|><|vision_end|>" in mm_rendered
+    img = PIL.Image.new("RGB", (64, 64), (220, 20, 20))
+    proc_out = proc(text=[mm_rendered], images=[img], return_tensors="pt")
+    assert int((proc_out["input_ids"] == 248056).sum().item()) > 1
+    assert torch.isfinite(proc_out["pixel_values"]).all()
+    assert tuple(proc_out["image_grid_thw"].shape) == (1, 3)
+    print("  PASS test 6 (VisionSdpa + thinking normalization + Qwen4VLProcessor)")
+
+
 if __name__ == "__main__":
     print(f"Device: {torch.cuda.get_device_name(0)} cap={torch.cuda.get_device_capability(0)}")
     test_rowwise_fp8_linear_and_cudagraph()
     test_target_fp8_to_draft_nvfp4_lm_head()
     test_mock_qwen4_dense_filter()
     test_flashinfer_gdn_verify()
+    test_speculative_sampling_jit()
+    test_qwen4_vision_and_thinking()
     print("ALL SM110 UNIT TESTS PASSED")
