@@ -1,0 +1,721 @@
+#!/usr/bin/env python3
+"""Idempotent patcher applying Qwen4Moe compat + Thor SM110 optimizations to sglang-qsa."""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import List, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+class PatchStats:
+    def __init__(self) -> None:
+        self.applied = 0
+        self.skipped = 0
+        self.todo = 0
+        self.failed = 0
+
+
+def edit_file(
+    sglang_root: Path,
+    rel: str,
+    old: str,
+    new: str,
+    label: str,
+    *,
+    check_only: bool,
+    stats: PatchStats,
+    marker: str | None = None,
+) -> None:
+    path = sglang_root / rel
+    if not path.is_file():
+        print(f"[fail] {label}: missing {path}")
+        stats.failed += 1
+        return
+    text = path.read_text(encoding="utf-8")
+    already = (marker in text) if marker is not None else (new in text)
+    if already:
+        print(f"[skip] {label} ({rel})")
+        stats.skipped += 1
+        return
+    cnt = text.count(old)
+    if cnt != 1:
+        print(f"[fail] {label} ({rel}): expected 1 anchor match, found {cnt}")
+        stats.failed += 1
+        return
+    if check_only:
+        print(f"[todo] {label} ({rel})")
+        stats.todo += 1
+        return
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+    print(f"[apply] {label} ({rel})")
+    stats.applied += 1
+
+
+def copy_file(
+    src: Path,
+    dst: Path,
+    label: str,
+    *,
+    check_only: bool,
+    stats: PatchStats,
+) -> None:
+    if not src.is_file():
+        print(f"[fail] {label}: missing source {src}")
+        stats.failed += 1
+        return
+    if dst.is_file() and src.read_bytes() == dst.read_bytes():
+        print(f"[skip] {label} ({dst})")
+        stats.skipped += 1
+        return
+    if check_only:
+        print(f"[todo] {label} ({dst})")
+        stats.todo += 1
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    print(f"[apply] {label} ({dst})")
+    stats.applied += 1
+
+
+def get_compat_edits() -> List[Tuple[str, str, str, str]]:
+    """Compat patches from Qwen4Exp -> Qwen4Moe + flashinfer 0.6.17 + transformers 5.15."""
+    qwen4_cfg_add = '''        super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)
+
+
+class Qwen4MoeVisionConfig(Qwen4ExpVisionConfig):
+    model_type = "qwen4_moe_vision"
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+
+
+class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
+    model_type = "qwen4_moe_text"
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+
+
+class Qwen4MoeConfig(Qwen4ExpConfig):
+    model_type = "qwen4_moe"
+    sub_configs = {
+        "vision_config": Qwen4MoeVisionConfig,
+        "text_config": Qwen4MoeTextConfig,
+    }
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+
+
+try:
+    from transformers import AutoConfig as _AutoConfig
+
+    _AutoConfig.register("qwen4_moe", Qwen4MoeConfig, exist_ok=True)
+    _AutoConfig.register("qwen4_moe_text", Qwen4MoeTextConfig, exist_ok=True)
+    _AutoConfig.register("qwen4_moe_vision", Qwen4MoeVisionConfig, exist_ok=True)
+except Exception:
+    pass'''.rstrip("\n")
+
+    return [
+        (
+            "compat.qwen4_cfg_register",
+            "srt/configs/qwen4_exp.py",
+            "        super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)",
+            qwen4_cfg_add,
+        ),
+        (
+            "compat.all_configs_import",
+            "srt/configs/all_configs.py",
+            "from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig",
+            """from sglang.srt.configs.qwen4_exp import (
+    Qwen4ExpConfig,
+    Qwen4ExpTextConfig,
+    Qwen4ExpVisionConfig,
+    Qwen4MoeConfig,
+    Qwen4MoeTextConfig,
+    Qwen4MoeVisionConfig,
+)""",
+        ),
+        (
+            "compat.all_configs_all",
+            "srt/configs/all_configs.py",
+            '    "Qwen4ExpConfig",\n    "Qwen4ExpTextConfig",',
+            '    "Qwen4ExpConfig",\n    "Qwen4ExpTextConfig",\n    "Qwen4ExpVisionConfig",\n    "Qwen4MoeConfig",\n    "Qwen4MoeTextConfig",\n    "Qwen4MoeVisionConfig",',
+        ),
+        (
+            "compat.hf_transformers_import",
+            "srt/hf_transformers/common.py",
+            "    Qwen4ExpConfig,\n    Qwen4ExpTextConfig,",
+            "    Qwen4ExpConfig,\n    Qwen4ExpTextConfig,\n    Qwen4MoeConfig,\n    Qwen4MoeTextConfig,",
+        ),
+        (
+            "compat.hf_transformers_list",
+            "srt/hf_transformers/common.py",
+            "        Qwen4ExpConfig,\n        Qwen4ExpTextConfig,",
+            "        Qwen4ExpConfig,\n        Qwen4ExpTextConfig,\n        Qwen4MoeConfig,\n        Qwen4MoeTextConfig,",
+        ),
+        (
+            "compat.model_config_is_qwen4",
+            "srt/configs/model_config.py",
+            '''def is_qwen4_exp(config) -> bool:
+    return _hf_arch(config) in (
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4ExpForCausalLMMTP",
+    )''',
+            '''def is_qwen4_exp(config) -> bool:
+    return _hf_arch(config) in (
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4ExpForCausalLMMTP",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeForCausalLMMTP",
+    )''',
+        ),
+        (
+            "compat.model_config_draft",
+            "srt/configs/model_config.py",
+            '        if (\n            is_draft_model\n            and self.hf_config.architectures[0] == "Qwen4ExpForConditionalGeneration"\n        ):',
+            '''        if is_draft_model and self.hf_config.architectures[0] in (
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForConditionalGeneration",
+        ):''',
+        ),
+        (
+            "compat.model_config_mixed",
+            "srt/configs/model_config.py",
+            '''            has_modelopt_mixed_layers = any(
+                str(layer_info.get("quant_algo", "")).upper()
+                in ("NVFP4", "W4A16_NVFP4", "W4A8_MXFP4_FP8")
+                for layer_info in quantized_layers.values()
+                if isinstance(layer_info, dict)
+            )
+            if has_modelopt_mixed_layers:
+                return {"quant_method": "modelopt_mixed", "quant_algo": quant_algo}''',
+            '''            has_modelopt_mixed_layers = any(
+                str(layer_info.get("quant_algo", "")).upper()
+                in ("NVFP4", "W4A16_NVFP4", "W4A8_MXFP4_FP8")
+                for layer_info in quantized_layers.values()
+                if isinstance(layer_info, dict)
+            )
+            config_groups = json_quant_configs.get("config_groups") or {}
+            has_group_nvfp4 = any(
+                isinstance(grp, dict)
+                and isinstance(grp.get("weights"), dict)
+                and str(grp["weights"].get("type", "")).lower() == "float"
+                and grp["weights"].get("num_bits") == 4
+                for grp in config_groups.values()
+            )
+            if has_modelopt_mixed_layers or has_group_nvfp4:
+                return {"quant_method": "modelopt_mixed", "quant_algo": quant_algo}''',
+        ),
+        (
+            "compat.model_config_list1",
+            "srt/configs/model_config.py",
+            '    "Qwen4ExpForConditionalGeneration",\n    "InternS2PreviewForConditionalGeneration",',
+            '    "Qwen4ExpForConditionalGeneration",\n    "Qwen4MoeForConditionalGeneration",\n    "InternS2PreviewForConditionalGeneration",',
+        ),
+        (
+            "compat.model_config_list2",
+            "srt/configs/model_config.py",
+            '    "Qwen4ExpForConditionalGeneration",\n    "MuseGlimmerForConditionalGeneration",',
+            '    "Qwen4ExpForConditionalGeneration",\n    "Qwen4MoeForConditionalGeneration",\n    "MuseGlimmerForConditionalGeneration",',
+        ),
+        (
+            "compat.modelopt_config_groups",
+            "srt/layers/quantization/modelopt_quant.py",
+            '''        if quant_algo != "MIXED_PRECISION":
+            raise ValueError(
+                "ModelOptMixedPrecisionConfig only supports MIXED_PRECISION checkpoints."
+            )
+        if not quantized_layers:
+            raise ValueError(
+                "MIXED_PRECISION quantization requires a non-empty quantized_layers map."
+            )''',
+            '''        if quant_algo != "MIXED_PRECISION":
+            raise ValueError(
+                "ModelOptMixedPrecisionConfig only supports MIXED_PRECISION checkpoints."
+            )
+        if not quantized_layers and isinstance(config.get("config_groups"), dict):
+            synthesized: Dict[str, Dict[str, Any]] = {}
+            for grp in config["config_groups"].values():
+                if not isinstance(grp, dict):
+                    continue
+                w_cfg = grp.get("weights") if isinstance(grp.get("weights"), dict) else grp
+                w_type = str(w_cfg.get("type", "")).lower()
+                n_bits = w_cfg.get("num_bits")
+                if w_type == "float" and n_bits == 4:
+                    entry: Dict[str, Any] = {
+                        "quant_algo": "NVFP4",
+                        "group_size": int(w_cfg.get("group_size", 16)),
+                    }
+                elif w_type == "float" and n_bits == 8:
+                    entry = {"quant_algo": "FP8"}
+                    if w_cfg.get("group_size") is not None:
+                        entry["group_size"] = int(w_cfg["group_size"])
+                else:
+                    continue
+                for tgt in grp.get("targets") or []:
+                    if isinstance(tgt, str) and tgt:
+                        synthesized[tgt] = dict(entry)
+            if synthesized:
+                quantized_layers = synthesized
+        if not quantized_layers:
+            raise ValueError(
+                "MIXED_PRECISION quantization requires a non-empty quantized_layers map."
+            )''',
+        ),
+        (
+            "compat.qwen3_5_text_types",
+            "srt/models/qwen3_5.py",
+            '_QWEN3_5_MOE_TEXT_MODEL_TYPES = ("qwen3_5_moe_text", "qwen4_exp_text")',
+            '_QWEN3_5_MOE_TEXT_MODEL_TYPES = ("qwen3_5_moe_text", "qwen4_exp_text", "qwen4_moe_text")',
+        ),
+        (
+            "compat.qwen4_exp_entry",
+            "srt/models/qwen4_exp.py",
+            "EntryClass = [Qwen4ExpForConditionalGeneration]",
+            '''class Qwen4MoeForConditionalGeneration(Qwen4ExpForConditionalGeneration):
+    """Alias for Qwen4-MoE checkpoints declaring architectures=["Qwen4MoeForConditionalGeneration"]."""
+
+
+EntryClass = [Qwen4ExpForConditionalGeneration, Qwen4MoeForConditionalGeneration]''',
+        ),
+        (
+            "compat.qwen4_exp_mtp_entry",
+            "srt/models/qwen4_exp_mtp.py",
+            "EntryClass = [Qwen4ExpForCausalLMMTP]",
+            '''class Qwen4MoeForCausalLMMTP(Qwen4ExpForCausalLMMTP):
+    pass
+
+
+EntryClass = [Qwen4ExpForCausalLMMTP, Qwen4MoeForCausalLMMTP]''',
+        ),
+        (
+            "compat.model_overrides_qwen4",
+            "srt/arg_groups/model_overrides/qwen4_exp.py",
+            '@_register_for("Qwen4ExpForConditionalGeneration")',
+            '@_register_for("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration")',
+        ),
+        (
+            "compat.overrides_minicpm",
+            "srt/arg_groups/overrides.py",
+            '        "Qwen4ExpForConditionalGeneration",\n        "MiniCPMV4_6ForConditionalGeneration",',
+            '        "Qwen4ExpForConditionalGeneration",\n        "Qwen4MoeForConditionalGeneration",\n        "MiniCPMV4_6ForConditionalGeneration",',
+        ),
+        (
+            "compat.overrides_interns2",
+            "srt/arg_groups/overrides.py",
+            '        "Qwen4ExpForConditionalGeneration",\n        "InternS2PreviewForConditionalGeneration",',
+            '        "Qwen4ExpForConditionalGeneration",\n        "Qwen4MoeForConditionalGeneration",\n        "InternS2PreviewForConditionalGeneration",',
+        ),
+        (
+            "compat.overrides_kimi",
+            "srt/arg_groups/overrides.py",
+            '        "Qwen4ExpForConditionalGeneration",\n        "KimiK25ForConditionalGeneration",',
+            '        "Qwen4ExpForConditionalGeneration",\n        "Qwen4MoeForConditionalGeneration",\n        "KimiK25ForConditionalGeneration",',
+        ),
+        (
+            "compat.overrides_mixed_quant",
+            "srt/arg_groups/overrides.py",
+            '        and view.quantization == "modelopt_fp4"',
+            '        and view.quantization in ("modelopt_fp4", "modelopt_mixed")',
+        ),
+        (
+            "compat.load_model_utils_arch",
+            "srt/model_executor/model_runner_components/load_model_utils.py",
+            'is_qwen4_exp = "Qwen4ExpForConditionalGeneration" in architectures',
+            'is_qwen4_exp = any(\n            a in architectures\n            for a in ("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration")\n        )',
+        ),
+        (
+            "compat.update_config_vision",
+            "srt/configs/update_config.py",
+            '        [model_config.hf_config, "vision_config", "qwen4_exp", "num_heads"],',
+            '        [model_config.hf_config, "vision_config", "qwen4_exp", "num_heads"],\n        [model_config.hf_config, "vision_config", "qwen4_moe", "num_heads"],',
+        ),
+        (
+            "compat.mrope_type",
+            "srt/layers/rotary_embedding/mrope_rope_index.py",
+            '        or model_type == "qwen4_exp"',
+            '        or model_type in ("qwen4_exp", "qwen4_moe")',
+        ),
+        (
+            "compat.mrope_list",
+            "srt/layers/rotary_embedding/mrope_rope_index.py",
+            '                    "qwen4_exp",\n                    "intern_s2_preview",',
+            '                    "qwen4_exp",\n                    "qwen4_moe",\n                    "intern_s2_preview",',
+        ),
+        (
+            "compat.qwen_vl_import",
+            "srt/multimodal/processors/qwen_vl.py",
+            "from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration",
+            """from sglang.srt.models.qwen4_exp import (
+    Qwen4ExpForConditionalGeneration,
+    Qwen4MoeForConditionalGeneration,
+)""",
+        ),
+        (
+            "compat.qwen_vl_models",
+            "srt/multimodal/processors/qwen_vl.py",
+            "        Qwen4ExpForConditionalGeneration,\n    ]",
+            "        Qwen4ExpForConditionalGeneration,\n        Qwen4MoeForConditionalGeneration,\n    ]",
+        ),
+        (
+            "compat.qwen_vl_mt1",
+            "srt/multimodal/processors/qwen_vl.py",
+            '            "qwen4_exp",\n            "intern_s2_preview",\n            "interns2_mobius",\n        ):',
+            '            "qwen4_exp",\n            "qwen4_moe",\n            "intern_s2_preview",\n            "interns2_mobius",\n        ):',
+        ),
+        (
+            "compat.qwen_vl_mt2",
+            "srt/multimodal/processors/qwen_vl.py",
+            '        if self.model_type not in (\n            "qwen3_vl",\n            "qwen3_vl_moe",\n            "qwen3_5",\n            "qwen3_5_moe",\n            "qwen4_exp",',
+            '        if self.model_type not in (\n            "qwen3_vl",\n            "qwen3_vl_moe",\n            "qwen3_5",\n            "qwen3_5_moe",\n            "qwen4_exp",\n            "qwen4_moe",',
+        ),
+        (
+            "compat.qwen_vl_mt3",
+            "srt/multimodal/processors/qwen_vl.py",
+            '                "qwen4_exp",\n                "intern_s2_preview",',
+            '                "qwen4_exp",\n                "qwen4_moe",\n                "intern_s2_preview",',
+        ),
+        (
+            "compat.qwen_vl_mt4",
+            "srt/multimodal/processors/qwen_vl.py",
+            '        if self.hf_config.model_type in (\n            "qwen3_vl",\n            "qwen3_vl_moe",\n            "qwen3_5",\n            "qwen3_5_moe",\n            "qwen4_exp",',
+            '        if self.hf_config.model_type in (\n            "qwen3_vl",\n            "qwen3_vl_moe",\n            "qwen3_5",\n            "qwen3_5_moe",\n            "qwen4_exp",\n            "qwen4_moe",',
+        ),
+        (
+            "compat.boundary_reduction",
+            "srt/arg_groups/boundary_reduction.py",
+            '    "Qwen4ExpForConditionalGeneration",\n    "Qwen4ExpForCausalLMMTP",',
+            '    "Qwen4ExpForConditionalGeneration",\n    "Qwen4ExpForCausalLMMTP",\n    "Qwen4MoeForConditionalGeneration",\n    "Qwen4MoeForCausalLMMTP",',
+        ),
+        (
+            "compat.cp_tp_list",
+            "srt/arg_groups/cp_tp_group_sharing_hook.py",
+            '    "Qwen4ExpForConditionalGeneration",\n    "KimiK31ForConditionalGeneration",',
+            '    "Qwen4ExpForConditionalGeneration",\n    "Qwen4MoeForConditionalGeneration",\n    "KimiK31ForConditionalGeneration",',
+        ),
+        (
+            "compat.cp_tp_arch1",
+            "srt/arg_groups/cp_tp_group_sharing_hook.py",
+            '    if arch == "Qwen4ExpForConditionalGeneration":',
+            '    if arch in ("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"):',
+        ),
+        (
+            "compat.cp_tp_arch2",
+            "srt/arg_groups/cp_tp_group_sharing_hook.py",
+            '    if model.hf_config.architectures[0] == "Qwen4ExpForConditionalGeneration":',
+            '    if model.hf_config.architectures[0] in ("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"):',
+        ),
+        (
+            "compat.layernorm_sp_hook",
+            "srt/arg_groups/layernorm_sp_hook.py",
+            '    if architecture and architecture.startswith("Qwen4Exp"):',
+            '    if architecture and (architecture.startswith("Qwen4Exp") or architecture.startswith("Qwen4Moe")):',
+        ),
+        (
+            "compat.model_hook",
+            "srt/arg_groups/model_hook.py",
+            '        "Qwen4ExpForConditionalGeneration",\n    ]:',
+            '        "Qwen4ExpForConditionalGeneration",\n        "Qwen4MoeForConditionalGeneration",\n    ]:',
+        ),
+        (
+            "compat.qwen3_moe_override",
+            "srt/arg_groups/model_overrides/qwen3_moe.py",
+            '    "Qwen4ExpForConditionalGeneration",\n)',
+            '    "Qwen4ExpForConditionalGeneration",\n    "Qwen4MoeForConditionalGeneration",\n)',
+        ),
+        (
+            "compat.pd_disagg",
+            "srt/arg_groups/pd_disaggregation_hook.py",
+            '        "Qwen4ExpForConditionalGeneration",\n        "InternS2PreviewForConditionalGeneration",',
+            '        "Qwen4ExpForConditionalGeneration",\n        "Qwen4MoeForConditionalGeneration",\n        "InternS2PreviewForConditionalGeneration",',
+        ),
+        (
+            "compat.spec_hook",
+            "srt/arg_groups/speculative_hook.py",
+            '        "Qwen4ExpForConditionalGeneration",\n    ]:',
+            '        "Qwen4ExpForConditionalGeneration",\n        "Qwen4MoeForConditionalGeneration",\n    ]:',
+        ),
+        (
+            "compat.layernorm_sp",
+            "srt/layers/layernorm_sp.py",
+            '        "Qwen4ExpForCausalLM",\n        "Qwen4ExpForConditionalGeneration",',
+            '        "Qwen4ExpForCausalLM",\n        "Qwen4ExpForConditionalGeneration",\n        "Qwen4MoeForCausalLM",\n        "Qwen4MoeForConditionalGeneration",',
+        ),
+        (
+            "compat.flashinfer_autotune_import",
+            "srt/model_executor/runner/flashinfer_autotune.py",
+            "    from flashinfer import autotune_v2",
+            "    try:\n        from flashinfer import autotune_v2\n    except ImportError:\n        autotune_v2 = None",
+        ),
+        (
+            "compat.flashinfer_autotune_ctx",
+            "srt/model_executor/runner/flashinfer_autotune.py",
+            '            autotune_v2(mode="tune", persistent_cache=False),',
+            '            (\n                autotune_v2(mode="tune", persistent_cache=False)\n                if autotune_v2 is not None\n                else empty_context()\n            ),',
+        ),
+    ]
+
+
+def get_sm110_perf_edits() -> List[Tuple[str, str, str, str]]:
+    """SM110 performance optimization edits."""
+    return [
+        (
+            "sm110.nvfp4_draft_head_import",
+            "srt/layers/nvfp4_draft_head.py",
+            "from sglang.srt.utils.device import is_sm120_supported",
+            "from sglang.srt.utils.device import is_sm110_supported, is_sm120_supported",
+        ),
+        (
+            "sm110.nvfp4_draft_head_dequant",
+            "srt/layers/nvfp4_draft_head.py",
+            '''@torch.no_grad()
+def _dequant_rows(source_head: nn.Module, row_start: int, row_end: int) -> torch.Tensor:
+    weight = source_head.weight
+    if weight.dtype in (torch.bfloat16, torch.float16):
+        return weight[row_start:row_end].to(torch.bfloat16)
+    block_n, block_k = _block_source_block_size(source_head)''',
+            '''@torch.no_grad()
+def _dequant_rows(source_head: nn.Module, row_start: int, row_end: int) -> torch.Tensor:
+    weight = source_head.weight
+    if weight.dtype in (torch.bfloat16, torch.float16):
+        return weight[row_start:row_end].to(torch.bfloat16)
+    if hasattr(source_head, "weight_channel_scale"):
+        w8 = weight[row_start:row_end].float()
+        sc = source_head.weight_channel_scale[0, row_start:row_end].unsqueeze(1).float()
+        return (w8 * sc).to(torch.bfloat16)
+    block_n, block_k = _block_source_block_size(source_head)''',
+        ),
+        (
+            "sm110.nvfp4_draft_head_gate",
+            "srt/layers/nvfp4_draft_head.py",
+            '''    if is_fp8 and not hasattr(source_head, "weight_block_scale"):
+        logger.warning("nvfp4 draft head: fp8 source without block scales")
+        return None
+    if not is_sm120_supported():
+        logger.warning("--enable-nvfp4-draft-lm-head is SM120-only; ignored")
+        return None''',
+            '''    if is_fp8 and not (
+        hasattr(source_head, "weight_block_scale")
+        or hasattr(source_head, "weight_channel_scale")
+    ):
+        logger.warning("nvfp4 draft head: fp8 source without block or channel scales")
+        return None
+    if not (is_sm120_supported() or is_sm110_supported()):
+        logger.warning("--enable-nvfp4-draft-lm-head requires SM110/SM120; ignored")
+        return None''',
+        ),
+        (
+            "sm110.fp8_lm_head_import",
+            "srt/layers/fp8_lm_head.py",
+            "from sglang.srt.utils.device import is_sm120_supported",
+            "from sglang.srt.utils.device import is_sm110_supported, is_sm120_supported",
+        ),
+        (
+            "sm110.fp8_lm_head_dispatch",
+            "srt/layers/fp8_lm_head.py",
+            '''    if getattr(lm_head, "weight_is_e3m4", False):
+        logger.warning(
+            "lm head is already packed as fp8_e3m4; refusing to re-quantize "
+            "it as e4m3 (the e3m4 bytes would be read as e4m3)"
+        )
+        return False
+    ok = _check_block128_head(lm_head, "e4m3")''',
+            '''    if getattr(lm_head, "weight_is_e3m4", False):
+        logger.warning(
+            "lm head is already packed as fp8_e3m4; refusing to re-quantize "
+            "it as e4m3 (the e3m4 bytes would be read as e4m3)"
+        )
+        return False
+    if is_sm110_supported():
+        from sglang.srt.layers.sm110_fp8_dense import (
+            quantize_lm_head_to_fp8_rowwise_sm110,
+        )
+
+        return quantize_lm_head_to_fp8_rowwise_sm110(lm_head)
+    ok = _check_block128_head(lm_head, "e4m3")''',
+        ),
+        (
+            "sm110.fp8_shared_expert_import",
+            "srt/layers/fp8_shared_expert.py",
+            "from sglang.srt.utils.device import is_sm120_supported",
+            "from sglang.srt.utils.device import is_sm110_supported, is_sm120_supported",
+        ),
+        (
+            "sm110.fp8_shared_expert_dispatch",
+            "srt/layers/fp8_shared_expert.py",
+            '''    weight = getattr(linear, "weight", None)
+    if weight is None or weight.dtype == torch.float8_e4m3fn:
+        return False
+    if weight.dtype not in (torch.bfloat16, torch.float16):''',
+            '''    weight = getattr(linear, "weight", None)
+    if weight is None or weight.dtype == torch.float8_e4m3fn:
+        return False
+    if is_sm110_supported():
+        from sglang.srt.layers.sm110_fp8_dense import quantize_linear_to_fp8_rowwise
+
+        return quantize_linear_to_fp8_rowwise(linear)
+    if weight.dtype not in (torch.bfloat16, torch.float16):''',
+        ),
+        (
+            "sm110.qwen4_exp_dense_hook",
+            "srt/models/qwen4_exp.py",
+            '''        for module in self.modules():
+            if isinstance(module, Qwen3_5GatedDeltaNet):
+                module.finalize_fused_in_proj()''',
+            '''        if os.environ.get("SGLANG_SM110_FP8_DENSE", "0") == "1":
+            from sglang.srt.layers.sm110_fp8_dense import (
+                quantize_qwen4_dense_fp8_sm110,
+            )
+
+            n_dense = quantize_qwen4_dense_fp8_sm110(
+                self,
+                include_shared_expert=not get_exec().features.enable_fp8_shared_expert,
+            )
+            if n_dense:
+                logger.info(
+                    "SM110 FP8 dense: quantized %d target projections to rowwise FP8 W8A8",
+                    n_dense,
+                )
+
+        for module in self.modules():
+            if isinstance(module, Qwen3_5GatedDeltaNet):
+                module.finalize_fused_in_proj()''',
+        ),
+        (
+            "sm110.qwen4_exp_mtp_dense_hook",
+            "srt/models/qwen4_exp_mtp.py",
+            '''        features = get_exec().features
+        if features.enable_fp8_shared_expert and features.enable_fp8_shared_expert_mtp:''',
+            '''        import os
+
+        features = get_exec().features
+        if os.environ.get("SGLANG_SM110_FP8_DENSE", "0") == "1":
+            from sglang.srt.layers.sm110_fp8_dense import (
+                quantize_qwen4_dense_fp8_sm110,
+            )
+
+            n_dense = quantize_qwen4_dense_fp8_sm110(
+                self.model,
+                include_shared_expert=not (
+                    features.enable_fp8_shared_expert
+                    and features.enable_fp8_shared_expert_mtp
+                ),
+            )
+            if n_dense:
+                logger.info(
+                    "SM110 FP8 dense: quantized %d draft (MTP) projections to rowwise FP8 W8A8",
+                    n_dense,
+                )
+        if features.enable_fp8_shared_expert and features.enable_fp8_shared_expert_mtp:''',
+        ),
+        (
+            "sm110.gdn_flashinfer_verify_gate",
+            "srt/layers/attention/linear/kernels/gdn_flashinfer.py",
+            "        self.supports_target_verify = sm_major in (9, 10)",
+            "        self.supports_target_verify = sm_major in (9, 10, 11)",
+        ),
+        (
+            "sm110.gdn_flashinfer_decode_i32",
+            "srt/layers/attention/linear/kernels/gdn_flashinfer.py",
+            '''        if self.use_state_pool:
+            cache_indices_fi = self._prepare_dynamic_input(
+                "decode_cache_indices", cache_indices
+            )''',
+            '''        if self.use_state_pool:
+            cache_indices_i32 = (
+                cache_indices
+                if cache_indices.dtype == torch.int32
+                else cache_indices.to(torch.int32)
+            )
+            cache_indices_fi = self._prepare_dynamic_input(
+                "decode_cache_indices", cache_indices_i32
+            )''',
+        ),
+        (
+            "sm110.gdn_flashinfer_verify_i32",
+            "srt/layers/attention/linear/kernels/gdn_flashinfer.py",
+            '''        A_log_fi, dt_bias_fi = self._prepare_gate_parameters(A_log, dt_bias)
+        cache_indices_fi = self._prepare_dynamic_input(
+            "verify_cache_indices", cache_indices
+        )''',
+            '''        A_log_fi, dt_bias_fi = self._prepare_gate_parameters(A_log, dt_bias)
+        cache_indices_i32 = (
+            cache_indices
+            if cache_indices.dtype == torch.int32
+            else cache_indices.to(torch.int32)
+        )
+        cache_indices_fi = self._prepare_dynamic_input(
+            "verify_cache_indices", cache_indices_i32
+        )''',
+        ),
+        (
+            "sm110.attention_hook_gdn_default",
+            "srt/arg_groups/attention_hook.py",
+            '''        and cfg.linear_attn_backend != "helion"
+        and get_platform().is_sm100
+        and cfg.mamba_ssm_dtype == "bfloat16"''',
+            '''        and cfg.linear_attn_backend != "helion"
+        and (get_platform().is_sm100 or get_platform().is_sm110)
+        and cfg.mamba_ssm_dtype == "bfloat16"''',
+        ),
+    ]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "--sglang-python",
+        default="/home/liuzhanyuan/xiaotu-sglang/python",
+        help="Path containing the sglang/ package directory",
+    )
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="Check status only")
+    mode.add_argument("--apply", action="store_true", help="Apply patches")
+    args = ap.parse_args()
+
+    check_only = bool(args.check) and not bool(args.apply)
+    py_root = Path(args.sglang_python).resolve()
+    sglang_root = py_root / "sglang"
+    if not sglang_root.is_dir():
+        print(f"ERROR: {sglang_root} is not a directory", file=sys.stderr)
+        return 2
+
+    stats = PatchStats()
+    copy_file(
+        SCRIPT_DIR / "sm110_fp8_dense.py",
+        sglang_root / "srt/layers/sm110_fp8_dense.py",
+        "sm110.copy_fp8_dense_module",
+        check_only=check_only,
+        stats=stats,
+    )
+
+    for label, rel, old, new in get_compat_edits() + get_sm110_perf_edits():
+        edit_file(
+            sglang_root,
+            rel,
+            old,
+            new,
+            label,
+            check_only=check_only,
+            stats=stats,
+        )
+
+    print(
+        f"Summary ({'check' if check_only else 'apply'}): "
+        f"applied={stats.applied} skipped={stats.skipped} todo={stats.todo} failed={stats.failed}"
+    )
+    if stats.failed > 0:
+        return 1
+    if check_only and stats.todo > 0:
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
