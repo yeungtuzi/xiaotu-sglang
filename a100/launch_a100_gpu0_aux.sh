@@ -13,7 +13,8 @@ BASE="${XTS_REMOTE_BASE:-$HOME/lvllm/xiaotu-sglang}"
 PYTHON="${XTS_PYTHON:-$HOME/anaconda3/envs/xiaotu-sglang/bin/python}"
 CONDA_LIB="${XTS_CONDA_LIB:-$HOME/anaconda3/envs/xiaotu-sglang/lib}"
 MODEL_PATH="${XTS_AUX_MODEL_PATH:-/home/user/lvllm/models/Qwen4-35B-A3B-NVFP4}"
-TOKENIZER_PATH="${XTS_AUX_TOKENIZER_PATH:-$MODEL_PATH/tokenizer-compat}"
+TOKENIZER_PATH="${XTS_AUX_TOKENIZER_PATH:-$MODEL_PATH}"
+CHAT_TEMPLATE_PATH="${XTS_AUX_CHAT_TEMPLATE:-$MODEL_PATH/tokenizer-compat/chat_template.jinja}"
 KEY_FILE="${XTS_API_KEY_FILE:-/home/user/lvllm/gateway/upstream.key}"
 
 PORT="${XTS_AUX_PORT:-8701}"
@@ -134,6 +135,7 @@ _do_start() {
         -m sglang.launch_server
         --model-path "$MODEL_PATH"
         --tokenizer-path "$TOKENIZER_PATH"
+        --chat-template "$CHAT_TEMPLATE_PATH"
         --served-model-name "$SERVED_MODEL"
         --host "$HOST"
         --port "$PORT"
@@ -142,12 +144,14 @@ _do_start() {
         --ple-offload-embedding
         --ple-offload-backend pinned
         --mamba-ssm-dtype bfloat16
-        --mem-fraction-static "${XTS_AUX_MEM_FRAC:-0.86}"
+        --mem-fraction-static "${XTS_AUX_MEM_FRAC:-0.85}"
         --context-length "${XTS_AUX_CTX_LEN:-262144}"
         --chunked-prefill-size "${XTS_AUX_CHUNK_SIZE:-8192}"
         --max-running-requests "${XTS_AUX_MAX_REQS:-16}"
         --cuda-graph-max-bs-decode "${XTS_AUX_MAX_REQS:-16}"
         --cuda-graph-backend-prefill disabled
+        --mm-attention-backend "${XTS_AUX_MM_ATTN_BACKEND:-sdpa}"
+        --max-mamba-cache-size "${XTS_AUX_MAX_MAMBA:-128}"
         --reasoning-parser qwen3
         --tool-call-parser qwen3_coder
         --api-key "$api_key"
