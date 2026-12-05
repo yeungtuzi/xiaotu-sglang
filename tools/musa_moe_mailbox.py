@@ -266,11 +266,13 @@ class MusaMoeMailbox:
         *,
         hot_gpu_f32: torch.Tensor | None = None,
         shared_bf16: torch.Tensor | None = None,
-        spin_limit: int = 200_000_000,
+        spin_limit: int | None = None,
         stream_ptr: int | None = None,
     ) -> None:
         if self._closed or not self._handle:
             raise RuntimeError("mailbox is closed")
+        if spin_limit is None:
+            spin_limit = int(os.environ.get("XTS_MAILBOX_SPIN_LIMIT", "1000000000"))
         out_is_bf16 = 1 if out_gpu.dtype == torch.bfloat16 else 0
         hot_ptr = int(hot_gpu_f32.data_ptr()) if hot_gpu_f32 is not None else 0
         shared_ptr = int(shared_bf16.data_ptr()) if shared_bf16 is not None else 0

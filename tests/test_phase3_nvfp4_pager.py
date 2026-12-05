@@ -192,7 +192,9 @@ class Phase3Nvfp4PagerTests(unittest.TestCase):
             py_compile.compile(str(fp), doraise=True)
 
         launch_sh = (M1000_DIR / "launch_qwen4_nvfp4.sh").read_text(encoding="utf-8")
-        self.assertIn('XIAOTU_EXPERT_PAGING="${XIAOTU_EXPERT_PAGING:-0}"', launch_sh)
+        self.assertIn('XIAOTU_EXPERT_PAGING="${XIAOTU_EXPERT_PAGING:-1}"', launch_sh)
+        self.assertIn('manifest.json', launch_sh)
+        self.assertIn('XIAOTU_EXPERT_PREFETCH="${XIAOTU_EXPERT_PREFETCH:-1}"', launch_sh)
 
         build_py = (M1000_DIR / "build_overlay.py").read_text(encoding="utf-8")
         self.assertIn('os.environ.get("XIAOTU_EXPERT_PAGING", "0") == "1"', build_py)

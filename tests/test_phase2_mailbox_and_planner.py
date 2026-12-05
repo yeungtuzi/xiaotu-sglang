@@ -201,12 +201,14 @@ class Phase2MailboxAndPlannerTests(unittest.TestCase):
             TOOLS_DIR / "qfnmx_cpu_moe.py",
             PROBE_DIR / "expert_profile.py",
             PROBE_DIR / "bench_musa_mailbox.py",
+            PROBE_DIR / "bench_ds41f_p2_e2e.py",
         ]
         for fp in files:
             py_compile.compile(str(fp), doraise=True)
 
         qfnmx_src = (TOOLS_DIR / "qfnmx_cpu_moe.py").read_text(encoding="utf-8")
-        matches = re.findall(r'_env\(\s*["\']XTS_DECODE_MAILBOX["\']\s*,\s*["\']([^"\']*)["\']\s*\)', qfnmx_src)
+        self.assertNotIn('_env("XTS_DECODE_MAILBOX"', qfnmx_src)
+        matches = re.findall(r'_env\(\s*["\']DECODE_MAILBOX["\']\s*,\s*["\']([^"\']*)["\']\s*\)', qfnmx_src)
         self.assertTrue(len(matches) >= 3)
         self.assertTrue(all(val == "0" for val in matches), msg=f"Unexpected defaults: {matches}")
         self.assertIn('_env("HOT_EXPERTS_PLAN_JSON", "")', qfnmx_src)

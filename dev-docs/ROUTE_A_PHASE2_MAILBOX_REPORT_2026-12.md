@@ -74,20 +74,41 @@ python3 probe/expert_profile.py /path/to/rdump.bin \
 ```
 
 本地回归验证全部通过：
-- `python3 -m unittest -v tests/test_phase2_mailbox_and_planner.py`：**6/6 PASS**（`0.451s`）
-- `python3 -m unittest -v tests/test_sticky_router_and_numa.py`：**6/6 PASS**（`1.935s`）
+- `python3 -m unittest -v tests/test_phase2_mailbox_and_planner.py`：**6/6 PASS**
+- `python3 -m unittest -v tests/test_sticky_router_and_numa.py`：**6/6 PASS**
 - `python3 probe/expert_profile.py --selftest`：**ALL PASS**
-- `py_compile` 全部改动文件通过，且验证 `XTS_DECODE_MAILBOX` 默认值为 `"0"`、`HOT_EXPERTS_PLAN_JSON` 默认为空。
+- `py_compile` 全部改动文件通过，且验证 `DECODE_MAILBOX` 默认值为 `"0"`、`HOT_EXPERTS_PLAN_JSON` 默认为空。
 
 ---
 
-## 5. 默认关闭门控与回滚说明 `[源码]` `[推断]`
+## 5. 默认门控与回滚说明 `[源码]`
 
-- **默认行为零变更**：在未显式设置环境变量时，`XTS_DECODE_MAILBOX` 为 `"0"`、`HOT_EXPERTS_PLAN_JSON` 为 `""`，`tools/qfnmx_cpu_moe.py` 走原有 `@eager_on_graph` + `XTUP`/uniform 路径。
-- **启用方式（后续 GPU 4 离线全模型验证时）**：
-  - `export HOT_EXPERTS_PLAN_JSON=/path/to/balanced_plan.json`
-  - `export XTS_DECODE_MAILBOX=1`（需先按 `tools/build_musa_moe_mailbox.sh` 编译 `libmusa_moe_mailbox.so` 并置于 `QFNMX_SO_DIR` 或 `XTS_MAILBOX_SO`）
-- **秒级回滚**：
-  - `export XTS_DECODE_MAILBOX=0`（或移除该环境变量）即切回原有断图路径；
-  - `unset HOT_EXPERTS_PLAN_JSON` 即切回 `HOT_EXPERTS_TABLE` / `HOT_EXPERTS_PER_LAYER`。
-- `[推断]` 真实端到端模型 decode 吞吐收益仍依赖后续在 **GPU 4** 完整 `ds41f` 权重下的冷/热专家比例、实际 `cpu_prefill` 计算耗时以及共享专家重叠度实测确认。
+- **默认行为保持保守（`DECODE_MAILBOX="0"`）**：经 §6 实测验证门控裁决，不强制开启会引起全模型 E2E 负收益的 Mailbox 路径；默认继续走已充分优化的 `@eager_on_graph` + `d2h_ev.sync` 路径。
+- **独立启用均衡规划表（可直接采纳）**：
+  - `export HOT_EXPERTS_PLAN_JSON=/path/to/ds41f_balanced_1280.json`
+- **Mailbox 调试启用与秒级回滚**：
+  - `export XTS_DECODE_MAILBOX=1` 开启（`0` 或不设即回退）。
+
+---
+
+## 6. S5000 GPU 4 全权重 `DeepSeek-V4.1-Flash-1017` E2E 补测与最终裁决 `[实测]`
+
+为验证全模型真实 `tok/s` 收益（脚本 [`probe/bench_ds41f_p2_e2e.py`](../probe/bench_ds41f_p2_e2e.py)，结果 [`dev-docs/route_a_p2_ds41f_e2e_gpu4.json`](route_a_p2_ds41f_e2e_gpu4.json)），首先修复 4 处集成缺陷（`tools/qfnmx_cpu_moe.py` 中 `_env("XTS_DECODE_MAILBOX")` 双前缀、热身期非捕图态缺流同步导致的 GIL 饥饿、`HOT_EXPERTS_PLAN_JSON` 环境变量直读及多余 pinned buffer 分配；`tools/musa_moe_mailbox.py` 默认 `spin_limit=1e9`），随后基于真实 40 层轨迹 `/h/probe/route_multi.bin`（`19,080` 条记录）生成 `ds41f_balanced_1280.json`（离线模拟 `balanced=5253.39 us` vs `uniform=5319.21 us` / `greedy=5320.94 us`），并在隔离的 **GPU 4**（未触碰 GPU 0–3）跑完四组端到端实测：
+
+| 实验组 | 配置摘要（全部 `budget=1280`） | `bs=1` 中位 (`tok/s` / `ms/tok`) | `bs=4` 中位汇总 (`tok/s`) | 稳态 `Decode batch` 峰值 | 确定性与状态 |
+|---|---|---:|---:|---|---|
+| **Run A（基线）** | `DECODE_MAILBOX=0` + `hot_multi.xtup`（非 DSPARK） | `17.86 tok/s`（`56.00 ms`） | `43.82 tok/s` | `bs=1: 19.38` / `bs=4: 56.52 tok/s` | `sha=3404d78a2a`，`hot=43.6%` |
+| **Run B（Mailbox）** | `DECODE_MAILBOX=1` + `hot_multi.xtup`（非 DSPARK） | **`12.71 tok/s`（`78.69 ms`，`-28.8%`）** | `32.48 tok/s`（`-25.9%`） | `bs=1: 13.86` / `bs=4: 41.93 tok/s` | 与 Run A 逐字节同哈希（`sha=3404d78a2a`），`0` 错误 |
+| **Run C（1D-DP 均衡规划）** | `DECODE_MAILBOX=0` + `ds41f_balanced_1280.json`（非 DSPARK） | `17.96 tok/s`（`55.68 ms`，单轮 `18.14`，`+0.6%`） | **`44.46 tok/s`**（单轮 `45.85`，`+1.5%`） | **`bs=4: 58.39 tok/s`** | `hot=43.1%`，连贯准确 |
+| **Run D（峰值 DSPARK）** | `DECODE_MAILBOX=0` + `ds41f_balanced_1280.json` + **`DSPARK block=3`** | **`20.54 tok/s`（`48.68 ms`，`+15.0%`）** | `33.68 tok/s`（单轮 `39.12`） | `bs=1: 23.50 (accept=2.31–2.44)` | `T=16` 受限于 `max_gpu=24` |
+
+### 6.1 Run B 真实 E2E 倒退根因定位 `[源码]` `[实测]`
+1. **Attention 层仍然存在 40 次 `@_eager_on_graph(True)` 断图**（`musa_prefill_opt.py:953` `_bcg_decode_index_topk`），因此仅移除 MoE 的 `@eager_on_graph` 仍未实现单图闭环（依然保持 40 段分段重放）。
+2. **Python GIL 乒乓串行化**：`xiaotu_moe` C++ 绑定 `binding.cpp:1522`（`cpu_prefill`）未加 `py::gil_scoped_release`；在 40 段 Attention 断图期间主线程持续持有 GIL，而 `worker_loop` 每层需通过 Python `ctypes.CFUNCTYPE`（`_mb_cpu_cb`）抢占 GIL 调用 `cpu_prefill`，GPU 自旋核同步空等，单层额外增加 `~567 us`（合计 `+22.69 ms/tok`）。
+3. **跨 NUMA 线程迁移**（`[源码]`）：`xiaotu_moe/csrc/scheduler/backend.cpp:95` 对 `thread_id=0`（即 `worker_loop` 线程）执行 `numa_bind(0)`，将原本绑定在 NUMA 1 的轮询线程迁移到跨 Socket 的 NUMA 0。
+
+### 6.2 最终裁决 `[实测]`
+- **`XTS_DECODE_MAILBOX` 保持默认 `"0"`（NO-GO 合入默认开启）**：在 Attention 断图未移除且 `cpu_prefill` 仍走有 GIL 限制的 Python 回调前，强制开启 Mailbox 属于明确负收益；
+- **场景化最佳性能推荐**：
+  - `ds41f` **单并发低延迟首选（Run D）**：`DECODE_MAILBOX=0 + ds41f_balanced_1280.json + DSPARK block=3` -> **`20.54 tok/s`（`48.68 ms/tok`，较基线快 `+15.0%`）**；
+  - `ds41f` **多并发吞吐首选（Run C）**：`DECODE_MAILBOX=0 + ds41f_balanced_1280.json`（关闭 DSPARK，避免 verify `T=16` 超出 `HOT_EXPERTS_MAX_GPU=6:24` 上限压低命中率至 `29.4%`）-> **`44.46 tok/s`（稳态 decode 峰值 `58.39 tok/s`）**。

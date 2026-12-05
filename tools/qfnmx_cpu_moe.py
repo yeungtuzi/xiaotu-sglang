@@ -2922,7 +2922,7 @@ def _hot_table_plan() -> dict:
     global _HOT_TABLE_PLAN
     if _HOT_TABLE_PLAN is not None:
         return _HOT_TABLE_PLAN
-    plan_json = str(_env("HOT_EXPERTS_PLAN_JSON", "") or "")
+    plan_json = str(_env("HOT_EXPERTS_PLAN_JSON", "") or os.environ.get("HOT_EXPERTS_PLAN_JSON", "") or "")
     if plan_json:
         try:
             try:
@@ -3080,7 +3080,7 @@ _DECODE_MAILBOX_FAILED = False
 def _get_decode_mailbox(H: int, K: int, max_t: int):
     """Lazily initialize the MUSA lock-free ring mailbox when XTS_DECODE_MAILBOX=1."""
     global _DECODE_MAILBOX_FAILED
-    if _DECODE_MAILBOX_FAILED or _env("XTS_DECODE_MAILBOX", "0") != "1":
+    if _DECODE_MAILBOX_FAILED or _env("DECODE_MAILBOX", "0") != "1":
         return None
     key = (int(H), int(K), int(max_t))
     existing = _DECODE_MAILBOXES.get(key)
@@ -3129,7 +3129,9 @@ def _get_decode_mailbox(H: int, K: int, max_t: int):
 
 
 def _use_decode_mailbox_for(hidden_states: torch.Tensor) -> bool:
-    if _DECODE_MAILBOX_FAILED or _env("XTS_DECODE_MAILBOX", "0") != "1":
+    if _DECODE_MAILBOX_FAILED or _env("DECODE_MAILBOX", "0") != "1":
+        return False
+    if not _engine_enabled():
         return False
     H = int(hidden_states.shape[-1])
     if H <= 0:
@@ -3158,7 +3160,6 @@ def _engine_decode(
     if eng is None:
         eng = _get_engine(layer, layer_id)
         _ENGINES[layer_id] = eng
-    b = _conv_bufs(T, H, K)
     _t0 = time.perf_counter()
     _cap_path = _env("HOT_CAPTURE_PATH", "")
     _cap_active = bool((_cap_path or (_CAP_BUF and _env("HOT_CAPTURE_FLUSH", "0") == "1")) and T <= 32 and _is_target_moe_layer(layer))
@@ -3185,7 +3186,7 @@ def _engine_decode(
 
     _max_t_mb = int(_env("HOT_EXPERTS_MAX_T", "32"))
     if (
-        _env("XTS_DECODE_MAILBOX", "0") == "1"
+        _env("DECODE_MAILBOX", "0") == "1"
         and T <= _max_t_mb
         and not _cap_active
         and _env("ENG_VERIFY", "0") != "1"
@@ -3212,9 +3213,9 @@ def _engine_decode(
                     topk_output.topk_weights,
                     T,
                     K,
-                    b["ids"],
-                    b["wts"],
-                    b["x"],
+                    None,
+                    None,
+                    None,
                     max_gpu=_max_gpu_cfg,
                     do_d2h=False,
                 )
@@ -3255,11 +3256,21 @@ def _engine_decode(
                 hot_gpu_f32=out_gpu_res,
                 shared_bf16=shared_flat,
             )
+            _is_capturing = False
+            if hasattr(torch, "musa") and hasattr(torch.musa, "is_current_stream_capturing"):
+                try:
+                    _is_capturing = bool(torch.musa.is_current_stream_capturing())
+                except Exception:
+                    _is_capturing = False
+            if not _is_capturing:
+                torch.musa.current_stream(device).synchronize()
             if out is not None:
                 if dst.data_ptr() != out.data_ptr():
                     out.reshape(T, H).copy_(dst.to(out.dtype))
                 return out
             return dst.reshape(hidden_states.shape)
+
+    b = _conv_bufs(T, H, K)
 
     out_gpu_res = None
     hot_done_ev = None

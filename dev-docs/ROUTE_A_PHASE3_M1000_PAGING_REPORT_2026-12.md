@@ -77,13 +77,13 @@
 
 ---
 
-## 4. 开关与瞬间回滚 `[源码]`
+## 4. 默认开启采纳与零传参复测验证 `[实测]` `[源码]`
 
-- **默认关闭**：`XIAOTU_EXPERT_PAGING` 默认 `"0"`，未显式开启时 `build_overlay.py`、`weight_utils.py`、`modelopt_quant.py` 与 `launch_qwen4_nvfp4.sh` 均完全走原有基线路径（`--context-length 4096`、`--max-total-tokens 8192`）。
-- **开启方式**：
-  ```bash
-  export XIAOTU_EXPERT_PAGING=1
-  export XIAOTU_EXPERT_SLOTS=64
-  bash m1000/launch_qwen4_nvfp4.sh
-  ```
-- **秒级回滚**：`export XIAOTU_EXPERT_PAGING=0`（或直接不设置该变量）即可恢复基线行为；`/home/lf/models/Qwen4-35B-A3B-NVFP4-extents` 为独立只读衍生目录，不影响原模型权重完整性。
+经上述 E2E 与单元测试验证通过后，已在 [`m1000/launch_qwen4_nvfp4.sh`](../m1000/launch_qwen4_nvfp4.sh) 将专家换页调整为**默认开启**：
+- `XIAOTU_EXPERT_PAGING` 默认值由 `"0"` 改为 `"1"`（默认 `XIAOTU_EXPERT_SLOTS=64`、`XIAOTU_EXPERT_PREFETCH=1`、`CONTEXT_LENGTH=32768`、`MAX_TOTAL_TOKENS=32768`）；
+- **缺失安全回退**：启动前检查 `${XIAOTU_EXPERT_PACK_DIR}/manifest.json`，若衍生打包目录不存在则告警并自动回退至 `XIAOTU_EXPERT_PAGING=0`（`4096 / 8192`）；
+- **零环境变量实机复测 `[实测]`**（`unset XIAOTU_EXPERT_PAGING XIAOTU_EXPERT_SLOTS XIAOTU_EXPERT_PREFETCH XIAOTU_EXPERT_PACK_DIR && PORT=31021 bash launch_qwen4_nvfp4.sh`）：
+  - `Load weight end. elapsed=11.91 s`、`KV Cache #tokens: 32768`、`avail mem=12.86 GB`；
+  - 对话请求 `"Compute 17 * 23 and explain briefly in Chinese."` 返回准确结果 `17 * 23 = 391`（总耗时 `26.33 s`，可用内存 `9,164 MiB`，**`Swap = 760 -> 760 MiB`（`Swap Δ = 0 MiB`）**）；
+  - 测试完毕洁净退出，无残留 `sglang` 进程。
+- **秒级回滚**：`export XIAOTU_EXPERT_PAGING=0` 后启动即可立即切回原有全量加载基线；`/home/lf/models/Qwen4-35B-A3B-NVFP4-extents` 为独立只读衍生目录，不影响原模型权重完整性。
