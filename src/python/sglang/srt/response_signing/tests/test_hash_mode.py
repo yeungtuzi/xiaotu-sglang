@@ -22,6 +22,12 @@ import pytest
 import chain_builder as cb
 from envelope import canonical_envelope_bytes, resolve_hash_mode, validate_envelope
 from errors import ERR_BAD_SIGNATURE, ERR_CHAIN_HASH_MISMATCH, ERR_UNSUPPORTED
+from origin import (
+    OriginSigningConfig,
+    resolve_request_binding,
+    sign_origin_response,
+    sign_origin_response_envelope,
+)
 from sealing import response_hash, set_top_level_member
 from signing import sign_envelope
 from verify import verify_response
@@ -302,3 +308,90 @@ def test_jcs_final_body_tamper_detected():
     )
     assert result.status == "invalid"
     assert result.code == ERR_CHAIN_HASH_MISMATCH
+
+
+# --- 6. body-envelope channel (v0.7 / ADR-020) -------------------------------
+
+def _origin_config(hash_mode):
+    return OriginSigningConfig(
+        private_key=ORIGIN_KEY,
+        key_id=ORIGIN_KEY_ID,
+        deployment_id=ORIGIN_DEP,
+        model=MODEL,
+        hash_mode=hash_mode,
+    )
+
+
+def _binding(config):
+    return resolve_request_binding(
+        nonce_header=NONCE,
+        digest_header=cb.sha256_hex(REQUEST_BODY),
+        request_body=REQUEST_BODY,
+        config=config,
+    )
+
+
+def test_body_envelope_jcs_round_trip_verifies():
+    """Origin signs jcs and embeds the envelope in the body's top-level
+    llm_signature (the only channel that survives a LiteLLM hop). A single-origin
+    chain with the embedded body must verify green."""
+    config = _origin_config("jcs")
+    binding = _binding(config)
+    signed_env = sign_origin_response_envelope(
+        binding=binding, response_body=RESPONSE_BODY, config=config,
+        issued_at=cb.DEFAULT_ISSUED_AT,
+    )
+    assert signed_env["hash_mode"] == "jcs"
+    assert "sig" in signed_env
+
+    # Embed the signed envelope as the top-level llm_signature member.
+    body = set_top_level_member(
+        RESPONSE_BODY, "llm_signature", canonical_envelope_bytes(signed_env)
+    )
+    assert b'"llm_signature"' in body
+
+    registry = _registry_for(ORIGIN_DEP, ORIGIN_KEY, ORIGIN_KEY_ID, [])
+    result = verify_response(
+        REQUEST_BODY, body, signed_env, registry,
+        client_nonce=NONCE, now=NOW, replay_cache=set(),
+    )
+    assert result.status == "valid", result.message
+    assert result.severity == "green"
+    assert result.attribution.verdict == "origin"
+
+
+def test_header_and_body_channels_sign_same_envelope():
+    """The header channel and the body-envelope channel must produce the SAME
+    signed envelope (one signature, two delivery channels)."""
+    config = _origin_config("jcs")
+    binding = _binding(config)
+    header = sign_origin_response(
+        binding=binding, response_body=RESPONSE_BODY, config=config,
+        issued_at=cb.DEFAULT_ISSUED_AT,
+    )
+    signed_env = sign_origin_response_envelope(
+        binding=binding, response_body=RESPONSE_BODY, config=config,
+        issued_at=cb.DEFAULT_ISSUED_AT,
+    )
+    from envelope import decode_header
+
+    assert decode_header(header) == signed_env
+
+
+def test_body_envelope_bytes_mode_strip_is_byte_exact():
+    """bytes mode + body envelope: stripping the embedded llm_signature must
+    recover the exact signed content bytes (G22 byte-level sealing holds for the
+    origin's own body channel)."""
+    config = _origin_config("bytes")
+    binding = _binding(config)
+    signed_env = sign_origin_response_envelope(
+        binding=binding, response_body=RESPONSE_BODY, config=config,
+        issued_at=cb.DEFAULT_ISSUED_AT,
+    )
+    body = set_top_level_member(
+        RESPONSE_BODY, "llm_signature", canonical_envelope_bytes(signed_env)
+    )
+    from sealing import strip_top_level_member
+
+    recovered = strip_top_level_member(body, "llm_signature", required=True)
+    assert recovered == RESPONSE_BODY  # byte-exact round-trip

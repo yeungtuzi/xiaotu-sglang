@@ -61,6 +61,7 @@ __all__ = [
     "resolve_request_binding",
     "build_origin_envelope",
     "sign_origin_response",
+    "sign_origin_response_envelope",
 ]
 
 # Wire header names (§2.2 origin signature; §5 request binding).
@@ -237,6 +238,35 @@ def build_origin_envelope(
     return envelope
 
 
+def _build_signed_origin_envelope(
+    *,
+    binding: RequestBinding,
+    response_body: bytes,
+    config: OriginSigningConfig,
+    issued_at,
+    response_encoding=None,
+    requested_model=None,
+) -> dict:
+    """Build the origin envelope over ``response_body`` and attach ``sig``.
+
+    Shared by the header channel (:func:`sign_origin_response`) and the
+    body-envelope channel (:func:`sign_origin_response_envelope`). ``response_body``
+    is the wire body the origin is about to emit; ``response_hash`` covers it with
+    the top-level ``llm_signature`` stripped (so a body that already carries an
+    ``llm_signature`` member hashes the same as one without — §5.2).
+    """
+    envelope = build_origin_envelope(
+        binding=binding,
+        response_body=response_body,
+        config=config,
+        issued_at=issued_at,
+        response_encoding=response_encoding,
+        requested_model=requested_model,
+    )
+    envelope["sig"] = sign_envelope(envelope, config.private_key)
+    return envelope
+
+
 def sign_origin_response(
     *,
     binding: RequestBinding,
@@ -254,7 +284,7 @@ def sign_origin_response(
     """
     if issued_at is None:
         issued_at = int(time.time())
-    envelope = build_origin_envelope(
+    envelope = _build_signed_origin_envelope(
         binding=binding,
         response_body=response_body,
         config=config,
@@ -262,5 +292,37 @@ def sign_origin_response(
         response_encoding=response_encoding,
         requested_model=requested_model,
     )
-    sig = sign_envelope(envelope, config.private_key)
-    return encode_header({**envelope, "sig": sig})
+    return encode_header(envelope)
+
+
+def sign_origin_response_envelope(
+    *,
+    binding: RequestBinding,
+    response_body: bytes,
+    config: OriginSigningConfig,
+    issued_at=None,
+    response_encoding=None,
+    requested_model=None,
+) -> dict:
+    """Return the SIGNED origin envelope as a dict (for the body channel).
+
+    v0.7 / ADR-020: gateways such as LiteLLM drop upstream ``X-LLM-Signature``
+    headers, so the only channel that survives a relay is the response body's
+    top-level ``llm_signature`` member. This returns the signed envelope dict;
+    the caller embeds it with
+    :func:`sealing.set_top_level_member(body, "llm_signature", <canonical>)`.
+
+    When the origin will be relayed, ``config.hash_mode`` should be ``"jcs"``:
+    a re-serializing gateway changes the bytes but not the content, so only the
+    content anchor stays verifiable downstream (§5.2bis).
+    """
+    if issued_at is None:
+        issued_at = int(time.time())
+    return _build_signed_origin_envelope(
+        binding=binding,
+        response_body=response_body,
+        config=config,
+        issued_at=issued_at,
+        response_encoding=response_encoding,
+        requested_model=requested_model,
+    )
