@@ -1212,6 +1212,832 @@ PATCHES: list[PatchEntry] = [
             "        return req_to_token_pool\n"
         ),
     ),
+    # 18a. Remove stray QFNMX_DBG_ARGS pasted inside @triton.jit def fused_moe_kernel
+    PatchEntry(
+        name="fused_moe_triton_kernels_clean_dbg",
+        rel_path="kernels/ops/moe/fused_moe_triton_kernels.py",
+        marker="XTS_S5000_CLEAN_FUSED_MOE_KERNEL",
+        old=(
+            "    # ===== END TO BE REFACTORED ====\n"
+            "    # QFNMX_DBG_ARGS: 排查 mxfp4 数值\n"
+            '    if not globals().get("_qfnmx_dbg_done"):\n'
+            '        globals()["_qfnmx_dbg_done"] = True\n'
+            "        try:\n"
+            "            print(\n"
+            '                "[QFNMX_DBG_ARGS2] flag=%s " % _MXFP4_W4A16 + \n'
+            '                f"A={A.dtype} B={B.dtype} B_scale={None if B_scale is None else B_scale.dtype} "\n'
+            '                f"B_scale_shape={None if B_scale is None else tuple(B_scale.shape)} "\n'
+            '                f"B_shape={tuple(B.shape)} block_shape={block_shape} "\n'
+            '                f"use_int4_w4a16={use_int4_w4a16}",\n'
+            "                flush=True,\n"
+            "            )\n"
+            "            if B_scale is not None:\n"
+            "                bs = B_scale\n"
+            "                print(\n"
+            '                    f"[QFNMX_DBG_ARGS] B_scale min={bs.min().item()} max={bs.max().item()} "\n'
+            '                    f"mean={bs.float().mean().item():.4f}",\n'
+            "                    flush=True,\n"
+            "                )\n"
+            "            print(\n"
+            '                f"[QFNMX_DBG_ARGS] B min={B.min().item()} max={B.max().item()}",\n'
+            "                flush=True,\n"
+            "            )\n"
+            "        except Exception as e:  # pragma: no cover\n"
+            '            print(f"[QFNMX_DBG_ARGS] failed: {e}", flush=True)\n'
+            "    elif FUSE_SUM_ALL_REDUCE:\n"
+        ),
+        new=(
+            "    # ===== END TO BE REFACTORED ====\n"
+            "    # XTS_S5000_CLEAN_FUSED_MOE_KERNEL: removed stray Python debug block inside @triton.jit\n"
+            "    elif FUSE_SUM_ALL_REDUCE:\n"
+        ),
+    ),
+    # 18b. Enforce num_stages=1 on MUSA FP8 MoE & gate [QFNMX_MOE_CFG] log behind env var
+    PatchEntry(
+        name="fused_moe_triton_kernels_fp8_stages",
+        rel_path="kernels/ops/moe/fused_moe_triton_kernels.py",
+        marker="XTS_S5000_MOE_FP8_STAGES1",
+        old=(
+            "    if _qk not in _QFNMX_MOE_CFG_SEEN:\n"
+            "        _QFNMX_MOE_CFG_SEEN.add(_qk)\n"
+            "        print(\n"
+            '            "[QFNMX_MOE_CFG] M=%d N=%d K=%d E=%d topk=%d cfg=%s"\n'
+            '            % (A.shape[0], B.shape[2] - padded_size, A.shape[1], B.shape[0], top_k,\n'
+            "               dict(config)),\n"
+            "            flush=True,\n"
+            "        )\n"
+        ),
+        new=(
+            "    # XTS_S5000_MOE_FP8_STAGES1: prevent MUSA Triton FP8 tl.dot page-boundary IMA + gate log spam\n"
+            '    if _is_musa and use_fp8_w8a8 and int(config.get("num_stages", 1)) >= 2:\n'
+            '        config = {**config, "num_stages": 1}\n'
+            '    if _qk not in _QFNMX_MOE_CFG_SEEN and os.environ.get("QFNMX_MOE_CFG_LOG", "0") == "1":\n'
+            "        _QFNMX_MOE_CFG_SEEN.add(_qk)\n"
+            "        print(\n"
+            '            "[QFNMX_MOE_CFG] M=%d N=%d K=%d E=%d topk=%d cfg=%s"\n'
+            '            % (A.shape[0], B.shape[2] - padded_size, A.shape[1], B.shape[0], top_k,\n'
+            "               dict(config)),\n"
+            "            flush=True,\n"
+            "        )\n"
+        ),
+    ),
+    # 19. Tighten fp8_utils.py triton_scaled_mm num_stages=1 on MUSA
+    PatchEntry(
+        name="fp8_utils_musa_num_stages_1",
+        rel_path="srt/layers/quantization/fp8_utils.py",
+        marker="num_stages=1 if _is_musa else 3,",
+        old="        num_stages=2 if _is_musa else 3,\n",
+        new="        num_stages=1 if _is_musa else 3,\n",
+    ),
+    # 20a. Generalize HyperConnection fused mix kernel to Qwen4 (hs=2048, L=256, M<=16)
+    PatchEntry(
+        name="hyperconnection_generalize_mix",
+        rel_path="srt/layers/hyperconnection.py",
+        marker="XTS_S5000_HC_MIX_GEN",
+        old=(
+            '        if self._hcf_enabled and torch.musa.is_available():\n'
+            '            self._hcf_lib = _qfnmx_hc_fused_ensure_lib()\n'
+            '            if self._hcf_lib is not None:\n'
+            '                self._hcf_buf = torch.empty(\n'
+            '                    8 * 320,\n'
+            '                    dtype=torch.float32,\n'
+            '                    device=torch.device("musa", torch.musa.current_device()),\n'
+            '                )\n\n'
+            '        def _mix_compute(\n'
+            '            hyper_input_normed: torch.Tensor,\n'
+            '            input_mix_weight_down: torch.Tensor,\n'
+            '            input_mix_weight_up: torch.Tensor,\n'
+            '            hc: int,\n'
+            '            hs: int,\n'
+            '        ) -> torch.Tensor:\n'
+            '            _hcf_lib = self._hcf_lib\n'
+            '            _hcf_buf = self._hcf_buf\n'
+            '            if (\n'
+            '                _hcf_lib is not None\n'
+            '                and _hcf_buf is not None\n'
+            '                and hc == 4\n'
+            '                and hs == 2560\n'
+            '                and hyper_input_normed.dim() == 2\n'
+            '                and 1 <= hyper_input_normed.shape[0] <= self._hcf_read_maxm\n'
+            '                and hyper_input_normed.shape[1] == 10240\n'
+            '                and input_mix_weight_down.shape == (320, 10240)\n'
+            '                and input_mix_weight_up.shape == (10240, 320)\n'
+            '                and hyper_input_normed.is_cuda\n'
+            '                and hyper_input_normed.device == _hcf_buf.device\n'
+            '                and hyper_input_normed.dtype is torch.bfloat16\n'
+            '                and input_mix_weight_down.dtype is torch.bfloat16\n'
+            '                and input_mix_weight_up.dtype is torch.bfloat16\n'
+            '                and hyper_input_normed.is_contiguous()\n'
+            '                and input_mix_weight_down.is_contiguous()\n'
+            '                and input_mix_weight_up.is_contiguous()\n'
+            '            ):\n'
+            '                _m_hcf = hyper_input_normed.shape[0]\n'
+            '                _out_hcf = torch.empty((_m_hcf, hs), dtype=torch.bfloat16, device=hyper_input_normed.device)\n'
+            '                if (\n'
+            '                    _hcf_lib.mp31_hc_mix_fused_run(\n'
+            '                        torch.musa.current_stream().musa_stream,\n'
+            '                        hyper_input_normed.data_ptr(),\n'
+            '                        input_mix_weight_down.data_ptr(),\n'
+            '                        input_mix_weight_up.data_ptr(),\n'
+            '                        _hcf_buf.data_ptr(),\n'
+            '                        _out_hcf.data_ptr(),\n'
+            '                        _m_hcf,\n'
+            '                        hs,\n'
+            '                        320,\n'
+            '                        hc,\n'
+            '                    ) == 0\n'
+            '                ):\n'
+            '                    return _out_hcf\n'
+        ),
+        new=(
+            '        # XTS_S5000_HC_MIX_GEN: generalize buffer and shape guards for hs=2048/2560 and M<=16\n'
+            '        if self._hcf_enabled and torch.musa.is_available():\n'
+            '            self._hcf_lib = _qfnmx_hc_fused_ensure_lib()\n'
+            '            if self._hcf_lib is not None:\n'
+            '                self._hcf_buf = torch.empty(\n'
+            '                    16 * 512,\n'
+            '                    dtype=torch.float32,\n'
+            '                    device=torch.device("musa", torch.musa.current_device()),\n'
+            '                )\n\n'
+            '        def _mix_compute(\n'
+            '            hyper_input_normed: torch.Tensor,\n'
+            '            input_mix_weight_down: torch.Tensor,\n'
+            '            input_mix_weight_up: torch.Tensor,\n'
+            '            hc: int,\n'
+            '            hs: int,\n'
+            '        ) -> torch.Tensor:\n'
+            '            _hcf_lib = self._hcf_lib\n'
+            '            _hcf_buf = self._hcf_buf\n'
+            '            _k_hcf = hc * hs\n'
+            '            _l_hcf = int(input_mix_weight_down.shape[0]) if input_mix_weight_down.dim() == 2 else 0\n'
+            '            if (\n'
+            '                _hcf_lib is not None\n'
+            '                and _hcf_buf is not None\n'
+            '                and hc == 4\n'
+            '                and hs in (2048, 2560)\n'
+            '                and _l_hcf in (256, 320)\n'
+            '                and hyper_input_normed.dim() == 2\n'
+            '                and 1 <= hyper_input_normed.shape[0] <= min(self._hcf_read_maxm, 16)\n'
+            '                and hyper_input_normed.shape[1] == _k_hcf\n'
+            '                and input_mix_weight_down.shape == (_l_hcf, _k_hcf)\n'
+            '                and input_mix_weight_up.shape == (_k_hcf, _l_hcf)\n'
+            '                and hyper_input_normed.is_cuda\n'
+            '                and hyper_input_normed.device == _hcf_buf.device\n'
+            '                and hyper_input_normed.dtype is torch.bfloat16\n'
+            '                and input_mix_weight_down.dtype is torch.bfloat16\n'
+            '                and input_mix_weight_up.dtype is torch.bfloat16\n'
+            '                and hyper_input_normed.is_contiguous()\n'
+            '                and input_mix_weight_down.is_contiguous()\n'
+            '                and input_mix_weight_up.is_contiguous()\n'
+            '            ):\n'
+            '                _m_hcf = hyper_input_normed.shape[0]\n'
+            '                _out_hcf = torch.empty((_m_hcf, hs), dtype=torch.bfloat16, device=hyper_input_normed.device)\n'
+            '                if (\n'
+            '                    _hcf_lib.mp31_hc_mix_fused_run(\n'
+            '                        torch.musa.current_stream().musa_stream,\n'
+            '                        hyper_input_normed.data_ptr(),\n'
+            '                        input_mix_weight_down.data_ptr(),\n'
+            '                        input_mix_weight_up.data_ptr(),\n'
+            '                        _hcf_buf.data_ptr(),\n'
+            '                        _out_hcf.data_ptr(),\n'
+            '                        _m_hcf,\n'
+            '                        hs,\n'
+            '                        _l_hcf,\n'
+            '                        hc,\n'
+            '                    ) == 0\n'
+            '                ):\n'
+            '                    return _out_hcf\n'
+        ),
+    ),
+    # 20b. Generalize HyperConnection fused inject_combine kernel to Qwen4 (hs=2048, M<=16)
+    PatchEntry(
+        name="hyperconnection_generalize_combine",
+        rel_path="srt/layers/hyperconnection.py",
+        marker="XTS_S5000_HC_COMB_GEN",
+        old=(
+            '            _hcf_lib = self._hcf_lib\n'
+            '            if (\n'
+            '                _hcf_lib is not None\n'
+            '                and hc == 4\n'
+            '                and hs == 2560\n'
+            '                and block_output.dim() == 2\n'
+            '                and residual.dim() == 2\n'
+            '                and normed_residual.dim() == 2\n'
+            '                and 1 <= residual.shape[0] <= self._hcf_comb_maxm\n'
+            '                and block_output.shape == (residual.shape[0], 2560)\n'
+            '                and residual.shape == (residual.shape[0], 10240)\n'
+            '                and normed_residual.shape == (residual.shape[0], 10240)\n'
+            '                and block_inject_weight.shape == (4, 10240)\n'
+            '                and block_output.is_cuda\n'
+            '                and residual.is_cuda\n'
+            '                and normed_residual.is_cuda\n'
+            '                and block_output.dtype is torch.bfloat16\n'
+            '                and residual.dtype is torch.bfloat16\n'
+            '                and normed_residual.dtype is torch.bfloat16\n'
+            '                and block_inject_weight.dtype is torch.bfloat16\n'
+            '                and block_output.is_contiguous()\n'
+            '                and residual.is_contiguous()\n'
+            '                and normed_residual.is_contiguous()\n'
+            '                and block_inject_weight.is_contiguous()\n'
+            '            ):\n'
+            '                _m_hcf = residual.shape[0]\n'
+            '                _out_hcf = torch.empty((_m_hcf, 10240), dtype=torch.bfloat16, device=residual.device)\n'
+        ),
+        new=(
+            '            # XTS_S5000_HC_COMB_GEN\n'
+            '            _hcf_lib = self._hcf_lib\n'
+            '            _k_hcf = hc * hs\n'
+            '            if (\n'
+            '                _hcf_lib is not None\n'
+            '                and hc == 4\n'
+            '                and hs in (2048, 2560)\n'
+            '                and block_output.dim() == 2\n'
+            '                and residual.dim() == 2\n'
+            '                and normed_residual.dim() == 2\n'
+            '                and 1 <= residual.shape[0] <= min(self._hcf_comb_maxm, 16)\n'
+            '                and block_output.shape == (residual.shape[0], hs)\n'
+            '                and residual.shape == (residual.shape[0], _k_hcf)\n'
+            '                and normed_residual.shape == (residual.shape[0], _k_hcf)\n'
+            '                and block_inject_weight.shape == (hc, _k_hcf)\n'
+            '                and block_output.is_cuda\n'
+            '                and residual.is_cuda\n'
+            '                and normed_residual.is_cuda\n'
+            '                and block_output.dtype is torch.bfloat16\n'
+            '                and residual.dtype is torch.bfloat16\n'
+            '                and normed_residual.dtype is torch.bfloat16\n'
+            '                and block_inject_weight.dtype is torch.bfloat16\n'
+            '                and block_output.is_contiguous()\n'
+            '                and residual.is_contiguous()\n'
+            '                and normed_residual.is_contiguous()\n'
+            '                and block_inject_weight.is_contiguous()\n'
+            '            ):\n'
+            '                _m_hcf = residual.shape[0]\n'
+            '                _out_hcf = torch.empty((_m_hcf, _k_hcf), dtype=torch.bfloat16, device=residual.device)\n'
+        ),
+    ),
+    # 21. Allow shared_expert.down_proj [2048, 512] in mp31_bf16_gemv without catching o_proj [2048, 4096]
+    PatchEntry(
+        name="unquant_bf16_gemv_shared_down_proj",
+        rel_path="srt/layers/quantization/unquant.py",
+        marker="XTS_S5000_BF16_GEMV_DOWN_PROJ",
+        old=(
+            '                _maxm_bg = (\n'
+            '                    8\n'
+            '                    if _n_bg <= 128\n'
+            '                    else (_st_bg["maxm"] if _n_bg <= _st_bg["maxn"] else 0)\n'
+            '                )\n'
+        ),
+        new=(
+            '                # XTS_S5000_BF16_GEMV_DOWN_PROJ: route [2048, 512] without trapping o_proj [2048, 4096]\n'
+            '                _maxm_bg = (\n'
+            '                    8\n'
+            '                    if _n_bg <= 128\n'
+            '                    else (\n'
+            '                        _st_bg["maxm"]\n'
+            '                        if (_n_bg <= _st_bg["maxn"] or (_k_bg <= 512 and _n_bg <= 2048))\n'
+            '                        else 0\n'
+            '                    )\n'
+            '                )\n'
+        ),
+    ),
+    # 22a. Set default NVFP4 small-M GEMV crossover to M <= 32
+    PatchEntry(
+        name="modelopt_nvfp4_s5000_maxm32",
+        rel_path="srt/layers/quantization/modelopt_quant.py",
+        marker='int(os.environ.get("XTS_NVFP4_GEMV_MAX_M", "32"))',
+        old='        max_gemv_m = int(os.environ.get("XTS_NVFP4_GEMV_MAX_M", "16"))\n',
+        new='        max_gemv_m = int(os.environ.get("XTS_NVFP4_GEMV_MAX_M", "32"))\n',
+    ),
+    # 22b. Route M > max_gemv_m NVFP4 MoE to zero-sync active-expert BF16 dequant + Triton fused_experts
+    PatchEntry(
+        name="modelopt_nvfp4_s5000_large_m",
+        rel_path="srt/layers/quantization/modelopt_quant.py",
+        marker="XTS_S5000_NVFP4_LARGE_M",
+        old=(
+            '        # Prefill / batched path (M > max_gemv_m): dequant active experts to BF16 + torch.mm\n'
+            '        sc_key = (x.device, H, I)\n'
+        ),
+        new=(
+            '        # XTS_S5000_NVFP4_LARGE_M: zero-sync active-expert BF16 dequant + Triton fused_experts\n'
+            '        if os.environ.get("XTS_QWEN4_S5000_OPT", "0") == "1":\n'
+            '            from sglang.srt.layers.s5000_qwen4_opt import musa_nvfp4_large_m_forward\n\n'
+            '            out = musa_nvfp4_large_m_forward(\n'
+            '                x,\n'
+            '                w13_u8,\n'
+            '                s13_u8,\n'
+            '                gs13_d,\n'
+            '                w2_u8,\n'
+            '                s2_u8,\n'
+            '                gs2_d,\n'
+            '                topk_ids,\n'
+            '                topk_weights,\n'
+            '                layer,\n'
+            '                router_logits=getattr(topk_output, "router_logits", None),\n'
+            '            )\n'
+            '            return StandardCombineInput(hidden_states=out)\n\n'
+            '        # Prefill / batched path (M > max_gemv_m): dequant active experts to BF16 + torch.mm\n'
+            '        sc_key = (x.device, H, I)\n'
+        ),
+    ),
+    # 23. One-shot Rowwise FP8 lm_head & shared MoE scratch pre-alloc on Qwen4 target load
+    PatchEntry(
+        name="qwen4_exp_s5000_target_opt_hook",
+        rel_path="srt/models/qwen4_exp.py",
+        marker="XTS_S5000_TARGET_OPT_HOOK",
+        old=(
+            "        self._qfnmx_maybe_quantize_lm_head_fp8()\n"
+            "        self._qfnmx_maybe_quantize_shared_expert_fp8()\n"
+            "        self._maybe_quantize_lm_head()\n"
+            "        self._qfnmx_maybe_gc_tune()\n"
+        ),
+        new=(
+            "        self._qfnmx_maybe_quantize_lm_head_fp8()\n"
+            "        self._qfnmx_maybe_quantize_shared_expert_fp8()\n"
+            "        self._maybe_quantize_lm_head()\n"
+            "        self._qfnmx_maybe_gc_tune()\n"
+            "        # XTS_S5000_TARGET_OPT_HOOK\n"
+            "        import os as _os_s5\n\n"
+            '        if _os_s5.environ.get("XTS_QWEN4_S5000_OPT", "0") == "1":\n'
+            "            from sglang.srt.layers.s5000_qwen4_opt import quantize_qwen4_target_s5000\n\n"
+            "            quantize_qwen4_target_s5000(self)\n"
+        ),
+    ),
+    # 24. One-shot BF16 -> NVFP4 MTP expert quantization on Qwen4 MTP load
+    PatchEntry(
+        name="qwen4_exp_mtp_s5000_opt_hook",
+        rel_path="srt/models/qwen4_exp_mtp.py",
+        marker="XTS_S5000_MTP_OPT_HOOK",
+        old=(
+            '                    "Quantized %d draft (MTP) shared-expert projections to "\n'
+            '                    "FP8 e4m3 with 128x128 block scales",\n'
+            "                    n,\n"
+            "                )\n"
+            "        return loaded\n"
+        ),
+        new=(
+            '                    "Quantized %d draft (MTP) shared-expert projections to "\n'
+            '                    "FP8 e4m3 with 128x128 block scales",\n'
+            "                    n,\n"
+            "                )\n"
+            "        # XTS_S5000_MTP_OPT_HOOK\n"
+            "        import os as _os_s5_mtp\n\n"
+            '        if _os_s5_mtp.environ.get("XTS_QWEN4_S5000_OPT", "0") == "1":\n'
+            "            from sglang.srt.layers.s5000_qwen4_opt import quantize_qwen4_mtp_s5000\n\n"
+            "            quantize_qwen4_mtp_s5000(self)\n"
+            "        return loaded\n"
+        ),
+    ),
+    # 20c. Remove dead hc_fused_musa import fallback in GroupedGemmaRMSNorm.forward
+    PatchEntry(
+        name="hyperconnection_clean_dead_hc_fused_norm",
+        rel_path="srt/layers/hyperconnection.py",
+        marker="XTS_S5000_CLEAN_HC_NORM_FALLBACK",
+        old=(
+            '        import os as _os\n'
+            '        if (\n'
+            '            _os.environ.get("QFNMX_HC_FUSED") == "1"\n'
+            '            and self.group_size is not None\n'
+            '            and x.dim() == 2\n'
+            '            and x.shape[-1] % self.group_size == 0\n'
+            '            and x.dtype == torch.bfloat16\n'
+            '        ):\n'
+            '            try:\n'
+            '                from sglang.kernels.ops.layernorm.hc_fused_musa import (\n'
+            '                    grouped_rmsnorm_musa,\n'
+            '                )\n'
+            '                return grouped_rmsnorm_musa(\n'
+            '                    x, self.weight, x.shape[-1] // self.group_size,\n'
+            '                    self.variance_epsilon,\n'
+            '                )\n'
+            '            except Exception as _e:\n'
+            '                print(f"[QFNMX] fused norm fallback: {_e}", flush=True)\n'
+        ),
+        new=(
+            '        import os as _os  # XTS_S5000_CLEAN_HC_NORM_FALLBACK: go straight to grouped_gemma_rmsnorm (_qfnmx_ggn_triton)\n'
+        ),
+    ),
+    # 20d. Remove dead hc_fused_musa import fallback in GatedResidual.combine
+    PatchEntry(
+        name="hyperconnection_clean_dead_hc_fused_combine",
+        rel_path="srt/layers/hyperconnection.py",
+        marker="XTS_S5000_CLEAN_HC_COMB_FALLBACK",
+        old=(
+            '        import os as _os\n'
+            '        if (\n'
+            '            _os.environ.get("QFNMX_HC_FUSED") == "1"\n'
+            '            and partials is None\n'
+            '            and hyper_input_normed is not None\n'
+            '            and block_output.dtype == torch.bfloat16\n'
+            '            and hyper_input.dtype == torch.bfloat16\n'
+            '        ):\n'
+            '            try:\n'
+            '                from sglang.kernels.ops.layernorm.hc_fused_musa import (\n'
+            '                    hc_combine_inject_musa,\n'
+            '                )\n'
+            '                return hc_combine_inject_musa(\n'
+            '                    block_output, hyper_input,\n'
+            '                    self.block_inject_weight.weight, hyper_input_normed,\n'
+            '                    self.hc_count,\n'
+            '                )\n'
+            '            except Exception as _e:\n'
+            '                print(f"[QFNMX] fused combine fallback: {_e}", flush=True)\n'
+        ),
+        new=(
+            '        # XTS_S5000_CLEAN_HC_COMB_FALLBACK: combine handled by _combine_compute (mp31_hc_inject_combine_run)\n'
+        ),
+    ),
+    # 25a. Allow fp8_e5m2 alongside fp8_e4m3fn in QSA chunk-prefill/pack/fused-pool checks on MP31
+    PatchEntry(
+        name="qsa_mp31_fp8_e5m2_widen",
+        rel_path="srt/layers/attention/qwen_sparse_attn_backend.py",
+        marker="XTS_S5000_QSA_FP8_E5M2_WIDEN",
+        old=(
+            "        if rows.dtype == dtype or rows.dtype == torch.float8_e4m3fn:\n"
+            "            return rows\n"
+        ),
+        new=(
+            "        # XTS_S5000_QSA_FP8_E5M2_WIDEN\n"
+            "        if rows.dtype == dtype or rows.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):\n"
+            "            return rows\n"
+        ),
+    ),
+    PatchEntry(
+        name="qsa_mp31_fp8_e5m2_pool",
+        rel_path="srt/layers/attention/qwen_sparse_attn_backend.py",
+        marker="XTS_S5000_QSA_FP8_E5M2_POOL",
+        old=(
+            "            and not storage.is_quantized_kv_cache\n"
+            "            and storage.dtype in (torch.bfloat16, torch.float8_e4m3fn)\n"
+        ),
+        new=(
+            "            and not storage.is_quantized_kv_cache\n"
+            "            # XTS_S5000_QSA_FP8_E5M2_POOL\n"
+            "            and storage.dtype in (torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2)\n"
+        ),
+    ),
+    PatchEntry(
+        name="qsa_mp31_fp8_e5m2_pack",
+        rel_path="srt/layers/attention/qwen_sparse_attn_backend.py",
+        marker="XTS_S5000_QSA_FP8_E5M2_PACK",
+        old=(
+            "                max_k=max(sequence_lens, default=1),\n"
+            "                output_dtype=None if k_buffer.dtype == torch.float8_e4m3fn else q.dtype,\n"
+        ),
+        new=(
+            "                max_k=max(sequence_lens, default=1),\n"
+            "                # XTS_S5000_QSA_FP8_E5M2_PACK\n"
+            "                output_dtype=None if k_buffer.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) else q.dtype,\n"
+        ),
+    ),
+    # 25b. Direct Paged Sparse GQA Decode on MP31 (BF16, fp8_e4m3, fp8_e5m2 KV pools)
+    PatchEntry(
+        name="qsa_mp31_direct_paged_decode",
+        rel_path="srt/layers/attention/qwen_sparse_attn_backend.py",
+        marker="XTS_S5000_QSA_PAGED_DECODE",
+        old=(
+            "        trtllm_decode = _resolve_trtllm_sparse_decode()\n"
+            "        if trtllm_decode is not None:\n"
+            "            return self._forward_trtllm_sparse(\n"
+            "                q,\n"
+            "                k_buffer,\n"
+            "                v_buffer,\n"
+            "                layer,\n"
+            "                forward_batch,\n"
+            "                metadata,\n"
+            "                topk_indices,\n"
+            "                trtllm_decode,\n"
+            "                gathered_rows=quantized,\n"
+            "            )\n\n"
+            "        # QFNMX_QSA_FAST：rows=1、非量化、bf16 时走自研 split-K 稀疏注意力\n"
+        ),
+        new=(
+            "        trtllm_decode = _resolve_trtllm_sparse_decode()\n"
+            "        if trtllm_decode is not None:\n"
+            "            return self._forward_trtllm_sparse(\n"
+            "                q,\n"
+            "                k_buffer,\n"
+            "                v_buffer,\n"
+            "                layer,\n"
+            "                forward_batch,\n"
+            "                metadata,\n"
+            "                topk_indices,\n"
+            "                trtllm_decode,\n"
+            "                gathered_rows=quantized,\n"
+            "            )\n"
+            "        # XTS_S5000_QSA_PAGED_DECODE\n"
+            "        import os as _os_mp31\n\n"
+            "        if (\n"
+            "            not quantized\n"
+            '            and _os_mp31.environ.get("XTS_QWEN4_S5000_OPT", "0") == "1"\n'
+            '            and _os_mp31.environ.get("XTS_S5000_QSA_PAGED", "1") == "1"\n'
+            "            and q.dtype == torch.bfloat16\n"
+            "            and q.ndim == 3\n"
+            "            and q.shape[1] == 16\n"
+            "            and q.shape[2] == 256\n"
+            "            and k_buffer.ndim == 3\n"
+            "            and k_buffer.shape[1] == 2\n"
+            "            and k_buffer.shape[2] == 256\n"
+            "            and k_buffer.dtype in (torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2)\n"
+            "        ):\n"
+            "            req_indices = (\n"
+            "                metadata.row_req_pool_indices\n"
+            "                if metadata.row_req_pool_indices is not None\n"
+            "                else forward_batch.req_pool_indices\n"
+            "            )\n"
+            "            if req_indices.numel() == q.shape[0] and metadata.sequence_lengths.numel() == q.shape[0]:\n"
+            "                from sglang.srt.layers.s5000_qwen4_opt import mp31_qsa_paged_sparse_decode\n\n"
+            "                return mp31_qsa_paged_sparse_decode(\n"
+            "                    q,\n"
+            "                    k_buffer,\n"
+            "                    v_buffer,\n"
+            "                    self.req_to_token_pool.req_to_token,\n"
+            "                    req_indices,\n"
+            "                    topk_indices,\n"
+            "                    metadata.sequence_lengths,\n"
+            "                    layer.scaling,\n"
+            "                )\n\n"
+            "        # QFNMX_QSA_FAST：rows=1、非量化、bf16 时走自研 split-K 稀疏注意力\n"
+        ),
+    ),
+    # 25c. Gate QSA extend/plan debug prints & host syncs behind QFNMX_QSA_DBG=1
+    PatchEntry(
+        name="qsa_mp31_gate_plan_dbg",
+        rel_path="srt/layers/attention/qwen_sparse_attn_backend.py",
+        marker="XTS_S5000_GATE_QSA_PLAN_DBG",
+        old=(
+            "        # The table width is a host-side bound;\n"
+            "        # assert on device so a short table fails loudly without a sync.\n"
+            "        _need = (end_blocks * compress_ratio)\n"
+            "        if bool((_need > token_slot_table.shape[1]).any()):\n"
+            "            import sys as _sys\n"
+            '            print("[QSA_PLAN_DBG] need=%s ratio=%s width=%s end_blocks=%s start_blocks=%s "\n'
+            '                  "lengths=%s" % (int(_need.max()), compress_ratio, token_slot_table.shape[1],\n'
+            "                                  end_blocks.tolist(), start_blocks.tolist(),\n"
+            '                                  getattr(self, "_qfnmx_last_lengths", None)),\n'
+            "                  file=_sys.stderr, flush=True)\n"
+        ),
+        new=(
+            "        # The table width is a host-side bound;\n"
+            "        # assert on device so a short table fails loudly without a sync.\n"
+            "        # XTS_S5000_GATE_QSA_PLAN_DBG\n"
+            "        import os as _os_qdbg\n"
+            '        if _os_qdbg.environ.get("QFNMX_QSA_DBG", "0") == "1":\n'
+            "            _need = (end_blocks * compress_ratio)\n"
+            "            if bool((_need > token_slot_table.shape[1]).any()):\n"
+            "                import sys as _sys\n"
+            '                print("[QSA_PLAN_DBG] need=%s ratio=%s width=%s end_blocks=%s start_blocks=%s "\n'
+            '                      "lengths=%s" % (int(_need.max()), compress_ratio, token_slot_table.shape[1],\n'
+            "                                      end_blocks.tolist(), start_blocks.tolist(),\n"
+            '                                      getattr(self, "_qfnmx_last_lengths", None)),\n'
+            "                      file=_sys.stderr, flush=True)\n"
+        ),
+    ),
+    PatchEntry(
+        name="qsa_mp31_gate_write_plan_dbg",
+        rel_path="srt/layers/attention/qwen_sparse_attn_backend.py",
+        marker="XTS_S5000_GATE_QSA_WRITE_PLAN_DBG",
+        old=(
+            "        # multiple, so a matched prefix always covers whole groups. A\n"
+            "        # misaligned prefix would leave a shared group half-written.\n"
+            "        _bad = (prefix_lens % ratio != 0)\n"
+            "        if bool(_bad.any()):\n"
+            "            import sys as _sys\n"
+            '            print("[QFNMX_QSA_WRITE_PLAN] misaligned prefix_lens=%s ratio=%d "\n'
+            '                  "lengths=%s extend=%s" % (prefix_lens[_bad].tolist(), ratio,\n'
+            "                  lengths[_bad].tolist(), extend_lens[_bad].tolist()),\n"
+            "                  file=_sys.stderr, flush=True)\n"
+        ),
+        new=(
+            "        # multiple, so a matched prefix always covers whole groups. A\n"
+            "        # misaligned prefix would leave a shared group half-written.\n"
+            "        # XTS_S5000_GATE_QSA_WRITE_PLAN_DBG\n"
+            "        import os as _os_wdbg\n"
+            '        if _os_wdbg.environ.get("QFNMX_QSA_DBG", "0") == "1":\n'
+            "            _bad = (prefix_lens % ratio != 0)\n"
+            "            if bool(_bad.any()):\n"
+            "                import sys as _sys\n"
+            '                print("[QFNMX_QSA_WRITE_PLAN] misaligned prefix_lens=%s ratio=%d "\n'
+            '                      "lengths=%s extend=%s" % (prefix_lens[_bad].tolist(), ratio,\n'
+            "                      lengths[_bad].tolist(), extend_lens[_bad].tolist()),\n"
+            "                      file=_sys.stderr, flush=True)\n"
+        ),
+    ),
+    PatchEntry(
+        name="qsa_mp31_gate_meta_dbg",
+        rel_path="srt/layers/attention/qwen_sparse_attn_backend.py",
+        marker="XTS_S5000_GATE_QSA_META_DBG",
+        old=(
+            "                extend_seq_lens = forward_batch.extend_seq_lens\n"
+            "                if extend_seq_lens is None:\n"
+            '                    raise ValueError("QSA extend metadata requires extend_seq_lens")\n'
+            "                import sys as _sys\n"
+            '                print("[QSA_META_DBG] mode=%s bs=%s n_pos=%s extend=%s dtype=%s dev=%s lens=%s prefix=%s" % (\n'
+            "                        forward_batch.forward_mode, batch_size, num_position_tokens,\n"
+            '                        (extend_seq_lens.tolist() if hasattr(extend_seq_lens, "tolist") else extend_seq_lens),\n'
+            "                        extend_seq_lens.dtype, extend_seq_lens.device,\n"
+            '                        (sequence_lengths.tolist() if hasattr(sequence_lengths, "tolist") else sequence_lengths),\n'
+            '                        (forward_batch.extend_prefix_lens.tolist()\n'
+            '                         if getattr(forward_batch, "extend_prefix_lens", None) is not None\n'
+            '                         and hasattr(forward_batch.extend_prefix_lens, "tolist")\n'
+            '                         else getattr(forward_batch, "extend_prefix_lens", None))),\n'
+            "                      file=_sys.stderr, flush=True)\n"
+        ),
+        new=(
+            "                extend_seq_lens = forward_batch.extend_seq_lens\n"
+            "                if extend_seq_lens is None:\n"
+            '                    raise ValueError("QSA extend metadata requires extend_seq_lens")\n'
+            "                # XTS_S5000_GATE_QSA_META_DBG\n"
+            "                import os as _os_mdbg\n"
+            '                if _os_mdbg.environ.get("QFNMX_QSA_DBG", "0") == "1":\n'
+            "                    import sys as _sys\n"
+            '                    print("[QSA_META_DBG] mode=%s bs=%s n_pos=%s extend=%s dtype=%s dev=%s lens=%s prefix=%s" % (\n'
+            "                            forward_batch.forward_mode, batch_size, num_position_tokens,\n"
+            '                            (extend_seq_lens.tolist() if hasattr(extend_seq_lens, "tolist") else extend_seq_lens),\n'
+            "                            extend_seq_lens.dtype, extend_seq_lens.device,\n"
+            '                            (sequence_lengths.tolist() if hasattr(sequence_lengths, "tolist") else sequence_lengths),\n'
+            '                            (forward_batch.extend_prefix_lens.tolist()\n'
+            '                             if getattr(forward_batch, "extend_prefix_lens", None) is not None\n'
+            '                             and hasattr(forward_batch.extend_prefix_lens, "tolist")\n'
+            '                             else getattr(forward_batch, "extend_prefix_lens", None))),\n'
+            "                          file=_sys.stderr, flush=True)\n"
+        ),
+    ),
+    # 26a. Enable GPU QSA graph_metadata kernels on MUSA devices
+    PatchEntry(
+        name="qsa_mp31_graph_metadata_musa",
+        rel_path="srt/layers/attention/qsa/graph_metadata.py",
+        marker="XTS_S5000_QSA_GRAPH_META_MUSA",
+        old="    return torch.device(device).type == \"cuda\" and isinstance(pool, QSATokenToKVPool)\n",
+        new=(
+            "    # XTS_S5000_QSA_GRAPH_META_MUSA\n"
+            "    return torch.device(device).type in (\"cuda\", \"musa\") and isinstance(pool, QSATokenToKVPool)\n"
+        ),
+    ),
+    # 26b. Replace tuple-of-tuples draft graph metadata kernel with per-step loop on MUSA (Triton 3.2)
+    PatchEntry(
+        name="qsa_mp31_draft_graph_metadata_musa",
+        rel_path="srt/layers/attention/qsa/graph_metadata.py",
+        marker="XTS_S5000_QSA_DRAFT_GRAPH_META_MUSA",
+        old=(
+            "    if bs == 0:\n"
+            "        return\n"
+            "    _qsa_draft_graph_metadata_kernel[(bs, triton.cdiv(max_pages, 128), len(buffers))](\n"
+        ),
+        new=(
+            "    if bs == 0:\n"
+            "        return\n"
+            "    # XTS_S5000_QSA_DRAFT_GRAPH_META_MUSA: Triton 3.2 on MUSA disallows tuple-of-tuples kernel args\n"
+            '    if seq_lens.device.type == "musa":\n'
+            "        _pad = max(0, min(int(num_padding or 0), bs))\n"
+            "        _grid = (bs, triton.cdiv(max_pages, 128))\n"
+            "        _stride = qsa_ring_stride(ratio)\n"
+            "        for _step, _buf in enumerate(buffers):\n"
+            "            _qsa_graph_row_metadata_kernel[_grid](\n"
+            "                _buf[0],\n"
+            "                _buf[1],\n"
+            "                _buf[2],\n"
+            "                _buf[3],\n"
+            "                _buf[4],\n"
+            "                _buf[5],\n"
+            "                _buf[6],\n"
+            "                _buf[7],\n"
+            "                req_to_token,\n"
+            "                row_stride,\n"
+            "                max_pages,\n"
+            "                RATIO=ratio,\n"
+            "                STRIDE=_stride,\n"
+            "                FULL_PAGE=full_page,\n"
+            "                COMPRESSED_PAGE=compressed_page,\n"
+            "                PAGE_BLOCK=128,\n"
+            "                seq_lens_ptr=seq_lens,\n"
+            "                req_pool_ptr=req_pool_indices,\n"
+            "                row_prefix_lens_ptr=_buf[8],\n"
+            "                bs=bs,\n"
+            "                num_padding=_pad,\n"
+            "                extend_len=0,\n"
+            "                seq_offset=_step + 1,\n"
+            "                MODE=0,\n"
+            "                num_warps=1,\n"
+            "            )\n"
+            "        return\n"
+            "    _qsa_draft_graph_metadata_kernel[(bs, triton.cdiv(max_pages, 128), len(buffers))](\n"
+        ),
+    ),
+    # 26c. Propagate num_padding from EagleDraftCudaGraphRunner into QSA multi-step draft metadata
+    PatchEntry(
+        name="eagle_draft_cg_set_num_padding",
+        rel_path="srt/speculative/eagle_draft_cuda_graph_runner.py",
+        marker="XTS_S5000_DRAFT_CG_NUM_PADDING",
+        old=(
+            "        # forward_batch.batch_size was overwritten to bs above when padding.\n"
+            "        self.draft_attn_backend.init_forward_metadata_out_graph(forward_batch)\n"
+        ),
+        new=(
+            "        # XTS_S5000_DRAFT_CG_NUM_PADDING: propagate padding count to QSA multi-step draft metadata\n"
+            "        forward_batch.num_padding = bs - raw_bs\n"
+            "        # forward_batch.batch_size was overwritten to bs above when padding.\n"
+            "        self.draft_attn_backend.init_forward_metadata_out_graph(forward_batch)\n"
+        ),
+    ),
+    # 27a. Zero padded TARGET_VERIFY rows in causal_conv1d_update when conv_state_batch_coord == pad_slot_id
+    PatchEntry(
+        name="causal_conv1d_update_zero_pad",
+        rel_path="kernels/ops/mamba/causal_conv1d_triton.py",
+        marker="XTS_S5000_CONV1D_ZERO_PAD_VERIFY",
+        old=(
+            "    # adopt the strategy in vLLM that overwrite on 'x' directly, rather than creating a new tensor 'o'\n"
+            "    out = torch.empty_like(x)\n"
+        ),
+        new=(
+            "    # adopt the strategy in vLLM that overwrite on 'x' directly, rather than creating a new tensor 'o'\n"
+            "    # XTS_S5000_CONV1D_ZERO_PAD_VERIFY: zero padded verify rows skipped by conv_state_batch_coord == pad_slot_id\n"
+            "    out = torch.zeros_like(x) if (conv_state_indices is not None and intermediate_conv_window is not None) else torch.empty_like(x)\n"
+        ),
+    ),
+    # 27b. Zero T==0 padded varlen (TARGET_VERIFY) rows in fused_sigmoid_gating_recurrent to avoid Arena NaN
+    PatchEntry(
+        name="gdn_verify_zero_varlen_out",
+        rel_path="kernels/ops/attention/fla/fused_sigmoid_gating_recurrent.py",
+        marker="XTS_S5000_GDN_VERIFY_ZERO_VARLEN_OUT",
+        old="    o = q.new_empty(NK, *v.shape)\n",
+        new=(
+            "    # XTS_S5000_GDN_VERIFY_ZERO_VARLEN_OUT: zero T==0 padded varlen (TARGET_VERIFY) rows to prevent Arena NaN -> topk_ids=0x7fffffff IMA\n"
+            "    o = q.new_zeros(NK, *v.shape) if cu_seqlens is not None else q.new_empty(NK, *v.shape)\n"
+        ),
+    ),
+    # 27c. Pack expert upper bound E into topk passed to libmusa_nvfp4_moe for defensive bounds guard
+    PatchEntry(
+        name="modelopt_nvfp4_moe_pack_e_bound",
+        rel_path="srt/layers/quantization/modelopt_quant.py",
+        marker="XTS_S5000_NVFP4_PACK_E_BOUND",
+        old=(
+            "                I,\n"
+            "                topk,\n"
+            "                1 if topk_ids.dtype == torch.int64 else 0,\n"
+        ),
+        new=(
+            "                I,\n"
+            "                topk | (E << 16),  # XTS_S5000_NVFP4_PACK_E_BOUND\n"
+            "                1 if topk_ids.dtype == torch.int64 else 0,\n"
+        ),
+    ),
+    # 27d. Sync PLE working state slots on HybridLinearAttnBackend CUDA graph replay
+    PatchEntry(
+        name="hybrid_linear_attn_refresh_ple_slots",
+        rel_path="srt/layers/attention/hybrid_linear_attn_backend.py",
+        marker="XTS_S5000_REFRESH_PLE_SLOTS_BUF",
+        old=(
+            "    def init_forward_metadata_out_graph(\n"
+            "        self,\n"
+            "        forward_batch: ForwardBatch,\n"
+            "        in_capture: bool = False,\n"
+            "    ):\n"
+            "        for attn_backend in self.attn_backend_list:\n"
+            "            attn_backend.init_forward_metadata_out_graph(\n"
+            "                forward_batch, in_capture=in_capture\n"
+            "            )\n"
+        ),
+        new=(
+            "    def init_forward_metadata_out_graph(\n"
+            "        self,\n"
+            "        forward_batch: ForwardBatch,\n"
+            "        in_capture: bool = False,\n"
+            "    ):\n"
+            "        for attn_backend in self.attn_backend_list:\n"
+            "            attn_backend.init_forward_metadata_out_graph(\n"
+            "                forward_batch, in_capture=in_capture\n"
+            "            )\n"
+            "        # XTS_S5000_REFRESH_PLE_SLOTS_BUF: keep PLE working slots in sync on CUDA graph replay\n"
+            '        _sbuf = getattr(self, "_qfnmx_slots_buf", None)\n'
+            "        _mcache = getattr(\n"
+            '            getattr(self.linear_attn_backend, "forward_metadata", None),\n'
+            '            "mamba_cache_indices",\n'
+            "            None,\n"
+            "        )\n"
+            "        if _sbuf is not None and _mcache is not None:\n"
+            "            _n = min(_sbuf.numel(), _mcache.numel())\n"
+            "            _sbuf[:_n].copy_(_mcache[:_n].clamp(min=0).to(dtype=_sbuf.dtype))\n"
+        ),
+    ),
+    # 27e. Pass num_padding=bs - raw_bs into EagleDraftExtendCudaGraphRunner fb_view
+    PatchEntry(
+        name="eagle_draft_extend_cg_num_padding",
+        rel_path="srt/speculative/eagle_draft_extend_cuda_graph_runner.py",
+        marker="XTS_S5000_DRAFT_EXTEND_CG_NUM_PADDING",
+        old=(
+            '            out_cache_loc_dsv4=getattr(forward_batch, "out_cache_loc_dsv4", None),\n'
+            "            spec_info=forward_batch.spec_info,\n"
+            "        )\n"
+            "        self.draft_extend_attn_backend.init_forward_metadata_out_graph(fb_view)\n"
+        ),
+        new=(
+            '            out_cache_loc_dsv4=getattr(forward_batch, "out_cache_loc_dsv4", None),\n'
+            "            num_padding=bs - raw_bs,  # XTS_S5000_DRAFT_EXTEND_CG_NUM_PADDING\n"
+            "            spec_info=forward_batch.spec_info,\n"
+            "        )\n"
+            "        self.draft_extend_attn_backend.init_forward_metadata_out_graph(fb_view)\n"
+        ),
+    ),
 ]
 
 
