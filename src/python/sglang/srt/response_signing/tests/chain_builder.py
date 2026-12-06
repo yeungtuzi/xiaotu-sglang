@@ -67,6 +67,7 @@ def build_origin_envelope(
     nonce: str,
     response_body: bytes,
     issued_at: int,
+    hash_mode: str = "bytes",
 ) -> dict:
     envelope = {
         "v": PROTOCOL_VERSION,
@@ -78,9 +79,13 @@ def build_origin_envelope(
         "client_digest": client_digest,
         "request_hash": request_hash,
         "nonce": nonce,
-        "response_hash": response_hash(response_body),
+        "response_hash": response_hash(response_body, hash_mode=hash_mode),
         "issued_at": issued_at,
     }
+    # hash_mode is optional (§5.2 v0.7): emit only for non-default modes so
+    # bytes-mode envelopes stay byte-identical to v0.6.
+    if hash_mode != "bytes":
+        envelope["hash_mode"] = hash_mode
     envelope["sig"] = sign_envelope(envelope, private_key)
     return envelope
 
@@ -98,7 +103,18 @@ def build_relay_envelope(
     upstream_envelope: dict,
     received_hash: str,
     issued_at: int,
+    hash_mode: str = "bytes",
+    emitted_response_hash: str | None = None,
 ) -> dict:
+    """Build a signed relay envelope.
+
+    ``received_hash`` is what the relay recorded from upstream (→ ``child_hash``
+    and, in the byte-preserving default, also ``response_hash``). For a relay
+    that re-serializes the body and declares ``hash_mode="jcs"``, pass
+    ``emitted_response_hash`` = the jcs hash of the body it is about to emit;
+    ``response_hash`` then differs from ``child_hash`` legitimately (mixed-mode
+    content anchoring, §5.2bis).
+    """
     envelope = {
         "v": PROTOCOL_VERSION,
         "alg": ALG,
@@ -109,7 +125,9 @@ def build_relay_envelope(
         "client_digest": client_digest,
         "request_hash": request_hash,
         "nonce": nonce,
-        "response_hash": received_hash,
+        "response_hash": (
+            received_hash if emitted_response_hash is None else emitted_response_hash
+        ),
         "issued_at": issued_at,
         "child_hash": received_hash,
         "parent": canonical_envelope_bytes(upstream_envelope).decode("utf-8"),
@@ -118,6 +136,8 @@ def build_relay_envelope(
     # rather than emitting null (a null would fail structural validation).
     if requested_model is not None:
         envelope["requested_model"] = requested_model
+    if hash_mode != "bytes":
+        envelope["hash_mode"] = hash_mode
     envelope["sig"] = sign_envelope(envelope, private_key)
     return envelope
 
@@ -235,6 +255,34 @@ def tamper_body(body: bytes, old: bytes, new: bytes) -> bytes:
     """Replace ``old`` with ``new`` in a signed body WITHOUT re-signing."""
     assert old in body, "tamper anchor not found"
     return body.replace(old, new, 1)
+
+
+def reserialize(body: bytes, *, key_order=None, inject_choices_fields=None) -> bytes:
+    """Mimic a gateway (LiteLLM 1.112.2) that deserializes→reserializes a body.
+
+    This changes the BYTES (top-level key order, and optionally injects
+    ``provider_specific_fields`` into each choice) while — when only ``key_order``
+    is given — preserving the JSON CONTENT. Used to prove that a ``jcs``
+    (content-anchor) seal survives re-serialization while a ``bytes`` seal does
+    not. Returns compact JSON bytes (no top-level ``llm_signature`` handling —
+    the caller strips/replaces that separately).
+    """
+    import json
+
+    from wire import parse_json_strict
+
+    obj = parse_json_strict(body)
+    if inject_choices_fields is not None and isinstance(obj, dict):
+        choices = obj.get("choices")
+        if isinstance(choices, list):
+            for choice in choices:
+                if isinstance(choice, dict):
+                    choice["provider_specific_fields"] = inject_choices_fields
+    if key_order is not None and isinstance(obj, dict):
+        ordered = {k: obj[k] for k in key_order if k in obj}
+        ordered.update({k: v for k, v in obj.items() if k not in ordered})
+        obj = ordered
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def drop_outermost_envelope(chain_result: dict) -> dict:

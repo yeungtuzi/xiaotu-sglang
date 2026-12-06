@@ -18,11 +18,15 @@ import json
 import zlib
 
 try:  # in-package import
+    from .canonical import canonicalize_bytes
     from .errors import ERR_ENCODING, ERR_INVALID_ENVELOPE, SignatureError
     from .hashing import sha256_hex
+    from .wire import parse_json_strict
 except ImportError:  # standalone (tests put the module dir on sys.path)
+    from canonical import canonicalize_bytes
     from errors import ERR_ENCODING, ERR_INVALID_ENVELOPE, SignatureError
     from hashing import sha256_hex
+    from wire import parse_json_strict
 
 LLM_SIGNATURE_MEMBER = "llm_signature"
 
@@ -240,18 +244,46 @@ def decode_content_encoding(body: bytes, encoding):
     )
 
 
-def response_hash(body: bytes, encoding=None) -> str:
-    """§5.2: ``sha256`` over the body with the top-level llm_signature stripped.
+def response_hash(body: bytes, encoding=None, *, hash_mode: str = "bytes") -> str:
+    """§5.2 (v0.7 / ADR-020): ``sha256`` over the body with llm_signature stripped.
+
+    ``hash_mode`` selects how the remaining content is digested:
+
+    - ``"bytes"`` (default, v0.6/G22): strip the single top-level
+      ``llm_signature`` member at the BYTE level and hash the raw UTF-8 bytes.
+      No deserialize→reserialize. This is the strongest mode and requires the
+      hop to be byte-preserving.
+    - ``"jcs"`` (v0.7 content anchor): strip the top-level ``llm_signature``
+      member, then parse the remaining JSON and digest its RFC 8785 (JCS)
+      canonical form. This survives gateways that deserialize/serialize the
+      body (reordering keys, injecting empty containers) because it anchors
+      CONTENT, not bytes. Any field add/remove/value change still mismatches.
 
     The strip only applies when the body is a top-level JSON object — the only
     place a top-level ``llm_signature`` can live. Empty or non-object bodies
     have no top-level member to strip and are hashed as-is (so an empty body
-    hashes to ``sha256("")`` instead of failing structural validation).
+    hashes to ``sha256("")`` instead of failing structural validation). In
+    ``jcs`` mode a non-object body is canonicalized-and-hashed as-is too.
     """
+    try:  # in-package import
+        from .envelope import HASH_MODE_JCS
+    except ImportError:  # standalone (tests put the module dir on sys.path)
+        from envelope import HASH_MODE_JCS
+
     raw = decode_content_encoding(body, encoding)
     i = _skip_ws(raw, 0)
     if i >= len(raw) or raw[i] != _LBRACE:
+        # Non-object body: nothing to strip. bytes mode hashes raw; jcs mode
+        # canonicalizes the parsed value (which for non-objects is just the
+        # value itself) for a stable content anchor.
+        if hash_mode == HASH_MODE_JCS:
+            try:
+                return sha256_hex(canonicalize_bytes(parse_json_strict(raw)))
+            except SignatureError:
+                return sha256_hex(raw)
         return sha256_hex(raw)
-    return sha256_hex(
-        strip_top_level_member(raw, LLM_SIGNATURE_MEMBER, required=False)
-    )
+
+    stripped = strip_top_level_member(raw, LLM_SIGNATURE_MEMBER, required=False)
+    if hash_mode == HASH_MODE_JCS:
+        return sha256_hex(canonicalize_bytes(parse_json_strict(stripped)))
+    return sha256_hex(stripped)

@@ -49,6 +49,18 @@ ROLE_RELAY = "relay"
 # (ADR-018): add it here and register a handler in signing.py.
 SUPPORTED_ALGS = frozenset({"ed25519"})
 
+# §5.2 (v0.7 / ADR-020): how this layer computed ``response_hash``.
+#   bytes = sha256 over the raw body bytes with only top-level llm_signature
+#           stripped (v0.6/G22; strongest, requires byte-preserving hops).
+#   jcs   = sha256 over the JCS canonicalization of the parsed body with
+#           top-level llm_signature removed (content anchor; survives gateways
+#           that deserialize/serialize the body, e.g. LiteLLM 1.112.2).
+# Missing ``hash_mode`` means ``bytes`` (backward compatible with v0.6).
+HASH_MODE_BYTES = "bytes"
+HASH_MODE_JCS = "jcs"
+HASH_MODES = frozenset({HASH_MODE_BYTES, HASH_MODE_JCS})
+DEFAULT_HASH_MODE = HASH_MODE_BYTES
+
 # §4 sign-input whitelist, in a stable order (canonicalization re-sorts anyway).
 # ``sig`` is deliberately absent — it is not part of the signed input.
 _SIGN_INPUT_FIELDS = (
@@ -64,6 +76,7 @@ _SIGN_INPUT_FIELDS = (
     "nonce",
     "response_hash",
     "issued_at",
+    "hash_mode",  # optional; defaults to bytes (§5.2 v0.7)
     "child_hash",  # relay required; origin omits
     "parent",  # relay only; canonicalized string
 )
@@ -94,6 +107,20 @@ def build_sign_input(envelope: dict) -> dict:
     if not isinstance(envelope, dict):
         raise SignatureError(ERR_INVALID_ENVELOPE, "envelope must be a JSON object")
     return {name: envelope[name] for name in _SIGN_INPUT_FIELDS if name in envelope}
+
+
+def resolve_hash_mode(envelope: dict) -> str:
+    """§5.2 (v0.7): the hash mode a layer declares, defaulting to ``bytes``.
+
+    Callers that need to recompute ``response_hash`` must use this, never
+    assume ``bytes`` — a relay that re-serialized the body declares ``jcs``.
+    """
+    mode = envelope.get("hash_mode", DEFAULT_HASH_MODE)
+    if mode not in HASH_MODES:
+        raise SignatureError(
+            ERR_UNSUPPORTED, f"unsupported hash_mode: {mode!r}", hash_mode=mode
+        )
+    return mode
 
 
 def envelope_sign_input_bytes(envelope: dict) -> bytes:
@@ -190,6 +217,17 @@ def validate_envelope(envelope, *, require_sig: bool = False) -> dict:
                 ERR_INVALID_ENVELOPE,
                 "requested_model must be a non-empty string",
                 field="requested_model",
+            )
+
+    # hash_mode (§5.2 v0.7): optional; missing means bytes. An invalid value
+    # is a hard reject (unsupported) — never silently coerced.
+    if "hash_mode" in envelope:
+        mode = envelope["hash_mode"]
+        if mode not in HASH_MODES:
+            raise SignatureError(
+                ERR_UNSUPPORTED,
+                f"unsupported hash_mode: {mode!r}",
+                hash_mode=mode,
             )
 
     # Role-specific rules (§2.4 / §4 / §6).

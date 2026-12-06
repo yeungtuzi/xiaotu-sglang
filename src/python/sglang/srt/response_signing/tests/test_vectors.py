@@ -59,7 +59,12 @@ def test_hash_vector(vector):
     if vector["id"] == "sha256_hex_basic":
         assert sha256_hex(body) == vector["expected"]
     else:
-        assert response_hash(body, vector["encoding"]) == vector["expected"]
+        assert (
+            response_hash(
+                body, vector["encoding"], hash_mode=vector.get("hash_mode", "bytes")
+            )
+            == vector["expected"]
+        )
 
 
 # --- signing (positive) -------------------------------------------------------

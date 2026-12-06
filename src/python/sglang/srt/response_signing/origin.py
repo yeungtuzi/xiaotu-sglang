@@ -98,6 +98,12 @@ class OriginSigningConfig:
     deployment_id: str
     model: str
     alg: str = "ed25519"
+    # §5.2 (v0.7 / ADR-020): how response_hash is computed.
+    #   "bytes" (default) = v0.6 byte seal; strongest, needs byte-preserving
+    #                      downstream hops (direct connection).
+    #   "jcs" = RFC 8785 content anchor; required when the response will pass
+    #           through a gateway that re-serializes the body (LiteLLM et al).
+    hash_mode: str = "bytes"
     # Missing-header policy (plan M1 task 1.3):
     #   generate_nonce_if_missing: False => reject; True => origin mints a nonce.
     #   derive_digest_if_missing:  True  => client_digest := request_hash.
@@ -215,13 +221,19 @@ def build_origin_envelope(
         "client_digest": binding.client_digest,
         "request_hash": binding.request_hash,
         "nonce": binding.nonce,
-        "response_hash": response_hash(response_body, response_encoding),
+        "response_hash": response_hash(
+            response_body, response_encoding, hash_mode=config.hash_mode
+        ),
         "issued_at": issued_at,
     }
     # requested_model is OPTIONAL: omit the field entirely when absent (a
     # present-but-null value fails structural validation).
     if requested_model is not None:
         envelope["requested_model"] = requested_model
+    # hash_mode is OPTIONAL (§5.2 v0.7): omit when "bytes" so v0.6 envelopes
+    # stay byte-identical; emit it explicitly only for non-default modes.
+    if config.hash_mode != "bytes":
+        envelope["hash_mode"] = config.hash_mode
     return envelope
 
 

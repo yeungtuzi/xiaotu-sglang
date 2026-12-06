@@ -45,7 +45,7 @@ from signing import (  # noqa: E402
 )
 
 PROTOCOL = "trusted-llm-service"
-VERSION = "0.6"
+VERSION = "0.7"
 NONCE = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
 ISSUED_AT = 1764891234
 
@@ -151,14 +151,77 @@ def build_hash_vectors():
         "expected": "sha256:" + hashlib.sha256(plain).hexdigest(),
     })
 
+    # --- jcs (content anchor) vectors — v0.7 / ADR-020 -----------------------
+    # jcs mode strips the top-level llm_signature, parses the remainder, and
+    # digests its RFC 8785 canonical form. Canonicalization correctness is
+    # pinned separately by the canonical vectors; here we pin the strip+parse+
+    # digest composition. Expected values are derived with hashlib over
+    # canonicalize(parsed_content), independent of response_hash.
+
+    # (a) strip is exercised: the body carries a top-level llm_signature that
+    #     must NOT contribute to the digest.
+    jcs_content = b'{"id":"chatcmpl-1","object":"chat.completion","msg":"Hello!"}'
+    jcs_body = (
+        b'{"id":"chatcmpl-1","object":"chat.completion","llm_signature":"SIG",'
+        b'"msg":"Hello!"}'
+    )
+    vectors.append({
+        "id": "response_hash_jcs_strips_signature",
+        "description": "jcs hash = sha256(JCS(parsed body minus top-level llm_signature))",
+        "body_hex": jcs_body.hex(),
+        "encoding": None,
+        "hash_mode": "jcs",
+        "expected": "sha256:" + hashlib.sha256(
+            canonicalize(json.loads(jcs_content)).encode("utf-8")
+        ).hexdigest(),
+    })
+
+    # (b) content anchor: two bodies with the same content but different byte
+    #     order (and a signature member) produce the SAME jcs digest.
+    jcs_reorder_a = b'{"a":1,"b":2,"llm_signature":"SIG"}'
+    jcs_reorder_b = b'{"b":2,"a":1,"llm_signature":"SIG"}'
+    jcs_reorder_expected = "sha256:" + hashlib.sha256(
+        canonicalize({"a": 1, "b": 2}).encode("utf-8")
+    ).hexdigest()
+    vectors.append({
+        "id": "response_hash_jcs_reorder_stable",
+        "description": "jcs digest is stable across top-level key reordering (content anchor)",
+        "body_hex": jcs_reorder_a.hex(),
+        "encoding": None,
+        "hash_mode": "jcs",
+        "expected": jcs_reorder_expected,
+    })
+    vectors.append({
+        "id": "response_hash_jcs_reorder_stable_b",
+        "description": "same content, reordered bytes → identical jcs digest (pair with _reorder_stable)",
+        "body_hex": jcs_reorder_b.hex(),
+        "encoding": None,
+        "hash_mode": "jcs",
+        "expected": jcs_reorder_expected,
+    })
+
+    # (c) bytes mode is NOT reorder-stable (the v0.6 contrast, pinned so a
+    #     regression cannot silently make bytes mode behave like jcs). Uses a
+    #     signature-free body so the digest is purely byte-exact.
+    bytes_reorder_body = b'{"b":2,"a":1}'
+    vectors.append({
+        "id": "response_hash_bytes_reorder_differs",
+        "description": "bytes hash is byte-exact: differs from its key-reordered twin {\"a\":1,\"b\":2}",
+        "body_hex": bytes_reorder_body.hex(),
+        "encoding": None,
+        "hash_mode": "bytes",
+        "expected": "sha256:" + hashlib.sha256(bytes_reorder_body).hexdigest(),
+    })
+
     # Cross-check against the implementation before emitting.
     for vector in vectors:
         body = bytes.fromhex(vector["body_hex"])
-        got = (
-            sha256_hex(body)
-            if vector["id"] == "sha256_hex_basic"
-            else response_hash(body, vector["encoding"])
-        )
+        if vector["id"] == "sha256_hex_basic":
+            got = sha256_hex(body)
+        else:
+            got = response_hash(
+                body, vector["encoding"], hash_mode=vector.get("hash_mode", "bytes")
+            )
         assert got == vector["expected"], f"hash self-check failed: {vector['id']}"
     return vectors
 
@@ -226,6 +289,29 @@ def build_signature_vectors():
         "envelope": relay_env,
         "sign_input_hex": relay_sign_input.hex(),
         "expected_sig_b64url": relay_sig,
+    })
+
+    # Origin declaring hash_mode="jcs" (v0.7): hash_mode is inside the §4
+    # sign-input, so this vector pins that a TS verifier must include it.
+    jcs_key = seed_key(4)
+    jcs_pub = public_key_of(jcs_key)
+    jcs_body = b'{"id":"chatcmpl-1","object":"chat.completion","msg":"Hello!"}'
+    jcs_env = _origin_envelope("origin-key-jcs-01", "origin-a100-jcs")
+    jcs_env["hash_mode"] = "jcs"
+    jcs_env["response_hash"] = "sha256:" + hashlib.sha256(
+        canonicalize(json.loads(jcs_body)).encode("utf-8")
+    ).hexdigest()
+    jcs_sig = sign_envelope(jcs_env, jcs_key)
+    jcs_sign_input = canonicalize(build_sign_input(jcs_env)).encode("utf-8")
+    assert verify_envelope({**jcs_env, "sig": jcs_sig}, jcs_pub)
+    vectors.append({
+        "id": "ed25519_origin_jcs_hash_mode",
+        "algorithm": "ed25519",
+        "private_key_seed_hex": seed_hex(4),
+        "public_key_pem": public_key_to_pem(jcs_pub).decode("ascii"),
+        "envelope": jcs_env,
+        "sign_input_hex": jcs_sign_input.hex(),
+        "expected_sig_b64url": jcs_sig,
     })
 
     # Negative: a signature over a DIFFERENT message must not verify this envelope.

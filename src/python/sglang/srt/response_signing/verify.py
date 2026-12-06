@@ -25,6 +25,7 @@ try:  # in-package import
         MAX_DEPTH,
         ROLE_ORIGIN,
         parse_parent,
+        resolve_hash_mode,
         validate_envelope,
     )
     from .errors import (
@@ -47,6 +48,7 @@ except ImportError:  # standalone (tests put the module dir on sys.path)
         MAX_DEPTH,
         ROLE_ORIGIN,
         parse_parent,
+        resolve_hash_mode,
         validate_envelope,
     )
     from errors import (
@@ -452,18 +454,83 @@ def verify_response(
             depth=len(chain),
         )
 
-    # §6 step 6 — chain hash + §10bis attribution.
-    computed_hash = response_hash(response_body, response_encoding)
-    matches = [envelope.get("response_hash") == computed_hash for envelope in chain]
+    # §6 step 6 (v0.7 / §5.2bis) — the client recomputes ONLY the outermost
+    # layer's hash, using the mode that layer declares. Inner layers' bytes may
+    # be gone (a hop re-serialized the body), so they are anchored by their
+    # signed child_hash instead (checked below, step 7f/7g).
+    try:
+        outer_mode = resolve_hash_mode(chain[0])
+    except SignatureError as exc:
+        return _invalid(exc.code, exc.message, depth=len(chain))
+    computed_hash = response_hash(
+        response_body, response_encoding, hash_mode=outer_mode
+    )
+    # §10bis attribution evidence: per-layer, each layer's own declared mode.
+    # A bytes layer matches only if the bytes survived downstream unchanged;
+    # a jcs layer matches if the content survived. Mixed chains therefore have
+    # mixed matches — that is expected, not an error (see §10bis note).
+    matches = [
+        envelope.get("response_hash")
+        == response_hash(
+            response_body,
+            response_encoding,
+            hash_mode=resolve_hash_mode(envelope),
+        )
+        for envelope in chain
+    ]
     attribution = _attribute(chain, computed_hash, matches)
-    if not all(matches):
+
+    # Step 6 seal: the outermost envelope must cover the final body.
+    if chain[0].get("response_hash") != computed_hash:
         return _invalid(
             ERR_CHAIN_HASH_MISMATCH,
-            "a layer's response_hash differs from the final body (content altered)",
+            "outermost layer's response_hash differs from the final body "
+            "(content altered after the last hop emitted it)",
             depth=len(chain),
             response_hash=computed_hash,
             attribution=attribution,
         )
+
+    # §6 step 7f/7g (v0.7 / §5.2bis) — cross-hop content anchoring.
+    # 7f: each relay's signed child_hash must equal the inner layer's
+    #     response_hash (the hop honestly recorded what it received).
+    # 7g: byte-preservation claim. When a relay AND its upstream both declare
+    #     hash_mode="bytes", the relay is claiming it forwarded the exact bytes
+    #     it received, so response_hash must equal child_hash. A mismatch means
+    #     the hop signed different content than it received. 7g is SKIPPED for
+    #     jcs (a jcs hop is allowed to re-serialize/transform — e.g. LiteLLM
+    #     injects provider_specific_fields — so response_hash != child_hash is
+    #     legitimate there; the client trusts the registered hop, §10/§13).
+    for index in range(len(chain) - 1):
+        outer_env = chain[index]
+        inner_env = chain[index + 1]
+        child = outer_env.get("child_hash")
+        inner_hash = inner_env.get("response_hash")
+        if child is None or child != inner_hash:
+            return _invalid(
+                ERR_CHAIN_HASH_MISMATCH,
+                f"layer {index} child_hash does not anchor the inner layer's "
+                "response_hash (hop did not record what it received)",
+                depth=len(chain),
+                response_hash=computed_hash,
+                attribution=attribution,
+            )
+        try:
+            both_bytes = (
+                resolve_hash_mode(outer_env) == "bytes"
+                and resolve_hash_mode(inner_env) == "bytes"
+            )
+        except SignatureError:
+            both_bytes = False
+        if both_bytes and outer_env.get("response_hash") != child:
+            return _invalid(
+                ERR_CHAIN_HASH_MISMATCH,
+                f"layer {index} signed different content than it received "
+                "(bytes mode claimed, response_hash != child_hash)",
+                depth=len(chain),
+                response_hash=computed_hash,
+                attribution=attribution,
+            )
 
     # §6 step 7 — per-layer key / time / replay / signature.
     layer_results, fatal, degraded, seen_pairs = _verify_layers(
