@@ -145,3 +145,34 @@ KEY=$(cat /home/user/lvllm/gateway/upstream.key)
 CUDA_VISIBLE_DEVICES="" python3 ~/lvllm/xiaotu-sglang/a100/bench_qwen4_gpu0.py "http://127.0.0.1:8701" "$KEY"
 CUDA_VISIBLE_DEVICES="" python3 ~/lvllm/xiaotu-sglang/a100/bench_qwen4_e2e.py --out ~/lvllm/xiaotu-sglang/e2e_qwen4_opt.json
 ```
+
+---
+
+## 7. `4 × 256K = 1,048,576`（`1M`）FP8 KV Cache 扩容与 4 并发排队配置
+
+为在单张 A100 40GB 上提供 **4 路满配 `256K` 上下文并行（`max_total_tokens = 1,048,576`，每条最长 `262,144`，超出 4 路自动排队）** 同时不牺牲 MTP 单流速度，我们在 SM80 QSA 上进一步实现了**原生 FP8 KV（`fp8_e4m3` / `fp8_e5m2`）支持**。
+
+### 7.1 内核与 SGLang 补丁改动
+1. **[`a100/sm80_qwen4_kernels.cu`](./sm80_qwen4_kernels.cu) & [`a100/sm80_qwen4_opt.py`](./sm80_qwen4_opt.py)**：
+   - 新增 `e5m2_u8_to_f32`，并将 `sm80_qsa_split_kv_kernel` 模板化扩展为 `KV_MODE = 0`（BF16 `float4`）/ `1`（FP8 E4M3FN `uint2` 8 字节向量读 + `e4m3fn_u8_to_f32`）/ `2`（FP8 E5M2 `uint2` + `e5m2_u8_to_f32`），按 `k_buffer.dtype` 自动分派。
+   - GPU0 `slen=4096` 单元测试对比去量化 BF16 参考：**`fp8_e4m3` 与 `fp8_e5m2` 在 `B=1/4/8` 均达到 `cos_vs_deq = 1.000000, max_diff = 0.00000`**（L2-cold `w2/s32` 耗时：`B=1 172.0 µs`、`B=4 189.4 µs`、`B=8 180.2 µs`，其中 `B=8` 快于 BF16 的 `274.9 µs`）。
+2. **[`a100/patch_sglang_a100.py`](./patch_sglang_a100.py)**：
+   - 新增幂等补丁 `qsa_sm80_fp8_kv_chunk_prefill`：当分块 Prefill（`prefix_lens > 0`）或 RadixCache 命中复用池内缓存 KV 时，在进入 Triton `sparse_gqa_fwd_interface_triton_ck` 前将池内 FP8 K/V 转为 `q.dtype`。
+3. **[`a100/launch_a100_gpu0_aux.sh`](./launch_a100_gpu0_aux.sh)**（当前默认配置）：
+   - `--kv-cache-dtype fp8_e4m3`、`--mem-fraction-static 0.962`、`--context-length 262144`、`--max-total-tokens 1048576`、`--chunked-prefill-size 4096`、`--max-running-requests 4`、`--max-mamba-cache-size 20`。
+
+### 7.2 `4 × 256K` FP8 KV 精确显存分布（`:8701` `PID 443490`）
+- **KV Cache（`torch.float8_e4m3fn`, `1,048,576` tokens）**：Target `5.00 + 5.00 GB` + MTP `0.50 + 0.50 GB` = **`11.00 GB`**
+- **Mamba Cache（`20` 槽，`4` 并发 × `5` 槽）**：`conv 0.03` + `ssm 0.62` + `intermediate_ssm 0.59` + `intermediate_conv 0.01` = **`1.25 GB`**
+- **CUDA Graph（`bs=[1,2,3,4]`）**：`0.14 GB`
+- **启动后余量**：`available_gpu_mem = 2.06 GB`（`nvidia-smi` 总占用 `39,734 / 40,960 MiB`）
+
+### 7.3 `4 × 256K` FP8 KV 实测吞吐、排队与万字多块校验
+- **吞吐基准（[`bench_qwen4_gpu0.py`](./bench_qwen4_gpu0.py) & [`bench_qwen4_e2e.py`](./bench_qwen4_e2e.py)）**：
+  - Prefill：`1024 (822 tok)` `4,875.9 tok/s`；`4096 (3031 tok)` `9,882.1 tok/s`；`6.3K Needle`（2-chunk `4096+`）`11,556.9 tok/s`；
+  - 单流 Decode：`bench_qwen4_gpu0` `bs=1` `162.00 tok/s`；E2E Code `190.56`、中文 `168.25`、Math `222.84`、随机采样 `205.31`、Thinking ON `207.14 tok/s`；
+  - 并发 & 排队：`bs=2` `314.96` / E2E `295.81 agg`；`bs=4`（满并发）`144.82/流` / **`559.08 agg`**（`TPOT 6.90 ms`，E2E `514.48 agg`）；`bs=8` 压测在日志中严格保持 `#running-req: 4, #queue-req: 4` 并逐步排空，全部 8 条顺利完成（`887.52 agg`）；
+  - E2E 校验集：`checks` **6/6 `true`**（`math_ok` / `needle_ok` / `stochastic_ok` / `think_on_ok` / `think_off_ok` / `vision_ok`）。
+- **`17.2K` 5-Chunk 多块 Prefill + RadixCache FP8 前缀命中专项测试**：
+  - 首轮冷启动（`ptok = 17,278`，跨 5 个 `4096` Chunk）：`1.605 s`（`10,766.6 tok/s`），精确召回 `'DOC-REF-82a5ba32-42917'`；
+  - 次轮同前缀提问（`ptok = 17,278`）：日志命中 `#cached-token: 17216`（`99.6%` RadixCache 命中），耗时降至 **`0.365 s`**，精确召回文档编号与 `108` SMs。
