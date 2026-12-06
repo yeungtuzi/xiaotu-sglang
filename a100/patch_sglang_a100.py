@@ -1870,6 +1870,37 @@ PATCHES: list[PatchEntry] = [
             "        if cfg.attention_backend is None:\n"
         ),
     ),
+    # v0.7 signing fields (ADR-020): hash_mode + body envelope. Anchored on
+    # Patch 40's signing_model_id block so it applies only after the base
+    # signing flags exist (patches run in list order, each re-reads the file).
+    # Defaults keep the v0.6 wire byte-identical: hash_mode unset => bytes,
+    # body envelope off => header-only.
+    PatchEntry(
+        name="serving_llm_signing_v07_fields",
+        rel_path="srt/arg_groups/fields/serving.py",
+        marker="XTS_A100_LLM_SIGNING_V07_FIELDS",
+        old=(
+            "    signing_model_id: A[\n"
+            "        Optional[str],\n"
+            '        "Model identifier embedded in the origin envelope; defaults to the served model when omitted.",\n'
+            "    ] = None\n"
+        ),
+        new=(
+            "    signing_model_id: A[\n"
+            "        Optional[str],\n"
+            '        "Model identifier embedded in the origin envelope; defaults to the served model when omitted.",\n'
+            "    ] = None\n"
+            "    # XTS_A100_LLM_SIGNING_V07_FIELDS: v0.7 hash_mode + body envelope.\n"
+            "    signing_hash_mode: A[\n"
+            "        Optional[str],\n"
+            '        "v0.7 hash_mode for response_hash (ADR-020): \'bytes\' (default, byte-level seal) or \'jcs\' (RFC 8785 content anchor, survives re-serializing gateways). Requires --enable-response-signing.",\n'
+            "    ] = None\n"
+            "    signing_body_envelope: A[\n"
+            "        bool,\n"
+            '        "Embed the signed envelope as the body top-level llm_signature member (v0.7 / ADR-020). The only channel that survives a re-serializing gateway such as LiteLLM. Pair with --signing-hash-mode jcs.",\n'
+            "    ] = False\n"
+        ),
+    ),
 ]
 
 

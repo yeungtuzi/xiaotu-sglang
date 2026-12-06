@@ -82,7 +82,18 @@ do_start() {
     export no_proxy="127.0.0.1,localhost"
     export NO_PROXY="127.0.0.1,localhost"
 
-    echo "[xts-qwen3] starting origin on ${HOST}:${PORT} (threads=${THREADS})"
+    # v0.7 signing (ADR-020): this origin is relayed by LiteLLM, which drops
+    # upstream response headers and re-serializes the body. So seal with jcs
+    # hash_mode (content anchor survives re-serialization) and carry the signed
+    # envelope in the body's top-level llm_signature member (the only channel
+    # that survives the hop). Requires the serving_llm_signing_v07_fields patch;
+    # set SIGNING_V07=0 to fall back to v0.6 (header-only, bytes sealing).
+    local v07_args=()
+    if [ "${SIGNING_V07:-1}" = "1" ]; then
+        v07_args+=(--signing-hash-mode "${SIGNING_HASH_MODE:-jcs}" --signing-body-envelope)
+    fi
+
+    echo "[xts-qwen3] starting origin on ${HOST}:${PORT} (threads=${THREADS}) v07=${SIGNING_V07:-1} hash_mode=${SIGNING_HASH_MODE:-jcs}"
     setsid nohup "$PY" -u -m sglang.launch_server \
         --model-path "$MODEL" \
         --served-model-name "$SERVED_NAME" \
@@ -96,6 +107,7 @@ do_start() {
         --signing-key "$SIGN_KEY" \
         --signing-deployment-id "$DEPLOYMENT_ID" \
         --signing-model-id "$SERVED_NAME" \
+        ${v07_args[@]+"${v07_args[@]}"} \
         >> "$LOG_FILE" 2>&1 < /dev/null &
 
     echo $! > "$PID_FILE"

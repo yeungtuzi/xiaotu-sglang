@@ -13,7 +13,12 @@ non-streaming chat completion. The hook:
   off (the default) — a strict no-op regression path;
 * otherwise signs the exact wire bytes and returns an ``SGLangORJSONResponse``
   carrying the ``X-LLM-Signature`` header. The response body is never modified
-  (ADR-008 / plan G22 byte-level sealing).
+  (ADR-008 / plan G22 byte-level sealing);
+* when ``--signing-body-envelope`` is also set (v0.7 / ADR-020), the signed
+  envelope is additionally embedded as the body's top-level ``llm_signature``
+  member — the only channel that survives a re-serializing gateway such as
+  LiteLLM, which drops upstream response headers. Pair with
+  ``--signing-hash-mode jcs`` so the seal survives the hop.
 
 Any signing failure is logged and degrades to an unsigned response; signing must
 never break the response path.
@@ -30,6 +35,11 @@ logger = logging.getLogger(__name__)
 _SIGNATURE_HEADER = "X-LLM-Signature"
 _NONCE_HEADER = "X-LLM-Nonce"
 _REQUEST_DIGEST_HEADER = "X-LLM-Request-Digest"
+
+# Body channel (v0.7 / ADR-020): the signed envelope is embedded as the
+# top-level ``llm_signature`` member of the response body. Mirrors
+# response_signing.sealing.LLM_SIGNATURE_MEMBER.
+_BODY_SIGNATURE_MEMBER = "llm_signature"
 
 
 def _to_plain_dict(obj):
@@ -97,6 +107,10 @@ async def sign_non_streaming_chat_response(response, request, raw_request):
             deployment_id=getattr(cfg, "signing_deployment_id", None)
             or "unknown-deployment",
             model=getattr(cfg, "signing_model_id", None) or request.model,
+            # v0.7 hash_mode (§5.2): "bytes" (default) or "jcs". A relayed
+            # origin must use "jcs" so its seal survives a re-serializing
+            # gateway (LiteLLM reorders keys / injects fields).
+            hash_mode=getattr(cfg, "signing_hash_mode", None) or "bytes",
             # Robust for the demo: mint a nonce / derive the digest when the
             # client does not send binding headers (the e2e client does send
             # them, in which case they are echoed verbatim).
@@ -109,14 +123,27 @@ async def sign_non_streaming_chat_response(response, request, raw_request):
             request_body=request_body,
             config=conf,
         )
-        sig = origin.sign_origin_response(
+        # Sign once; the same envelope feeds both delivery channels.
+        signed_envelope = origin.sign_origin_response_envelope(
             binding=binding, response_body=body_bytes, config=conf
         )
+        header_value = origin.encode_header(signed_envelope)
+
+        # Body channel (v0.7 / ADR-020): gateways such as LiteLLM drop upstream
+        # response headers, so the only channel that survives a relay hop is the
+        # body's top-level llm_signature member. Enable with
+        # --signing-body-envelope when this origin will be relayed. response_hash
+        # already covers the content WITHOUT this member (§5.2), so a verifier
+        # recomputes it after stripping. Requires hash_mode="jcs" for a relayed
+        # origin: the gateway re-serializes, so a byte seal would not survive.
+        if bool(getattr(cfg, "signing_body_envelope", False)):
+            body_dict = {**body_dict, _BODY_SIGNATURE_MEMBER: signed_envelope}
+
         # Re-rendering body_dict through SGLangORJSONResponse uses the same
         # deterministic dumps_json options, so the bytes on the wire equal the
-        # signed bytes.
+        # signed bytes (header channel) / content anchor (jcs body channel).
         return SGLangORJSONResponse(
-            content=body_dict, headers={_SIGNATURE_HEADER: sig}
+            content=body_dict, headers={_SIGNATURE_HEADER: header_value}
         )
     except Exception as exc:  # signing must never break the response path
         logger.warning("llm response signing failed (returning unsigned): %s", exc)
