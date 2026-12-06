@@ -1749,6 +1749,166 @@ PATCHES: list[PatchEntry] = [
             "    ] = True\n"
         ),
     ),
+    # SM80 Qwen4 fast decode optimizations (all gated on XTS_QWEN4_SM80_OPT=1).
+    PatchEntry(
+        name="fused_moe_sm80_mtp_marlin",
+        rel_path="srt/layers/moe/fused_moe_triton/layer.py",
+        marker="XTS_SM80_MTP_MARLIN_FORWARD",
+        old=(
+            "            from sglang.srt.layers.moe.cuda_hybrid_moe import forward_hybrid_moe\n"
+            "            return forward_hybrid_moe(self, hidden_states, topk_output)\n"
+            "        if self._use_ascend_fuseep:\n"
+        ),
+        new=(
+            "            from sglang.srt.layers.moe.cuda_hybrid_moe import forward_hybrid_moe\n"
+            "            return forward_hybrid_moe(self, hidden_states, topk_output)\n"
+            "        # XTS_SM80_MTP_MARLIN_FORWARD\n"
+            "        if getattr(self, \"_xts_sm80_mtp_marlin\", False):\n"
+            "            from sglang.srt.layers.sm80_qwen4_opt import forward_sm80_mtp_marlin_moe\n"
+            "            return forward_sm80_mtp_marlin_moe(self, hidden_states, topk_output)\n"
+            "        if self._use_ascend_fuseep:\n"
+        ),
+    ),
+    PatchEntry(
+        name="qwen4_exp_sm80_target_quant_hook",
+        rel_path="srt/models/qwen4_exp.py",
+        marker="XTS_QWEN4_SM80_TARGET_OPT",
+        old=(
+            "        for module in self.modules():\n"
+            "            if isinstance(module, Qwen3_5GatedDeltaNet):\n"
+            "                module.finalize_fused_in_proj()\n\n"
+            "        params_dict.clear()\n"
+            "        return loaded_params\n"
+        ),
+        new=(
+            "        # XTS_QWEN4_SM80_TARGET_OPT\n"
+            "        import os as _xts_os\n"
+            "        if _xts_os.environ.get(\"XTS_QWEN4_SM80_OPT\", \"0\") == \"1\":\n"
+            "            from sglang.srt.layers.sm80_qwen4_opt import quantize_qwen4_target_sm80\n"
+            "            quantize_qwen4_target_sm80(self)\n\n"
+            "        for module in self.modules():\n"
+            "            if isinstance(module, Qwen3_5GatedDeltaNet):\n"
+            "                module.finalize_fused_in_proj()\n\n"
+            "        params_dict.clear()\n"
+            "        return loaded_params\n"
+        ),
+    ),
+    PatchEntry(
+        name="qwen4_exp_mtp_sm80_quant_and_private_head",
+        rel_path="srt/models/qwen4_exp_mtp.py",
+        marker="XTS_QWEN4_SM80_MTP_OPT",
+        old=(
+            "        self._set_hc_logits_hidden_states(\n"
+            "            logits_output, hc_hidden_states, forward_batch\n"
+            "        )\n"
+            "        return logits_output\n\n\n"
+            "EntryClass = [Qwen4ExpForCausalLMMTP]\n"
+        ),
+        new=(
+            "        self._set_hc_logits_hidden_states(\n"
+            "            logits_output, hc_hidden_states, forward_batch\n"
+            "        )\n"
+            "        return logits_output\n\n"
+            "    # XTS_QWEN4_SM80_MTP_OPT\n"
+            "    def set_embed_and_head(self, embed, head):\n"
+            "        if getattr(self, \"_xts_private_draft_head\", False):\n"
+            "            return super().set_embed_and_head(embed, None)\n"
+            "        return super().set_embed_and_head(embed, head)\n\n"
+            "    def set_lm_head_from_target(self, target_lm_head):\n"
+            "        if getattr(self, \"_xts_private_draft_head\", False):\n"
+            "            return\n"
+            "        return super().set_lm_head_from_target(target_lm_head)\n\n"
+            "    def load_weights(self, weights, is_mtp: bool = False):\n"
+            "        import os as _xts_os\n"
+            "        if _xts_os.environ.get(\"XTS_QWEN4_SM80_OPT\", \"0\") != \"1\":\n"
+            "            return super().load_weights(weights, is_mtp=is_mtp)\n"
+            "        raw_lm_head_weight = None\n"
+            "        def _tee_weights():\n"
+            "            nonlocal raw_lm_head_weight\n"
+            "            for name, loaded_weight in weights:\n"
+            "                if name in (\"lm_head.weight\", \"model.language_model.lm_head.weight\"):\n"
+            "                    raw_lm_head_weight = loaded_weight\n"
+            "                yield name, loaded_weight\n"
+            "        loaded = super().load_weights(_tee_weights(), is_mtp=is_mtp)\n"
+            "        from sglang.srt.layers.sm80_qwen4_opt import quantize_qwen4_mtp_sm80\n"
+            "        quantize_qwen4_mtp_sm80(self, raw_lm_head_weight=raw_lm_head_weight)\n"
+            "        return loaded\n\n\n"
+            "EntryClass = [Qwen4ExpForCausalLMMTP]\n"
+        ),
+    ),
+    PatchEntry(
+        name="qsa_sm80_direct_paged_decode",
+        rel_path="srt/layers/attention/qwen_sparse_attn_backend.py",
+        marker="XTS_SM80_QSA_PAGED_DECODE",
+        old=(
+            "        trtllm_decode = _resolve_trtllm_sparse_decode()\n"
+            "        if trtllm_decode is not None:\n"
+            "            return self._forward_trtllm_sparse(\n"
+            "                q,\n"
+            "                k_buffer,\n"
+            "                v_buffer,\n"
+            "                layer,\n"
+            "                forward_batch,\n"
+            "                metadata,\n"
+            "                topk_indices,\n"
+            "                trtllm_decode,\n"
+            "            )\n\n"
+            "        batch, topk = topk_indices.shape\n"
+        ),
+        new=(
+            "        trtllm_decode = _resolve_trtllm_sparse_decode()\n"
+            "        if trtllm_decode is not None:\n"
+            "            return self._forward_trtllm_sparse(\n"
+            "                q,\n"
+            "                k_buffer,\n"
+            "                v_buffer,\n"
+            "                layer,\n"
+            "                forward_batch,\n"
+            "                metadata,\n"
+            "                topk_indices,\n"
+            "                trtllm_decode,\n"
+            "            )\n"
+            "        # XTS_SM80_QSA_PAGED_DECODE\n"
+            "        import os as _xts_os\n"
+            "        if (\n"
+            "            _xts_os.environ.get(\"XTS_QWEN4_SM80_OPT\", \"0\") == \"1\"\n"
+            "            and _xts_os.environ.get(\"XTS_SM80_QSA_PAGED\", \"1\") == \"1\"\n"
+            "        ):\n"
+            "            from sglang.srt.layers.sm80_qwen4_opt import sm80_qsa_paged_sparse_decode\n"
+            "            req_indices = (\n"
+            "                metadata.row_req_pool_indices\n"
+            "                if metadata.row_req_pool_indices is not None\n"
+            "                else forward_batch.req_pool_indices\n"
+            "            )\n"
+            "            return sm80_qsa_paged_sparse_decode(\n"
+            "                q,\n"
+            "                k_buffer,\n"
+            "                v_buffer,\n"
+            "                self.req_to_token_pool.req_to_token,\n"
+            "                req_indices,\n"
+            "                topk_indices,\n"
+            "                metadata.sequence_lengths,\n"
+            "                layer.scaling,\n"
+            "            )\n\n"
+            "        batch, topk = topk_indices.shape\n"
+        ),
+    ),
+    PatchEntry(
+        name="decode_cuda_graph_runner_ragged_defaults",
+        rel_path="srt/model_executor/runner/decode_cuda_graph_runner.py",
+        marker="XTS_DECODE_RUNNER_RAGGED_DEFAULTS",
+        old=(
+            "class DecodeCudaGraphRunner(BaseCudaGraphRunner):\n"
+            '    """Decode-phase CUDA graph runner.\n'
+        ),
+        new=(
+            "class DecodeCudaGraphRunner(BaseCudaGraphRunner):\n"
+            "    # XTS_DECODE_RUNNER_RAGGED_DEFAULTS: subclasses (EAGLEDraftCudaGraphRunner) skip super().__init__.\n"
+            "    ragged_verify_mode: bool = False\n"
+            "    capture_num_tokens = None\n"
+            '    """Decode-phase CUDA graph runner.\n'
+        ),
+    ),
 ]
 
 
