@@ -328,6 +328,31 @@ def test_and_bench_qsa() -> None:
             f"(best={t_old/best_t:.2f}x) | 10x savings={(t_old - best_t)*10/1000:.2f}ms/step"
         )
 
+        # Native FP8 KV (float8_e4m3fn & float8_e5m2) QSA correctness, CUDA graph, & bandwidth test
+        if (B, slen) in ((1, 4096), (4, 4096), (8, 4096)):
+            for fp8_dtype, tag in ((torch.float8_e4m3fn, "fp8_e4m3"), (torch.float8_e5m2, "fp8_e5m2")):
+                k_fp8 = k_buf.to(fp8_dtype)
+                v_fp8 = v_buf.to(fp8_dtype)
+                k_deq = k_fp8.to(torch.bfloat16)
+                v_deq = v_fp8.to(torch.bfloat16)
+                ref_fp8 = sm80_qsa_paged_sparse_decode(
+                    q, k_deq, v_deq, req_to_token, req_idx, topk_idx, seq_lens, scale
+                )
+                out_fp8 = sm80_qsa_paged_sparse_decode(
+                    q, k_fp8, v_fp8, req_to_token, req_idx, topk_idx, seq_lens, scale
+                )
+                c_fp8 = cos_sim(out_fp8, ref_fp8)
+                diff_fp8 = float((out_fp8.float() - ref_fp8.float()).abs().max().item())
+                assert c_fp8 >= 0.9999 and diff_fp8 < 1e-2, f"QSA {tag} B={B} cos={c_fp8} diff={diff_fp8}"
+                t_fp8_w2 = bench_cold_us(
+                    lambda: sm80_qsa_paged_sparse_decode(
+                        q, k_fp8, v_fp8, req_to_token, req_idx, topk_idx, seq_lens, scale, num_splits=32, warps_per_cta=2
+                    )
+                )
+                print(
+                    f"    [{tag} B={B}] cos_vs_deq={c_fp8:.6f} max_diff={diff_fp8:.5f} | w2/s32={t_fp8_w2:.1f}us (vs bf16 {t_new_w2_32:.1f}us)"
+                )
+
 
 if __name__ == "__main__":
     torch.manual_seed(42)

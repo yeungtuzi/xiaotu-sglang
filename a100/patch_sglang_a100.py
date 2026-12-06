@@ -1909,6 +1909,41 @@ PATCHES: list[PatchEntry] = [
             '    """Decode-phase CUDA graph runner.\n'
         ),
     ),
+    PatchEntry(
+        name="qsa_sm80_fp8_kv_chunk_prefill",
+        rel_path="srt/layers/attention/qwen_sparse_attn_backend.py",
+        marker="XTS_QSA_FP8_KV_CHUNK_PREFILL",
+        old=(
+            "        output = sparse_gqa_fwd_interface_triton_ck(\n"
+            "            q.contiguous(),\n"
+            "            torch.cat(k_parts),\n"
+            "            torch.cat(v_parts),\n"
+            "            topk_indices,\n"
+            "            cu_seqlens_q,\n"
+            "            cu_seqlens_k,\n"
+            "            sequence_lens_tensor,\n"
+            "            layer.scaling,\n"
+            "        )\n"
+        ),
+        new=(
+            "        # XTS_QSA_FP8_KV_CHUNK_PREFILL: dequantize FP8 cached K/V to q.dtype before Triton tl.dot on SM80.\n"
+            "        _k_cat = torch.cat(k_parts)\n"
+            "        _v_cat = torch.cat(v_parts)\n"
+            "        if _k_cat.dtype != q.dtype:\n"
+            "            _k_cat = _k_cat.to(q.dtype)\n"
+            "            _v_cat = _v_cat.to(q.dtype)\n"
+            "        output = sparse_gqa_fwd_interface_triton_ck(\n"
+            "            q.contiguous(),\n"
+            "            _k_cat,\n"
+            "            _v_cat,\n"
+            "            topk_indices,\n"
+            "            cu_seqlens_q,\n"
+            "            cu_seqlens_k,\n"
+            "            sequence_lens_tensor,\n"
+            "            layer.scaling,\n"
+            "        )\n"
+        ),
+    ),
 ]
 
 

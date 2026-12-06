@@ -42,6 +42,19 @@ __device__ __forceinline__ float e4m3fn_u8_to_f32(uint8_t u) {
     return __uint_as_float(bits);
 }
 
+// IEEE FP8 E5M2 (byte) -> float32.
+__device__ __forceinline__ float e5m2_u8_to_f32(uint8_t u) {
+    uint32_t exp = (u >> 2) & 0x1Fu;
+    uint32_t mant = u & 0x3u;
+    uint32_t sign = static_cast<uint32_t>(u & 0x80u) << 24;
+    if (exp == 0u) {
+        float mag = static_cast<float>(mant) * (1.0f / 65536.0f);
+        return (u & 0x80u) ? -mag : mag;
+    }
+    uint32_t bits = sign | ((exp == 31u ? 0xFFu : (exp + 112u)) << 23) | (mant << 21);
+    return __uint_as_float(bits);
+}
+
 // ---------------------------------------------------------------------------
 // 1. Barrier-free SM80 HyperConnection Mix (BF16 or FP8 E4M3FN weights)
 //    grid for down: (R, M) or (R / 2, M) -> 128 * M CTAs (saturates 108 SMs, 0 grid barriers)
@@ -284,14 +297,15 @@ __global__ void sm80_hc_up_combine_kernel(
 
 // ---------------------------------------------------------------------------
 // 2. Direct Paged Sparse GQA Attention (Split-KV + Combine) for Qwen4 SM80
-//    GROUP_SIZE = 8, HEAD_DIM = 256, BF16, coalesced uint4/float4 warp loads.
+//    GROUP_SIZE = 8, HEAD_DIM = 256, BF16/FP8 KV, coalesced vector warp loads.
+//    KV_MODE: 0 = BF16, 1 = FP8 E4M3FN, 2 = FP8 E5M2.
 // ---------------------------------------------------------------------------
 
-template <int GROUP_SIZE, int HEAD_DIM, int WARPS_PER_CTA>
+template <int GROUP_SIZE, int HEAD_DIM, int WARPS_PER_CTA, int KV_MODE = 0>
 __global__ void sm80_qsa_split_kv_kernel(
     const __nv_bfloat16* __restrict__ q,          // [B, H_q, D]
-    const __nv_bfloat16* __restrict__ k_cache,    // [slots, H_kv, D]
-    const __nv_bfloat16* __restrict__ v_cache,    // [slots, H_kv, D]
+    const void* __restrict__ k_cache,             // [slots, H_kv, D] bf16 or uint8
+    const void* __restrict__ v_cache,             // [slots, H_kv, D] bf16 or uint8
     const int32_t* __restrict__ req_to_token,     // [max_reqs, max_ctx]
     const int32_t* __restrict__ req_indices,      // [B]
     const int32_t* __restrict__ topk_indices,     // [B, topk]
@@ -403,42 +417,80 @@ __global__ void sm80_qsa_split_kv_kernel(
                 }
             }
 
-            float4 kv_vec[4];
-            float4 vv_vec[4];
+            float k_reg_arr[4][D_PER_LANE];
+            float v_reg_arr[4][D_PER_LANE];
+            if constexpr (KV_MODE == 0) {
+                const __nv_bfloat16* k_bf16 = static_cast<const __nv_bfloat16*>(k_cache);
+                const __nv_bfloat16* v_bf16 = static_cast<const __nv_bfloat16*>(v_cache);
+                float4 kv_vec[4];
+                float4 vv_vec[4];
 #pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                if (u < count) {
-                    int32_t tok_slot = slots_batch[u];
-                    kv_vec[u] = *reinterpret_cast<const float4*>(
-                        k_cache + static_cast<int64_t>(tok_slot) * k_stride_s + static_cast<int64_t>(kv_head) * k_stride_h + lane_id * D_PER_LANE);
-                    vv_vec[u] = *reinterpret_cast<const float4*>(
-                        v_cache + static_cast<int64_t>(tok_slot) * v_stride_s + static_cast<int64_t>(kv_head) * v_stride_h + lane_id * D_PER_LANE);
+                for (int u = 0; u < 4; ++u) {
+                    if (u < count) {
+                        int32_t tok_slot = slots_batch[u];
+                        kv_vec[u] = *reinterpret_cast<const float4*>(
+                            k_bf16 + static_cast<int64_t>(tok_slot) * k_stride_s + static_cast<int64_t>(kv_head) * k_stride_h + lane_id * D_PER_LANE);
+                        vv_vec[u] = *reinterpret_cast<const float4*>(
+                            v_bf16 + static_cast<int64_t>(tok_slot) * v_stride_s + static_cast<int64_t>(kv_head) * v_stride_h + lane_id * D_PER_LANE);
+                    }
+                }
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    if (u >= count) break;
+                    const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kv_vec[u]);
+                    const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vv_vec[u]);
+#pragma unroll
+                    for (int d = 0; d < D_PER_LANE / 2; ++d) {
+                        float2 kp = __bfloat1622float2(k2[d]);
+                        float2 vp = __bfloat1622float2(v2[d]);
+                        k_reg_arr[u][d * 2] = kp.x;
+                        k_reg_arr[u][d * 2 + 1] = kp.y;
+                        v_reg_arr[u][d * 2] = vp.x;
+                        v_reg_arr[u][d * 2 + 1] = vp.y;
+                    }
+                }
+            } else {
+                const uint8_t* k_u8 = static_cast<const uint8_t*>(k_cache);
+                const uint8_t* v_u8 = static_cast<const uint8_t*>(v_cache);
+                uint2 kv_u2[4];
+                uint2 vv_u2[4];
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    if (u < count) {
+                        int32_t tok_slot = slots_batch[u];
+                        kv_u2[u] = *reinterpret_cast<const uint2*>(
+                            k_u8 + static_cast<int64_t>(tok_slot) * k_stride_s + static_cast<int64_t>(kv_head) * k_stride_h + lane_id * D_PER_LANE);
+                        vv_u2[u] = *reinterpret_cast<const uint2*>(
+                            v_u8 + static_cast<int64_t>(tok_slot) * v_stride_s + static_cast<int64_t>(kv_head) * v_stride_h + lane_id * D_PER_LANE);
+                    }
+                }
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    if (u >= count) break;
+                    const uint8_t* k_bytes = reinterpret_cast<const uint8_t*>(&kv_u2[u]);
+                    const uint8_t* v_bytes = reinterpret_cast<const uint8_t*>(&vv_u2[u]);
+#pragma unroll
+                    for (int d = 0; d < D_PER_LANE; ++d) {
+                        if constexpr (KV_MODE == 1) {
+                            k_reg_arr[u][d] = e4m3fn_u8_to_f32(k_bytes[d]);
+                            v_reg_arr[u][d] = e4m3fn_u8_to_f32(v_bytes[d]);
+                        } else {
+                            k_reg_arr[u][d] = e5m2_u8_to_f32(k_bytes[d]);
+                            v_reg_arr[u][d] = e5m2_u8_to_f32(v_bytes[d]);
+                        }
+                    }
                 }
             }
 
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 if (u >= count) break;
-                const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kv_vec[u]);
-                const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vv_vec[u]);
-                float k_reg[D_PER_LANE];
-                float v_reg[D_PER_LANE];
-#pragma unroll
-                for (int d = 0; d < D_PER_LANE / 2; ++d) {
-                    float2 kp = __bfloat1622float2(k2[d]);
-                    float2 vp = __bfloat1622float2(v2[d]);
-                    k_reg[d * 2] = kp.x;
-                    k_reg[d * 2 + 1] = kp.y;
-                    v_reg[d * 2] = vp.x;
-                    v_reg[d * 2 + 1] = vp.y;
-                }
-
 #pragma unroll
                 for (int h = 0; h < GROUP_SIZE; ++h) {
                     float dot = 0.0f;
 #pragma unroll
                     for (int d = 0; d < D_PER_LANE; ++d) {
-                        dot = fmaf(sh_q[h][d][lane_id], k_reg[d], dot);
+                        dot = fmaf(sh_q[h][d][lane_id], k_reg_arr[u][d], dot);
                     }
                     float score = warp_reduce_sum(dot);
                     float next_m = fmaxf(m_val[h], score);
@@ -448,7 +500,7 @@ __global__ void sm80_qsa_split_kv_kernel(
                     m_val[h] = next_m;
 #pragma unroll
                     for (int d = 0; d < D_PER_LANE; ++d) {
-                        acc[h][d] = fmaf(p, v_reg[d], acc[h][d] * alpha);
+                        acc[h][d] = fmaf(p, v_reg_arr[u][d], acc[h][d] * alpha);
                     }
                 }
             }
@@ -672,10 +724,57 @@ void sm80_hc_mix_fp8(
         1.0f / static_cast<float>(hc));
 }
 
+template <int KV_MODE>
+void launch_sm80_qsa_split_kv(
+    dim3 grid,
+    int warps_per_cta,
+    cudaStream_t stream,
+    const __nv_bfloat16* q,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* req_to_token,
+    const int32_t* req_indices,
+    const int32_t* topk_indices,
+    const int32_t* seq_lens,
+    float* partial_o,
+    float* partial_lse,
+    int topk,
+    int num_kv_heads,
+    int num_splits,
+    int64_t q_stride_m,
+    int64_t q_stride_h,
+    int64_t k_stride_s,
+    int64_t k_stride_h,
+    int64_t v_stride_s,
+    int64_t v_stride_h,
+    int64_t req_stride_0,
+    int64_t idx_stride_0,
+    float log2e_scale) {
+    if (warps_per_cta == 1) {
+        sm80_qsa_split_kv_kernel<8, 256, 1, KV_MODE><<<grid, 32, 0, stream>>>(
+            q, k_cache, v_cache, req_to_token, req_indices, topk_indices, seq_lens,
+            partial_o, partial_lse, topk, num_kv_heads, num_splits,
+            q_stride_m, q_stride_h, k_stride_s, k_stride_h, v_stride_s, v_stride_h,
+            req_stride_0, idx_stride_0, log2e_scale);
+    } else if (warps_per_cta == 2) {
+        sm80_qsa_split_kv_kernel<8, 256, 2, KV_MODE><<<grid, 64, 0, stream>>>(
+            q, k_cache, v_cache, req_to_token, req_indices, topk_indices, seq_lens,
+            partial_o, partial_lse, topk, num_kv_heads, num_splits,
+            q_stride_m, q_stride_h, k_stride_s, k_stride_h, v_stride_s, v_stride_h,
+            req_stride_0, idx_stride_0, log2e_scale);
+    } else {
+        sm80_qsa_split_kv_kernel<8, 256, 4, KV_MODE><<<grid, 128, 0, stream>>>(
+            q, k_cache, v_cache, req_to_token, req_indices, topk_indices, seq_lens,
+            partial_o, partial_lse, topk, num_kv_heads, num_splits,
+            q_stride_m, q_stride_h, k_stride_s, k_stride_h, v_stride_s, v_stride_h,
+            req_stride_0, idx_stride_0, log2e_scale);
+    }
+}
+
 void sm80_qsa_paged_decode(
     torch::Tensor q,              // [B, 16, 256] bf16
-    torch::Tensor k_cache,        // [slots, 2, 256] bf16
-    torch::Tensor v_cache,        // [slots, 2, 256] bf16
+    torch::Tensor k_cache,        // [slots, 2, 256] bf16 or uint8(fp8)
+    torch::Tensor v_cache,        // [slots, 2, 256] bf16 or uint8(fp8)
     torch::Tensor req_to_token,   // [max_reqs, max_ctx] int32
     torch::Tensor req_indices,    // [B] int32
     torch::Tensor topk_indices,   // [B, topk] int32
@@ -685,7 +784,8 @@ void sm80_qsa_paged_decode(
     torch::Tensor out,            // [B, 16, 256] bf16
     double sm_scale,
     int64_t num_splits,
-    int64_t warps_per_cta) {
+    int64_t warps_per_cta,
+    int64_t kv_mode = 0) {
     const int B = static_cast<int>(q.size(0));
     const int num_q_heads = static_cast<int>(q.size(1));
     const int num_kv_heads = static_cast<int>(k_cache.size(1));
@@ -697,82 +797,50 @@ void sm80_qsa_paged_decode(
     const float log2e_scale = static_cast<float>(sm_scale * 1.4426950408889634);
 
     TORCH_CHECK(group_size == 8 && q.size(2) == 256, "sm80_qsa_paged_decode expects GQA=8, head_dim=256");
+    TORCH_CHECK(
+        k_cache.stride(-1) == 1 && v_cache.stride(-1) == 1 &&
+            (k_cache.stride(0) % 8 == 0) && (k_cache.stride(1) % 8 == 0) &&
+            (v_cache.stride(0) % 8 == 0) && (v_cache.stride(1) % 8 == 0),
+        "sm80_qsa_paged_decode requires unit trailing stride and 8-elem aligned KV strides");
+    TORCH_CHECK(kv_mode >= 0 && kv_mode <= 2, "sm80_qsa_paged_decode kv_mode must be 0 (bf16), 1 (fp8_e4m3), or 2 (fp8_e5m2)");
 
     dim3 grid(static_cast<int>(num_splits), num_kv_heads, B);
-    if (warps_per_cta == 1) {
-        sm80_qsa_split_kv_kernel<8, 256, 1><<<grid, 32, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(q.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(k_cache.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(v_cache.data_ptr()),
-            req_to_token.data_ptr<int32_t>(),
-            req_indices.data_ptr<int32_t>(),
-            topk_indices.data_ptr<int32_t>(),
-            seq_lens.data_ptr<int32_t>(),
-            partial_o.data_ptr<float>(),
-            partial_lse.data_ptr<float>(),
-            topk,
-            num_kv_heads,
-            static_cast<int>(num_splits),
-            q.stride(0),
-            q.stride(1),
-            k_cache.stride(0),
-            k_cache.stride(1),
-            v_cache.stride(0),
-            v_cache.stride(1),
-            req_to_token.stride(0),
-            topk_indices.stride(0),
-            log2e_scale);
-    } else if (warps_per_cta == 2) {
-        sm80_qsa_split_kv_kernel<8, 256, 2><<<grid, 64, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(q.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(k_cache.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(v_cache.data_ptr()),
-            req_to_token.data_ptr<int32_t>(),
-            req_indices.data_ptr<int32_t>(),
-            topk_indices.data_ptr<int32_t>(),
-            seq_lens.data_ptr<int32_t>(),
-            partial_o.data_ptr<float>(),
-            partial_lse.data_ptr<float>(),
-            topk,
-            num_kv_heads,
-            static_cast<int>(num_splits),
-            q.stride(0),
-            q.stride(1),
-            k_cache.stride(0),
-            k_cache.stride(1),
-            v_cache.stride(0),
-            v_cache.stride(1),
-            req_to_token.stride(0),
-            topk_indices.stride(0),
-            log2e_scale);
+    const auto* q_ptr = reinterpret_cast<const __nv_bfloat16*>(q.data_ptr());
+    const void* k_ptr = k_cache.data_ptr();
+    const void* v_ptr = v_cache.data_ptr();
+    const int32_t* r2t_ptr = req_to_token.data_ptr<int32_t>();
+    const int32_t* req_ptr = req_indices.data_ptr<int32_t>();
+    const int32_t* topk_ptr = topk_indices.data_ptr<int32_t>();
+    const int32_t* seq_ptr = seq_lens.data_ptr<int32_t>();
+    float* po_ptr = partial_o.data_ptr<float>();
+    float* pl_ptr = partial_lse.data_ptr<float>();
+
+    if (kv_mode == 0) {
+        launch_sm80_qsa_split_kv<0>(
+            grid, static_cast<int>(warps_per_cta), stream,
+            q_ptr, k_ptr, v_ptr, r2t_ptr, req_ptr, topk_ptr, seq_ptr,
+            po_ptr, pl_ptr, topk, num_kv_heads, static_cast<int>(num_splits),
+            q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1),
+            v_cache.stride(0), v_cache.stride(1), req_to_token.stride(0), topk_indices.stride(0), log2e_scale);
+    } else if (kv_mode == 1) {
+        launch_sm80_qsa_split_kv<1>(
+            grid, static_cast<int>(warps_per_cta), stream,
+            q_ptr, k_ptr, v_ptr, r2t_ptr, req_ptr, topk_ptr, seq_ptr,
+            po_ptr, pl_ptr, topk, num_kv_heads, static_cast<int>(num_splits),
+            q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1),
+            v_cache.stride(0), v_cache.stride(1), req_to_token.stride(0), topk_indices.stride(0), log2e_scale);
     } else {
-        sm80_qsa_split_kv_kernel<8, 256, 4><<<grid, 128, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(q.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(k_cache.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(v_cache.data_ptr()),
-            req_to_token.data_ptr<int32_t>(),
-            req_indices.data_ptr<int32_t>(),
-            topk_indices.data_ptr<int32_t>(),
-            seq_lens.data_ptr<int32_t>(),
-            partial_o.data_ptr<float>(),
-            partial_lse.data_ptr<float>(),
-            topk,
-            num_kv_heads,
-            static_cast<int>(num_splits),
-            q.stride(0),
-            q.stride(1),
-            k_cache.stride(0),
-            k_cache.stride(1),
-            v_cache.stride(0),
-            v_cache.stride(1),
-            req_to_token.stride(0),
-            topk_indices.stride(0),
-            log2e_scale);
+        launch_sm80_qsa_split_kv<2>(
+            grid, static_cast<int>(warps_per_cta), stream,
+            q_ptr, k_ptr, v_ptr, r2t_ptr, req_ptr, topk_ptr, seq_ptr,
+            po_ptr, pl_ptr, topk, num_kv_heads, static_cast<int>(num_splits),
+            q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1),
+            v_cache.stride(0), v_cache.stride(1), req_to_token.stride(0), topk_indices.stride(0), log2e_scale);
     }
 
     sm80_qsa_combine_kernel<256><<<B * num_q_heads, 256, 0, stream>>>(
-        partial_o.data_ptr<float>(),
-        partial_lse.data_ptr<float>(),
+        po_ptr,
+        pl_ptr,
         reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
         num_kv_heads,
         group_size,
@@ -783,5 +851,22 @@ void sm80_qsa_paged_decode(
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("sm80_hc_mix_bf16", &sm80_hc_mix_bf16, "SM80 barrier-free HC mix (BF16)");
     m.def("sm80_hc_mix_fp8", &sm80_hc_mix_fp8, "SM80 barrier-free HC mix (FP8 E4M3)");
-    m.def("sm80_qsa_paged_decode", &sm80_qsa_paged_decode, "SM80 direct paged sparse GQA decode");
+    m.def(
+        "sm80_qsa_paged_decode",
+        &sm80_qsa_paged_decode,
+        "SM80 direct paged sparse GQA decode (BF16/FP8 KV)",
+        py::arg("q"),
+        py::arg("k_cache"),
+        py::arg("v_cache"),
+        py::arg("req_to_token"),
+        py::arg("req_indices"),
+        py::arg("topk_indices"),
+        py::arg("seq_lens"),
+        py::arg("partial_o"),
+        py::arg("partial_lse"),
+        py::arg("out"),
+        py::arg("sm_scale"),
+        py::arg("num_splits"),
+        py::arg("warps_per_cta"),
+        py::arg("kv_mode") = 0);
 }

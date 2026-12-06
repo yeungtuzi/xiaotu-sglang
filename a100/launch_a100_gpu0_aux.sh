@@ -146,14 +146,16 @@ _do_start() {
         --ple-offload-embedding
         --ple-offload-backend pinned
         --mamba-ssm-dtype bfloat16
-        --mem-fraction-static "${XTS_AUX_MEM_FRAC:-0.89}"
+        --kv-cache-dtype "${XTS_AUX_KV_DTYPE:-fp8_e4m3}"
+        --mem-fraction-static "${XTS_AUX_MEM_FRAC:-0.962}"
         --context-length "${XTS_AUX_CTX_LEN:-262144}"
-        --chunked-prefill-size "${XTS_AUX_CHUNK_SIZE:-8192}"
-        --max-running-requests "${XTS_AUX_MAX_REQS:-16}"
-        --cuda-graph-max-bs-decode "${XTS_AUX_MAX_REQS:-16}"
+        --max-total-tokens "${XTS_AUX_MAX_TOTAL_TOKENS:-1048576}"
+        --chunked-prefill-size "${XTS_AUX_CHUNK_SIZE:-4096}"
+        --max-running-requests "${XTS_AUX_MAX_REQS:-4}"
+        --cuda-graph-max-bs-decode "${XTS_AUX_MAX_REQS:-4}"
         --cuda-graph-backend-prefill disabled
         --mm-attention-backend "${XTS_AUX_MM_ATTN_BACKEND:-sdpa}"
-        --max-mamba-cache-size "${XTS_AUX_MAX_MAMBA:-80}"
+        --max-mamba-cache-size "${XTS_AUX_MAX_MAMBA:-20}"
         --reasoning-parser qwen3
         --tool-call-parser qwen3_coder
         --api-key "$api_key"

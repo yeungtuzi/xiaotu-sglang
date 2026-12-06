@@ -919,14 +919,26 @@ def sm80_qsa_paged_sparse_decode(
             64, max(1, (target_ctas + batch * num_kv_heads - 1) // (batch * num_kv_heads))
         )
 
+    if k_buffer.dtype == torch.bfloat16:
+        kv_mode = 0
+        k_arg, v_arg = k_buffer, v_buffer
+    elif k_buffer.dtype == torch.float8_e4m3fn:
+        kv_mode = 1
+        k_arg, v_arg = k_buffer.view(torch.uint8), v_buffer.view(torch.uint8)
+    elif k_buffer.dtype == torch.float8_e5m2:
+        kv_mode = 2
+        k_arg, v_arg = k_buffer.view(torch.uint8), v_buffer.view(torch.uint8)
+    else:
+        raise ValueError(f"Unsupported QSA KV dtype on SM80: {k_buffer.dtype}")
+
     po, pl = _get_qsa_scratch(
         q.device, batch, num_kv_heads, num_splits, group_size, head_dim
     )
     out = torch.empty((batch, num_q_heads, head_dim), dtype=q.dtype, device=q.device)
     ext.sm80_qsa_paged_decode(
         q,
-        k_buffer,
-        v_buffer,
+        k_arg,
+        v_arg,
         req_to_token,
         req_indices,
         topk_indices,
@@ -937,6 +949,7 @@ def sm80_qsa_paged_sparse_decode(
         float(sm_scale),
         int(num_splits),
         int(warps_per_cta),
+        int(kv_mode),
     )
     return out.reshape(batch, num_q_heads * head_dim)
 
