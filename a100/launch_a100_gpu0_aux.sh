@@ -111,6 +111,8 @@ _do_start() {
     export XTS_CPU_EXPERTS=0
     export XTS_COPREFILL=0
     export XTS_DSPARK=0
+    export XTS_QWEN4_SM80_OPT="${XTS_QWEN4_SM80_OPT:-1}"
+    export XTS_AUX_MODEL_PATH="$MODEL_PATH"
 
     export CUDA_HOME="$BASE/cuda_home"
     export PATH="$HOME/anaconda3/envs/xiaotu-sglang/bin:$CUDA_HOME/bin:$PATH"
@@ -144,19 +146,33 @@ _do_start() {
         --ple-offload-embedding
         --ple-offload-backend pinned
         --mamba-ssm-dtype bfloat16
-        --mem-fraction-static "${XTS_AUX_MEM_FRAC:-0.85}"
+        --mem-fraction-static "${XTS_AUX_MEM_FRAC:-0.89}"
         --context-length "${XTS_AUX_CTX_LEN:-262144}"
         --chunked-prefill-size "${XTS_AUX_CHUNK_SIZE:-8192}"
         --max-running-requests "${XTS_AUX_MAX_REQS:-16}"
         --cuda-graph-max-bs-decode "${XTS_AUX_MAX_REQS:-16}"
         --cuda-graph-backend-prefill disabled
         --mm-attention-backend "${XTS_AUX_MM_ATTN_BACKEND:-sdpa}"
-        --max-mamba-cache-size "${XTS_AUX_MAX_MAMBA:-128}"
+        --max-mamba-cache-size "${XTS_AUX_MAX_MAMBA:-80}"
         --reasoning-parser qwen3
         --tool-call-parser qwen3_coder
         --api-key "$api_key"
     )
-    if [ "${XTS_SLEEP_ON_IDLE:-1}" = "0" ]; then
+    if [ "${XTS_AUX_ENABLE_MTP:-1}" = "1" ]; then
+        SERVER_ARGS+=(
+            --speculative-algorithm NEXTN
+            --speculative-num-steps "${XTS_AUX_SPEC_STEPS:-3}"
+            --speculative-eagle-topk 1
+            --speculative-num-draft-tokens "${XTS_AUX_SPEC_DRAFT_TOKENS:-4}"
+        )
+        if [ -n "${XTS_AUX_SPEC_ADAPTIVE_CFG:-}" ]; then
+            SERVER_ARGS+=(
+                --speculative-adaptive
+                --speculative-adaptive-config "$XTS_AUX_SPEC_ADAPTIVE_CFG"
+            )
+        fi
+    fi
+    if [ "${XTS_SLEEP_ON_IDLE:-0}" = "0" ]; then
         SERVER_ARGS+=(--no-sleep-on-idle)
     fi
 
