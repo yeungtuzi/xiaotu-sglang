@@ -178,6 +178,12 @@ _do_start() {
         SERVER_ARGS+=(--no-sleep-on-idle)
     fi
 
+    if [ "${XTS_CACHE_REPORT:-1}" = "0" ]; then
+        SERVER_ARGS+=(--no-enable-cache-report)
+    else
+        SERVER_ARGS+=(--enable-cache-report)
+    fi
+
     echo "[aux-gpu0] launching model=$SERVED_MODEL gpu=0 port=$PORT log=$LOG_FILE"
     : > "$LOG_FILE"
     setsid nohup nice -n 5 "$PYTHON" -u "${SERVER_ARGS[@]}" >> "$LOG_FILE" 2>&1 < /dev/null &

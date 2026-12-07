@@ -2038,6 +2038,27 @@ PATCHES: list[PatchEntry] = [
             "        self.draft_extend_attn_backend.init_forward_metadata_out_graph(fb_view)\n"
         ),
     ),
+    # Default enable_cache_report=True with --no-enable-cache-report opt-out.
+    PatchEntry(
+        name="server_args_cache_report_default_true",
+        rel_path="srt/server_args.py",
+        marker="pass --no-enable-cache-report to disable",
+        old=(
+            "    enable_cache_report: A[\n"
+            "        bool,\n"
+            '        "Return number of cached tokens in usage.prompt_tokens_details for each openai request.",\n'
+            "    ] = False\n"
+        ),
+        new=(
+            "    enable_cache_report: A[\n"
+            "        bool,\n"
+            "        Arg(\n"
+            '            help="Return number of cached tokens in usage.prompt_tokens_details for each openai request (enabled by default in xiaotu-sglang; pass --no-enable-cache-report to disable).",\n'
+            "            action=argparse.BooleanOptionalAction,\n"
+            "        ),\n"
+            "    ] = True\n"
+        ),
+    ),
 ]
 
 

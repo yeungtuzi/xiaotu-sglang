@@ -62,6 +62,7 @@ exec docker run -d --name "${CONTAINER_NAME}" \
     --mm-attention-backend "${MM_ATTN_BACKEND:-sdpa}" \
     --reasoning-parser "${REASONING_PARSER:-qwen3}" \
     --tool-call-parser "${TOOL_CALL_PARSER:-qwen3_coder}" \
+    --enable-cache-report \
     --moe-runner-backend flashinfer_cutlass \
     --mem-fraction-static 0.42 \
     --context-length 524288 \

@@ -832,6 +832,27 @@ def _extract_video_question(""",
 
         normalize_hunyuan_reasoning_effort(""",
         ),
+        (
+            "compat.serving_cache_report_imports",
+            "srt/arg_groups/fields/serving.py",
+            "from __future__ import annotations\n\nimport json\n",
+            "from __future__ import annotations\n\nimport argparse\nimport json\n",
+        ),
+        (
+            "compat.serving_cache_report_default_true",
+            "srt/arg_groups/fields/serving.py",
+            """    enable_cache_report: A[
+        bool,
+        "Return number of cached tokens in usage.prompt_tokens_details for each openai request.",
+    ] = False""",
+            """    enable_cache_report: A[
+        bool,
+        Arg(
+            help="Return number of cached tokens in usage.prompt_tokens_details for each openai request (enabled by default in xiaotu-sglang; pass --no-enable-cache-report to disable).",
+            action=argparse.BooleanOptionalAction,
+        ),
+    ] = True""",
+        ),
     ]
 
 

@@ -1944,6 +1944,34 @@ PATCHES: list[PatchEntry] = [
             "        )\n"
         ),
     ),
+    # Default enable_cache_report=True with --no-enable-cache-report opt-out.
+    PatchEntry(
+        name="serving_cache_report_imports",
+        rel_path="srt/arg_groups/fields/serving.py",
+        marker="import argparse\nimport json\n",
+        old="from __future__ import annotations\n\nimport json\n",
+        new="from __future__ import annotations\n\nimport argparse\nimport json\n",
+    ),
+    PatchEntry(
+        name="serving_cache_report_default_true",
+        rel_path="srt/arg_groups/fields/serving.py",
+        marker="pass --no-enable-cache-report to disable",
+        old=(
+            "    enable_cache_report: A[\n"
+            "        bool,\n"
+            '        "Return number of cached tokens in usage.prompt_tokens_details for each openai request.",\n'
+            "    ] = False\n"
+        ),
+        new=(
+            "    enable_cache_report: A[\n"
+            "        bool,\n"
+            "        Arg(\n"
+            '            help="Return number of cached tokens in usage.prompt_tokens_details for each openai request (enabled by default in xiaotu-sglang; pass --no-enable-cache-report to disable).",\n'
+            "            action=argparse.BooleanOptionalAction,\n"
+            "        ),\n"
+            "    ] = True\n"
+        ),
+    ),
 ]
 
 
