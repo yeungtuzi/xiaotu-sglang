@@ -28,6 +28,33 @@ docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 
 EXTRA_ARGS=()
 EXTRA_ENV=()
+EXTRA_MOUNTS=()
+
+if [[ "${XTS_SLEEP_ON_IDLE:-1}" == "0" ]]; then
+  EXTRA_ARGS+=(--no-sleep-on-idle)
+else
+  EXTRA_ARGS+=(--sleep-on-idle)
+fi
+
+DEFAULT_OUTPUT_EDIT="${MODEL_DIR%/*}/qwen4_uncensored_edit.safetensors"
+if [[ -z "${XTS_QWEN4_OUTPUT_EDIT_PATH+x}" && -f "${DEFAULT_OUTPUT_EDIT}" ]]; then
+  OUTPUT_EDIT_HOST="${DEFAULT_OUTPUT_EDIT}"
+else
+  OUTPUT_EDIT_HOST="${XTS_QWEN4_OUTPUT_EDIT_PATH:-}"
+fi
+OUTPUT_EDIT_SCALE="${XTS_QWEN4_OUTPUT_EDIT_SCALE:-1.0}"
+if [[ -n "${OUTPUT_EDIT_HOST}" && "${OUTPUT_EDIT_SCALE}" != "0" && "${OUTPUT_EDIT_SCALE}" != "0.0" ]]; then
+  if [[ ! -f "${OUTPUT_EDIT_HOST}" ]]; then
+    echo "ERROR: XTS_QWEN4_OUTPUT_EDIT_PATH not found: ${OUTPUT_EDIT_HOST}" >&2
+    exit 2
+  fi
+  EXTRA_MOUNTS+=(-v "${OUTPUT_EDIT_HOST}:/models/qwen4_output_edit.safetensors:ro")
+  EXTRA_ENV+=(
+    -e "XTS_QWEN4_OUTPUT_EDIT_PATH=/models/qwen4_output_edit.safetensors"
+    -e "XTS_QWEN4_OUTPUT_EDIT_SCALE=${OUTPUT_EDIT_SCALE}"
+  )
+fi
+
 if [[ "${ENABLE_SM110_OPT}" == "1" ]]; then
   EXTRA_ENV+=(
     -e "SGLANG_SM110_FP8_DENSE=${SM110_FP8_DENSE}"
@@ -49,6 +76,7 @@ exec docker run -d --name "${CONTAINER_NAME}" \
   -e SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1 \
   -e SGLANG_QWEN4_PLE_FILE_RSS_BUDGET_GB=2 \
   "${EXTRA_ENV[@]}" \
+  "${EXTRA_MOUNTS[@]}" \
   -v "${MODEL_DIR}:/models/Qwen4-35B-A3B-NVFP4:ro" \
   -v "${CODE_DIR}:/workspace/sglang/python:ro" \
   -v "${CACHE_DIR}:/root/.cache" \

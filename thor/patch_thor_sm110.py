@@ -853,6 +853,45 @@ def _extract_video_question(""",
         ),
     ] = True""",
         ),
+        (
+            "compat.device_sleep_on_idle_imports",
+            "srt/arg_groups/fields/device.py",
+            """from __future__ import annotations
+
+from typing import (
+    Callable,
+    List,
+    Optional,
+)
+
+import msgspec
+
+from sglang.srt.arg_groups.arg_utils import A, Derived""",
+            """from __future__ import annotations
+
+import argparse
+from typing import (
+    Callable,
+    List,
+    Optional,
+)
+
+import msgspec
+
+from sglang.srt.arg_groups.arg_utils import A, Arg, Derived""",
+        ),
+        (
+            "compat.device_sleep_on_idle_default_true",
+            "srt/arg_groups/fields/device.py",
+            '    sleep_on_idle: A[bool, "Reduce CPU usage when sglang is idle."] = False',
+            """    sleep_on_idle: A[
+        bool,
+        Arg(
+            help="Reduce CPU usage when sglang is idle (enabled by default in xiaotu-sglang; pass --no-sleep-on-idle to disable).",
+            action=argparse.BooleanOptionalAction,
+        ),
+    ] = True""",
+        ),
     ]
 
 
@@ -1057,6 +1096,231 @@ def _dequant_rows(source_head: nn.Module, row_start: int, row_end: int) -> torch
             '''        and cfg.linear_attn_backend != "helion"
         and (get_platform().is_sm100 or get_platform().is_sm110)
         and cfg.mamba_ssm_dtype == "bfloat16"''',
+        ),
+        (
+            "sm110.qwen4_exp_output_edit_init",
+            "srt/models/qwen4_exp.py",
+            """        self._ple_forward_batch = None
+        self._ple_batch = None
+        self._hc_norms = None""",
+            """        self._ple_forward_batch = None
+        self._ple_batch = None
+        self._hc_norms = None
+        self.register_buffer("_xts_attn_edit_b", None, persistent=False)
+        self.register_buffer("_xts_attn_edit_neg_sbt", None, persistent=False)
+        self.register_buffer("_xts_mlp_edit_b", None, persistent=False)
+        self.register_buffer("_xts_mlp_edit_neg_sbt", None, persistent=False)""",
+        ),
+        (
+            "sm110.qwen4_exp_output_edit_combine",
+            "srt/models/qwen4_exp.py",
+            """    def _attn_combine(self, hidden_states, residuals):
+        if self._hc_norms is None:
+            return self.attn_hyper_connection.combine(hidden_states, residuals)
+        hidden_states, self._hc_norms.ffn_input = (
+            self.attn_hyper_connection.combine_and_normalize(
+                hidden_states, residuals, self.mlp_hyper_connection.hc_norm
+            )
+        )
+        return hidden_states
+
+    def _ffn_mix(self, residual):
+        normalized_input = (
+            self._hc_norms.ffn_input if self._hc_norms is not None else None
+        )
+        return self.mlp_hyper_connection.mix(
+            residual, normalized_input=normalized_input
+        )
+
+    def _ffn_combine(self, hidden_states, residuals):
+        if self._hc_norms is None:
+            return self.mlp_hyper_connection.combine(hidden_states, residuals)""",
+            """    def _attn_combine(self, hidden_states, residuals):
+        if self._xts_attn_edit_b is not None:
+            hidden_states = _apply_qwen4_output_edit(
+                hidden_states, self._xts_attn_edit_b, self._xts_attn_edit_neg_sbt
+            )
+        if self._hc_norms is None:
+            return self.attn_hyper_connection.combine(hidden_states, residuals)
+        hidden_states, self._hc_norms.ffn_input = (
+            self.attn_hyper_connection.combine_and_normalize(
+                hidden_states, residuals, self.mlp_hyper_connection.hc_norm
+            )
+        )
+        return hidden_states
+
+    def _ffn_mix(self, residual):
+        normalized_input = (
+            self._hc_norms.ffn_input if self._hc_norms is not None else None
+        )
+        return self.mlp_hyper_connection.mix(
+            residual, normalized_input=normalized_input
+        )
+
+    def _ffn_combine(self, hidden_states, residuals):
+        if self._xts_mlp_edit_b is not None:
+            hidden_states = _apply_qwen4_output_edit(
+                hidden_states, self._xts_mlp_edit_b, self._xts_mlp_edit_neg_sbt
+            )
+        if self._hc_norms is None:
+            return self.mlp_hyper_connection.combine(hidden_states, residuals)""",
+        ),
+        (
+            "sm110.qwen4_exp_output_edit_helpers",
+            "srt/models/qwen4_exp.py",
+            """        return ffn_exit.finish(hidden_states)
+
+
+class Qwen4ExpLinearDecoderLayer(""",
+            """        return ffn_exit.finish(hidden_states)
+
+
+def _apply_qwen4_output_edit(
+    hidden_states: torch.Tensor,
+    b: Optional[torch.Tensor],
+    neg_sbt: Optional[torch.Tensor],
+) -> torch.Tensor:
+    if b is None or neg_sbt is None or hidden_states.numel() == 0:
+        return hidden_states
+    if b.dtype != hidden_states.dtype:
+        b = b.to(dtype=hidden_states.dtype)
+        neg_sbt = neg_sbt.to(dtype=hidden_states.dtype)
+    if hidden_states.ndim == 2:
+        return torch.addmm(hidden_states, torch.matmul(hidden_states, b), neg_sbt)
+    return hidden_states + torch.matmul(torch.matmul(hidden_states, b), neg_sbt)
+
+
+def _load_qwen4_output_edit(model: nn.Module) -> int:
+    import os as _xts_oe_os
+
+    def _set_edit_buf(mod: nn.Module, name: str, val: torch.Tensor) -> None:
+        if hasattr(mod, name) and name not in mod._buffers:
+            delattr(mod, name)
+        mod.register_buffer(name, val, persistent=False)
+
+    edit_path = _xts_oe_os.environ.get("XTS_QWEN4_OUTPUT_EDIT_PATH", "").strip()
+    if not edit_path:
+        return 0
+    scale = float(_xts_oe_os.environ.get("XTS_QWEN4_OUTPUT_EDIT_SCALE", "1.0"))
+    if scale == 0.0:
+        logger.info("XTS Qwen4 output edit: disabled (XTS_QWEN4_OUTPUT_EDIT_SCALE=0)")
+        return 0
+    if not _xts_oe_os.path.isfile(edit_path):
+        raise FileNotFoundError(
+            f"XTS_QWEN4_OUTPUT_EDIT_PATH not found: {edit_path}"
+        )
+    from safetensors.torch import load_file as _xts_load_safetensors
+
+    tensors = _xts_load_safetensors(edit_path, device="cpu")
+    lm = getattr(model, "model", model)
+    start_layer = getattr(lm, "start_layer", 0)
+    end_layer = getattr(lm, "end_layer", len(lm.layers))
+    n_layers = 0
+    eff_s_seen = None
+    for layer_id in range(start_layer, end_layer):
+        layer = lm.layers[layer_id]
+        pfx = f"model.language_model.layers.{layer_id}."
+        attn_b_key = None
+        for cand in (
+            f"{pfx}linear_attn.out_proj.weight.B",
+            f"{pfx}self_attn.o_proj.weight.B",
+        ):
+            if cand in tensors:
+                attn_b_key = cand
+                break
+        exp_b_key = f"{pfx}mlp.experts.down_proj.B"
+        sh_b_key = f"{pfx}mlp.shared_expert.down_proj.weight.B"
+        has_exp = exp_b_key in tensors
+        has_sh = sh_b_key in tensors
+        if attn_b_key is None and not has_exp and not has_sh:
+            continue
+        ref_param = layer.attn_hyper_connection.hc_norm.weight
+        dev = ref_param.device
+        dtype = (
+            ref_param.dtype
+            if ref_param.dtype in (torch.bfloat16, torch.float16)
+            else torch.bfloat16
+        )
+        if attn_b_key is not None:
+            s_key = attn_b_key[:-2] + ".s"
+            b_cpu = tensors[attn_b_key].float()
+            eff_s = float(tensors[s_key].item()) * scale
+            if b_cpu.ndim != 2 or b_cpu.shape[0] != layer.hidden_size:
+                raise ValueError(
+                    f"Unexpected output edit shape {tuple(b_cpu.shape)} for {attn_b_key}"
+                )
+            _set_edit_buf(
+                layer, "_xts_attn_edit_b", b_cpu.to(device=dev, dtype=dtype).contiguous()
+            )
+            _set_edit_buf(
+                layer,
+                "_xts_attn_edit_neg_sbt",
+                (-eff_s * b_cpu.T).to(device=dev, dtype=dtype).contiguous(),
+            )
+            eff_s_seen = eff_s
+        if has_exp or has_sh:
+            if has_exp and has_sh:
+                b_exp = tensors[exp_b_key].float()
+                b_sh = tensors[sh_b_key].float()
+                s_exp = float(tensors[exp_b_key[:-2] + ".s"].item())
+                s_sh = float(tensors[sh_b_key[:-2] + ".s"].item())
+                if not torch.allclose(b_exp, b_sh, atol=1e-5) or abs(s_exp - s_sh) > 1e-5:
+                    raise ValueError(
+                        f"Layer {layer_id}: mlp.experts and mlp.shared_expert edit bases/strengths differ; "
+                        "combined MLP output projection requires identical layer basis"
+                    )
+                b_cpu, raw_s = b_exp, s_exp
+            elif has_exp:
+                b_cpu = tensors[exp_b_key].float()
+                raw_s = float(tensors[exp_b_key[:-2] + ".s"].item())
+            else:
+                b_cpu = tensors[sh_b_key].float()
+                raw_s = float(tensors[sh_b_key[:-2] + ".s"].item())
+            eff_s = raw_s * scale
+            if b_cpu.ndim != 2 or b_cpu.shape[0] != layer.hidden_size:
+                raise ValueError(
+                    f"Unexpected output edit shape {tuple(b_cpu.shape)} for layer {layer_id} mlp"
+                )
+            _set_edit_buf(
+                layer, "_xts_mlp_edit_b", b_cpu.to(device=dev, dtype=dtype).contiguous()
+            )
+            _set_edit_buf(
+                layer,
+                "_xts_mlp_edit_neg_sbt",
+                (-eff_s * b_cpu.T).to(device=dev, dtype=dtype).contiguous(),
+            )
+            eff_s_seen = eff_s
+        n_layers += 1
+    logger.info(
+        "XTS Qwen4 output edit: loaded %s (layers=%d, scale=%.3f, eff_s=%s)",
+        edit_path,
+        n_layers,
+        scale,
+        f"{eff_s_seen:.3f}" if eff_s_seen is not None else "n/a",
+    )
+    return n_layers
+
+
+class Qwen4ExpLinearDecoderLayer(""",
+        ),
+        (
+            "sm110.qwen4_exp_output_edit_load",
+            "srt/models/qwen4_exp.py",
+            """            if n:
+                logger.info(
+                    "Quantized %d HC mix modules to MXFP8 (last layer left BF16)",
+                    n,
+                )
+
+        return loaded_params""",
+            """            if n:
+                logger.info(
+                    "Quantized %d HC mix modules to MXFP8 (last layer left BF16)",
+                    n,
+                )
+
+        _load_qwen4_output_edit(self)
+        return loaded_params""",
         ),
     ]
 

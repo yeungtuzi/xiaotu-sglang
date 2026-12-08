@@ -1523,7 +1523,22 @@ class KVCacheConfigResult(msgspec.Struct, frozen=True, kw_only=True):''',
     )
     cur_sa = p.read_text(encoding="utf-8")
     if old_cache in cur_sa:
-        p.write_text(cur_sa.replace(old_cache, new_cache, 1), encoding="utf-8")
+        cur_sa = cur_sa.replace(old_cache, new_cache, 1)
+    old_sleep = (
+        '    sleep_on_idle: A[bool, "Reduce CPU usage when sglang is idle."] = False'
+    )
+    new_sleep = (
+        "    sleep_on_idle: A[\n"
+        "        bool,\n"
+        "        Arg(\n"
+        '            help="Reduce CPU usage when sglang is idle (enabled by default in xiaotu-sglang; pass --no-sleep-on-idle to disable).",\n'
+        "            action=argparse.BooleanOptionalAction,\n"
+        "        ),\n"
+        "    ] = True"
+    )
+    if old_sleep in cur_sa:
+        cur_sa = cur_sa.replace(old_sleep, new_sleep, 1)
+    p.write_text(cur_sa, encoding="utf-8")
     must_replace(
         p,
         """    enable_quant_communications: A[

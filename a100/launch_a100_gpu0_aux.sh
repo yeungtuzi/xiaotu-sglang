@@ -114,6 +114,12 @@ _do_start() {
     export XTS_QWEN4_SM80_OPT="${XTS_QWEN4_SM80_OPT:-1}"
     export XTS_AUX_MODEL_PATH="$MODEL_PATH"
 
+    DEFAULT_OUTPUT_EDIT="/home/user/lvllm/models/qwen4_uncensored_edit.safetensors"
+    if [ -z "${XTS_QWEN4_OUTPUT_EDIT_PATH+x}" ] && [ -f "$DEFAULT_OUTPUT_EDIT" ]; then
+        export XTS_QWEN4_OUTPUT_EDIT_PATH="$DEFAULT_OUTPUT_EDIT"
+    fi
+    export XTS_QWEN4_OUTPUT_EDIT_SCALE="${XTS_QWEN4_OUTPUT_EDIT_SCALE:-1.0}"
+
     export CUDA_HOME="$BASE/cuda_home"
     export PATH="$HOME/anaconda3/envs/xiaotu-sglang/bin:$CUDA_HOME/bin:$PATH"
     export LD_LIBRARY_PATH="$CONDA_LIB:$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -174,8 +180,10 @@ _do_start() {
             )
         fi
     fi
-    if [ "${XTS_SLEEP_ON_IDLE:-0}" = "0" ]; then
+    if [ "${XTS_SLEEP_ON_IDLE:-1}" = "0" ]; then
         SERVER_ARGS+=(--no-sleep-on-idle)
+    else
+        SERVER_ARGS+=(--sleep-on-idle)
     fi
 
     if [ "${XTS_CACHE_REPORT:-1}" = "0" ]; then
