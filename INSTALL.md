@@ -57,6 +57,10 @@ git -C "$SGL_ROOT" apply "$XIAOTU_SGLANG/patches/qfn_vl_2026-12-04.patch" \
 git -C "$SGL_ROOT" apply "$XIAOTU_SGLANG/patches/musa_s5000_fp8_triton_default_2026-12-10.patch" \
   || patch -d "$SGL_ROOT" -p1 < "$XIAOTU_SGLANG/patches/musa_s5000_fp8_triton_default_2026-12-10.patch"
 
+# 2d) 修复 TritonAttnBackend 投机验证 cuda_graph_custom_mask 在 bs == max_bs 时缺少 + num_draft_tokens 的越界崩溃
+git -C "$SGL_ROOT" apply "$XIAOTU_SGLANG/patches/musa_triton_verify_custom_mask_2026-12-10.patch" \
+  || patch -d "$SGL_ROOT" -p1 < "$XIAOTU_SGLANG/patches/musa_triton_verify_custom_mask_2026-12-10.patch"
+
 # 3)（可选依赖缺失即跳过）当镜像缺少 mate / flash_attn_interface / deep_gemm / compressed_tensors 时执行
 python3.10 "$XIAOTU_SGLANG/tools/patch_optional_generic.py" "$SGL_ROOT/python/sglang"
 python3.10 "$XIAOTU_SGLANG/tools/patch_optional_ct.py"      "$SGL_ROOT/python/sglang"
