@@ -1,0 +1,45 @@
+--- a/python/sglang/kernels/ops/quantization/fp8_kernel.py
++++ b/python/sglang/kernels/ops/quantization/fp8_kernel.py
+@@ -1452,14 +1452,34 @@
+     else:
+         # Default config
+         # Block-wise quant: BLOCK_SIZE_K must be divisible by block_size[1]
+-        config = {
+-            "BLOCK_SIZE_M": 64,
+-            "BLOCK_SIZE_N": block_size[0],
+-            "BLOCK_SIZE_K": block_size[1],
+-            "GROUP_SIZE_M": 32,
+-            "num_warps": 4,
+-            "num_stages": 1 if _is_musa else 3,
+-        }
++        if _is_musa and list(block_size) == [128, 128]:
++            if M <= 64:
++                config = {
++                    "BLOCK_SIZE_M": 32,
++                    "BLOCK_SIZE_N": 32,
++                    "BLOCK_SIZE_K": block_size[1],
++                    "GROUP_SIZE_M": 1 if M <= 32 else 8,
++                    "num_warps": 4,
++                    "num_stages": 1,
++                }
++            else:
++                config = {
++                    "BLOCK_SIZE_M": 64,
++                    "BLOCK_SIZE_N": 64,
++                    "BLOCK_SIZE_K": block_size[1],
++                    "GROUP_SIZE_M": 8,
++                    "num_warps": 8,
++                    "num_stages": 1,
++                }
++        else:
++            config = {
++                "BLOCK_SIZE_M": 64,
++                "BLOCK_SIZE_N": block_size[0],
++                "BLOCK_SIZE_K": block_size[1],
++                "GROUP_SIZE_M": 32,
++                "num_warps": 4,
++                "num_stages": 1 if _is_musa else 3,
++            }
+ 
+     if _is_musa and config.get("num_stages", 1) >= 2:
+         config = {**config, "num_stages": 1}
