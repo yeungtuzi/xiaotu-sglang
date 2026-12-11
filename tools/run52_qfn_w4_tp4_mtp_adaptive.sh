@@ -67,7 +67,7 @@ exec python3.10 -u -m sglang.launch_server \
   --trust-remote-code --tp-size 4 --host 127.0.0.1 --port 31004 \
   --reasoning-parser qwen3 --tool-call-parser qwen3_coder \
   --mm-attention-backend sdpa \
-  --mem-fraction-static 0.80 --page-size 64 --disable-radix-cache \
+  --mem-fraction-static 0.80 --page-size 64 --enable-cache-report \
   --mamba-radix-cache-strategy extra_buffer --chunked-prefill-size 32768 \
   --cuda-graph-backend-decode full --max-running-requests 256 \
   --cuda-graph-bs-decode 1 2 4 8 12 16 24 32 48 64 128 192 256 \

@@ -1749,6 +1749,448 @@ PATCHES: list[PatchEntry] = [
             "    ] = True\n"
         ),
     ),
+    # SM80 Qwen4 fast decode optimizations (all gated on XTS_QWEN4_SM80_OPT=1).
+    PatchEntry(
+        name="fused_moe_sm80_mtp_marlin",
+        rel_path="srt/layers/moe/fused_moe_triton/layer.py",
+        marker="XTS_SM80_MTP_MARLIN_FORWARD",
+        old=(
+            "            from sglang.srt.layers.moe.cuda_hybrid_moe import forward_hybrid_moe\n"
+            "            return forward_hybrid_moe(self, hidden_states, topk_output)\n"
+            "        if self._use_ascend_fuseep:\n"
+        ),
+        new=(
+            "            from sglang.srt.layers.moe.cuda_hybrid_moe import forward_hybrid_moe\n"
+            "            return forward_hybrid_moe(self, hidden_states, topk_output)\n"
+            "        # XTS_SM80_MTP_MARLIN_FORWARD\n"
+            "        if getattr(self, \"_xts_sm80_mtp_marlin\", False):\n"
+            "            from sglang.srt.layers.sm80_qwen4_opt import forward_sm80_mtp_marlin_moe\n"
+            "            return forward_sm80_mtp_marlin_moe(self, hidden_states, topk_output)\n"
+            "        if self._use_ascend_fuseep:\n"
+        ),
+    ),
+    PatchEntry(
+        name="qwen4_exp_sm80_target_quant_hook",
+        rel_path="srt/models/qwen4_exp.py",
+        marker="XTS_QWEN4_SM80_TARGET_OPT",
+        old=(
+            "        for module in self.modules():\n"
+            "            if isinstance(module, Qwen3_5GatedDeltaNet):\n"
+            "                module.finalize_fused_in_proj()\n\n"
+            "        params_dict.clear()\n"
+            "        return loaded_params\n"
+        ),
+        new=(
+            "        # XTS_QWEN4_SM80_TARGET_OPT\n"
+            "        import os as _xts_os\n"
+            "        if _xts_os.environ.get(\"XTS_QWEN4_SM80_OPT\", \"0\") == \"1\":\n"
+            "            from sglang.srt.layers.sm80_qwen4_opt import quantize_qwen4_target_sm80\n"
+            "            quantize_qwen4_target_sm80(self)\n\n"
+            "        for module in self.modules():\n"
+            "            if isinstance(module, Qwen3_5GatedDeltaNet):\n"
+            "                module.finalize_fused_in_proj()\n\n"
+            "        params_dict.clear()\n"
+            "        return loaded_params\n"
+        ),
+    ),
+    PatchEntry(
+        name="qwen4_exp_mtp_sm80_quant_and_private_head",
+        rel_path="srt/models/qwen4_exp_mtp.py",
+        marker="XTS_QWEN4_SM80_MTP_OPT",
+        old=(
+            "        self._set_hc_logits_hidden_states(\n"
+            "            logits_output, hc_hidden_states, forward_batch\n"
+            "        )\n"
+            "        return logits_output\n\n\n"
+            "EntryClass = [Qwen4ExpForCausalLMMTP]\n"
+        ),
+        new=(
+            "        self._set_hc_logits_hidden_states(\n"
+            "            logits_output, hc_hidden_states, forward_batch\n"
+            "        )\n"
+            "        return logits_output\n\n"
+            "    # XTS_QWEN4_SM80_MTP_OPT\n"
+            "    def set_embed_and_head(self, embed, head):\n"
+            "        if getattr(self, \"_xts_private_draft_head\", False):\n"
+            "            return super().set_embed_and_head(embed, None)\n"
+            "        return super().set_embed_and_head(embed, head)\n\n"
+            "    def set_lm_head_from_target(self, target_lm_head):\n"
+            "        if getattr(self, \"_xts_private_draft_head\", False):\n"
+            "            return\n"
+            "        return super().set_lm_head_from_target(target_lm_head)\n\n"
+            "    def load_weights(self, weights, is_mtp: bool = False):\n"
+            "        import os as _xts_os\n"
+            "        if _xts_os.environ.get(\"XTS_QWEN4_SM80_OPT\", \"0\") != \"1\":\n"
+            "            return super().load_weights(weights, is_mtp=is_mtp)\n"
+            "        raw_lm_head_weight = None\n"
+            "        def _tee_weights():\n"
+            "            nonlocal raw_lm_head_weight\n"
+            "            for name, loaded_weight in weights:\n"
+            "                if name in (\"lm_head.weight\", \"model.language_model.lm_head.weight\"):\n"
+            "                    raw_lm_head_weight = loaded_weight\n"
+            "                yield name, loaded_weight\n"
+            "        loaded = super().load_weights(_tee_weights(), is_mtp=is_mtp)\n"
+            "        from sglang.srt.layers.sm80_qwen4_opt import quantize_qwen4_mtp_sm80\n"
+            "        quantize_qwen4_mtp_sm80(self, raw_lm_head_weight=raw_lm_head_weight)\n"
+            "        return loaded\n\n\n"
+            "EntryClass = [Qwen4ExpForCausalLMMTP]\n"
+        ),
+    ),
+    PatchEntry(
+        name="qsa_sm80_direct_paged_decode",
+        rel_path="srt/layers/attention/qwen_sparse_attn_backend.py",
+        marker="XTS_SM80_QSA_PAGED_DECODE",
+        old=(
+            "        trtllm_decode = _resolve_trtllm_sparse_decode()\n"
+            "        if trtllm_decode is not None:\n"
+            "            return self._forward_trtllm_sparse(\n"
+            "                q,\n"
+            "                k_buffer,\n"
+            "                v_buffer,\n"
+            "                layer,\n"
+            "                forward_batch,\n"
+            "                metadata,\n"
+            "                topk_indices,\n"
+            "                trtllm_decode,\n"
+            "            )\n\n"
+            "        batch, topk = topk_indices.shape\n"
+        ),
+        new=(
+            "        trtllm_decode = _resolve_trtllm_sparse_decode()\n"
+            "        if trtllm_decode is not None:\n"
+            "            return self._forward_trtllm_sparse(\n"
+            "                q,\n"
+            "                k_buffer,\n"
+            "                v_buffer,\n"
+            "                layer,\n"
+            "                forward_batch,\n"
+            "                metadata,\n"
+            "                topk_indices,\n"
+            "                trtllm_decode,\n"
+            "            )\n"
+            "        # XTS_SM80_QSA_PAGED_DECODE\n"
+            "        import os as _xts_os\n"
+            "        if (\n"
+            "            _xts_os.environ.get(\"XTS_QWEN4_SM80_OPT\", \"0\") == \"1\"\n"
+            "            and _xts_os.environ.get(\"XTS_SM80_QSA_PAGED\", \"1\") == \"1\"\n"
+            "        ):\n"
+            "            from sglang.srt.layers.sm80_qwen4_opt import sm80_qsa_paged_sparse_decode\n"
+            "            req_indices = (\n"
+            "                metadata.row_req_pool_indices\n"
+            "                if metadata.row_req_pool_indices is not None\n"
+            "                else forward_batch.req_pool_indices\n"
+            "            )\n"
+            "            return sm80_qsa_paged_sparse_decode(\n"
+            "                q,\n"
+            "                k_buffer,\n"
+            "                v_buffer,\n"
+            "                self.req_to_token_pool.req_to_token,\n"
+            "                req_indices,\n"
+            "                topk_indices,\n"
+            "                metadata.sequence_lengths,\n"
+            "                layer.scaling,\n"
+            "            )\n\n"
+            "        batch, topk = topk_indices.shape\n"
+        ),
+    ),
+    PatchEntry(
+        name="decode_cuda_graph_runner_ragged_defaults",
+        rel_path="srt/model_executor/runner/decode_cuda_graph_runner.py",
+        marker="XTS_DECODE_RUNNER_RAGGED_DEFAULTS",
+        old=(
+            "class DecodeCudaGraphRunner(BaseCudaGraphRunner):\n"
+            '    """Decode-phase CUDA graph runner.\n'
+        ),
+        new=(
+            "class DecodeCudaGraphRunner(BaseCudaGraphRunner):\n"
+            "    # XTS_DECODE_RUNNER_RAGGED_DEFAULTS: subclasses (EAGLEDraftCudaGraphRunner) skip super().__init__.\n"
+            "    ragged_verify_mode: bool = False\n"
+            "    capture_num_tokens = None\n"
+            '    """Decode-phase CUDA graph runner.\n'
+        ),
+    ),
+    PatchEntry(
+        name="qsa_sm80_fp8_kv_chunk_prefill",
+        rel_path="srt/layers/attention/qwen_sparse_attn_backend.py",
+        marker="XTS_QSA_FP8_KV_CHUNK_PREFILL",
+        old=(
+            "        output = sparse_gqa_fwd_interface_triton_ck(\n"
+            "            q.contiguous(),\n"
+            "            torch.cat(k_parts),\n"
+            "            torch.cat(v_parts),\n"
+            "            topk_indices,\n"
+            "            cu_seqlens_q,\n"
+            "            cu_seqlens_k,\n"
+            "            sequence_lens_tensor,\n"
+            "            layer.scaling,\n"
+            "        )\n"
+        ),
+        new=(
+            "        # XTS_QSA_FP8_KV_CHUNK_PREFILL: dequantize FP8 cached K/V to q.dtype before Triton tl.dot on SM80.\n"
+            "        _k_cat = torch.cat(k_parts)\n"
+            "        _v_cat = torch.cat(v_parts)\n"
+            "        if _k_cat.dtype != q.dtype:\n"
+            "            _k_cat = _k_cat.to(q.dtype)\n"
+            "            _v_cat = _v_cat.to(q.dtype)\n"
+            "        output = sparse_gqa_fwd_interface_triton_ck(\n"
+            "            q.contiguous(),\n"
+            "            _k_cat,\n"
+            "            _v_cat,\n"
+            "            topk_indices,\n"
+            "            cu_seqlens_q,\n"
+            "            cu_seqlens_k,\n"
+            "            sequence_lens_tensor,\n"
+            "            layer.scaling,\n"
+            "        )\n"
+        ),
+    ),
+    # Default enable_cache_report=True with --no-enable-cache-report opt-out.
+    PatchEntry(
+        name="serving_cache_report_imports",
+        rel_path="srt/arg_groups/fields/serving.py",
+        marker="import argparse\nimport json\n",
+        old="from __future__ import annotations\n\nimport json\n",
+        new="from __future__ import annotations\n\nimport argparse\nimport json\n",
+    ),
+    PatchEntry(
+        name="serving_cache_report_default_true",
+        rel_path="srt/arg_groups/fields/serving.py",
+        marker="pass --no-enable-cache-report to disable",
+        old=(
+            "    enable_cache_report: A[\n"
+            "        bool,\n"
+            '        "Return number of cached tokens in usage.prompt_tokens_details for each openai request.",\n'
+            "    ] = False\n"
+        ),
+        new=(
+            "    enable_cache_report: A[\n"
+            "        bool,\n"
+            "        Arg(\n"
+            '            help="Return number of cached tokens in usage.prompt_tokens_details for each openai request (enabled by default in xiaotu-sglang; pass --no-enable-cache-report to disable).",\n'
+            "            action=argparse.BooleanOptionalAction,\n"
+            "        ),\n"
+            "    ] = True\n"
+        ),
+    ),
+    # Qwen4 output-side rank-2 projection (OpenUncensored edit.safetensors), controlled by
+    # XTS_QWEN4_OUTPUT_EDIT_PATH / XTS_QWEN4_OUTPUT_EDIT_SCALE.
+    PatchEntry(
+        name="qwen4_exp_output_edit_init",
+        rel_path="srt/models/qwen4_exp.py",
+        marker='self.register_buffer("_xts_attn_edit_b", None, persistent=False)',
+        old=(
+            "        self.hc_count = config.hc_count\n"
+            "        self.hidden_size = config.hidden_size\n"
+            "        self.ple = None\n"
+        ),
+        new=(
+            "        self.hc_count = config.hc_count\n"
+            "        self.hidden_size = config.hidden_size\n"
+            "        self.ple = None\n"
+            '        self.register_buffer("_xts_attn_edit_b", None, persistent=False)\n'
+            '        self.register_buffer("_xts_attn_edit_neg_sbt", None, persistent=False)\n'
+            '        self.register_buffer("_xts_mlp_edit_b", None, persistent=False)\n'
+            '        self.register_buffer("_xts_mlp_edit_neg_sbt", None, persistent=False)\n'
+        ),
+    ),
+    PatchEntry(
+        name="qwen4_exp_output_edit_attn",
+        rel_path="srt/models/qwen4_exp.py",
+        marker="self._xts_attn_edit_b, self._xts_attn_edit_neg_sbt",
+        old=(
+            "        if not forward_batch.forward_mode.is_idle():\n"
+            "            hidden_states = attn_tp_all_reduce(hidden_states)\n"
+            "        hidden_states = self.attn_hyper_connection.combine(hidden_states, residual)\n"
+        ),
+        new=(
+            "        if not forward_batch.forward_mode.is_idle():\n"
+            "            hidden_states = attn_tp_all_reduce(hidden_states)\n"
+            "            if self._xts_attn_edit_b is not None:\n"
+            "                hidden_states = _apply_qwen4_output_edit(\n"
+            "                    hidden_states, self._xts_attn_edit_b, self._xts_attn_edit_neg_sbt\n"
+            "                )\n"
+            "        hidden_states = self.attn_hyper_connection.combine(hidden_states, residual)\n"
+        ),
+    ),
+    PatchEntry(
+        name="qwen4_exp_output_edit_mlp",
+        rel_path="srt/models/qwen4_exp.py",
+        marker="self._xts_mlp_edit_b, self._xts_mlp_edit_neg_sbt",
+        old=(
+            "    def _postprocess_qwen4_exp_layer(\n"
+            "        self,\n"
+            "        hidden_states: torch.Tensor,\n"
+            "        residual: Optional[torch.Tensor],\n"
+            "        forward_batch: ForwardBatch,\n"
+            "    ):\n"
+            "        hidden_states = self.mlp_hyper_connection.combine(hidden_states, residual)\n"
+        ),
+        new=(
+            "    def _postprocess_qwen4_exp_layer(\n"
+            "        self,\n"
+            "        hidden_states: torch.Tensor,\n"
+            "        residual: Optional[torch.Tensor],\n"
+            "        forward_batch: ForwardBatch,\n"
+            "    ):\n"
+            "        if self._xts_mlp_edit_b is not None and not forward_batch.forward_mode.is_idle():\n"
+            "            hidden_states = _apply_qwen4_output_edit(\n"
+            "                hidden_states, self._xts_mlp_edit_b, self._xts_mlp_edit_neg_sbt\n"
+            "            )\n"
+            "        hidden_states = self.mlp_hyper_connection.combine(hidden_states, residual)\n"
+        ),
+    ),
+    PatchEntry(
+        name="qwen4_exp_output_edit_helpers",
+        rel_path="srt/models/qwen4_exp.py",
+        marker="def _apply_qwen4_output_edit(",
+        old=(
+            "        return hidden_states, None\n\n\n"
+            "class Qwen4ExpLinearDecoderLayer(\n"
+        ),
+        new=(
+            "        return hidden_states, None\n\n\n"
+            "def _apply_qwen4_output_edit(\n"
+            "    hidden_states: torch.Tensor,\n"
+            "    b: Optional[torch.Tensor],\n"
+            "    neg_sbt: Optional[torch.Tensor],\n"
+            ") -> torch.Tensor:\n"
+            "    if b is None or neg_sbt is None or hidden_states.numel() == 0:\n"
+            "        return hidden_states\n"
+            "    if b.dtype != hidden_states.dtype:\n"
+            "        b = b.to(dtype=hidden_states.dtype)\n"
+            "        neg_sbt = neg_sbt.to(dtype=hidden_states.dtype)\n"
+            "    if hidden_states.ndim == 2:\n"
+            "        return torch.addmm(hidden_states, torch.matmul(hidden_states, b), neg_sbt)\n"
+            "    return hidden_states + torch.matmul(torch.matmul(hidden_states, b), neg_sbt)\n\n\n"
+            "def _load_qwen4_output_edit(model: nn.Module) -> int:\n"
+            "    import os as _xts_oe_os\n\n"
+            "    def _set_edit_buf(mod: nn.Module, name: str, val: torch.Tensor) -> None:\n"
+            "        if hasattr(mod, name) and name not in mod._buffers:\n"
+            "            delattr(mod, name)\n"
+            "        mod.register_buffer(name, val, persistent=False)\n\n"
+            '    edit_path = _xts_oe_os.environ.get("XTS_QWEN4_OUTPUT_EDIT_PATH", "").strip()\n'
+            "    if not edit_path:\n"
+            "        return 0\n"
+            '    scale = float(_xts_oe_os.environ.get("XTS_QWEN4_OUTPUT_EDIT_SCALE", "1.0"))\n'
+            "    if scale == 0.0:\n"
+            '        logger.info("XTS Qwen4 output edit: disabled (XTS_QWEN4_OUTPUT_EDIT_SCALE=0)")\n'
+            "        return 0\n"
+            "    if not _xts_oe_os.path.isfile(edit_path):\n"
+            "        raise FileNotFoundError(\n"
+            '            f"XTS_QWEN4_OUTPUT_EDIT_PATH not found: {edit_path}"\n'
+            "        )\n"
+            "    from safetensors.torch import load_file as _xts_load_safetensors\n\n"
+            '    tensors = _xts_load_safetensors(edit_path, device="cpu")\n'
+            '    lm = getattr(model, "model", model)\n'
+            '    start_layer = getattr(lm, "start_layer", 0)\n'
+            '    end_layer = getattr(lm, "end_layer", len(lm.layers))\n'
+            "    n_layers = 0\n"
+            "    eff_s_seen = None\n"
+            "    for layer_id in range(start_layer, end_layer):\n"
+            "        layer = lm.layers[layer_id]\n"
+            '        pfx = f"model.language_model.layers.{layer_id}."\n'
+            "        attn_b_key = None\n"
+            "        for cand in (\n"
+            '            f"{pfx}linear_attn.out_proj.weight.B",\n'
+            '            f"{pfx}self_attn.o_proj.weight.B",\n'
+            "        ):\n"
+            "            if cand in tensors:\n"
+            "                attn_b_key = cand\n"
+            "                break\n"
+            '        exp_b_key = f"{pfx}mlp.experts.down_proj.B"\n'
+            '        sh_b_key = f"{pfx}mlp.shared_expert.down_proj.weight.B"\n'
+            "        has_exp = exp_b_key in tensors\n"
+            "        has_sh = sh_b_key in tensors\n"
+            "        if attn_b_key is None and not has_exp and not has_sh:\n"
+            "            continue\n"
+            "        ref_param = layer.attn_hyper_connection.hc_norm.weight\n"
+            "        dev = ref_param.device\n"
+            "        dtype = (\n"
+            "            ref_param.dtype\n"
+            "            if ref_param.dtype in (torch.bfloat16, torch.float16)\n"
+            "            else torch.bfloat16\n"
+            "        )\n"
+            "        if attn_b_key is not None:\n"
+            '            s_key = attn_b_key[:-2] + ".s"\n'
+            "            b_cpu = tensors[attn_b_key].float()\n"
+            "            eff_s = float(tensors[s_key].item()) * scale\n"
+            "            if b_cpu.ndim != 2 or b_cpu.shape[0] != layer.hidden_size:\n"
+            "                raise ValueError(\n"
+            '                    f"Unexpected output edit shape {tuple(b_cpu.shape)} for {attn_b_key}"\n'
+            "                )\n"
+            "            _set_edit_buf(\n"
+            '                layer, "_xts_attn_edit_b", b_cpu.to(device=dev, dtype=dtype).contiguous()\n'
+            "            )\n"
+            "            _set_edit_buf(\n"
+            "                layer,\n"
+            '                "_xts_attn_edit_neg_sbt",\n'
+            "                (-eff_s * b_cpu.T).to(device=dev, dtype=dtype).contiguous(),\n"
+            "            )\n"
+            "            eff_s_seen = eff_s\n"
+            "        if has_exp or has_sh:\n"
+            "            if has_exp and has_sh:\n"
+            "                b_exp = tensors[exp_b_key].float()\n"
+            "                b_sh = tensors[sh_b_key].float()\n"
+            '                s_exp = float(tensors[exp_b_key[:-2] + ".s"].item())\n'
+            '                s_sh = float(tensors[sh_b_key[:-2] + ".s"].item())\n'
+            "                if not torch.allclose(b_exp, b_sh, atol=1e-5) or abs(s_exp - s_sh) > 1e-5:\n"
+            "                    raise ValueError(\n"
+            '                        f"Layer {layer_id}: mlp.experts and mlp.shared_expert edit bases/strengths differ; "\n'
+            '                        "combined MLP output projection requires identical layer basis"\n'
+            "                    )\n"
+            "                b_cpu, raw_s = b_exp, s_exp\n"
+            "            elif has_exp:\n"
+            "                b_cpu = tensors[exp_b_key].float()\n"
+            '                raw_s = float(tensors[exp_b_key[:-2] + ".s"].item())\n'
+            "            else:\n"
+            "                b_cpu = tensors[sh_b_key].float()\n"
+            '                raw_s = float(tensors[sh_b_key[:-2] + ".s"].item())\n'
+            "            eff_s = raw_s * scale\n"
+            "            if b_cpu.ndim != 2 or b_cpu.shape[0] != layer.hidden_size:\n"
+            "                raise ValueError(\n"
+            '                    f"Unexpected output edit shape {tuple(b_cpu.shape)} for layer {layer_id} mlp"\n'
+            "                )\n"
+            "            _set_edit_buf(\n"
+            '                layer, "_xts_mlp_edit_b", b_cpu.to(device=dev, dtype=dtype).contiguous()\n'
+            "            )\n"
+            "            _set_edit_buf(\n"
+            "                layer,\n"
+            '                "_xts_mlp_edit_neg_sbt",\n'
+            "                (-eff_s * b_cpu.T).to(device=dev, dtype=dtype).contiguous(),\n"
+            "            )\n"
+            "            eff_s_seen = eff_s\n"
+            "        n_layers += 1\n"
+            "    logger.info(\n"
+            '        "XTS Qwen4 output edit: loaded %s (layers=%d, scale=%.3f, eff_s=%s)",\n'
+            "        edit_path,\n"
+            "        n_layers,\n"
+            "        scale,\n"
+            '        f"{eff_s_seen:.3f}" if eff_s_seen is not None else "n/a",\n'
+            "    )\n"
+            "    return n_layers\n\n\n"
+            "class Qwen4ExpLinearDecoderLayer(\n"
+        ),
+    ),
+    PatchEntry(
+        name="qwen4_exp_output_edit_load",
+        rel_path="srt/models/qwen4_exp.py",
+        marker="_load_qwen4_output_edit(self)",
+        old=(
+            "        for module in self.modules():\n"
+            "            if isinstance(module, Qwen3_5GatedDeltaNet):\n"
+            "                module.finalize_fused_in_proj()\n\n"
+            "        params_dict.clear()\n"
+            "        return loaded_params\n"
+        ),
+        new=(
+            "        for module in self.modules():\n"
+            "            if isinstance(module, Qwen3_5GatedDeltaNet):\n"
+            "                module.finalize_fused_in_proj()\n\n"
+            "        _load_qwen4_output_edit(self)\n"
+            "        params_dict.clear()\n"
+            "        return loaded_params\n"
+        ),
+    ),
 ]
 
 

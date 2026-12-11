@@ -128,6 +128,7 @@ compile_c_arena() {
 
 # Portable MUSA kernels (mp_22 M1000 + mp_31 S5000)
 compile_mu "tools/csrc/musa_nvfp4_moe.mu"           "libmusa_nvfp4_moe.so"
+compile_mu "tools/csrc/mp31_qsa_paged_decode.mu"     "libmp31_qsa_paged_decode.so"
 compile_mu "dev-docs/repro/ar_cpp/qfnmx_empty.mu"    "libqfnmx_empty.so"
 compile_mu "dev-docs/repro/ar_cpp/qfnmx_gdn_conv.mu" "libqfnmx_gdn_conv.so"
 compile_mu "dev-docs/repro/ar_cpp/qfnmx_hc.mu"       "libqfnmx_hc.so"

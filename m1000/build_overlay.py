@@ -694,6 +694,38 @@ def attn_cp_interleave_gather(hidden_states):
             p.write_text(text, encoding="utf-8")
             patched.append(p)
 
+    # 13. srt/arg_groups/fields/serving.py (default enable_cache_report=True with opt-out)
+    p = overlay / "srt/arg_groups/fields/serving.py"
+    if p.is_file():
+        text = p.read_text(encoding="utf-8")
+        orig_text = text
+        if "\nimport argparse\nimport json\n" not in text:
+            text = text.replace(
+                "from __future__ import annotations\n\nimport json\n",
+                "from __future__ import annotations\n\nimport argparse\nimport json\n",
+                1,
+            )
+        old_cache = (
+            "    enable_cache_report: A[\n"
+            "        bool,\n"
+            '        "Return number of cached tokens in usage.prompt_tokens_details for each openai request.",\n'
+            "    ] = False"
+        )
+        new_cache = (
+            "    enable_cache_report: A[\n"
+            "        bool,\n"
+            "        Arg(\n"
+            '            help="Return number of cached tokens in usage.prompt_tokens_details for each openai request (enabled by default in xiaotu-sglang; pass --no-enable-cache-report to disable).",\n'
+            "            action=argparse.BooleanOptionalAction,\n"
+            "        ),\n"
+            "    ] = True"
+        )
+        if old_cache in text:
+            text = text.replace(old_cache, new_cache, 1)
+        if text != orig_text:
+            p.write_text(text, encoding="utf-8")
+            patched.append(p)
+
     return patched
 
 
@@ -1474,6 +1506,39 @@ class KVCacheConfigResult(msgspec.Struct, frozen=True, kw_only=True):''',
     lm_head_dtype: A[str, Arg(no_cli=True), NS("exec.features")] = "bf16\"""",
         "server_args.qwen4_exec_features",
     )
+    old_cache = (
+        "    enable_cache_report: A[\n"
+        "        bool,\n"
+        '        "Return number of cached tokens in usage.prompt_tokens_details for each openai request.",\n'
+        "    ] = False"
+    )
+    new_cache = (
+        "    enable_cache_report: A[\n"
+        "        bool,\n"
+        "        Arg(\n"
+        '            help="Return number of cached tokens in usage.prompt_tokens_details for each openai request (enabled by default in xiaotu-sglang; pass --no-enable-cache-report to disable).",\n'
+        "            action=argparse.BooleanOptionalAction,\n"
+        "        ),\n"
+        "    ] = True"
+    )
+    cur_sa = p.read_text(encoding="utf-8")
+    if old_cache in cur_sa:
+        cur_sa = cur_sa.replace(old_cache, new_cache, 1)
+    old_sleep = (
+        '    sleep_on_idle: A[bool, "Reduce CPU usage when sglang is idle."] = False'
+    )
+    new_sleep = (
+        "    sleep_on_idle: A[\n"
+        "        bool,\n"
+        "        Arg(\n"
+        '            help="Reduce CPU usage when sglang is idle (enabled by default in xiaotu-sglang; pass --no-sleep-on-idle to disable).",\n'
+        "            action=argparse.BooleanOptionalAction,\n"
+        "        ),\n"
+        "    ] = True"
+    )
+    if old_sleep in cur_sa:
+        cur_sa = cur_sa.replace(old_sleep, new_sleep, 1)
+    p.write_text(cur_sa, encoding="utf-8")
     must_replace(
         p,
         """    enable_quant_communications: A[

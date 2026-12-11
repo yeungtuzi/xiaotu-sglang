@@ -242,6 +242,12 @@ _do_start() {
         SERVER_ARGS+=(--no-sleep-on-idle)
     fi
 
+    if [ "${XTS_CACHE_REPORT:-1}" = "0" ]; then
+        SERVER_ARGS+=(--no-enable-cache-report)
+    else
+        SERVER_ARGS+=(--enable-cache-report)
+    fi
+
     if [ ${#EXTRA_ARGS[@]} -gt 0 ]; then
         SERVER_ARGS+=("${EXTRA_ARGS[@]}")
     fi

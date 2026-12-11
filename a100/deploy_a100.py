@@ -36,6 +36,8 @@ SGLANG_FILE_MAP = {
     "dspark_adaptive.py": "srt/speculative/dspark_components/dspark_adaptive.py",
     "sm80_mxfp4_bf16.cu": "srt/layers/moe/sm80_mxfp4_bf16.cu",
     "sm80_mxfp4_ops.py": "srt/layers/moe/sm80_mxfp4_ops.py",
+    "sm80_qwen4_kernels.cu": "srt/layers/sm80_qwen4_kernels.cu",
+    "sm80_qwen4_opt.py": "srt/layers/sm80_qwen4_opt.py",
     "sm80_sparse_mla.py": "kernels/ops/attention/sm80_sparse_mla.py",
 }
 
