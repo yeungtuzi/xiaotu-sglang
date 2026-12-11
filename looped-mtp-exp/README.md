@@ -7,6 +7,15 @@
 - 结论报告：[REPORT_QWEN38_27B_DENSE_MTP_PR_SUMMARY_2026-12-11.md](docs/REPORT_QWEN38_27B_DENSE_MTP_PR_SUMMARY_2026-12-11.md)
 - 验收汇总：[phase4_acceptance_summary.json](code/qwen38_pr/results/phase4_acceptance_summary.json)（`status: completed`）
 
+## 0. 模型身份（重要）
+
+`models/` 下四个目录都是 **`Qwen/Qwen3.8-27B-FP8` 的 MTP draft（草稿）层**，不是独立模型：
+1 层 Dense Full-Attention MTP（`mtp.layers.0`，BF16 约 0.85 GB / FP8 约 0.42 GB），由 50K On-Policy
+池对教师蒸馏得到，必须通过 SGLang `--speculative-draft-model-path` 挂到主干预挂载才能用。
+`control_50k` = 单通 Control 组；`pr_v2_50k` = PR v2 补训 2065 步获胜权重（含 `pr_weights.safetensors`）。
+四个 `mtp.safetensors` 因超过 GitHub 单文件 100 MiB 限制（无 LFS）按 90 MiB 切片，还原见
+[models/README.md](models/README.md) 与 `scripts/reassemble_models.py`。
+
 ## 1. 目录结构
 
 ```
@@ -35,9 +44,9 @@ looped-mtp-exp/
 
 | 项 | 值 |
 |---|---|
-| 远端 | `ssh musa`（`10.121.32.93`，用户 `mccuseradmin`） |
+| 远端 | `ssh musa`（`<musa-ip>`，用户 `<remote-user>`） |
 | 容器 | `qfn-looped-mtp-50k`（运行中；`NetworkMode=host`） |
-| 路径映射 | 脚本与结果 `/home/mccuseradmin/s5000/qwen38_27b_pr/` ↔ 容器 `/h/qwen38_27b_pr/`；数据与导出 `/data/s5000/qwen38_27b_pr/` ↔ 容器 `/d/qwen38_27b_pr/` |
+| 路径映射 | 脚本与结果 `/home/<remote-user>/s5000/qwen38_27b_pr/` ↔ 容器 `/h/qwen38_27b_pr/`；数据与导出 `/data/s5000/qwen38_27b_pr/` ↔ 容器 `/d/qwen38_27b_pr/` |
 | 模型 | `/data/models/Qwen/Qwen3.8-27B-FP8`（28.77 GiB，block-128 FP8 E4M3，64 层，`H=5120 I=17408`） |
 | SGLang | `/h/sgl-musa-0516`（容器内；11 项 PR v2/Logit 去重/FutureMap 补丁应由 `code/qwen38_pr/patch_pr_sglang.py --apply` 生成） |
 | 硬件 | 8× MTT S5000 80 GB；本项目单卡 `TP=1`（`MUSA_VISIBLE_DEVICES=0`） |
@@ -57,14 +66,14 @@ ssh musa 'docker exec qfn-looped-mtp-50k bash -lc "cd /h && python3.10 /h/qwen38
 #    脚本：step1_extract_teacher_qwen38.py / step2_train_pr_ddp.py / eval_pr_v2_nondup_eval.py / export_mtp_checkpoint.py
 
 # 2) Phase 4 短文本矩阵（示例：Control 50K K=6，BS=1/4/8）
-python3 /home/mccuseradmin/s5000/qwen38_27b_pr/run_matrix_case.py --name p4_mat_ctrl_64k_k6_m16 --port 30051 \
+python3 /home/<remote-user>/s5000/qwen38_27b_pr/run_matrix_case.py --name p4_mat_ctrl_64k_k6_m16 --port 30051 \
   --bs-list 1 4 8 --prompts /h/looped_mtp/prompts_val64_short.json --prompts-bs1 16 --prompts-multi 32 --max-new-tokens 256 \
   --env MUSA_VISIBLE_DEVICES=0 --env TP_SIZE=1 --env MAX_RUNNING_REQUESTS=8 --env CUDA_GRAPH_MAX_BS_DECODE=8 \
   --env SPEC_ALGO=EAGLE --env SPEC_STEPS=6 --env SPEC_TOPK=2 --env SPEC_DRAFT_TOKENS=16 \
   --env 'EXTRA_ARGS=--speculative-draft-model-path /d/qwen38_27b_pr/exports/control_50k/bf16 --speculative-draft-model-quantization unquant --speculative-token-map /h/qwen38_27b_pr/token_maps/qwen38_27b_onpolicy_64k.pt'
 
 # 3) Phase 4 长文本矩阵（BS=1/4，1K-4K prompt）
-python3 /home/mccuseradmin/s5000/qwen38_27b_pr/run_matrix_case.py --name p4_long_ctrl_64k_k5_m16 --port 30051 \
+python3 /home/<remote-user>/s5000/qwen38_27b_pr/run_matrix_case.py --name p4_long_ctrl_64k_k5_m16 --port 30051 \
   --bs-list 1 4 --prompts /h/qwen38_27b_pr/prompts_val32_long_1k_4k.json --prompts-bs1 16 --prompts-multi 32 --max-new-tokens 256 \
   --env MUSA_VISIBLE_DEVICES=0 --env TP_SIZE=1 --env MAX_RUNNING_REQUESTS=8 --env CUDA_GRAPH_MAX_BS_DECODE=8 \
   --env SPEC_ALGO=EAGLE --env SPEC_STEPS=5 --env SPEC_TOPK=2 --env SPEC_DRAFT_TOKENS=16 \

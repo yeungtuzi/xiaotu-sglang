@@ -13,7 +13,7 @@
    - 在 `Qwen3.8-Flash-Next`（QFN）架构与当前 `S5000 + QSA` 推理栈下，**多轮循环（Looped MTP，`R=2`）本身没有净吞吐收益**，不建议将任何 `R >= 2` 循环推理逻辑合入生产分支。
    - Stage B（Zero-Cliff `dense_heavy_ffn 8192×1`）虽然在 `val_1k` 的后段草稿步 `k=2..6` 净救回 `+90` 个 token，并使 `BS=1` 下 `code` 类接受长度从 `4.2993` 涨至 `4.5659`（`+0.2666`），但在首草稿步 `k=1` 上净打坏 `-59` 个 token（`val_1k` 总净增益仅 `+31`），同时带来 **`+0.337 ms`（BS=1）至 `+0.468 ms`（BS=8）** 的固定草稿延迟，导致在留出集 `prompts_val64_short.json` 上整体 `gamma` 与端到端 `tok/s` 均弱于单轮方案。
 2. **实际可上线胜出资产**：
-   - 真正产生稳定加速的来自 **Stage A：50K On-Policy 全参解冻蒸馏（`R=1`）+ W4A8_MXFP4 重量化**（远端权重：`/home/mccuseradmin/s5000/looped_mtp/qfn_mtp_p4_50k_r1_mxfp4`）。
+   - 真正产生稳定加速的来自 **Stage A：50K On-Policy 全参解冻蒸馏（`R=1`）+ W4A8_MXFP4 重量化**（远端权重：`/home/<remote-user>/s5000/looped_mtp/qfn_mtp_p4_50k_r1_mxfp4`）。
    - 该权重**无需 Looped MTP 补丁**，可直接 drop-in 替换原生 `mtp.*` 权重，在 64 条留出集上全胜原生基线：**`BS=1` 接受长度 `3.9625 → 4.1397`（Decode `+4.01%~4.35%`），`BS=8` 接受长度 `4.2428 → 4.3613`（Decode/E2E `+1.12%`）**。
 
 ---
@@ -75,7 +75,7 @@
 
 ## 4. 工程遗产与沉淀资产（后续项目直接复用）
 
-1. **可直接部署的 QFN 蒸馏胜出权重**：`musa:/home/mccuseradmin/s5000/looped_mtp/qfn_mtp_p4_50k_r1_mxfp4`
+1. **可直接部署的 QFN 蒸馏胜出权重**：`musa:/home/<remote-user>/s5000/looped_mtp/qfn_mtp_p4_50k_r1_mxfp4`
 2. **定位并推进修复 `torch_musa` 静默计算缺陷**：`index_add_` 与 `IndexSelectBackward0` 错算 Bug（[musa_index_add_bug_report.md](file:///root/lvllm/ag-repos/musa_index_add_bug_report.md)）
 3. **50K On-Policy 高纯度 Prompt 池**：`musa:~/lvllm/mtp_distill_prep/pool/final/`（44,055 train + 5,945 val），可直接复用于下一阶段 **`Qwen/Qwen3.8-27B-FP8`（原生 FP8 Dense 27B）+ Parallel Reconsideration 树形投机** 项目。
 4. **SGLang/MUSA 多波 `BS=8` 偶发运行时故障现场记录**：定位为 `draft()` MUSA Graph 回放后触发 `muDNN Concat::Run err 700`（Native 基线亦 2/2 复现，与蒸馏权重及 Looped 补丁无关）。

@@ -42,7 +42,7 @@ def main() -> None:
         for dirpath, dirnames, filenames in os.walk(base):
             dirnames[:] = [d for d in dirnames if d not in IGNORE_NAMES]
             for name in sorted(filenames):
-                if os.path.splitext(name)[1] in IGNORE_SUFFIX:
+                if os.path.splitext(name)[1] in IGNORE_SUFFIX or ".part-" in name:
                     continue
                 full = os.path.join(dirpath, name)
                 rel = os.path.relpath(full, ROOT)

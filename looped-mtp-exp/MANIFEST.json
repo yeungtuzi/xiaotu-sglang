@@ -1,30 +1,30 @@
 {
- "generated_at": "2026-12-11T09:33:46.510388+00:00",
+ "generated_at": "2026-12-11T09:45:16.829513+00:00",
  "root": "/root/lvllm/repos/xiaotu-sglang/looped-mtp-exp",
  "sections": {
   "docs": {
    "file_count": 9,
-   "bytes": 195713,
+   "bytes": 195731,
    "files": [
     {
      "path": "docs/ARCHIVE_QFN_LOOPED_MTP_2026-12-10.md",
-     "bytes": 10603,
-     "sha256": "1f99ada902f08eef6411938ad510dd60a537346f771c55325e71bf46ce7d5076"
+     "bytes": 10605,
+     "sha256": "9cd79333065332945ed3f3cb4f9a73871f7921558f5eb70d9f9c12f609cab77a"
     },
     {
      "path": "docs/LOOPED_MTP_50K_DISTILL_REPORT.md",
-     "bytes": 31526,
-     "sha256": "07045c281484ab73ad4232d98d03cf9cbeba35e7f464046e9b5202f6c9e0e414"
+     "bytes": 31527,
+     "sha256": "a226dd1f2fe4375e02daf0f4af18cc9aa5855e0f4305d05f07bef48a7a47be7b"
     },
     {
      "path": "docs/LOOPED_MTP_PHASE1_BASELINE.md",
-     "bytes": 15030,
-     "sha256": "0a0f8449b8793c63c51f5f0987e1b9fd235c2407a2652a01bc90f37ee7a4ec8a"
+     "bytes": 15036,
+     "sha256": "e721b94ae7f0c24daeabbe2e19009d3c9f537aa2125e7536ec974c9b9fbd4983"
     },
     {
      "path": "docs/LOOPED_MTP_PHASE2_DISTILL_REPORT.md",
-     "bytes": 34926,
-     "sha256": "ed0a41628a99ddd6b897e605d86fe171b7a87f1284ecae4fa678ef984f063943"
+     "bytes": 34931,
+     "sha256": "d6d29edfc8e3489047428b81c0c90661e550b5a17601a3fd644af01704bb4de4"
     },
     {
      "path": "docs/LOOPED_MTP_PHASE3_THROUGHPUT_REPORT.md",
@@ -33,13 +33,13 @@
     },
     {
      "path": "docs/LOOPED_MTP_PILOT_AB_REPORT.md",
-     "bytes": 23885,
-     "sha256": "914114dd704e3d0feef08d85cae9ea43a25b63e3e5b9db33758e4e75fcf4b770"
+     "bytes": 23888,
+     "sha256": "3d44bd06814a1ffcb0adff0f3b6b454c1a11d7a2fc96c0b0cea2900c387e3bca"
     },
     {
      "path": "docs/LOOPED_MTP_TRAINING_FREE_ACCEPT_LEN_REPORT.md",
-     "bytes": 29516,
-     "sha256": "d14a1d7e5ba0007fd301fe13e9d848c555a9c5785554189184941cef722d8513"
+     "bytes": 29517,
+     "sha256": "bc5c00878f1614a8a3c8e61ac1faf231b506b1f4ef44ef3d84de270ea4e830d5"
     },
     {
      "path": "docs/PLAN_QWEN38_27B_PARALLEL_RECONSIDERATION.md",
@@ -55,7 +55,7 @@
   },
   "code": {
    "file_count": 96,
-   "bytes": 1890329,
+   "bytes": 1890331,
    "files": [
     {
      "path": "code/qfn_looped_mtp/looped_mtp_engine.patch",
@@ -144,13 +144,13 @@
     },
     {
      "path": "code/qwen38_pr/run_matrix_case.py",
-     "bytes": 4936,
-     "sha256": "1b8a0a0f52ed246688323feb24b237ed239addff927a14b4f4bd8c71f765d6e5"
+     "bytes": 4937,
+     "sha256": "e4924d882704b8cc7a09332d1cf63e64ffb2ab046aec05459e194d80ddaeb783"
     },
     {
      "path": "code/qwen38_pr/run_smoke_case.py",
-     "bytes": 4828,
-     "sha256": "cd6a73770fcdf8dfb49d18dcc48aa7aa1805a2663363a6f64337c023a063d367"
+     "bytes": 4829,
+     "sha256": "eede1bb771fe2f45b5bd1384edd34cbec5957a99fd8aac7ecc74c56976c62189"
     },
     {
      "path": "code/qwen38_pr/smoke_eval.py",
@@ -591,9 +591,14 @@
    ]
   },
   "models": {
-   "file_count": 48,
-   "bytes": 2810582670,
+   "file_count": 49,
+   "bytes": 2810585049,
    "files": [
+    {
+     "path": "models/README.md",
+     "bytes": 2379,
+     "sha256": "772a8638913b9054cc43bef92f8723be3559ec338c4af9b4ffa070bf7e27c9bc"
+    },
     {
      "path": "models/pr_v2_50k/export_summary.json",
      "bytes": 676,
@@ -838,7 +843,7 @@
   }
  },
  "totals": {
-  "files": 162,
-  "bytes": 2884477508
+  "files": 163,
+  "bytes": 2884479907
  }
 }

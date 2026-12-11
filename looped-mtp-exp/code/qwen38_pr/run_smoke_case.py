@@ -79,7 +79,7 @@ def main() -> None:
     env_args.extend(args.env)
 
     # Clear old log if re-running
-    log_host = f"/home/mccuseradmin/s5000/qwen38_27b_pr/results/{args.name}.log"
+    log_host = f"/home/<remote-user>/s5000/qwen38_27b_pr/results/{args.name}.log"
     if os.path.exists(log_host):
         os.remove(log_host)
 

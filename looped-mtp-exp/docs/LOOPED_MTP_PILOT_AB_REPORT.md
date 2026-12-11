@@ -1,7 +1,7 @@
 # Qwen-Flash-Next Phase 2 Looped MTP Pilot A/B/C 实验报告与 50K 全量接入方案
 
 - **Git 分支 / Worktree**：`feat/looped-mtp`（[xiaotu-sglang-looped-mtp](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp)）
-- **硬件与后端**：`8 × MTT S5000 80GB`（MUSA 5.2.0 + MCCL 2.4.0，容器 `qfn-looped-mtp`，服务端推理路径 `/home/mccuseradmin/s5000/sgl-musa-0516/python/sglang`）
+- **硬件与后端**：`8 × MTT S5000 80GB`（MUSA 5.2.0 + MCCL 2.4.0，容器 `qfn-looped-mtp`，服务端推理路径 `/home/<remote-user>/s5000/sgl-musa-0516/python/sglang`）
 - **模型配置**：主干 `/data/models/Qwen/Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`；纯 BF16 MTP 基础权重 `/h/looped_mtp/qfn_mtp_bf16`；Phase 2 模块为 `R=2, loop_mode=full, Self-Query(rank=640), Stick-Breaking Halt Gate (b_init=+1.0)`（新增 `3,281,921` 可训练参数）
 - **前序报告**：[LOOPED_MTP_PHASE2_DISTILL_REPORT.md](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/LOOPED_MTP_PHASE2_DISTILL_REPORT.md)
 
@@ -143,12 +143,12 @@
 - **格式与长度模板实测**（`qfn-looped-mtp` 容器内对 `pool/final/{train,val}.jsonl` 全量 `1,785` 条含 `tools` 样本 + `400` 条无工具样本实际执行 `_apply_template_prompt`）：
   - `CHECKED=2185 OK=2185 ERR=0 TOOLS_OK=1785 TOOLS_RENDERED=1785 MAX_REAL_TOKS=1771`（`+256` 生成上限恰好在 `max_seq_len=2048` 之内）。
 - **代码更新**：[step1_extract_teacher.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/step1_extract_teacher.py) 已补充保留 `domain` 与 `variant` 元数据并同步至 `musa`。
-- **分层快速验证集 `val_1k.jsonl`**：已于 `musa:/home/mccuseradmin/s5000/looped_mtp/data_pool50k/val_1k.jsonl` 生成 **`1,000`** 条分层验证集——**100% 保留全部 `26 real_dsh + 1 agy_real`**，对其余 `973 external` 按 `(category, domain, variant)` 等比例抽样（`code=190, math=208, multiturn=149, reasoning=317, tools=136`；`ai_infra=81, linux_porting=10, general_eng=909`；`long=320, short=680`）。
+- **分层快速验证集 `val_1k.jsonl`**：已于 `musa:/home/<remote-user>/s5000/looped_mtp/data_pool50k/val_1k.jsonl` 生成 **`1,000`** 条分层验证集——**100% 保留全部 `26 real_dsh + 1 agy_real`**，对其余 `973 external` 按 `(category, domain, variant)` 等比例抽样（`code=190, math=208, multiturn=149, reasoning=317, tools=136`；`ai_infra=81, linux_porting=10, general_eng=909`；`long=320, short=680`）。
 
 ### 6.2 存储预算与环境准备（关键前置动作）
 
 - **全量特征分片预计大小**：`train.jsonl`（44,055 条，均值 prompt `375.0` tok）约 **`493 GiB`**，`val_1k.jsonl` 约 **`11.2 GiB`**，合计 **`~504 GiB`**。
-- **磁盘空间核查**：宿主机 `/home` 目前仅剩 **`362 GiB`**（放不下 493 GiB），而 `/data/s5000`（已属 `mccuseradmin:users`）所在分区拥有 **`11 TiB`** 空闲空间。因此启动 50K 全量 Stage 1 抽取前，需在宿主机使用含 `-v /data/s5000:/d:rw` 的容器挂载（或将目标子目录直接绑定至容器内 `/h/looped_mtp/distill_pool50k` 软挂载）来承接 `504 GiB` 分片。
+- **磁盘空间核查**：宿主机 `/home` 目前仅剩 **`362 GiB`**（放不下 493 GiB），而 `/data/s5000`（已属 `<remote-user>:users`）所在分区拥有 **`11 TiB`** 空闲空间。因此启动 50K 全量 Stage 1 抽取前，需在宿主机使用含 `-v /data/s5000:/d:rw` 的容器挂载（或将目标子目录直接绑定至容器内 `/h/looped_mtp/distill_pool50k` 软挂载）来承接 `504 GiB` 分片。
 - **Stage 1 耗时预估**：在 4 组 TP=2 实例并行（覆盖全部 8 卡）下，抽取速率与 Pilot 同阶：`val_1k.jsonl`（1,000 条）约 `25–30 分钟`，全量 `train.jsonl`（44,055 条）约 **`14–16 小时`**。
 
 ### 6.3 推荐全量 Stage 2 训练配方

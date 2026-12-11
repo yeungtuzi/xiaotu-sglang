@@ -1,7 +1,7 @@
 # Qwen-Flash-Next Phase 2 Looped MTP 实验报告与 8 卡 MUSA DDP 蒸馏流水线汇总
 
 - **Git 分支 / Worktree**：`feat/looped-mtp`（[xiaotu-sglang-looped-mtp](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp)）
-- **硬件与后端**：`8 × MTT S5000 80GB`（`MP31`，MUSA 5.2.0 + MCCL 2.4.0，容器 `qfn-looped-mtp`，推理源码目录 `/home/mccuseradmin/s5000/sgl-musa-0516/python/sglang`）
+- **硬件与后端**：`8 × MTT S5000 80GB`（`MP31`，MUSA 5.2.0 + MCCL 2.4.0，容器 `qfn-looped-mtp`，推理源码目录 `/home/<remote-user>/s5000/sgl-musa-0516/python/sglang`）
 - **基座与草稿模型**：`/data/models/Qwen/Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`；Phase 2 纯 BF16 MTP 基础权重 `/h/looped_mtp/qfn_mtp_bf16`（原版备份 `/h/looped_mtp/qfn_mtp_bf16.bak_orig`）
 - **前期报告**：
   - [LOOPED_MTP_PHASE1_BASELINE.md](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/LOOPED_MTP_PHASE1_BASELINE.md)
@@ -132,7 +132,7 @@ Stage 1 按实测样本序列化布局精确计算每 Token 字节开销：
 | `50k × 2048` | `102,400,000` (`102.4M`) | `37.00` GiB | **`1.943` TiB** |
 | `100k × 2048` | `204,800,000` (`204.8M`) | `74.01` GiB | **`3.887` TiB** |
 
-**当前目标机（`worker32093`）磁盘实测与落盘建议**：
+**当前目标机（`<s5000-worker>`）磁盘实测与落盘建议**：
 - `/home`（绑定挂载为容器内 `/h`，`rw`）：总容量 `631G`，**当前剩余可用 `425G`** -> 可直接稳定容纳 `<= 10k × 2048`（约 `398 GiB`）或 `15k × 1024` 的全量 HC 分片；若仅存 `Top-64` 轻分片则全量 `100k × 2048` 也仅占 `74 GiB`。
 - `/data`（宿主机，`13T` 总量，**当前剩余可用 `11T`**；当前容器内仅 `/data/models` 只读挂载）：若正式训练需抽取 `>= 20k × 2048`（`1–4 TiB`）全量 `hc_hidden_states` 分片，建议重启/新建训练容器时补充 `-v /data/looped_mtp_distill:/data_distill:rw` 挂载后直接落盘 `/data_distill`，或采用“按 `10k` 分批抽取 -> 8 卡训练 -> 轮转清理旧 shard”策略避免打满 `/home`。
 
@@ -178,7 +178,7 @@ Stage 1 按实测样本序列化布局精确计算每 Token 字节开销：
 
 ### 5.2 正式全量开训一键命令（外部 `.jsonl` 就绪后直接执行）
 
-> 假设外部清洗好的训练与验证集落盘在宿主机 `/home/mccuseradmin/s5000/looped_mtp/data/{train,val}.jsonl`（对应容器内 `/h/looped_mtp/data/{train,val}.jsonl`；若超过 10k 样本，请按第 4.3 节在 `/data` 挂载读写卷，如 `/data_distill`）。
+> 假设外部清洗好的训练与验证集落盘在宿主机 `/home/<remote-user>/s5000/looped_mtp/data/{train,val}.jsonl`（对应容器内 `/h/looped_mtp/data/{train,val}.jsonl`；若超过 10k 样本，请按第 4.3 节在 `/data` 挂载读写卷，如 `/data_distill`）。
 
 #### 第一步：拉起 TP=2 Teacher 服务并执行 Stage 1 数据抽取
 

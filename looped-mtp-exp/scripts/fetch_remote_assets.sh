@@ -9,9 +9,9 @@ set -euo pipefail
 
 HOST=${HOST:-musa}
 DEST=$(cd "$(dirname "$0")/.." && pwd)
-REMOTE_SCRIPTS=/home/mccuseradmin/s5000/qwen38_27b_pr      # container: /h/qwen38_27b_pr
+REMOTE_SCRIPTS=/home/<remote-user>/s5000/qwen38_27b_pr      # container: /h/qwen38_27b_pr
 REMOTE_DATA=/data/s5000/qwen38_27b_pr                      # container: /d/qwen38_27b_pr
-POOL=/home/mccuseradmin/lvllm/mtp_distill_prep/pool/final
+POOL=/home/<remote-user>/lvllm/mtp_distill_prep/pool/final
 
 mkdir -p "$DEST/data/pool_final" "$DEST/data/token_maps" "$DEST/data/prompts" "$DEST/models"
 

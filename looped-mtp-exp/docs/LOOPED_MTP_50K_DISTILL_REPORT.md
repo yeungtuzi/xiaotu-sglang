@@ -1,7 +1,7 @@
 # Qwen-Flash-Next Phase 2 Looped MTP 50K 全量蒸馏与 TP=2 实测报告
 
 - **Git 分支 / Worktree**：`feat/looped-mtp`（[xiaotu-sglang-looped-mtp](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp)）
-- **硬件与环境**：`8 × MTT S5000 80GB`（`musa` 宿主机 `2.2 TiB` RAM，`MUSA 5.2.0` + `MCCL 2.4.0`，容器 `qfn-looped-mtp-50k`，大盘存储 `/data/s5000/looped_mtp_pool50k`；TP=2 推理代码 `/home/mccuseradmin/s5000/sgl-musa-0516/python/sglang`）
+- **硬件与环境**：`8 × MTT S5000 80GB`（`musa` 宿主机 `2.2 TiB` RAM，`MUSA 5.2.0` + `MCCL 2.4.0`，容器 `qfn-looped-mtp-50k`，大盘存储 `/data/s5000/looped_mtp_pool50k`；TP=2 推理代码 `/home/<remote-user>/s5000/sgl-musa-0516/python/sglang`）
 - **模型与 Phase 2 配置**：主干 `/data/models/Qwen/Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`（`117 GiB`）；原生 BF16 MTP 基座 `/h/looped_mtp/qfn_mtp_bf16`（`4.86 GiB`）；Phase 2 扩展为 `R=2, loop_mode=full, dynamic_sb, MTPSelfQuery(rank=640), halt_bias_init=1.5`，采用 **`--freeze-base` + `_FP32MasterAdamW`** 仅训练新增的 `3,281,921` 个门控与精炼参数
 - **前序报告**：[LOOPED_MTP_PHASE2_DISTILL_REPORT.md](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/LOOPED_MTP_PHASE2_DISTILL_REPORT.md)、[LOOPED_MTP_PILOT_AB_REPORT.md](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/LOOPED_MTP_PILOT_AB_REPORT.md)
 

@@ -1,7 +1,7 @@
 # Qwen-Flash-Next Looped MTP 实验汇总报告：免训练接受长度优化与 MTT S5000 循环原型硬件验证
 
 - **Git 分支 / Worktree**：`feat/looped-mtp`（[/root/lvllm/repos/xiaotu-sglang-looped-mtp](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp)）
-- **硬件与后端**：`2 × MTT S5000`（`MP31`，GPU 0–1，MUSA 5.2.0 + MCCL 2.4.0，容器 `qfn-looped-mtp`，运行源码目录 `/home/mccuseradmin/s5000/sgl-musa-0516/python/sglang`）
+- **硬件与后端**：`2 × MTT S5000`（`MP31`，GPU 0–1，MUSA 5.2.0 + MCCL 2.4.0，容器 `qfn-looped-mtp`，运行源码目录 `/home/<remote-user>/s5000/sgl-musa-0516/python/sglang`）
 - **基座与草稿模型**：`/data/models/Qwen/Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`；以及 Phase 2 预抽离的纯 `BF16` MTP 独立权重 `/h/looped_mtp/qfn_mtp_bf16`
 - **基线报告参考**：[`dev-docs/LOOPED_MTP_PHASE1_BASELINE.md`](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/LOOPED_MTP_PHASE1_BASELINE.md)
 

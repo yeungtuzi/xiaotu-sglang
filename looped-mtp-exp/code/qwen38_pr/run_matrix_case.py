@@ -75,7 +75,7 @@ def main() -> None:
     env_args: List[str] = [f"LOG_FILE={log_container}", f"PORT={args.port}"]
     env_args.extend(args.env)
 
-    log_host = f"/home/mccuseradmin/s5000/qwen38_27b_pr/results/{args.name}.log"
+    log_host = f"/home/<remote-user>/s5000/qwen38_27b_pr/results/{args.name}.log"
     if os.path.exists(log_host):
         os.remove(log_host)
 
