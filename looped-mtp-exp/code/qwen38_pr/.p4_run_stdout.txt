@@ -1,0 +1,51 @@
+
+status = partial   generated_at = 2026-12-11T08:28:20.654250Z
+summary -> /root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/qwen38_27b_pr/results/phase4_acceptance_summary.json
+
+## Phase 4 short-context matrix (64K val, short prompts)
+
+### Short-context matrix (BS=1/4/8) [tok/s]
+
+| case | K | draft | status | boot_wait_s | ruler | BS=1 tok/s | BS=4 tok/s | BS=8 tok/s | BS=1 gamma | BS=4 gamma | BS=8 gamma | BS=1 graph% | BS=4 graph% | BS=8 graph% |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| p4_mat_ctrl_64k_k5_m16 | 5 | ctrl | PASS | 46.55 | PASS | 60.43 | 156.11 | 207.37 | 4.274 | 4.315 | 4.312 | 100.0 | 100.0 | 100.0 |
+| p4_mat_ctrl_64k_k6_m16 | 6 | ctrl | PASS | 46.60 | PASS | 64.00 | 160.91 | 216.83 | 4.681 | 4.532 | 4.633 | 100.0 | 100.0 | 100.0 |
+| p4_mat_prv2_64k_k5_m16 | 5 | prv2 | PASS | 45.28 | PASS | 59.75 | 156.10 | 206.64 | 4.385 | 4.399 | 4.381 | 100.0 | 100.0 | 100.0 |
+| p4_mat_ctrl_32k_k5_m16 | 5 | ctrl | watchdog_timeout | 46.80 | PASS | 0.00 | 0.00 | 0.00 | - | - | - | 100.0 | - | - |
+| p4_mat_ctrl_32k_fp8_k5_m16 | 5 | ctrl | **MISSING** | - | - | - | - | - | - | - | - | - | - | - |
+| p4_mat_ctrl_32k_bf16_k5_m16 | 5 | ctrl | **MISSING** | - | - | - | - | - | - | - | - | - | - | - |
+
+## Phase 4 long-context matrix (32K val, 1k-4k generation)
+
+### Long-context matrix (BS=1/4) [tok/s]
+
+| case | K | draft | status | boot_wait_s | ruler | BS=1 tok/s | BS=4 tok/s | BS=1 gamma | BS=4 gamma | BS=1 graph% | BS=4 graph% |
+|---|---|---|---|---|---|---|---|---|---|---|
+| p4_long_native_64k_k5_m16 | 5 | native | **MISSING** | - | - | - | - | - | - | - | - |
+| p4_long_ctrl_64k_k5_m16 | 5 | ctrl | **MISSING** | - | - | - | - | - | - | - | - |
+| p4_long_ctrl_64k_k6_m16 | 6 | ctrl | **MISSING** | - | - | - | - | - | - | - | - |
+| p4_long_prv2_64k_k5_m16 | 5 | prv2 | **MISSING** | - | - | - | - | - | - | - | - |
+
+## Gate verdicts
+
+| case | verdict | reasons |
+|---|---|---|
+| p4_smoke_ctrl_fp8_k5_m16 | PASS | - |
+| p4_smoke_ctrl_bf16_k5_m16 | PASS | - |
+| p4_smoke_ctrl_k6_m16 | PASS | - |
+| p4_smoke_prv2_s0_k5_m16 | PASS | - |
+| p4_smoke_prv2_leaf_k5_m16 | PASS | - |
+| p4_smoke_prv2_exp_k5_m16 | PASS | - |
+| p4_mat_ctrl_64k_k5_m16 | PASS | - |
+| p4_mat_ctrl_64k_k6_m16 | PASS | - |
+| p4_mat_prv2_64k_k5_m16 | PASS | - |
+| p4_mat_ctrl_32k_k5_m16 | FAIL | musa_graph_true_pct != 100 for measured BS (got None); http_errors_count_total=80; no successful prompts at BS=1,4,8; status forced to watchdog_timeout (server died / connection refused during matrix run) |
+| p4_mat_ctrl_32k_fp8_k5_m16 | MISSING | result JSON not generated yet |
+| p4_mat_ctrl_32k_bf16_k5_m16 | MISSING | result JSON not generated yet |
+| p4_long_native_64k_k5_m16 | MISSING | result JSON not generated yet |
+| p4_long_ctrl_64k_k5_m16 | MISSING | result JSON not generated yet |
+| p4_long_ctrl_64k_k6_m16 | MISSING | result JSON not generated yet |
+| p4_long_prv2_64k_k5_m16 | MISSING | result JSON not generated yet |
+
+best_config.short_64k = {"case": "p4_mat_ctrl_64k_k6_m16", "scope": "p4_mat", "BS": "8", "K_SPEC_STEPS": 6, "draft_source": "ctrl", "draft_dtype": null, "agg_tok_s": 216.83, "gamma": 4.6332, "musa_graph_true_pct": 100.0, "p50_e2e_s": 8.77, "verdict": "PASS", "runner_up": {"case": "p4_mat_ctrl_64k_k5_m16", "BS": "8", "agg_tok_s": 207.37}}
+best_config.long_1k_4k = {"verdict": "MISSING", "case": null, "reason": "no case with a positive agg_tok_s in scope p4_long"}

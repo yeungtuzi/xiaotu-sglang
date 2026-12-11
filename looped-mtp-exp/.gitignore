@@ -1,0 +1,8 @@
+# 模型权重与 tokenizer：不入 git（2.8 GB），靠 scripts/fetch_remote_assets.sh 还原，
+# 完整性用 MANIFEST.json 的 sha256 校验。
+models/
+# 50K prompt 池原始 jsonl（67 MB），同上。
+data/pool_final/*.jsonl
+# Python 缓存
+__pycache__/
+*.pyc

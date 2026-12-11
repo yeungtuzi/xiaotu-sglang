@@ -1,0 +1,1589 @@
+{
+  "device": "MTT S5000",
+  "libmp31_fp8_gemv_loaded": true,
+  "sgl_kernel_fp8_blockwise_scaled_mm": true,
+  "sgl_kernel_sig": "(mat_a, mat_b, scales_a, scales_b, out_dtype)",
+  "shapes": {
+    "gate_up_proj": {
+      "N": 34816,
+      "K": 5120,
+      "rows": [
+        {
+          "M": 1,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 200.24000108242035,
+              "mean_us": 200.61440080404282,
+              "rc": 0,
+              "bw_gbps": 890.8375501185543,
+              "tflops": 1.7804426591730558
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 345.4799950122833,
+              "mean_us": 350.5696016550064,
+              "bw_gbps": 516.3289179556048,
+              "tflops": 1.0319435137983148
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 301.60000920295715,
+              "mean_us": 302.96080231666565,
+              "bw_gbps": 1182.346489121074,
+              "tflops": 1.182081661542948
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 2,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 268.40001344680786,
+              "mean_us": 268.02319943904877,
+              "rc": 0,
+              "bw_gbps": 664.9075076718201,
+              "tflops": 2.6566007610923994
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 342.8400158882141,
+              "mean_us": 345.0383996963501,
+              "bw_gbps": 520.5377894340921,
+              "tflops": 2.0797796259363435
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 305.0000071525574,
+              "mean_us": 305.8528006076813,
+              "bw_gbps": 1169.4281168380273,
+              "tflops": 2.3378087320612755
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 3,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 312.27999925613403,
+              "mean_us": 312.89200127124786,
+              "rc": 0,
+              "bw_gbps": 571.733881213313,
+              "tflops": 3.4249632462780633
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 352.1200120449066,
+              "mean_us": 356.39439940452576,
+              "bw_gbps": 507.04603513767427,
+              "tflops": 3.037451673901449
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 304.8799932003021,
+              "mean_us": 302.1223998069763,
+              "bw_gbps": 1170.1504328151057,
+              "tflops": 3.5080934920426925
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 4,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 383.87998938560486,
+              "mean_us": 386.1512005329132,
+              "rc": 0,
+              "cos_sim": 0.9999984502792358,
+              "rel_l2": 0.0016535880321283244,
+              "bw_gbps": 465.3040870556461,
+              "tflops": 3.7148676654972212
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 373.84000420570374,
+              "mean_us": 373.37440252304077,
+              "cos_sim": 0.9996654987335205,
+              "rel_l2": 0.025859550726064814,
+              "bw_gbps": 477.80046541438264,
+              "tflops": 3.8146355231028597
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 300.4800081253052,
+              "mean_us": 300.31119883060455,
+              "cos_sim": 0.9999974370002747,
+              "rel_l2": 0.0022787374086988364,
+              "bw_gbps": 1187.5509796019232,
+              "tflops": 4.74595088337893
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 6,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 737.1599674224854,
+              "mean_us": 736.3079988956451,
+              "rc": 0,
+              "bw_gbps": 242.52628995184733,
+              "tflops": 2.901805760667453
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 354.68000173568726,
+              "mean_us": 355.0799995660782,
+              "bw_gbps": 504.0618899433467,
+              "tflops": 6.031056246565842
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 297.8000044822693,
+              "mean_us": 301.2768006324768,
+              "bw_gbps": 1198.7745689280373,
+              "tflops": 7.18299196710509
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 8,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 899.2800116539001,
+              "mean_us": 897.9936003684998,
+              "rc": 0,
+              "bw_gbps": 198.98186736176183,
+              "tflops": 3.1715669013420476
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 355.0800085067749,
+              "mean_us": 356.8464010953903,
+              "bw_gbps": 503.94393295331304,
+              "tflops": 8.032349475246736
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 299.75998401641846,
+              "mean_us": 300.97919940948486,
+              "bw_gbps": 1191.4692922469528,
+              "tflops": 9.514701334664414
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 12,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 358.5200011730194,
+              "mean_us": 359.5696008205414,
+              "bw_gbps": 499.9997305965933,
+              "tflops": 11.932918849722343
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 305.07999658584595,
+              "mean_us": 304.04320001602173,
+              "bw_gbps": 1171.739569950503,
+              "tflops": 14.023174668537035
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 16,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 361.32001876831055,
+              "mean_us": 362.3199999332428,
+              "cos_sim": 0.9996657371520996,
+              "rel_l2": 0.025856404427512043,
+              "bw_gbps": 497.0092512785787,
+              "tflops": 15.787260997729943
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 307.3599934577942,
+              "mean_us": 305.50160229206085,
+              "cos_sim": 0.9999974966049194,
+              "rel_l2": 0.0022716907664733677,
+              "bw_gbps": 1164.087062778817,
+              "tflops": 18.55886765166558
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 1288.6799573898315,
+              "mean_us": 1289.7135996818542,
+              "cos_sim": 0.9999961853027344,
+              "rel_l2": 0.002769985144567856,
+              "bw_gbps": 139.3514277693359,
+              "tflops": 4.426431409357628
+            }
+          }
+        },
+        {
+          "M": 24,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 360.04000902175903,
+              "mean_us": 360.2487987279892,
+              "bw_gbps": 500.5509484616986,
+              "tflops": 23.765081506491395
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 294.6000099182129,
+              "mean_us": 295.68400263786316,
+              "bw_gbps": 1216.6760214960902,
+              "tflops": 29.04405930731445
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 1295.1600551605225,
+              "mean_us": 1296.1824083328247,
+              "bw_gbps": 139.14756503022608,
+              "tflops": 6.606426847328549
+            }
+          }
+        },
+        {
+          "M": 32,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 363.68000507354736,
+              "mean_us": 364.1399985551834,
+              "bw_gbps": 497.2980132999752,
+              "tflops": 31.36962912682771
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 296.9599962234497,
+              "mean_us": 294.91439640522003,
+              "bw_gbps": 1209.1586360669735,
+              "tflops": 38.41765566098535
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 1297.719955444336,
+              "mean_us": 1298.7680077552795,
+              "bw_gbps": 139.36546420608514,
+              "tflops": 8.791193224807703
+            }
+          }
+        },
+        {
+          "M": 48,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 366.5600121021271,
+              "mean_us": 367.8240019083023,
+              "bw_gbps": 496.87715513621106,
+              "tflops": 46.68474398465544
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 317.31998920440674,
+              "mean_us": 317.6064020395279,
+              "bw_gbps": 1135.6035177723236,
+              "tflops": 53.92903347471294
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 1316.3200616836548,
+              "mean_us": 1318.219199180603,
+              "bw_gbps": 138.36702888736474,
+              "tflops": 13.000455450106658
+            }
+          }
+        },
+        {
+          "M": 64,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 371.43999338150024,
+              "mean_us": 372.3735988140106,
+              "bw_gbps": 493.78971373074285,
+              "tflops": 61.42853264743897
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 324.47999715805054,
+              "mean_us": 327.1783971786499,
+              "bw_gbps": 1114.483638952497,
+              "tflops": 70.31870673028294
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 1327.2799253463745,
+              "mean_us": 1327.0264029502869,
+              "bw_gbps": 138.18731414334883,
+              "tflops": 17.190807548788584
+            }
+          }
+        },
+        {
+          "M": 128,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "skipped_m>64"
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 582.4400186538696,
+              "mean_us": 582.7648019790649,
+              "bw_gbps": 323.6814950245306,
+              "tflops": 78.34974599696801
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 343.24002265930176,
+              "mean_us": 344.4279992580414,
+              "bw_gbps": 1068.4635584120786,
+              "tflops": 132.95077644630067
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 1359.71999168396,
+              "mean_us": 1363.9184021949768,
+              "bw_gbps": 138.64991112362708,
+              "tflops": 33.56134189325557
+            }
+          }
+        },
+        {
+          "M": 256,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "skipped_m>64"
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 953.6800384521484,
+              "mean_us": 950.7664000988007,
+              "bw_gbps": 208.40183708004952,
+              "tflops": 95.70091787611578
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 337.15999126434326,
+              "mean_us": 338.41839849948883,
+              "bw_gbps": 1118.053985546731,
+              "tflops": 270.69657552708617
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 1342.7200317382812,
+              "mean_us": 1343.8055992126465,
+              "bw_gbps": 148.01944359368838,
+              "tflops": 67.97251316929014
+            }
+          }
+        },
+        {
+          "M": 512,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "skipped_m>64"
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 1711.7599248886108,
+              "mean_us": 1717.0103812217712,
+              "bw_gbps": 128.05294762013062,
+              "tflops": 106.63651334861
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 500.95999240875244,
+              "mean_us": 495.85519909858704,
+              "bw_gbps": 793.2974888656133,
+              "tflops": 364.372630242021
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 1501.9999742507935,
+              "mean_us": 1502.5072002410889,
+              "bw_gbps": 145.93602380674886,
+              "tflops": 121.52870386768821
+            }
+          }
+        }
+      ]
+    },
+    "down_proj": {
+      "N": 5120,
+      "K": 17408,
+      "rows": [
+        {
+          "M": 1,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 104.75999861955643,
+              "mean_us": 103.72479975223541,
+              "rc": 0,
+              "bw_gbps": 851.429717214115,
+              "tflops": 1.7015838330368507
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 461.7199897766113,
+              "mean_us": 465.6936001777649,
+              "bw_gbps": 193.1815342089793,
+              "tflops": 0.3860736462509333
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 135.27999818325043,
+              "mean_us": 140.3391993045807,
+              "bw_gbps": 1318.0291129104735,
+              "tflops": 1.3176960555434931
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 2,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 139.71999287605286,
+              "mean_us": 139.15039956569672,
+              "rc": 0,
+              "bw_gbps": 638.7119707282445,
+              "tflops": 2.551645134395828
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 508.2000494003296,
+              "mean_us": 504.40000176429743,
+              "bw_gbps": 175.60177749943787,
+              "tflops": 0.7015265748609918
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 152.8400033712387,
+              "mean_us": 148.3208018541336,
+              "bw_gbps": 1166.8936670120577,
+              "tflops": 2.332608166292993
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 3,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 167.56001114845276,
+              "mean_us": 167.99119919538498,
+              "rc": 0,
+              "bw_gbps": 532.8591672203673,
+              "tflops": 3.1915357150830443
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 512.1200084686279,
+              "mean_us": 511.62400364875793,
+              "bw_gbps": 174.34563485810295,
+              "tflops": 1.0442352400936503
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 153.99999916553497,
+              "mean_us": 151.85280114412308,
+              "bw_gbps": 1158.3966816015684,
+              "tflops": 3.4725569019332942
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 4,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 313.28001618385315,
+              "mean_us": 312.8832006454468,
+              "rc": 0,
+              "cos_sim": 0.9999986290931702,
+              "rel_l2": 0.001664609988761896,
+              "bw_gbps": 285.14727842574797,
+              "tflops": 2.2760203114313766
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 471.9200134277344,
+              "mean_us": 472.25359976291656,
+              "cos_sim": 0.9996680021286011,
+              "rel_l2": 0.025771421026601272,
+              "bw_gbps": 189.2925526746692,
+              "tflops": 1.5109163835222414
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 134.92000102996826,
+              "mean_us": 140.0215995311737,
+              "cos_sim": 0.9999973773956299,
+              "rel_l2": 0.002271222027091117,
+              "bw_gbps": 1322.547751540304,
+              "tflops": 5.28484786952842
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 6,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 415.71998596191406,
+              "mean_us": 416.4079999923706,
+              "rc": 0,
+              "bw_gbps": 215.09924713649025,
+              "tflops": 2.572759444136963
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 484.360009431839,
+              "mean_us": 491.8568044900894,
+              "bw_gbps": 184.61692596152218,
+              "tflops": 2.20816644473724
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 152.71998941898346,
+              "mean_us": 148.65439891815186,
+              "bw_gbps": 1168.9907567385446,
+              "tflops": 7.003323691083577
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 8,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 509.36001539230347,
+              "mean_us": 511.2159979343415,
+              "rc": 0,
+              "bw_gbps": 175.73261601827832,
+              "tflops": 2.799715951205282
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 470.40000557899475,
+              "mean_us": 471.78000152111053,
+              "bw_gbps": 190.28734468194708,
+              "tflops": 3.0315972429564946
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 134.43998992443085,
+              "mean_us": 139.756797850132,
+              "bw_gbps": 1328.6103941275358,
+              "tflops": 10.60743429690522
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 12,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 514.1199827194214,
+              "mean_us": 513.1000012159348,
+              "bw_gbps": 174.4561483986291,
+              "tflops": 4.1606922739811125
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 153.6399871110916,
+              "mean_us": 152.15039908885956,
+              "bw_gbps": 1163.7503709936989,
+              "tflops": 13.922775445517948
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 16,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 472.75999188423157,
+              "mean_us": 475.6264019012451,
+              "cos_sim": 0.9996699690818787,
+              "rel_l2": 0.02568770511874851,
+              "bw_gbps": 190.09987634911283,
+              "tflops": 6.032927423982236
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 136.48000359535217,
+              "mean_us": 141.48239940404892,
+              "cos_sim": 0.9999973773956299,
+              "rel_l2": 0.0022722602411128488,
+              "bw_gbps": 1311.3922280560016,
+              "tflops": 20.897762638226727
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 651.199996471405,
+              "mean_us": 649.57359790802,
+              "cos_sim": 0.9999961853027344,
+              "rel_l2": 0.0027621300864558575,
+              "bw_gbps": 138.00923907705575,
+              "tflops": 4.379801497933884
+            }
+          }
+        },
+        {
+          "M": 24,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 475.8400022983551,
+              "mean_us": 476.738401055336,
+              "bw_gbps": 189.6268988823345,
+              "tflops": 8.990816365450385
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 136.48000359535217,
+              "mean_us": 140.27760058641434,
+              "bw_gbps": 1314.0332596394173,
+              "tflops": 31.34664395734009
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 652.5200009346008,
+              "mean_us": 650.8096015453339,
+              "bw_gbps": 138.28244938202832,
+              "tflops": 6.556412177208932
+            }
+          }
+        },
+        {
+          "M": 32,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 479.0399968624115,
+              "mean_us": 484.5080006122589,
+              "bw_gbps": 189.11262648913996,
+              "tflops": 11.90767676469896
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 153.55999767780304,
+              "mean_us": 151.8159994482994,
+              "bw_gbps": 1170.2247637242278,
+              "tflops": 37.1467408587005
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 654.9999713897705,
+              "mean_us": 654.3135988712311,
+              "bw_gbps": 138.3091846672634,
+              "tflops": 8.708784258260025
+            }
+          }
+        },
+        {
+          "M": 48,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 516.3999795913696,
+              "mean_us": 509.44480180740356,
+              "bw_gbps": 176.8269008690838,
+              "tflops": 16.569288338800316
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 162.31998801231384,
+              "mean_us": 160.7063987851143,
+              "bw_gbps": 1111.5119598598853,
+              "tflops": 52.71304085699477
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 668.9199805259705,
+              "mean_us": 666.3408005237579,
+              "bw_gbps": 136.5087165257053,
+              "tflops": 12.791335898311987
+            }
+          }
+        },
+        {
+          "M": 64,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 510.72001457214355,
+              "mean_us": 507.5192016363144,
+              "bw_gbps": 180.20500738962008,
+              "tflops": 22.338084575670084
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 170.71999609470367,
+              "mean_us": 171.50479972362518,
+              "bw_gbps": 1061.0444478894858,
+              "tflops": 66.82583845463158
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 676.2000322341919,
+              "mean_us": 675.8471989631653,
+              "bw_gbps": 136.10514583371875,
+              "tflops": 16.87149709577185
+            }
+          }
+        },
+        {
+          "M": 128,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "skipped_m>64"
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 463.80001306533813,
+              "mean_us": 476.1407995223999,
+              "bw_gbps": 204.65262036684848,
+              "tflops": 49.19580232263952
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 146.95999026298523,
+              "mean_us": 152.53519862890244,
+              "bw_gbps": 1252.2121678879178,
+              "tflops": 155.2600385939663
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 673.3999848365784,
+              "mean_us": 671.5935969352722,
+              "bw_gbps": 140.95320780714718,
+              "tflops": 33.88330007987343
+            }
+          }
+        },
+        {
+          "M": 256,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "skipped_m>64"
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 480.80000281333923,
+              "mean_us": 489.1727966070175,
+              "bw_gbps": 209.41151291775037,
+              "tflops": 94.91270227324954
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 195.51999866962433,
+              "mean_us": 195.87999910116196,
+              "bw_gbps": 970.7050802547178,
+              "tflops": 233.39826018058187
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 718.3600068092346,
+              "mean_us": 717.3800039291382,
+              "bw_gbps": 140.15960666743743,
+              "tflops": 63.525289670139486
+            }
+          }
+        },
+        {
+          "M": 512,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "skipped_m>64"
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 893.7600255012512,
+              "mean_us": 900.193600654602,
+              "bw_gbps": 125.55875044541574,
+              "tflops": 102.11695806020612
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 271.36000990867615,
+              "mean_us": 264.2471995949745,
+              "bw_gbps": 741.9169540410716,
+              "tflops": 336.33568583195245
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 767.3199772834778,
+              "mean_us": 766.7071998119354,
+              "bw_gbps": 146.24849518096386,
+              "tflops": 118.94393179115947
+            }
+          }
+        }
+      ]
+    },
+    "full_attn_qkv": {
+      "N": 14336,
+      "K": 5120,
+      "rows": [
+        {
+          "M": 1,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 92.60000288486481,
+              "mean_us": 91.8047995865345,
+              "rc": 0,
+              "bw_gbps": 793.2737549839359,
+              "tflops": 1.5853200370039526
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 215.36000072956085,
+              "mean_us": 216.72559887170792,
+              "bw_gbps": 341.09004342103486,
+              "tflops": 0.6816523008111682
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 145.75999975204468,
+              "mean_us": 144.97200056910515,
+              "bw_gbps": 1007.4063683437964,
+              "tflops": 1.0071394089580514
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 2,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 133.12000036239624,
+              "mean_us": 133.67839962244034,
+              "rc": 0,
+              "bw_gbps": 552.1038446508387,
+              "tflops": 2.205538455534264
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 224.36000406742096,
+              "mean_us": 224.5095992088318,
+              "bw_gbps": 327.5809532340451,
+              "tflops": 1.3086168420275648
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 142.63999462127686,
+              "mean_us": 138.9263992011547,
+              "bw_gbps": 1029.7144527380044,
+              "tflops": 2.0583377108190457
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 3,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 143.2799994945526,
+              "mean_us": 143.63200157880783,
+              "rc": 0,
+              "bw_gbps": 513.2256857859337,
+              "tflops": 3.0737152537241856
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 220.5200046300888,
+              "mean_us": 220.40080070495605,
+              "bw_gbps": 333.46170168711546,
+              "tflops": 1.9971064336714124
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 139.91999626159668,
+              "mean_us": 135.0784008204937,
+              "bw_gbps": 1050.0098622452856,
+              "tflops": 3.1475266707170113
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 4,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 190.3200000524521,
+              "mean_us": 188.53040128946304,
+              "rc": 0,
+              "cos_sim": 0.9999984502792358,
+              "rel_l2": 0.0016684122082943143,
+              "bw_gbps": 386.5799074176286,
+              "tflops": 3.085343420755398
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 222.60001301765442,
+              "mean_us": 224.88640040159225,
+              "cos_sim": 0.9996601343154907,
+              "rel_l2": 0.026066398104754477,
+              "bw_gbps": 330.520591632512,
+              "tflops": 2.637926889759117
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 139.91999626159668,
+              "mean_us": 139.92960080504417,
+              "cos_sim": 0.9999974370002747,
+              "rel_l2": 0.0022907967885895573,
+              "bw_gbps": 1050.2879640251574,
+              "tflops": 4.196702227622681
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 6,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 321.0799992084503,
+              "mean_us": 320.5936014652252,
+              "rc": 0,
+              "bw_gbps": 229.38741803155457,
+              "tflops": 2.743253526134987
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 223.7599939107895,
+              "mean_us": 223.9648002386093,
+              "bw_gbps": 329.15496069133826,
+              "tflops": 3.936377654493351
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 141.59999787807465,
+              "mean_us": 141.92399978637695,
+              "bw_gbps": 1038.3765127355753,
+              "tflops": 6.22036619490927
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 8,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "ok",
+              "lat_us": 397.5600004196167,
+              "mean_us": 393.3416026830673,
+              "rc": 0,
+              "bw_gbps": 185.45511601312995,
+              "tflops": 2.9540323945075935
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 223.4400063753128,
+              "mean_us": 224.54239964485168,
+              "bw_gbps": 329.9746414979791,
+              "tflops": 5.256019900157667
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 123.08000028133392,
+              "mean_us": 123.29760059714317,
+              "bw_gbps": 1195.254595902944,
+              "tflops": 9.541803033113155
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 12,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 223.83999824523926,
+              "mean_us": 224.896799325943,
+              "bw_gbps": 330.0803456898322,
+              "tflops": 7.869941448400037
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 130.16000390052795,
+              "mean_us": 133.04240092635155,
+              "bw_gbps": 1131.4349998986338,
+              "tflops": 13.534170461044791
+            },
+            "dequant_bf16_linear": {
+              "status": "skipped_m<16"
+            }
+          }
+        },
+        {
+          "M": 16,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 234.16000604629517,
+              "mean_us": 235.82080006599426,
+              "cos_sim": 0.9996685981750488,
+              "rel_l2": 0.025743086520909803,
+              "bw_gbps": 316.1976003082336,
+              "tflops": 10.030791678129795
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 121.07999622821808,
+              "mean_us": 122.57679909467697,
+              "cos_sim": 0.9999974966049194,
+              "rel_l2": 0.002268749214685247,
+              "bw_gbps": 1217.5688519359448,
+              "tflops": 19.398829808128145
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 550.1999855041504,
+              "mean_us": 549.1247999668121,
+              "cos_sim": 0.9999960660934448,
+              "rel_l2": 0.002774497185647354,
+              "bw_gbps": 134.57076326920676,
+              "tflops": 4.269011817308168
+            }
+          }
+        },
+        {
+          "M": 24,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 226.28000378608704,
+              "mean_us": 227.21360087394714,
+              "bw_gbps": 328.5846153259239,
+              "tflops": 15.570157773775977
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 132.11999833583832,
+              "mean_us": 131.93199962377548,
+              "bw_gbps": 1118.1844524738099,
+              "tflops": 26.66678326050439
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 551.1600375175476,
+              "mean_us": 549.7879993915558,
+              "bw_gbps": 134.9011592619917,
+              "tflops": 6.392363597093757
+            }
+          }
+        },
+        {
+          "M": 32,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 228.32000255584717,
+              "mean_us": 229.20480042696,
+              "bw_gbps": 327.0121897521322,
+              "tflops": 20.574721563656958
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 130.44001162052155,
+              "mean_us": 131.20240077376366,
+              "bw_gbps": 1134.972483985187,
+              "tflops": 36.01364659232324
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 548.6399531364441,
+              "mean_us": 548.7199985980988,
+              "bw_gbps": 136.0882006007163,
+              "tflops": 8.562301110491173
+            }
+          }
+        },
+        {
+          "M": 48,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 228.0000001192093,
+              "mean_us": 228.85120004415512,
+              "bw_gbps": 330.2018243887582,
+              "tflops": 30.90539787857802
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 122.0800057053566,
+              "mean_us": 123.23840007185936,
+              "bw_gbps": 1217.794962746113,
+              "tflops": 57.71977711900466
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 558.5200190544128,
+              "mean_us": 558.8031983375549,
+              "bw_gbps": 134.79555509480386,
+              "tflops": 12.61625452912103
+            }
+          }
+        },
+        {
+          "M": 64,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "error",
+              "error": "RuntimeError: mp31_fp8_blk128_gemv rc=-1",
+              "rc": -1
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 231.1999946832657,
+              "mean_us": 232.07359850406647,
+              "bw_gbps": 328.32443661597665,
+              "tflops": 40.63685629781734
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 126.51999294757843,
+              "mean_us": 127.31680005788803,
+              "bw_gbps": 1179.9795788943522,
+              "tflops": 74.25894312128813
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 566.5199756622314,
+              "mean_us": 566.3335955142975,
+              "bw_gbps": 133.99105285081416,
+              "tflops": 16.584130063582435
+            }
+          }
+        },
+        {
+          "M": 128,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "skipped_m>64"
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 336.11997961997986,
+              "mean_us": 337.0871990919113,
+              "bw_gbps": 233.24699736278268,
+              "tflops": 55.90409097740837
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 118.72000247240067,
+              "mean_us": 120.85519999265671,
+              "bw_gbps": 1278.4819140758125,
+              "tflops": 158.27561934534413
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 554.2799830436707,
+              "mean_us": 554.5839977264404,
+              "bw_gbps": 141.44291404768822,
+              "tflops": 33.90070450824766
+            }
+          }
+        },
+        {
+          "M": 256,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "skipped_m>64"
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 468.32001209259033,
+              "mean_us": 470.05360186100006,
+              "bw_gbps": 178.04003640039883,
+              "tflops": 80.24633342503836
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 138.279989361763,
+              "mean_us": 141.03679895401,
+              "bw_gbps": 1133.657246601927,
+              "tflops": 271.7744195198198
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 584.2000246047974,
+              "mean_us": 584.3992066383362,
+              "bw_gbps": 142.7245951528419,
+              "tflops": 64.32893231290595
+            }
+          }
+        },
+        {
+          "M": 512,
+          "backends": {
+            "mp31_fp8_blk128_gemv": {
+              "status": "skipped_m>64"
+            },
+            "w8a8_block_fp8_matmul_triton": {
+              "status": "ok",
+              "lat_us": 711.1999988555908,
+              "mean_us": 712.9176020622253,
+              "bw_gbps": 131.24463463188633,
+              "tflops": 105.68325056375826
+            },
+            "sgl_fp8_blockwise_scaled_mm": {
+              "status": "error",
+              "error": "AttributeError: '_OpNamespace' 'sgl_kernel' object has no attribute 'fp8_blockwise_scaled_mm'"
+            },
+            "bf16_linear_ref": {
+              "status": "ok",
+              "lat_us": 217.28000044822693,
+              "mean_us": 210.2223989367485,
+              "bw_gbps": 767.3213533508189,
+              "tflops": 345.92197866784085
+            },
+            "dequant_bf16_linear": {
+              "status": "ok",
+              "lat_us": 644.1199779510498,
+              "mean_us": 644.2168056964874,
+              "bw_gbps": 144.91272929760535,
+              "tflops": 116.68932846810719
+            }
+          }
+        }
+      ]
+    }
+  }
+}
