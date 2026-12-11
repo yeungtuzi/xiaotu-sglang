@@ -1,0 +1,106 @@
+{
+  "best_gamma_step": 50,
+  "best_sim_gamma_mix": 2.915,
+  "world_size": 8,
+  "backend": "mccl",
+  "loop_cfg": {
+    "steps": 2,
+    "mode": "full",
+    "gate_type": "dynamic_sb",
+    "use_self_query": true,
+    "self_query_rank": 640,
+    "mix_mode": "probs",
+    "halt_bias_init": 1.0,
+    "static_gate_init": 0.05,
+    "anchor": 0.0
+  },
+  "val_metrics": {
+    "val_distill_loss": 24.3299,
+    "val_samples": 797,
+    "acc_r0": [
+      0.8165,
+      0.6763,
+      0.5635,
+      0.4732,
+      0.4002,
+      0.3398
+    ],
+    "acc_per_round": [
+      [
+        0.8165,
+        0.6763,
+        0.5635,
+        0.4732,
+        0.4002,
+        0.3398
+      ],
+      [
+        0.779,
+        0.649,
+        0.5438,
+        0.458,
+        0.388,
+        0.3296
+      ]
+    ],
+    "acc_mix": [
+      0.8191,
+      0.6774,
+      0.5644,
+      0.4735,
+      0.4005,
+      0.3398
+    ],
+    "acc_top2_mix": [
+      0.8999,
+      0.7595,
+      0.6358,
+      0.5354,
+      0.4544,
+      0.3885
+    ],
+    "sim_gamma_r0": 2.9061,
+    "sim_gamma_per_round": [
+      2.9061,
+      2.7504
+    ],
+    "sim_gamma_mix": 2.915,
+    "rescued_per_k": [
+      3288,
+      2407,
+      2123,
+      1816,
+      1603,
+      1400
+    ],
+    "broken_per_k": [
+      2801,
+      2190,
+      1946,
+      1771,
+      1532,
+      1386
+    ],
+    "rescued_total": 12637,
+    "broken_total": 11626,
+    "net_rescued_total": 1011,
+    "rescue_rate": 0.0249,
+    "break_rate": 0.019,
+    "q_bar": [
+      0.5973,
+      0.4027
+    ],
+    "q_entropy": 0.6741,
+    "acc_r1": [
+      0.779,
+      0.649,
+      0.5438,
+      0.458,
+      0.388,
+      0.3296
+    ],
+    "mean_q_reconsider_on_r0_wrong": 0.385,
+    "mean_q_reconsider_on_r0_right": 0.4175
+  },
+  "max_mem_gb": 21.42
+}

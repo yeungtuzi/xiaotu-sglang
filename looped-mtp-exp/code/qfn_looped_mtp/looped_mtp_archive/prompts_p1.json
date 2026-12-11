@@ -1,0 +1,42 @@
+[
+  {
+    "id": "code_lru",
+    "category": "code",
+    "prompt": "Implement a thread-safe O(1) LRU cache with per-entry TTL expiration in Python using a doubly linked list and a dict (do not use OrderedDict). Support get(key), put(key, value, ttl_seconds), evict_expired(), and stats(). Include edge-case handling and comprehensive unittest test cases."
+  },
+  {
+    "id": "code_triton_transpose",
+    "category": "code",
+    "prompt": "Write a complete Triton or CUDA/MUSA-style tiled 2D matrix transpose kernel for BF16 matrices of arbitrary (M, N) shape. Explain how shared-memory padding eliminates bank conflicts, analyze global memory coalescing for both read and write, and provide a PyTorch verification harness."
+  },
+  {
+    "id": "code_graph_dijkstra",
+    "category": "code",
+    "prompt": "Implement both Dijkstra's algorithm and A* shortest-path search in Python from scratch using a custom binary min-heap (without heapq). Support weighted directed graphs with path reconstruction, tie-breaking, and a rigorous time and space complexity comparison."
+  },
+  {
+    "id": "math_numtheory",
+    "category": "math",
+    "prompt": "Find the smallest positive integer n satisfying n ≡ 3 (mod 7), n ≡ 5 (mod 11), and n ≡ 9 (mod 13), and then compute 5^n mod 1001 using Fermat's Little Theorem and the Chinese Remainder Theorem. Show every intermediate congruence and verification step."
+  },
+  {
+    "id": "math_prob",
+    "category": "math",
+    "prompt": "Suppose an urn contains 6 distinct rare cards. Each draw returns one card uniformly at random with replacement. Derive the exact expected number of draws and the exact variance of the total number of draws needed to collect all 6 cards, plus the probability of finishing within 12 draws."
+  },
+  {
+    "id": "math_opt",
+    "category": "math",
+    "prompt": "Minimize f(x, y, z) = 2x^2 + 3y^2 + z^2 - 2xy + 4z subject to x + y + z = 10 and x >= 1, y >= 0, z >= 0. Formulate the Lagrangian, derive all KKT stationarity, primal/dual feasibility, and complementary slackness conditions, and find the exact global minimum."
+  },
+  {
+    "id": "chat_consensus",
+    "category": "chat",
+    "prompt": "Compare Raft and Multi-Paxos in distributed consensus systems across leader election, log replication, membership changes, log compaction/snapshotting, and tail-latency behavior under asymmetric network partitions. Provide concrete engineering trade-offs for a multi-region metadata store."
+  },
+  {
+    "id": "chat_systems_design",
+    "category": "chat",
+    "prompt": "Design a distributed multi-tenant API rate limiter handling 500,000 requests/second globally with sub-5ms p99 overhead. Detail sliding-window counter algorithms, Redis vs local token-bucket hybrid caching, clock-skew mitigation, hot-key sharding, and graceful degradation when the store is unreachable."
+  }
+]

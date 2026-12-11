@@ -1,0 +1,44 @@
+{
+  "archive_tag": "qfn-looped-mtp试验-循环本身无收益",
+  "archived_at": "2026-12-10",
+  "model": "Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4",
+  "hardware": "MTT S5000 TP=2 (MP31, MUSA 5.2.0)",
+  "verdict": "Looped MTP (R=2 dense_heavy_ffn 8192x1) yields no net TPS gain on QFN; effective gains come solely from Stage A 50K on-policy unfreeze distillation (R=1) + W4A8_MXFP4 re-quantization.",
+  "deployment_winner": {
+    "name": "Stage A 50K Unfreeze R=1 MXFP4",
+    "remote_dir": "/home/mccuseradmin/s5000/looped_mtp/qfn_mtp_p4_50k_r1_mxfp4",
+    "size_gib": 1.4142,
+    "requires_looped_patch": false
+  },
+  "r2_candidate": {
+    "name": "Stage B 50K Zero-Cliff dense_heavy_ffn 8192x1 MXFP4",
+    "remote_dir": "/home/mccuseradmin/s5000/looped_mtp/qfn_mtp_p4_50k_r2_dhffn8192_mxfp4",
+    "size_gib": 1.5375,
+    "status": "archived_not_recommended_for_prod"
+  },
+  "summary_metrics": {
+    "val64_short_bs1_n32": {
+      "native_atomic": {"gamma": 3.9625, "agg_decode_tps": 58.83, "agg_e2e_tps": 54.74},
+      "stage_a_50k_r1_atomic": {"gamma": 4.1397, "agg_decode_tps": 61.19, "agg_e2e_tps": 56.70, "wtl_vs_native": "20W/2T/10L"},
+      "stage_a_50k_r1_stream": {"gamma": 4.1397, "agg_decode_tps": 61.40, "agg_e2e_tps": 56.95},
+      "stage_b_50k_r2": {"gamma": 4.1303, "agg_decode_tps": 59.82, "agg_e2e_tps": 55.51, "wtl_vs_native": "21W/4T/7L", "code_gamma": 4.5659}
+    },
+    "val64_short_bs8_n64_atomic": {
+      "native_atomic": {"gamma": 4.2428, "agg_decode_tps": 139.07, "agg_e2e_tps": 139.62},
+      "stage_a_50k_r1_dcg": {"gamma": 4.3613, "agg_decode_tps": 140.63, "agg_e2e_tps": 141.19, "wtl_vs_native": "39W/4T/21L"},
+      "stage_b_50k_r2_dcg": {"gamma": 4.3110, "agg_decode_tps": 138.02, "agg_e2e_tps": 138.57, "wtl_vs_native": "34W/2T/28L"}
+    },
+    "prompts_p1_n8_k6": {
+      "native": {"bs1_gamma": 4.7963, "bs1_dec_tps": 68.43, "bs4_gamma": 4.4814, "bs4_dec_tps": 103.30, "bs8_gamma": 4.6074, "bs8_dec_tps": 160.88},
+      "stage_a_50k_r1": {"bs1_gamma": 4.6440, "bs1_dec_tps": 66.37, "bs4_gamma": 4.2756, "bs4_dec_tps": 96.49, "bs8_gamma": 4.6972, "bs8_dec_tps": 158.21},
+      "stage_b_50k_r2": {"bs1_gamma": 4.7517, "bs1_dec_tps": 66.01, "bs4_gamma": 4.5310, "bs4_dec_tps": 99.06, "bs8_gamma": 4.5061, "bs8_dec_tps": 149.86}
+    }
+  },
+  "archive_doc": "/root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/ARCHIVE_QFN_LOOPED_MTP_2026-12-10.md",
+  "remote_paths": {
+    "experiment_root": "/home/mccuseradmin/s5000/looped_mtp",
+    "teacher_shards_50k": "/data/s5000/looped_mtp_pool50k",
+    "remote_archive_md": "/home/mccuseradmin/s5000/looped_mtp/ARCHIVE_qfn-looped-mtp试验-循环本身无收益.md",
+    "remote_shards_marker": "/data/s5000/looped_mtp_pool50k/ARCHIVE_qfn-looped-mtp试验-循环本身无收益.txt"
+  }
+}

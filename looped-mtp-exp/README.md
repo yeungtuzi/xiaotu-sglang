@@ -112,5 +112,5 @@ python3 build_phase4_summary.py     # 读 results/p4_*.json，写 phase4_accepta
 
 - **训练检查点**（`/data/s5000/qwen38_27b_pr/ckpts/`，control_50k 1.6 G、pr_v2_50k_resumed 1.7 G 等共约 8 G）未本地复制，路径见 `scripts/fetch_remote_assets.sh`；
 - **全量 50K prompt 池的原始抽取数据**（shards、teacher logits）在 `/d/qwen38_27b_pr/shards_50k/`；
-- **QFN 循环 MTP 的运行脚本与结果**留在 `xiaotu-sglang-looped-mtp/tools/looped_mtp/`（按归档纪律未搬动），本目录只保留其引擎补丁 `code/qfn_looped_mtp/looped_mtp_engine.patch`；
+- **QFN 循环 MTP 的运行脚本与结果**（177 文件，6.6 MB）归档在 `code/qfn_looped_mtp/looped_mtp_archive/`（原 `tools/looped_mtp/`，逐文件 md5 校验后迁移），引擎补丁在 `code/qfn_looped_mtp/looped_mtp_engine.patch`；
 - 通用踩坑与纪律：`xiaotu-sglang-looped-mtp/dev-docs/MUSA_PERF_PITFALLS.md`、`USER_QA_LEDGER.md`、`IRON_RULES.md`（不复制，避免过期副本）。

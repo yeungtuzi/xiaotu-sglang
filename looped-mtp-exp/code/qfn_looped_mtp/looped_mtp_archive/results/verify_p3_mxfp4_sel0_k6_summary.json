@@ -1,0 +1,63 @@
+{
+  "stitch": {
+    "out_dir": "/d/looped_mtp_pool50k/ckpts/stitched_pool50k_hidden_mxfp4",
+    "skipped_stitch": true,
+    "total_gib": 1.42
+  },
+  "comparison": [
+    {
+      "bs1_gamma": 3.2768,
+      "bs1_tps": 63.74,
+      "bs1_graph_pct": 100.0,
+      "bs1_errs": 0,
+      "bs1_T_draft1": 2.84,
+      "bs1_T_tot": 48.98,
+      "name": "L0 (R=1 Baseline)"
+    },
+    {
+      "bs1_gamma": 3.2456,
+      "bs1_tps": 62.61,
+      "bs1_graph_pct": 100.0,
+      "bs1_errs": 0,
+      "bs8_gamma": 3.2025,
+      "bs8_tps": 152.74,
+      "bs8_graph_pct": 100.0,
+      "bs8_errs": 0,
+      "bs1_T_draft1": 2.945,
+      "bs1_T_tot": 49.42,
+      "bs8_T_draft1": 3.66,
+      "bs8_T_tot": 150.53,
+      "name": "L1 (R=2 Static 0.05)"
+    },
+    {
+      "bs1_gamma": 3.2508,
+      "bs1_tps": 61.41,
+      "bs1_graph_pct": 100.0,
+      "bs1_errs": 0,
+      "bs8_gamma": 3.1435,
+      "bs8_tps": 141.52,
+      "bs8_graph_pct": 100.0,
+      "bs8_errs": 0,
+      "bs1_T_draft1": 3.165,
+      "bs1_T_tot": 50.34,
+      "bs8_T_draft1": 4.75,
+      "bs8_T_tot": 154.12,
+      "name": "L5 (R=2 Static BF16)"
+    },
+    {
+      "bs1_gamma": 4.249,
+      "bs1_tps": 59.34,
+      "bs1_graph_pct": 100.0,
+      "bs1_errs": 0,
+      "bs8_gamma": 4.307,
+      "bs8_tps": 146.4,
+      "bs8_graph_pct": 100.0,
+      "bs8_errs": 0,
+      "bs1_T_draft1": 2.634,
+      "bs1_T_tot": 67.98,
+      "bs8_T_draft1": 3.462,
+      "bs8_T_tot": 193.46,
+      "name": "Phase2 Trained Stitched"
+    }
+  ]
+}

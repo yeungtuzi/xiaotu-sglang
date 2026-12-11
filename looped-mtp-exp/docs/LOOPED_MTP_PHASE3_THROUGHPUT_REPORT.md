@@ -25,13 +25,13 @@
 ## 2. 工程改造与图捕获一致性验证（关键排障记录）
 
 ### 2.1 MUSA-Graph 原生延迟控制实现
-- **修复 `DRAFT_EXTEND_V2` 漏判定**：在 `sgl-musa-0516` 中，`NEXTN` 经 `spec_info.py` 调度至 `EagleDraftWorker` / `EAGLEWorkerV2`，其 `draft_extend` 全图 runner（`EAGLEDraftExtendCudaGraphRunner`）运行于 `ForwardMode.DRAFT_EXTEND_V2`，而默认的 `ForwardMode.is_extend()` 不含该模式。我们在 [qwen4_exp.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/src/python/sglang/srt/models/qwen4_exp.py) 中显式构造 `_is_extend_like = _fm.is_extend() or _is_draft_extend_v2`，使 `--disable-loop-extend` 真正跳过 `draft_extend` 阶段的循环计算。
-- **新增 `--mtp-loop-active-steps`（图原生零控制流）**：在 `_MTPLoopConfig`、`_parse_mtp_active_steps` 与 [launch_tp2_exp.sh](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/launch_tp2_exp.sh)、[step3_stitch_and_verify.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/step3_stitch_and_verify.py) 中贯通步位索引配置（如 `0`、`0,1`、`1,2`、`all`、`none`），并在 `eagle_worker_v2.py` / `eagle_worker.py` 的 `draft_forward` 单步调用外通过 `try/finally` 设置和清除 `forward_batch.mtp_draft_step = i`。
+- **修复 `DRAFT_EXTEND_V2` 漏判定**：在 `sgl-musa-0516` 中，`NEXTN` 经 `spec_info.py` 调度至 `EagleDraftWorker` / `EAGLEWorkerV2`，其 `draft_extend` 全图 runner（`EAGLEDraftExtendCudaGraphRunner`）运行于 `ForwardMode.DRAFT_EXTEND_V2`，而默认的 `ForwardMode.is_extend()` 不含该模式。我们在 [qwen4_exp.py](https://github.com/yeungtuzi/xiaotu-sglang/blob/master/src/python/sglang/srt/models/qwen4_exp.py) 中显式构造 `_is_extend_like = _fm.is_extend() or _is_draft_extend_v2`，使 `--disable-loop-extend` 真正跳过 `draft_extend` 阶段的循环计算。
+- **新增 `--mtp-loop-active-steps`（图原生零控制流）**：在 `_MTPLoopConfig`、`_parse_mtp_active_steps` 与 [launch_tp2_exp.sh](../code/qfn_looped_mtp/looped_mtp_archive/launch_tp2_exp.sh)、[step3_stitch_and_verify.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/step3_stitch_and_verify.py) 中贯通步位索引配置（如 `0`、`0,1`、`1,2`、`all`、`none`），并在 `eagle_worker_v2.py` / `eagle_worker.py` 的 `draft_forward` 单步调用外通过 `try/finally` 设置和清除 `forward_batch.mtp_draft_step = i`。
 
 ### 2.2 `ForwardBatch.mtp_draft_step` 静默丢失修复与 `ar_calls` 强制审计
 - **隐蔽 Bug 拦截与定位**：首次带 `--mtp-loop-active-steps` 运行时，我们在服务日志 `[QFNMX_AR_CAPTURE_COUNT]` 中发现图捕获阶段的 AllReduce 调用数异常——全步 `K=6`（5 个 decode 步）固定为 `ar_calls = 25`（即 `5 × 5`，每步 5 次 AR，其中循环贡献 `+2` 次 AR），而不循环每步为 `3` 次 AR；然而 `sel(0,1)`、`sel(1,2)` 与 `sel(0)` 初次测得全为 `ar_calls = 15`（`5 × 3`，退化为 0 步循环），`K=3 sel(0)` 为 `6`（`2 × 3`）。
 - **根因**：图捕获期间 `EAGLEDraftCudaGraphRunner.capture_one_shape()` 经 `ModelRunner` 进入 `EagerRunner.load_batch()`，最终调用 `cuda_graph_buffer_registry.py:478` 中的 `extract_buffer()`——该函数使用 `dataclasses.replace(forward_batch_template, ...)` 重建 `ForwardBatch`，将所有未声明在 `@dataclass ForwardBatch` 中的动态属性（包括 `mtp_draft_step`）静默丢弃。
-- **修复与严格回归**：通过 [apply_phase3_sglang_patch.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/apply_phase3_sglang_patch.py) 在远端 `forward_batch_info.py` 的 `ForwardBatch` dataclass 中正式声明 `mtp_draft_step: Optional[int] = None`（同 `reuse_dsa_topk_indices` 契约），并在 [test_looped_mtp_unit.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/test_looped_mtp_unit.py) 中新增 `test_forward_batch_mtp_draft_step_replace` 回归校验及确定化 `MTPSelfQuery.down` 非零转向单测，本地与容器实测均输出 `ALL_TESTS_PASSED`。补丁上线后重跑全部选择性 Loop 实验，日志严格实测：
+- **修复与严格回归**：通过 [apply_phase3_sglang_patch.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/apply_phase3_sglang_patch.py) 在远端 `forward_batch_info.py` 的 `ForwardBatch` dataclass 中正式声明 `mtp_draft_step: Optional[int] = None`（同 `reuse_dsa_topk_indices` 契约），并在 [test_looped_mtp_unit.py](../code/qfn_looped_mtp/looped_mtp_archive/test_looped_mtp_unit.py) 中新增 `test_forward_batch_mtp_draft_step_replace` 回归校验及确定化 `MTPSelfQuery.down` 非零转向单测，本地与容器实测均输出 `ALL_TESTS_PASSED`。补丁上线后重跑全部选择性 Loop 实验，日志严格实测：
 
 | 实验配置 | `spec_steps` (`decode` 步数) | `loop_extend` | `active_steps` | 期望 `decode AR` | 实测 `decode AR` | 期望 `extend AR` | 实测 `extend AR` |
 |---|---|---|---|---:|---:|---:|---:|
@@ -46,7 +46,7 @@
 
 ## 3. 离线 `val_1k`（995 样本）选择性与动态早退审计
 
-通过 [eval_phase3_selective.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/eval_phase3_selective.py) 在 8×GPU 上离线重放 `val_1k` 995 条验证序列（结果见 [phase3_val1k_selective_audit.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/phase3_val1k_selective_audit.json)，注意离线位置索引 `k=0` 对应 `draft_extend`，`k=1..5` 分别对应 `draft_decode` 索引 `active_steps=0..4`）：
+通过 [eval_phase3_selective.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/eval_phase3_selective.py) 在 8×GPU 上离线重放 `val_1k` 995 条验证序列（结果见 [phase3_val1k_selective_audit.json](../code/qfn_looped_mtp/looped_mtp_archive/results/phase3_val1k_selective_audit.json)，注意离线位置索引 `k=0` 对应 `draft_extend`，`k=1..5` 分别对应 `draft_decode` 索引 `active_steps=0..4`）：
 
 | 策略名 | 类别 | `active_k` (`draft_step`) | `sim_gamma` | `acc[0..5]`（位置 0～5 命中率） | 单 token 触发率 (`BS=1`) | Batch 触发率 `BS=4` | Batch 触发率 `BS=8` |
 |---|---|---|---:|---|---:|---:|---:|
@@ -104,7 +104,7 @@
 ## 5. Part 2：量化 Looped MTP 探索（`MXFP4` & `FP8`，保持 `mix_mode="hidden"`）
 
 ### 5.1 权重同源性与拼接构造
-通过 [stitch_quantized_mtp.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/stitch_quantized_mtp.py) 将 `best_gamma_mtp.safetensors` 中 5 个训练得到的 BF16 Phase 2 参数（`mtp.mtp_self_query.{norm_weight,down.weight,up.weight}`、`mtp.mtp_halt_gate.proj.{weight,bias}`）分别拼接至原生量化 MTP 基础权重：
+通过 [stitch_quantized_mtp.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/stitch_quantized_mtp.py) 将 `best_gamma_mtp.safetensors` 中 5 个训练得到的 BF16 Phase 2 参数（`mtp.mtp_self_query.{norm_weight,down.weight,up.weight}`、`mtp.mtp_halt_gate.proj.{weight,bias}`）分别拼接至原生量化 MTP 基础权重：
 - **`stitched_pool50k_hidden_mxfp4`**：`3,106` 个张量（`3,072` 个 `uint8` `W4A8_MXFP4_FP8` MoE 专家权重+scale + `34` 个 BF16 权重），总体积 **`1.42 GiB`**。实测非专家张量与 BF16 版 `max_diff = 0.000000e+00`，SGLang 加载报告 `Mxfp4MoEMethod`、`0` 条参数缺失。
 - **`stitched_pool50k_hidden_fp8`**：`3,106` 个张量，总体积 **`2.519 GiB`**，在 `config.json` 的 `modules_to_not_convert` 中保留了 Phase 2 的 5 个 BF16 模块。
 
@@ -127,9 +127,9 @@
 2. **`MXFP4` 精度与步位敏感性差异（为何 `MXFP4` 下 `(0,1)` 优于 `(1,2)`）**：
    - 在高精度 BF16 下，`(1,2)` 略优于 `(0,1)`；但在 `MXFP4` 下，`(0,1)` 在 `BS=1/4/8` 全面反超 `(1,2)`（`BS=1` `4.3667` vs `4.2490`；`BS=8` `143.38` vs `141.26`）。原因在于 `W4A8_MXFP4_FP8` 具有轻微激活/权重低比特量化误差，把 `r=1` 精炼锚定在隐状态信噪比最高的第 `0,1` 草稿步可放大早期主干预测质量，避免在深步 `k=2,3` 叠加量化噪声。
 3. **稳定性边界 1 — `MXFP4 + K=6 + loop_extend=True`（必须禁用）**：
-   - 两次独立运行 `P3-2a` 均复现相同失效边界：`BS=1` 下 `gamma` 从 BF16 的 `4.2935` 掉至 **`4.0315`**（`chat/code/math = 3.483/3.898/4.683`）；`BS=8` 缩批尾部（第 1 轮 `step=742` 与复验 `step=829` 的 `bs=5` 处）稳定触发 `RuntimeError: MUSA error: an illegal memory access was encountered`（见复验日志 [verify_p3_mxfp4_full_k6_retry.log](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_p3_mxfp4_full_k6_retry.log) 与 [verify_p3_mxfp4_full_k6_partial_e2e.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_p3_mxfp4_full_k6_partial_e2e.json)）。开启 `--disable-loop-extend`（`loop_extend=False`）后，不仅完全杜绝 `illegal memory access`，且所有 6 组 `MXFP4` 实验 `BS=1/4/8` 全部 `graph_pct=100.0%`、`err=0`、`ruler.py=0.0`。
+   - 两次独立运行 `P3-2a` 均复现相同失效边界：`BS=1` 下 `gamma` 从 BF16 的 `4.2935` 掉至 **`4.0315`**（`chat/code/math = 3.483/3.898/4.683`）；`BS=8` 缩批尾部（第 1 轮 `step=742` 与复验 `step=829` 的 `bs=5` 处）稳定触发 `RuntimeError: MUSA error: an illegal memory access was encountered`（见复验日志 [verify_p3_mxfp4_full_k6_retry.log](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_p3_mxfp4_full_k6_retry.log) 与 [verify_p3_mxfp4_full_k6_partial_e2e.json](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_p3_mxfp4_full_k6_partial_e2e.json)）。开启 `--disable-loop-extend`（`loop_extend=False`）后，不仅完全杜绝 `illegal memory access`，且所有 6 组 `MXFP4` 实验 `BS=1/4/8` 全部 `graph_pct=100.0%`、`err=0`、`ruler.py=0.0`。
 4. **稳定性边界 2 — `FP8` 草稿头 TP=2 维度不可整除（`P3-2e`）**：
-   - 见 [verify_p3_fp8_best_k6.log](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_p3_fp8_best_k6.log#L720-L840)：TP=2 切分后草稿层 MoE 每卡中间维 `640 / 2 = 320`，触发 `Fp8MoEMethod.create_weights` 的 `ValueError: The output_size of gate's and up's weight = 320 is not divisible by weight quantization block_n = 128.`。因此 TP=2 部署无法使用标准 `128×128` 分块 `FP8` 草稿头。
+   - 见 [verify_p3_fp8_best_k6.log](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_p3_fp8_best_k6.log#L720-L840)：TP=2 切分后草稿层 MoE 每卡中间维 `640 / 2 = 320`，触发 `Fp8MoEMethod.create_weights` 的 `ValueError: The output_size of gate's and up's weight = 320 is not divisible by weight quantization block_n = 128.`。因此 TP=2 部署无法使用标准 `128×128` 分块 `FP8` 草稿头。
 5. **高精度回退策略**：
    - 对精度零容忍或长思考极深草稿步的 BF16 场景，可保留 **`stitched_pool50k_hidden`（BF16）+ `--disable-loop-extend` + `--mtp-loop-active-steps 1,2`（`K=6`, `P3-1e`）** 或 **`--mtp-loop-active-steps 0`（`K=3`, `P3-1c`）** 作为高稳态回退方案（权重已独立保留于 `/d/looped_mtp_pool50k/ckpts/stitched_pool50k_hidden`）。
 
@@ -148,19 +148,19 @@
 
 ## 7. 关键交付产物索引
 
-- 报告文档：[LOOPED_MTP_PHASE3_THROUGHPUT_REPORT.md](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/LOOPED_MTP_PHASE3_THROUGHPUT_REPORT.md)
+- 报告文档：[LOOPED_MTP_PHASE3_THROUGHPUT_REPORT.md](LOOPED_MTP_PHASE3_THROUGHPUT_REPORT.md)
 - 模型与部署补丁：
-  - [qwen4_exp.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/src/python/sglang/srt/models/qwen4_exp.py)
-  - [apply_phase3_sglang_patch.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/apply_phase3_sglang_patch.py)
-  - [patch_looped_mtp.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/patch_looped_mtp.py)
-  - [launch_tp2_exp.sh](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/launch_tp2_exp.sh)
-  - [step3_stitch_and_verify.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/step3_stitch_and_verify.py)
-  - [stitch_quantized_mtp.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/stitch_quantized_mtp.py)
+  - [qwen4_exp.py](https://github.com/yeungtuzi/xiaotu-sglang/blob/master/src/python/sglang/srt/models/qwen4_exp.py)
+  - [apply_phase3_sglang_patch.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/apply_phase3_sglang_patch.py)
+  - [patch_looped_mtp.py](../code/qfn_looped_mtp/looped_mtp_archive/patch_looped_mtp.py)
+  - [launch_tp2_exp.sh](../code/qfn_looped_mtp/looped_mtp_archive/launch_tp2_exp.sh)
+  - [step3_stitch_and_verify.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/step3_stitch_and_verify.py)
+  - [stitch_quantized_mtp.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/stitch_quantized_mtp.py)
 - 离线审计与单元测试：
-  - [eval_phase3_selective.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/eval_phase3_selective.py)
-  - [phase3_val1k_selective_audit.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/phase3_val1k_selective_audit.json)
-  - [test_looped_mtp_unit.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/test_looped_mtp_unit.py)
+  - [eval_phase3_selective.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/eval_phase3_selective.py)
+  - [phase3_val1k_selective_audit.json](../code/qfn_looped_mtp/looped_mtp_archive/results/phase3_val1k_selective_audit.json)
+  - [test_looped_mtp_unit.py](../code/qfn_looped_mtp/looped_mtp_archive/test_looped_mtp_unit.py)
 - TP=2 实测验证结果（`tools/looped_mtp/results/`）：
   - BF16 组：`verify_p3_bf16_{noext_k3,sel0_k3,noext_k6,sel01_k6,sel12_k6}_{e2e,prof,summary}.json`
-  - MXFP4 组：`verify_p3_mxfp4_{noext_k6,sel01_k6,sel12_k6,sel0_k6,sel0_k3,noext_k3}_{e2e,prof,summary}.json`、`verify_p3_mxfp4_full_k6_partial_e2e.json`、[verify_p3_mxfp4_full_k6_retry.log](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_p3_mxfp4_full_k6_retry.log)
-  - FP8 边界日志：[verify_p3_fp8_best_k6.log](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_p3_fp8_best_k6.log)
+  - MXFP4 组：`verify_p3_mxfp4_{noext_k6,sel01_k6,sel12_k6,sel0_k6,sel0_k3,noext_k3}_{e2e,prof,summary}.json`、`verify_p3_mxfp4_full_k6_partial_e2e.json`、[verify_p3_mxfp4_full_k6_retry.log](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_p3_mxfp4_full_k6_retry.log)
+  - FP8 边界日志：[verify_p3_fp8_best_k6.log](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_p3_fp8_best_k6.log)

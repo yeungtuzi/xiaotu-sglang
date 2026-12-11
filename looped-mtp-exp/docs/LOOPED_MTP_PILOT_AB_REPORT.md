@@ -1,9 +1,9 @@
 # Qwen-Flash-Next Phase 2 Looped MTP Pilot A/B/C 实验报告与 50K 全量接入方案
 
-- **Git 分支 / Worktree**：`feat/looped-mtp`（[xiaotu-sglang-looped-mtp](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp)）
+- **Git 分支 / Worktree**：`feat/looped-mtp`（[xiaotu-sglang-looped-mtp](https://github.com/yeungtuzi/xiaotu-sglang)）
 - **硬件与后端**：`8 × MTT S5000 80GB`（MUSA 5.2.0 + MCCL 2.4.0，容器 `qfn-looped-mtp`，服务端推理路径 `/home/<remote-user>/s5000/sgl-musa-0516/python/sglang`）
 - **模型配置**：主干 `/data/models/Qwen/Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`；纯 BF16 MTP 基础权重 `/h/looped_mtp/qfn_mtp_bf16`；Phase 2 模块为 `R=2, loop_mode=full, Self-Query(rank=640), Stick-Breaking Halt Gate (b_init=+1.0)`（新增 `3,281,921` 可训练参数）
-- **前序报告**：[LOOPED_MTP_PHASE2_DISTILL_REPORT.md](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/LOOPED_MTP_PHASE2_DISTILL_REPORT.md)
+- **前序报告**：[LOOPED_MTP_PHASE2_DISTILL_REPORT.md](LOOPED_MTP_PHASE2_DISTILL_REPORT.md)
 
 ---
 
@@ -27,9 +27,9 @@
 
 | 增量要求 | 实现位置 | 验证证据 | 状态 |
 |---|---|---|---|
-| **1. 严格 On-Policy 自生成与 Prompt Masking** | [step1_extract_teacher.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/step1_extract_teacher.py)、[step2_train_looped_mtp_ddp.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/step2_train_looped_mtp_ddp.py#L505-L545) | Prompt-only `.jsonl` 现场自生成回复；`sup_start = max(0, prompt_len - 2)` 仅对助手首 token 之后计算多步 KL，前置上下文仅 prefill 无梯度 | ✅ |
-| **2. 推理期 `hidden (1×)` vs `probs (2×)` 对比与默认设定** | [qwen4_exp_mtp.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/src/python/sglang/srt/models/qwen4_exp_mtp.py)、[test_distill_unit.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/test_distill_unit.py) | 真实 TP=2 SGLang 对比确认多 1 次 LM Head 增加 `+0.65~0.93 ms/step`；按 bandwidth 敏感原则**生产低延时默认推荐 `hidden`（1× LM Head）**，同时保留 `probs` 供高算力盈余/数学推理分支对比 | ✅ |
-| **3. 数据源加权、按 Epoch 验证与自动最佳保存/早停** | [step2_train_looped_mtp_ddp.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/step2_train_looped_mtp_ddp.py#L1031-L1291) | `--source-weights dsh_real=2.0`、`--eval-every-epochs 0.5`、`best_mtp.safetensors` + `best_gamma_mtp.safetensors` 双保存 + DDP 广播 `--early-stop-patience 3` + 单元测试 `DISTILL_UNIT_TESTS_PASSED` | ✅ |
+| **1. 严格 On-Policy 自生成与 Prompt Masking** | [step1_extract_teacher.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/step1_extract_teacher.py)、[step2_train_looped_mtp_ddp.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/step2_train_looped_mtp_ddp.py#L505-L545) | Prompt-only `.jsonl` 现场自生成回复；`sup_start = max(0, prompt_len - 2)` 仅对助手首 token 之后计算多步 KL，前置上下文仅 prefill 无梯度 | ✅ |
+| **2. 推理期 `hidden (1×)` vs `probs (2×)` 对比与默认设定** | [qwen4_exp_mtp.py](https://github.com/yeungtuzi/xiaotu-sglang/blob/master/src/python/sglang/srt/models/qwen4_exp_mtp.py)、[test_distill_unit.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/test_distill_unit.py) | 真实 TP=2 SGLang 对比确认多 1 次 LM Head 增加 `+0.65~0.93 ms/step`；按 bandwidth 敏感原则**生产低延时默认推荐 `hidden`（1× LM Head）**，同时保留 `probs` 供高算力盈余/数学推理分支对比 | ✅ |
+| **3. 数据源加权、按 Epoch 验证与自动最佳保存/早停** | [step2_train_looped_mtp_ddp.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/step2_train_looped_mtp_ddp.py#L1031-L1291) | `--source-weights dsh_real=2.0`、`--eval-every-epochs 0.5`、`best_mtp.safetensors` + `best_gamma_mtp.safetensors` 双保存 + DDP 广播 `--early-stop-patience 3` + 单元测试 `DISTILL_UNIT_TESTS_PASSED` | ✅ |
 
 ---
 
@@ -61,7 +61,7 @@
 | **`Pilot-C2b`** *(Winner)* | `Pilot-C1` 热启动 + **`--freeze-base`**, FP32 AdamW, $\beta=0.02$, `dsh_real=2.0` | `90` (`0` 起点为 `2.9167`) | **`21.47 GB`** / `6.06s` | **`23.5083`** | **`2.9021`** *(零遗忘)* | **`2.7880`** | **`2.9150`** (**+0.0291**) | **`0.8196`** `/ .6774 / .5638 / .4726 / .3998 / .3399` | **`+1,791`** (3.49% / 2.62%) | `[0.4548, 0.5452]` | **`0.5461 > 0.5444`** |
 | **`Pilot-C3`** (`hidden` 对照) | `full + hidden`, **`--freeze-base`**, FP32 AdamW, $\beta=0.02$, `aux=0.25`, `dsh_real=2.0` | `90` | **`20.63 GB`** / `5.72s` | `23.8544` | **`2.8979`** *(零遗忘)* | `2.7735` | **`2.8998`** (**+0.0139**) | `0.8176 / .6751 / .5602 / .4685 / .3947 / .3327` | `-261` (`k=1` 净救 `+204`) | `[0.4098, 0.5902]` | `0.5677 vs 0.6090` |
 
-> 来源文件：[pilot_a](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/pilot_a_full_probs_k6_metrics.jsonl)、[pilot_b](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/pilot_b_dense_hidden_k6_metrics.jsonl)、[pilot_c1](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/pilot_c1_freeze_base_metrics.jsonl)、[pilot_c2](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/pilot_c2_fp32_dense_base_metrics.jsonl)、[pilot_c2b](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/pilot_c2b_freeze_base_b002_metrics.jsonl)、[pilot_c3](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/pilot_c3_full_hidden_metrics.jsonl)。注：`Pilot-C2b` Top-2 联合命中率达 `[0.9004, 0.7580, 0.6350, 0.5340, 0.4536, 0.3870]`。
+> 来源文件：[pilot_a](../code/qfn_looped_mtp/looped_mtp_archive/results/pilot_a_full_probs_k6_metrics.jsonl)、[pilot_b](../code/qfn_looped_mtp/looped_mtp_archive/results/pilot_b_dense_hidden_k6_metrics.jsonl)、[pilot_c1](../code/qfn_looped_mtp/looped_mtp_archive/results/pilot_c1_freeze_base_metrics.jsonl)、[pilot_c2](../code/qfn_looped_mtp/looped_mtp_archive/results/pilot_c2_fp32_dense_base_metrics.jsonl)、[pilot_c2b](../code/qfn_looped_mtp/looped_mtp_archive/results/pilot_c2b_freeze_base_b002_metrics.jsonl)、[pilot_c3](../code/qfn_looped_mtp/looped_mtp_archive/results/pilot_c3_full_hidden_metrics.jsonl)。注：`Pilot-C2b` Top-2 联合命中率达 `[0.9004, 0.7580, 0.6350, 0.5340, 0.4536, 0.3870]`。
 
 ---
 
@@ -85,7 +85,7 @@
 
 ## 5. 真实 MTT S5000 TP=2 SGLang 端到端对比（$K=3$ 与 $K=6$）
 
-全部实验均在 `MTT S5000 GPUs 0–1 (TP=2)` 上运行 [prompts_p1.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/prompts_p1.json)（`temp=0.0, max_new_tokens=256`），先经 [ruler.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/step3_stitch_and_verify.py) 三项数值一致性检查再测Clean E2E 与 `QFNMX_MTP_TIMER=1` 分阶段剖析：
+全部实验均在 `MTT S5000 GPUs 0–1 (TP=2)` 上运行 [prompts_p1.json](../code/qfn_looped_mtp/looped_mtp_archive/prompts_p1.json)（`temp=0.0, max_new_tokens=256`），先经 [ruler.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/step3_stitch_and_verify.py) 三项数值一致性检查再测Clean E2E 与 `QFNMX_MTP_TIMER=1` 分阶段剖析：
 
 ### 5.1 关键校验项全通过清单
 
@@ -98,15 +98,15 @@
 
 | 配置 | 数据文件 | BS | $\gamma$ | Accept Rate | Agg Decode (`tok/s`) | $T_{\text{draft,1}}$ (`ms`) | $T_{\text{verify}}$ (`ms`) | $T_{\text{tot}}$ (`ms`) | `BS=1` 分项 (`chat / code / math`) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|
-| Native `L0` (`R=1`) | [res_loop_k3_r1.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/res_loop_k3_r1.json) | 1 | 3.2768 | 0.7600 | 63.74 | 2.840 | 38.140 | 48.980 | 3.030 / 3.213 / 3.539 |
-| Static `L5` BF16 (`dense, g=0.05`) | [res_loop_k3_r2_dense_bf16mtp.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/res_loop_k3_r2_dense_bf16mtp.json) | 1 | 3.2508 | 0.7487 | 61.41 | 3.165 | 38.145 | 50.340 | 2.960 / 3.187 / 3.556 |
+| Native `L0` (`R=1`) | [res_loop_k3_r1.json](../code/qfn_looped_mtp/looped_mtp_archive/results/res_loop_k3_r1.json) | 1 | 3.2768 | 0.7600 | 63.74 | 2.840 | 38.140 | 48.980 | 3.030 / 3.213 / 3.539 |
+| Static `L5` BF16 (`dense, g=0.05`) | [res_loop_k3_r2_dense_bf16mtp.json](../code/qfn_looped_mtp/looped_mtp_archive/results/res_loop_k3_r2_dense_bf16mtp.json) | 1 | 3.2508 | 0.7487 | 61.41 | 3.165 | 38.145 | 50.340 | 2.960 / 3.187 / 3.556 |
 | 同上 (`BS=8`) | 同上 | 8 | 3.1435 | 0.7153 | 141.52 | 4.750 | 134.460 | 154.120 | — |
-| Untrained `L5-SB-probs`* | [l5_sb_probs_e2e.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/l5_sb_probs_e2e.json) | 1 | 2.9854 | 0.6618 | 52.59 | 4.090 | 37.925 | 52.950 | 2.768 / 2.909 / 3.241 |
+| Untrained `L5-SB-probs`* | [l5_sb_probs_e2e.json](../code/qfn_looped_mtp/looped_mtp_archive/results/l5_sb_probs_e2e.json) | 1 | 2.9854 | 0.6618 | 52.59 | 4.090 | 37.925 | 52.950 | 2.768 / 2.909 / 3.241 |
 | Untrained `L5-SB-probs`* (`BS=8`) | 同上 | 8 | 3.0051 | 0.6694 | 129.53 | 5.880 | 134.640 | 157.760 | — |
-| **Trained `Pilot-C2b (probs)`** | [verify_pilot_probs_winner_k3_e2e.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pilot_probs_winner_k3_e2e.json) / [prof](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pilot_probs_winner_k3_prof.json) | 1 | **3.1801** | 0.7298 | 54.15 | 4.770 | 37.790 | 55.210 | 2.829 / 3.161 / 3.491 |
+| **Trained `Pilot-C2b (probs)`** | [verify_pilot_probs_winner_k3_e2e.json](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pilot_probs_winner_k3_e2e.json) / [prof](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pilot_probs_winner_k3_prof.json) | 1 | **3.1801** | 0.7298 | 54.15 | 4.770 | 37.790 | 55.210 | 2.829 / 3.161 / 3.491 |
 | **Trained `Pilot-C2b (probs)`** | 同上 | 4 | **3.1950** | 0.7348 | 88.66 | 6.380 | 107.290 | 132.760 | — |
 | **Trained `Pilot-C2b (probs)`** | 同上 | 8 | **3.1532** | 0.7180 | 136.88 | 7.705 | 133.830 | 164.600 | — |
-| **Trained `Pilot-C3 (hidden)`** | [verify_pilot_c3_hidden_k3_e2e.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pilot_c3_hidden_k3_e2e.json) / [prof](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pilot_c3_hidden_k3_prof.json) | 1 | 3.1459 | 0.7168 | **55.76** | **4.125** | 38.325 | **54.035** | 2.798 / 3.161 / 3.413 |
+| **Trained `Pilot-C3 (hidden)`** | [verify_pilot_c3_hidden_k3_e2e.json](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pilot_c3_hidden_k3_e2e.json) / [prof](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pilot_c3_hidden_k3_prof.json) | 1 | 3.1459 | 0.7168 | **55.76** | **4.125** | 38.325 | **54.035** | 2.798 / 3.161 / 3.413 |
 | **Trained `Pilot-C3 (hidden)`** | 同上 | 4 | 3.1363 | 0.7131 | **88.79** | **5.490** | 107.100 | **129.240** | — |
 | **Trained `Pilot-C3 (hidden)`** | 同上 | 8 | 3.1435 | 0.7168 | **138.93** | **6.800** | 133.975 | **160.775** | — |
 
@@ -114,16 +114,16 @@
 
 | 配置 | 数据文件 | BS | $\gamma$ | Accept Rate | Agg Decode (`tok/s`) | $T_{\text{draft,1}}$ (`ms`) | $T_{\text{verify}}$ (`ms`) | $T_{\text{tot}}$ (`ms`) | `BS=1` 分项 (`chat / code / math`) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|
-| Native MXFP4 (`R=1`) | [res_k6_fixed_t0.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/res_k6_fixed_t0.json) / [prof](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/res_k6_prof.json) | 1 | 4.3482 | 0.5640 | 65.55 | 2.475 | 48.810 | 66.875 | 3.821 / 4.315 / 4.830 |
+| Native MXFP4 (`R=1`) | [res_k6_fixed_t0.json](../code/qfn_looped_mtp/looped_mtp_archive/results/res_k6_fixed_t0.json) / [prof](../code/qfn_looped_mtp/looped_mtp_archive/results/res_k6_prof.json) | 1 | 4.3482 | 0.5640 | 65.55 | 2.475 | 48.810 | 66.875 | 3.821 / 4.315 / 4.830 |
 | 同上 | 同上 | 4 | 4.3948 | 0.5687 | 100.44 | 2.892 | 125.730 | 149.660 | — |
 | 同上 | 同上 | 8 | 4.3070 | 0.5540 | 149.95 | 3.188 | 165.430 | 191.260 | — |
-| Native BF16 MTP (`R=1`) | [res_k6_bf16mtp.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/res_k6_bf16mtp.json) / [prof](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/res_k6_bf16mtp_prof.json) | 1 | 4.2667 | 0.5472 | 60.98 | 2.793 | 48.945 | 69.310 | 3.580 / 4.291 / 4.861 |
+| Native BF16 MTP (`R=1`) | [res_k6_bf16mtp.json](../code/qfn_looped_mtp/looped_mtp_archive/results/res_k6_bf16mtp.json) / [prof](../code/qfn_looped_mtp/looped_mtp_archive/results/res_k6_bf16mtp_prof.json) | 1 | 4.2667 | 0.5472 | 60.98 | 2.793 | 48.945 | 69.310 | 3.580 / 4.291 / 4.861 |
 | 同上 | 同上 | 4 | 4.3761 | 0.5677 | 99.91 | 3.650 | 127.750 | 155.990 | — |
 | 同上 | 同上 | 8 | 4.2890 | 0.5510 | 144.27 | 4.384 | 166.430 | 199.340 | — |
-| **Trained `Pilot-C2b (probs)`** | [verify_pilot_probs_winner_k6_e2e.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pilot_probs_winner_k6_e2e.json) / [prof](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pilot_probs_winner_k6_prof.json) | 1 | **4.2578** | **0.5478** | 50.95 | 4.538 | 49.260 | 81.010 | 3.436 / 4.174 / **`5.189`** *(**+0.328** vs Native BF16)* |
+| **Trained `Pilot-C2b (probs)`** | [verify_pilot_probs_winner_k6_e2e.json](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pilot_probs_winner_k6_e2e.json) / [prof](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pilot_probs_winner_k6_prof.json) | 1 | **4.2578** | **0.5478** | 50.95 | 4.538 | 49.260 | 81.010 | 3.436 / 4.174 / **`5.189`** *(**+0.328** vs Native BF16)* |
 | **Trained `Pilot-C2b (probs)`** | 同上 | 4 | **4.1042** | 0.5184 | 80.10 | 5.986 | 128.370 | 172.390 | — |
 | **Trained `Pilot-C2b (probs)`** | 同上 | 8 | **4.1881** | 0.5351 | 127.05 | 7.202 | 166.700 | 220.090 | — |
-| **Trained `Pilot-C3 (hidden)`** | [verify_pilot_c3_hidden_k6_e2e.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pilot_c3_hidden_k6_e2e.json) / [prof](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pilot_c3_hidden_k6_prof.json) | 1 | 4.0797 | 0.5179 | **52.28** | **3.720** | 49.040 | **75.800** | 3.436 / 4.021 / 4.741 |
+| **Trained `Pilot-C3 (hidden)`** | [verify_pilot_c3_hidden_k6_e2e.json](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pilot_c3_hidden_k6_e2e.json) / [prof](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pilot_c3_hidden_k6_prof.json) | 1 | 4.0797 | 0.5179 | **52.28** | **3.720** | 49.040 | **75.800** | 3.436 / 4.021 / 4.741 |
 | **Trained `Pilot-C3 (hidden)`** | 同上 | 4 | 4.0000 | 0.5036 | **82.86** | **5.101** | 129.175 | **167.560** | — |
 | **Trained `Pilot-C3 (hidden)`** | 同上 | 8 | 4.1416 | 0.5275 | **128.94** | **6.272** | 166.280 | **213.000** | — |
 
@@ -142,7 +142,7 @@
 
 - **格式与长度模板实测**（`qfn-looped-mtp` 容器内对 `pool/final/{train,val}.jsonl` 全量 `1,785` 条含 `tools` 样本 + `400` 条无工具样本实际执行 `_apply_template_prompt`）：
   - `CHECKED=2185 OK=2185 ERR=0 TOOLS_OK=1785 TOOLS_RENDERED=1785 MAX_REAL_TOKS=1771`（`+256` 生成上限恰好在 `max_seq_len=2048` 之内）。
-- **代码更新**：[step1_extract_teacher.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/step1_extract_teacher.py) 已补充保留 `domain` 与 `variant` 元数据并同步至 `musa`。
+- **代码更新**：[step1_extract_teacher.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/step1_extract_teacher.py) 已补充保留 `domain` 与 `variant` 元数据并同步至 `musa`。
 - **分层快速验证集 `val_1k.jsonl`**：已于 `musa:/home/<remote-user>/s5000/looped_mtp/data_pool50k/val_1k.jsonl` 生成 **`1,000`** 条分层验证集——**100% 保留全部 `26 real_dsh + 1 agy_real`**，对其余 `973 external` 按 `(category, domain, variant)` 等比例抽样（`code=190, math=208, multiturn=149, reasoning=317, tools=136`；`ai_infra=81, linux_porting=10, general_eng=909`；`long=320, short=680`）。
 
 ### 6.2 存储预算与环境准备（关键前置动作）

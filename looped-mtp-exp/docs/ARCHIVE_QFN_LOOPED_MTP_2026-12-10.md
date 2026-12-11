@@ -35,12 +35,12 @@
 
 | 配置 | 来源 JSON | `gamma` | Accept Rate | Decode (`tok/s`) | E2E (`tok/s`) | W/T/L vs Native | Real / Ext `gamma` | Graph% / Err |
 | --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- |
-| Native Atomic (ref) | [val64_native_val64s_atomic.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/val64_native_val64s_atomic.json) | 3.9625 | 0.4980 | 58.83 | 54.74 | — | 3.2057 / 4.2453 | 100.0% / 0 |
-| Native Stream | [val64_native_val64s.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/val64_native_val64s.json) | 3.9625 | 0.4980 | 58.84 | 54.75 | 0W/32T/0L | 3.2057 / 4.2453 | 100.0% / 0 |
-| `5K-A-v2` R=1 Stream | [val64_p4_5k_val64s.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/val64_p4_5k_val64s.json) | 4.0549 | 0.5110 | 60.12 | 55.88 | 17W/4T/11L | 3.2341 / 4.3661 | 100.0% / 0 |
-| **Stage A 50K R=1 (Atomic)** | [val64_p4_50k_r1_val64s_atomic.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/val64_p4_50k_r1_val64s_atomic.json) | **4.1397** | **0.5273** | **61.19** | **56.70** | 20W/2T/10L | **3.4595** / 4.3839 | 100.0% / 0 |
-| **Stage A 50K R=1 (Stream)** | [val64_p4_50k_val64s.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/val64_p4_50k_val64s.json) | **4.1397** | **0.5273** | **61.40** | **56.95** | 20W/2T/10L | **3.4595** / 4.3839 | 100.0% / 0 |
-| Stage B 50K R=2 `dHFFN8192` | [val64_p4_50k_r2_val64s_bs1.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/val64_p4_50k_r2_val64s_bs1.json) | 4.1303 | 0.5249 | 59.82 | 55.51 | 21W/4T/7L | 3.3247 / **4.4348** | 100.0% / 0 |
+| Native Atomic (ref) | [val64_native_val64s_atomic.json](../code/qfn_looped_mtp/looped_mtp_archive/results/val64_native_val64s_atomic.json) | 3.9625 | 0.4980 | 58.83 | 54.74 | — | 3.2057 / 4.2453 | 100.0% / 0 |
+| Native Stream | [val64_native_val64s.json](../code/qfn_looped_mtp/looped_mtp_archive/results/val64_native_val64s.json) | 3.9625 | 0.4980 | 58.84 | 54.75 | 0W/32T/0L | 3.2057 / 4.2453 | 100.0% / 0 |
+| `5K-A-v2` R=1 Stream | [val64_p4_5k_val64s.json](../code/qfn_looped_mtp/looped_mtp_archive/results/val64_p4_5k_val64s.json) | 4.0549 | 0.5110 | 60.12 | 55.88 | 17W/4T/11L | 3.2341 / 4.3661 | 100.0% / 0 |
+| **Stage A 50K R=1 (Atomic)** | [val64_p4_50k_r1_val64s_atomic.json](../code/qfn_looped_mtp/looped_mtp_archive/results/val64_p4_50k_r1_val64s_atomic.json) | **4.1397** | **0.5273** | **61.19** | **56.70** | 20W/2T/10L | **3.4595** / 4.3839 | 100.0% / 0 |
+| **Stage A 50K R=1 (Stream)** | [val64_p4_50k_val64s.json](../code/qfn_looped_mtp/looped_mtp_archive/results/val64_p4_50k_val64s.json) | **4.1397** | **0.5273** | **61.40** | **56.95** | 20W/2T/10L | **3.4595** / 4.3839 | 100.0% / 0 |
+| Stage B 50K R=2 `dHFFN8192` | [val64_p4_50k_r2_val64s_bs1.json](../code/qfn_looped_mtp/looped_mtp_archive/results/val64_p4_50k_r2_val64s_bs1.json) | 4.1303 | 0.5249 | 59.82 | 55.51 | 21W/4T/7L | 3.3247 / **4.4348** | 100.0% / 0 |
 
 - `BS=1` 分类 `gamma`：Stage B 在 `code` 达 **4.5659**（对比 Stage A `4.2993` 提升 `+0.2666`），但被 `multiturn`（`3.6184 vs 3.7509`）和 `reasoning`（`3.3247 vs 3.4595`）拉平。
 
@@ -48,11 +48,11 @@
 
 | 配置 | 来源 JSON | `gamma` | Accept Rate | Decode (`tok/s`) | E2E (`tok/s`) | W/T/L vs Native | Real / Ext `gamma` | Graph% / Err |
 | --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- |
-| Native Atomic (ref) | [val64_native_val64s_atomic.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/val64_native_val64s_atomic.json) | 4.2428 | 0.5444 | 139.07 | 139.62 | — | 3.3779 / 4.4521 | 100.0% / 0 |
-| **Stage A 50K R=1 (`dcg`)** | [val64_p4_50k_r1_val64s_bs8_dcg.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/val64_p4_50k_r1_val64s_bs8_dcg.json) | **4.3613** | **0.5648** | **140.63** | **141.19** | **39W/4T/21L** | **3.4549** / **4.5741** | 100.0% / 0 |
-| Stage B 50K R=2 (`dcg`) | [val64_p4_50k_r2_val64s_bs8_dcg.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/val64_p4_50k_r2_val64s_bs8_dcg.json) | 4.3110 | 0.5555 | 138.02 | 138.57 | 34W/2T/28L | 3.3324 / 4.5475 | 100.0% / 0 |
-| *(参考)* Native Stream | [val64_native_val64s.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/val64_native_val64s.json) | 4.2218 | 0.5406 | 141.13 | 135.14 | 29W/5T/30L | 3.2199 / 4.4758 | 100.0% / 0 |
-| *(参考)* `5K-A-v2` Stream | [val64_p4_5k_val64s.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/val64_p4_5k_val64s.json) | 4.2485 | 0.5459 | 143.62 | 137.41 | 29W/10T/25L | 3.3854 / 4.4591 | 100.0% / 0 |
+| Native Atomic (ref) | [val64_native_val64s_atomic.json](../code/qfn_looped_mtp/looped_mtp_archive/results/val64_native_val64s_atomic.json) | 4.2428 | 0.5444 | 139.07 | 139.62 | — | 3.3779 / 4.4521 | 100.0% / 0 |
+| **Stage A 50K R=1 (`dcg`)** | [val64_p4_50k_r1_val64s_bs8_dcg.json](../code/qfn_looped_mtp/looped_mtp_archive/results/val64_p4_50k_r1_val64s_bs8_dcg.json) | **4.3613** | **0.5648** | **140.63** | **141.19** | **39W/4T/21L** | **3.4549** / **4.5741** | 100.0% / 0 |
+| Stage B 50K R=2 (`dcg`) | [val64_p4_50k_r2_val64s_bs8_dcg.json](../code/qfn_looped_mtp/looped_mtp_archive/results/val64_p4_50k_r2_val64s_bs8_dcg.json) | 4.3110 | 0.5555 | 138.02 | 138.57 | 34W/2T/28L | 3.3324 / 4.5475 | 100.0% / 0 |
+| *(参考)* Native Stream | [val64_native_val64s.json](../code/qfn_looped_mtp/looped_mtp_archive/results/val64_native_val64s.json) | 4.2218 | 0.5406 | 141.13 | 135.14 | 29W/5T/30L | 3.2199 / 4.4758 | 100.0% / 0 |
+| *(参考)* `5K-A-v2` Stream | [val64_p4_5k_val64s.json](../code/qfn_looped_mtp/looped_mtp_archive/results/val64_p4_5k_val64s.json) | 4.2485 | 0.5459 | 143.62 | 137.41 | 29W/10T/25L | 3.3854 / 4.4591 | 100.0% / 0 |
 
 ### 2.3 `prompts_p1.json` 烟雾集对照（`N=8`, `K=6`）
 
@@ -80,9 +80,9 @@
 3. **50K On-Policy 高纯度 Prompt 池**：`musa:~/lvllm/mtp_distill_prep/pool/final/`（44,055 train + 5,945 val），可直接复用于下一阶段 **`Qwen/Qwen3.8-27B-FP8`（原生 FP8 Dense 27B）+ Parallel Reconsideration 树形投机** 项目。
 4. **SGLang/MUSA 多波 `BS=8` 偶发运行时故障现场记录**：定位为 `draft()` MUSA Graph 回放后触发 `muDNN Concat::Run err 700`（Native 基线亦 2/2 复现，与蒸馏权重及 Looped 补丁无关）。
 5. **同期过程报告索引**：
-   - [LOOPED_MTP_PHASE1_BASELINE.md](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/LOOPED_MTP_PHASE1_BASELINE.md)
-   - [LOOPED_MTP_TRAINING_FREE_ACCEPT_LEN_REPORT.md](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/LOOPED_MTP_TRAINING_FREE_ACCEPT_LEN_REPORT.md)
-   - [LOOPED_MTP_PHASE2_DISTILL_REPORT.md](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/LOOPED_MTP_PHASE2_DISTILL_REPORT.md)
-   - [LOOPED_MTP_PILOT_AB_REPORT.md](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/LOOPED_MTP_PILOT_AB_REPORT.md)
-   - [LOOPED_MTP_50K_DISTILL_REPORT.md](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/LOOPED_MTP_50K_DISTILL_REPORT.md)
-   - [LOOPED_MTP_PHASE3_THROUGHPUT_REPORT.md](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/LOOPED_MTP_PHASE3_THROUGHPUT_REPORT.md)
+   - [LOOPED_MTP_PHASE1_BASELINE.md](LOOPED_MTP_PHASE1_BASELINE.md)
+   - [LOOPED_MTP_TRAINING_FREE_ACCEPT_LEN_REPORT.md](LOOPED_MTP_TRAINING_FREE_ACCEPT_LEN_REPORT.md)
+   - [LOOPED_MTP_PHASE2_DISTILL_REPORT.md](LOOPED_MTP_PHASE2_DISTILL_REPORT.md)
+   - [LOOPED_MTP_PILOT_AB_REPORT.md](LOOPED_MTP_PILOT_AB_REPORT.md)
+   - [LOOPED_MTP_50K_DISTILL_REPORT.md](LOOPED_MTP_50K_DISTILL_REPORT.md)
+   - [LOOPED_MTP_PHASE3_THROUGHPUT_REPORT.md](LOOPED_MTP_PHASE3_THROUGHPUT_REPORT.md)

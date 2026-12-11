@@ -1,9 +1,9 @@
 # Qwen-Flash-Next Looped MTP 实验汇总报告：免训练接受长度优化与 MTT S5000 循环原型硬件验证
 
-- **Git 分支 / Worktree**：`feat/looped-mtp`（[/root/lvllm/repos/xiaotu-sglang-looped-mtp](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp)）
+- **Git 分支 / Worktree**：`feat/looped-mtp`（[/root/lvllm/repos/xiaotu-sglang-looped-mtp](https://github.com/yeungtuzi/xiaotu-sglang)）
 - **硬件与后端**：`2 × MTT S5000`（`MP31`，GPU 0–1，MUSA 5.2.0 + MCCL 2.4.0，容器 `qfn-looped-mtp`，运行源码目录 `/home/<remote-user>/s5000/sgl-musa-0516/python/sglang`）
 - **基座与草稿模型**：`/data/models/Qwen/Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`；以及 Phase 2 预抽离的纯 `BF16` MTP 独立权重 `/h/looped_mtp/qfn_mtp_bf16`
-- **基线报告参考**：[`dev-docs/LOOPED_MTP_PHASE1_BASELINE.md`](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/LOOPED_MTP_PHASE1_BASELINE.md)
+- **基线报告参考**：[`dev-docs/LOOPED_MTP_PHASE1_BASELINE.md`](LOOPED_MTP_PHASE1_BASELINE.md)
 
 ---
 
@@ -28,27 +28,27 @@
      - **`dense_shared`（纯 BF16 共享专家 + HC，0 KV 读 / 0 MoE 路由）**：在 $K=3, BS=1$ 下每增加 1 轮循环，单次 Draft 前向仅增加 **`+0.105 ms`**（`R=2`）至 **`+0.131 ms`**（`R=3` 均值），整轮（`2` 次 decode + `1` 次 extend）仅多花 **`+0.375 ms`（`+0.77%` 总轮次耗时）**，盈亏平衡只需多接受 **`+0.025` tokens/轮**（跨 `BS=1..8` 理论上限 $R_{\max} \approx 24.5\sim 66.2$）。
      - **`ffn`（0 KV 读，复用完整 MoE MLP）**：`BS=1` 整轮额外耗时 `+0.800 ms`（`dense_shared` 的 **2.1×**）；`BS=8` 时因 extend 阶段大 M MoE 权重读取开销显著放大，`T_extend` 跳涨 `+2.64 ms`，整轮额外耗时达 `+3.745 ms`（`dense_shared` 的 **7.2×**）。
      - **`full`（复用 QSA 全注意力且首轮写 KV、后续轮 `save_kv_cache=False` 并复用缓存 `topk_indices`）**：即便是短序列测试，`BS=1` 整轮额外耗时达 `+1.705 ms`（`dense_shared` 的 **4.5×**），`BS=8` 达 `+5.000 ms`（`dense_shared` 的 **9.6×**）。
-   - **Phase 2 BF16 蒸馏链路就绪**：已完成 1,565 个纯 BF16 MTP 张量的离线反量化抽取（[`/h/looped_mtp/qfn_mtp_bf16`](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/extract_bf16_mtp.py)），并在 `--speculative-draft-model-path /h/looped_mtp/qfn_mtp_bf16` + `R=2 dense_shared` 下完成端到端 TP=2 MUSA Graph 实测验证（显存 `+1.73 GB/rank`，`graph=100%`，`ruler=0.0`）。
+   - **Phase 2 BF16 蒸馏链路就绪**：已完成 1,565 个纯 BF16 MTP 张量的离线反量化抽取（[`/h/looped_mtp/qfn_mtp_bf16`](../code/qfn_looped_mtp/looped_mtp_archive/extract_bf16_mtp.py)），并在 `--speculative-draft-model-path /h/looped_mtp/qfn_mtp_bf16` + `R=2 dense_shared` 下完成端到端 TP=2 MUSA Graph 实测验证（显存 `+1.73 GB/rank`，`graph=100%`，`ruler=0.0`）。
 
 ---
 
 ## 2. 修复的三个关键 Bug
 
 ### 2.1 `QSAMTPSharedSparseIndices.lookup()` `-1` 空洞 Bug
-- **源码**：[`src/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py`](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/src/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py#L178-L246)
+- **源码**：[`src/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py`](https://github.com/yeungtuzi/xiaotu-sglang/blob/master/src/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py#L178-L246)
 - **根因**：`capture()` 将长度补 `0`/`-1` 对齐到 `token_topk=2048`，而 `lookup()` 把新 Draft 的尾Token 逻辑位置硬塞在矩阵最右侧固定列 `out[:, -tail_width:]`（`2051..2051+K`）。当真实前缀长度 `< 2048`（或即使更长但有稀疏 `-1` 空洞）时，中间留出大量 `-1` 空洞；下游 `_compact_kv` 按“前缀有效索引连续左紧凑、遇到 `-1` 截断”假设执行，导致 `draft_decode` 步骤丢弃全部新 Draft 的尾 Token KV，读到 `self._fa2_scratch` 脏数据。
 - **修复**：初始化 `self.indices` 全为 `-1`（列 0 为 `0`），在 `capture()` 中记录 `self.valid_count`，在 `lookup()` 中通过 `out.scatter_(1, dst_cols, tail_vals)` 将 Draft 尾索引紧贴在 `valid_count` 之后连续左紧凑写入。
-- **单测验证**：[`tools/looped_mtp/test_qsa_mtp_fix.py`](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/test_qsa_mtp_fix.py) 本地（NumPy）及容器（真实 PyTorch CPU）全过（`ALL_TESTS_PASSED`）；`K=3, BS=1, temp=0.0` 下 `agg_decode` 立刻由 `63.40` 提至 **`66.95 tok/s`（`+5.6%`）**，`err` 从 `1568` 清零为 **`0`**。
+- **单测验证**：[`tools/looped_mtp/test_qsa_mtp_fix.py`](../code/qfn_looped_mtp/looped_mtp_archive/test_qsa_mtp_fix.py) 本地（NumPy）及容器（真实 PyTorch CPU）全过（`ALL_TESTS_PASSED`）；`K=3, BS=1, temp=0.0` 下 `agg_decode` 立刻由 `63.40` 提至 **`66.95 tok/s`（`+5.6%`）**，`err` 从 `1568` 清零为 **`0`**。
 
 ### 2.2 `qsa_ring_stride` 在 `K >= 5` 时的环状覆盖别名 Bug
-- **源码**：[`src/python/sglang/srt/layers/attention/qsa/metadata.py`](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/src/python/sglang/srt/layers/attention/qsa/metadata.py) 与 `qwen_sparse_attn_backend.py`
+- **源码**：[`src/python/sglang/srt/layers/attention/qsa/metadata.py`](https://github.com/yeungtuzi/xiaotu-sglang/blob/master/src/python/sglang/srt/layers/attention/qsa/metadata.py) 与 `qwen_sparse_attn_backend.py`
 - **根因**：原 `qsa_ring_stride(ratio) = 2 * ratio = 8` 仅容许 `draft_tokens <= 8`（实际最大 `draft_tokens + (ratio - 1) > 8` 在 `draft_tokens >= 6` 即 `K >= 5` 时产生环形下标覆盖）。
-- **修复**：将 `qsa_ring_stride(ratio)` 提升至 `3 * ratio`（`12`），同步放宽 `_require_chain_speculation` 上限为 `qsa_ring_stride(ratio) - ratio + 1 = 10`（支持最大 $K=8$、`draft_tokens=9`）。远端幂等补丁：[`tools/looped_mtp/patch_qsa_mtp_fix.py`](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/patch_qsa_mtp_fix.py)。
+- **修复**：将 `qsa_ring_stride(ratio)` 提升至 `3 * ratio`（`12`），同步放宽 `_require_chain_speculation` 上限为 `qsa_ring_stride(ratio) - ratio + 1 = 10`（支持最大 $K=8$、`draft_tokens=9`）。远端幂等补丁：[`tools/looped_mtp/patch_qsa_mtp_fix.py`](../code/qfn_looped_mtp/looped_mtp_archive/patch_qsa_mtp_fix.py)。
 
 ### 2.3 远端 Triton `fused_moe_kernel` 残留调试块
 - **位置**：远端 `/h/sgl-musa-0516/python/sglang/kernels/ops/moe/fused_moe_triton_kernels.py`
 - **根因**：`@triton.jit def fused_moe_kernel` 内部第 693–717 行残留 `# QFNMX_DBG_ARGS`（在核函数内调用主机 `globals()` / `print()`），在启用纯 BF16 `UnquantizedFusedMoEMethod` 走 Triton MoE 路径时直接触发 Triton 编译 `NameError('globals is not defined')`。
-- **修复**：通过幂等补丁 [`tools/looped_mtp/patch_fix_remote_triton_moe_dbg.py`](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/patch_fix_remote_triton_moe_dbg.py) 移除该调试块并保存 `.bak_pre_dbg_fix` 备份。
+- **修复**：通过幂等补丁 [`tools/looped_mtp/patch_fix_remote_triton_moe_dbg.py`](../code/qfn_looped_mtp/looped_mtp_archive/patch_fix_remote_triton_moe_dbg.py) 移除该调试块并保存 `.bak_pre_dbg_fix` 备份。
 
 ---
 
@@ -100,7 +100,7 @@
 | `K=6` BF16 MTP | `res_k6_bf16mtp_prof.json` | 1 / 2 / 4 / 8 | 13.96(2.79) / 15.68(3.14) / 18.25(3.65) / 21.92(4.38) | 48.95 / 100.19 / 127.75 / 166.43 | 6.37 / 8.06 / 9.48 / 11.43 | 69.31 / 124.56 / 155.99 / 199.34 | 0.057 / 0.031 / 0.029 / 0.026 | — |
 
 - **`MAXM=8` 放宽实验已证伪弃用**（`res_k6_maxm8_t0.json`）：尝试将 `QFNMX_FP8_GEMV_MAXM=8`, `QFNMX_HC_READ_MAXM=8`, `QFNMX_QSA_TOPK_MAXM=32` 后，虽然 `BS=2` `dec` 小升至 `72.99`、`BS=4` `104.62 tok/s`，但 **`BS=1` 反而更慢**（`64.63` vs `65.55 tok/s`，因 `mp31_fp8_gemv.mu` 仅对 `M=3,4` 走 `smem_kernel`，`M=5..7` 落入通用 `dyn_kernel`），且 **`BS=8` 直接发生 2 次错误并触发 MUSA Runtime 崩溃**（`err=2`，`e2e` 跌至 `103.44 tok/s`）。最终结论：**永久保留经验证的默认阈值 `MAXM=4, QSA_TOPK_MAXM=8`**。
-- **FP8 MTP TP=2 直接加载可行性结论**：`--speculative-draft-model-quantization fp8` 在 TP=2 下触发 `ValueError: output_size = 320 is not divisible by block_n = 128`（源权重 scale 维度 `[20, 5]` 无法均分给 2 卡）。通过 [`extract_bf16_mtp.py`](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/extract_bf16_mtp.py) 离线反量化生成纯 BF16 独立 MTP checkpoint（`1,565` 个张量，`4.856 GiB`）可 cleanly 加载（仅 `+1.73 GB/rank` 显存，`BS=1` $\gamma=4.267$、`dec=60.98 tok/s`，`BS=8` $\gamma=4.289$、`dec=144.27 tok/s`，单步草稿多 `+0.31 ms/step`）。
+- **FP8 MTP TP=2 直接加载可行性结论**：`--speculative-draft-model-quantization fp8` 在 TP=2 下触发 `ValueError: output_size = 320 is not divisible by block_n = 128`（源权重 scale 维度 `[20, 5]` 无法均分给 2 卡）。通过 [`extract_bf16_mtp.py`](../code/qfn_looped_mtp/looped_mtp_archive/extract_bf16_mtp.py) 离线反量化生成纯 BF16 独立 MTP checkpoint（`1,565` 个张量，`4.856 GiB`）可 cleanly 加载（仅 `+1.73 GB/rank` 显存，`BS=1` $\gamma=4.267$、`dec=60.98 tok/s`，`BS=8` $\gamma=4.289$、`dec=144.27 tok/s`，单步草稿多 `+0.31 ms/step`）。
 
 ---
 
@@ -109,20 +109,20 @@
 ### 4.1 工程实现与关键设计细节
 
 1. **CLI 与环境变量统一控制**：
-   - 在远端 [`server_args.py`](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/patch_looped_mtp.py) 新增 5 个参数（并在 `qwen4_exp.py` `_resolve_mtp_loop_config()` 中实现 CLI 优先、Env 次之）：
+   - 在远端 [`server_args.py`](../code/qfn_looped_mtp/looped_mtp_archive/patch_looped_mtp.py) 新增 5 个参数（并在 `qwen4_exp.py` `_resolve_mtp_loop_config()` 中实现 CLI 优先、Env 次之）：
      - `--mtp-loop-steps R` / `QFNMX_MTP_LOOP_STEPS`（默认 `1`）
      - `--mtp-loop-mode {dense_shared,ffn,full}` / `QFNMX_MTP_LOOP_MODE`（默认 `dense_shared`）
      - `--mtp-loop-gate` / `QFNMX_MTP_LOOP_GATE`（默认 `1.0`，用于初始化 `mtp.mtp_loop_gates`）
      - `--mtp-loop-anchor` / `QFNMX_MTP_LOOP_ANCHOR`（默认 `0.0`，向第 0 轮输出做锚定混合）
      - `--disable-mtp-loop-extend` / `QFNMX_MTP_LOOP_EXTEND=0`（默认 `True`，允许只在 `draft_decode` 循环）
 2. **`R=1` 逐比特不变量**：当 `not _do_mtp_loop`（包含所有 `R=1` 运行及全部 Target 主干网络）时，走完全未经改动的原始 `layer(...)` 与 `hc_norms` 路径。
-3. **`ResidualStream` 与无 Boundary 冲突设计**（[`qwen4_exp.py`](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/src/python/sglang/srt/models/qwen4_exp.py)）：
+3. **`ResidualStream` 与无 Boundary 冲突设计**（[`qwen4_exp.py`](https://github.com/yeungtuzi/xiaotu-sglang/blob/master/src/python/sglang/srt/models/qwen4_exp.py)）：
    - **`dense_shared`（`_run_dense_shared_ffn_stage`）**：直接复用 `self.mlp_hyper_connection.mix/combine` 与 `self.mlp._forward_shared_experts(x_mixed, apply_gate=True)`；当 TP 分片且非复制式共享专家时执行单次 `tensor_model_parallel_all_reduce`。全程 **0 KV 读取、0 MoE 路由、0 `lm_head` 调用**。
    - **`ffn`（`_run_ffn_refine_stage`）**：绕过依赖 `_AttnUpdate` 状态的 `ffn_boundary.prepare`（避免触发 `gated.py:_FfnReadout.read` `NotImplementedError`），直接复用 `mlp_hyper_connection.mix` + `qwen4_decode_moe` / `self.mlp(..., defer_finalize=False)` + `mlp_hyper_connection.combine`。全程 **0 KV 读取**。
    - **`full`**：首轮 `r=0` 正常写 KV 并通过 `return_topk=True` 捕获 `topk_indices`；后续 `r=1..R-1` 重置 `residual_batch.start(forward_batch)` 并向 `layer` 传入 `save_kv_cache=False, cached_topk_indices=_cached_topk, return_topk=False`，保证即使循环多轮，QSA KV cache 写入和 Indexer/共享稀疏索引表更新均严格只执行 1 次。
    - **可学习残差门控与状态对齐**：注册 `BF16` 参数 `mtp_loop_gates`（长度 `R-1`），循环更新为 `h = h_prev + gate * (h_cand - h_prev)`（再可选 `anchor` 混合），循环结束后调用 `residual_batch.set_written(hidden_states, forward_batch)` 并置 `normalized_input = None`，使最终 `hyper_connection_mixer` 对精炼后的隐状态重新归一化。
-4. **Checkpoint 兼容性**（[`qwen4_exp_mtp.py`](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/src/python/sglang/srt/models/qwen4_exp_mtp.py)）：未微调原权重缺少 `mtp.mtp_loop_gates` 时自动使用初始 `mtp_loop_gate` 并标记已加载；Phase 2 微调后保存包含 `mtp.mtp_loop_gates` 的 checkpoint 可直接无缝加载。
-5. **单元测试全通过**：[`tools/looped_mtp/test_looped_mtp_unit.py`](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/test_looped_mtp_unit.py) 在本地及容器内（真实 PyTorch BF16 CPU + 真实 `ResidualStream` 并直接针对已打补丁的远端 `qwen4_exp.py` / `qwen4_exp_mtp.py`）均返回 `ALL_TESTS_PASSED`。
+4. **Checkpoint 兼容性**（[`qwen4_exp_mtp.py`](https://github.com/yeungtuzi/xiaotu-sglang/blob/master/src/python/sglang/srt/models/qwen4_exp_mtp.py)）：未微调原权重缺少 `mtp.mtp_loop_gates` 时自动使用初始 `mtp_loop_gate` 并标记已加载；Phase 2 微调后保存包含 `mtp.mtp_loop_gates` 的 checkpoint 可直接无缝加载。
+5. **单元测试全通过**：[`tools/looped_mtp/test_looped_mtp_unit.py`](../code/qfn_looped_mtp/looped_mtp_archive/test_looped_mtp_unit.py) 在本地及容器内（真实 PyTorch BF16 CPU + 真实 `ResidualStream` 并直接针对已打补丁的远端 `qwen4_exp.py` / `qwen4_exp_mtp.py`）均返回 `ALL_TESTS_PASSED`。
 
 ### 4.2 MTT S5000 TP=2 硬件实测对比（`K=3`, `draft_tokens=4`, `temp=0.0`, `QFNMX_MTP_TIMER=1`）
 

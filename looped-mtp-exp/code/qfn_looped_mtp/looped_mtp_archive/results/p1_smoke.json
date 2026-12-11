@@ -1,0 +1,43 @@
+{
+  "det_match": true,
+  "temp0": {
+    "t_start": 945472.399534193,
+    "t_first": 945473.500649391,
+    "t_last": 945474.066560065,
+    "t_end": 945474.066642392,
+    "n_chunks": 12,
+    "prompt_tokens": 73,
+    "completion_tokens": 32,
+    "spec_verify_ct": 11,
+    "spec_num_correct_drafts": 22,
+    "spec_num_proposed_drafts": 33,
+    "spec_accept_length": 2.909090909090909,
+    "spec_accept_rate": 0.6666666666666666,
+    "ttft_ms": 1101.115197991021,
+    "dec_span_s": 0.565910674049519,
+    "wall_s": 1.6671081989770755,
+    "tpot_ms": 18.255183033855452,
+    "req_decode_tps": 54.77896322077042,
+    "text_preview": "```python\nimport threading\nimport time\nfrom typing import Any, Optional, Dict, Tuple\n\n\nclass Node:\n    \"\"\"Doubly linked "
+  },
+  "temp06": {
+    "t_start": 945474.948889322,
+    "t_first": 945476.006626213,
+    "t_last": 945476.457487411,
+    "t_end": 945476.457569699,
+    "n_chunks": 9,
+    "prompt_tokens": 89,
+    "completion_tokens": 32,
+    "spec_verify_ct": 8,
+    "spec_num_correct_drafts": 24,
+    "spec_num_proposed_drafts": 24,
+    "spec_accept_length": 4.0,
+    "spec_accept_rate": 1.0,
+    "ttft_ms": 1057.736890972592,
+    "dec_span_s": 0.45086119801271707,
+    "wall_s": 1.508680377039127,
+    "tpot_ms": 14.543909613313454,
+    "req_decode_tps": 68.75730299400395,
+    "text_preview": "Here is the step-by-step solution to find the smallest positive integer $n$ and then compute $5^n \\pmod{1001}$."
+  }
+}

@@ -1,9 +1,9 @@
 # Qwen-Flash-Next Phase 2 Looped MTP 50K 全量蒸馏与 TP=2 实测报告
 
-- **Git 分支 / Worktree**：`feat/looped-mtp`（[xiaotu-sglang-looped-mtp](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp)）
+- **Git 分支 / Worktree**：`feat/looped-mtp`（[xiaotu-sglang-looped-mtp](https://github.com/yeungtuzi/xiaotu-sglang)）
 - **硬件与环境**：`8 × MTT S5000 80GB`（`musa` 宿主机 `2.2 TiB` RAM，`MUSA 5.2.0` + `MCCL 2.4.0`，容器 `qfn-looped-mtp-50k`，大盘存储 `/data/s5000/looped_mtp_pool50k`；TP=2 推理代码 `/home/<remote-user>/s5000/sgl-musa-0516/python/sglang`）
 - **模型与 Phase 2 配置**：主干 `/data/models/Qwen/Qwen3.8-Flash-Next-MXFP4-FP8-MTP-MXFP4`（`117 GiB`）；原生 BF16 MTP 基座 `/h/looped_mtp/qfn_mtp_bf16`（`4.86 GiB`）；Phase 2 扩展为 `R=2, loop_mode=full, dynamic_sb, MTPSelfQuery(rank=640), halt_bias_init=1.5`，采用 **`--freeze-base` + `_FP32MasterAdamW`** 仅训练新增的 `3,281,921` 个门控与精炼参数
-- **前序报告**：[LOOPED_MTP_PHASE2_DISTILL_REPORT.md](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/LOOPED_MTP_PHASE2_DISTILL_REPORT.md)、[LOOPED_MTP_PILOT_AB_REPORT.md](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/LOOPED_MTP_PILOT_AB_REPORT.md)
+- **前序报告**：[LOOPED_MTP_PHASE2_DISTILL_REPORT.md](LOOPED_MTP_PHASE2_DISTILL_REPORT.md)、[LOOPED_MTP_PILOT_AB_REPORT.md](LOOPED_MTP_PILOT_AB_REPORT.md)
 
 ---
 
@@ -14,9 +14,9 @@
 围绕 `pool/final`（`44,055` train + `1,000` 分层抽取 `val_1k`，`max_seq_len=2048, max_new_tokens=256`）在 4 组独立 TP=2 SGLang 实例（8 张 MTT S5000）上落地 4 项工程加速，将预估 14–16 小时的全量提取压缩至训练集 **`2h56m`（`10,577s`，含 `val_1k` 共 `3h01m` / `10,850s`）**，产物共计 **`436 GiB`**、临时缓存 **`tmp_hs` 清零**：
 
 1. **`BS=128` 高并发压满 S5000 聚合吞吐**：单 TP=2 服务端以 `--concurrency 144` / `MAX_RUNNING_REQUESTS=192` 压并发，Probe 2a 实测均值并发 `101.6`（峰值 `128`）、聚合 decode 吞吐均值 `283.0 tok/s`（峰值 **`379.8 tok/s`**）、`0` 错误。
-2. **Pass A / Pass B 解耦与零 JSON 传输**：Pass A 关闭隐藏态与 logprobs 快速自生成回复（`43,885 / 44,055` train，`995 / 1,000` val）；Pass B 以预填充（`max_new_tokens=1`）一次性提取最后隐状态与 Top-64 稀疏概率分布，借助自研二进制直写补丁 [patch_hs_bin.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/patch_hs_bin.py) 将 `(T, 2048)` BF16 张量直落临时文件、仅通过 `io_struct` 浮点哨兵向量传回路径指针，实测 **`PARITY_BIT_EXACT_OK`（`hc_equal=True, top_ids_equal=True, top_lps_max_diff=0.0`）** 并单条消费即删临时文件。
-3. **`--logprob-prompt-tail 1` 消除冗余传输**：利用 [step1_extract_teacher.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/step1_extract_teacher.py) 末尾对齐切分逻辑，仅保留 `prompt_len - 1` 之后区间，避免长上下文无效 Top-64 Logits 复制。
-4. **Stage 2 单次读盘广播 & 交错分片加载**：[step2_train_looped_mtp_ddp.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/step2_train_looped_mtp_ddp.py) 与 [model_trainable_mtp.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/model_trainable_mtp.py) 改用 **Rank-0 单次读取 + `mccl` `dist.broadcast`（`from_config_only` 零并发 IO）** 及 **文件级 8 卡交错分配（每卡仅加载 27/216 个分片）**，8 卡模型分发与训练数据加载总启动耗时仅约 **~33s**。
+2. **Pass A / Pass B 解耦与零 JSON 传输**：Pass A 关闭隐藏态与 logprobs 快速自生成回复（`43,885 / 44,055` train，`995 / 1,000` val）；Pass B 以预填充（`max_new_tokens=1`）一次性提取最后隐状态与 Top-64 稀疏概率分布，借助自研二进制直写补丁 [patch_hs_bin.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/patch_hs_bin.py) 将 `(T, 2048)` BF16 张量直落临时文件、仅通过 `io_struct` 浮点哨兵向量传回路径指针，实测 **`PARITY_BIT_EXACT_OK`（`hc_equal=True, top_ids_equal=True, top_lps_max_diff=0.0`）** 并单条消费即删临时文件。
+3. **`--logprob-prompt-tail 1` 消除冗余传输**：利用 [step1_extract_teacher.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/step1_extract_teacher.py) 末尾对齐切分逻辑，仅保留 `prompt_len - 1` 之后区间，避免长上下文无效 Top-64 Logits 复制。
+4. **Stage 2 单次读盘广播 & 交错分片加载**：[step2_train_looped_mtp_ddp.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/step2_train_looped_mtp_ddp.py) 与 [model_trainable_mtp.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/model_trainable_mtp.py) 改用 **Rank-0 单次读取 + `mccl` `dist.broadcast`（`from_config_only` 零并发 IO）** 及 **文件级 8 卡交错分配（每卡仅加载 27/216 个分片）**，8 卡模型分发与训练数据加载总启动耗时仅约 **~33s**。
 5. **权重共享与 PLE/Engram Host 表评估**：
    - Stage 1 的 4×TP=2 启动受益于 `2.2 TiB` 主机内存下的 `751 GiB` Linux Page Cache（`117 GiB` 权重实际只读物理磁盘一次）。
    - 检查 `qwen4_exp.py` 确认 MUSA 下 PLE/Engram 使用 `QFNMX_PLE_HOST_GATHER=1`（`backend="pinned"`）；鉴于宿主机尚余 `1.4 TiB` 可用内存，本次保持已验证的 `pinned` 路径以确保稳定，同时在 2.4 节给出后续多实例共享 `/dev/shm` `mmap` 只读映射方案。
@@ -146,7 +146,7 @@
 
 ## 4. Stage 3：真实 MTT S5000 TP=2 SGLang 端到端对比（$K=3$ 与 $K=6$）
 
-全部 4 组实测均在 `MTT S5000 GPUs 0–1 (TP=2)` 运行 [prompts_p1.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/prompts_p1.json)（`temp=0.0, max_new_tokens=256`），先经 [step3_stitch_and_verify.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/step3_stitch_and_verify.py) 将训练 `best_gamma_mtp.safetensors` 与 `/h/looped_mtp/qfn_mtp_bf16` 无缝拼接（均为 `1565 -> 1570` 张量 / **`4.862 GiB`**，严格校验 0 缺失/预期外键）。
+全部 4 组实测均在 `MTT S5000 GPUs 0–1 (TP=2)` 运行 [prompts_p1.json](../code/qfn_looped_mtp/looped_mtp_archive/prompts_p1.json)（`temp=0.0, max_new_tokens=256`），先经 [step3_stitch_and_verify.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/step3_stitch_and_verify.py) 将训练 `best_gamma_mtp.safetensors` 与 `/h/looped_mtp/qfn_mtp_bf16` 无缝拼接（均为 `1565 -> 1570` 张量 / **`4.862 GiB`**，严格校验 0 缺失/预期外键）。
 
 ### 4.1 正确性与系统稳定性验收清单
 
@@ -213,21 +213,21 @@
 ### 5.2 关键代码与实验产物索引
 
 - **脚本与补丁**：
-  - [launch_tp2_exp.sh](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/launch_tp2_exp.sh)
-  - [patch_hs_bin.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/patch_hs_bin.py)
-  - [step1_extract_teacher.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/step1_extract_teacher.py)
-  - [step2_train_looped_mtp_ddp.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/step2_train_looped_mtp_ddp.py)
-  - [step3_stitch_and_verify.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/step3_stitch_and_verify.py)
-  - [model_trainable_mtp.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/model_trainable_mtp.py)
-  - [test_distill_unit.py](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/distill/test_distill_unit.py)
+  - [launch_tp2_exp.sh](../code/qfn_looped_mtp/looped_mtp_archive/launch_tp2_exp.sh)
+  - [patch_hs_bin.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/patch_hs_bin.py)
+  - [step1_extract_teacher.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/step1_extract_teacher.py)
+  - [step2_train_looped_mtp_ddp.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/step2_train_looped_mtp_ddp.py)
+  - [step3_stitch_and_verify.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/step3_stitch_and_verify.py)
+  - [model_trainable_mtp.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/model_trainable_mtp.py)
+  - [test_distill_unit.py](../code/qfn_looped_mtp/looped_mtp_archive/distill/test_distill_unit.py)
 - **50K 训练轨迹与验证评估（本地结果库）**：
-  - `50K-Hidden`：[pool50k_full_hidden_metrics.jsonl](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/pool50k_full_hidden_metrics.jsonl)、[pool50k_full_hidden_train_meta.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/pool50k_full_hidden_train_meta.json)、[pool50k_full_hidden_best_gamma.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/pool50k_full_hidden_best_gamma.json)
-  - `50K-Probs`：[pool50k_full_probs_metrics.jsonl](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/pool50k_full_probs_metrics.jsonl)、[pool50k_full_probs_train_meta.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/pool50k_full_probs_train_meta.json)、[pool50k_full_probs_best_gamma.json](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/pool50k_full_probs_best_gamma.json)
+  - `50K-Hidden`：[pool50k_full_hidden_metrics.jsonl](../code/qfn_looped_mtp/looped_mtp_archive/results/pool50k_full_hidden_metrics.jsonl)、[pool50k_full_hidden_train_meta.json](../code/qfn_looped_mtp/looped_mtp_archive/results/pool50k_full_hidden_train_meta.json)、[pool50k_full_hidden_best_gamma.json](../code/qfn_looped_mtp/looped_mtp_archive/results/pool50k_full_hidden_best_gamma.json)
+  - `50K-Probs`：[pool50k_full_probs_metrics.jsonl](../code/qfn_looped_mtp/looped_mtp_archive/results/pool50k_full_probs_metrics.jsonl)、[pool50k_full_probs_train_meta.json](../code/qfn_looped_mtp/looped_mtp_archive/results/pool50k_full_probs_train_meta.json)、[pool50k_full_probs_best_gamma.json](../code/qfn_looped_mtp/looped_mtp_archive/results/pool50k_full_probs_best_gamma.json)
 - **TP=2 SGLang 端到端与 Profiling 结果（本地）**：
-  - `50K-Hidden` `K=3`：[e2e](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pool50k_hidden_k3_e2e.json)、[prof](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pool50k_hidden_k3_prof.json)、[summary](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pool50k_hidden_k3_summary.json)
-  - `50K-Hidden` `K=6`：[e2e](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pool50k_hidden_k6_e2e.json)、[prof](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pool50k_hidden_k6_prof.json)、[summary](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pool50k_hidden_k6_summary.json)
-  - `50K-Probs` `K=3`：[e2e](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pool50k_probs_k3_e2e.json)、[prof](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pool50k_probs_k3_prof.json)、[summary](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pool50k_probs_k3_summary.json)
-  - `50K-Probs` `K=6`：[e2e](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pool50k_probs_k6_e2e.json)、[prof](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pool50k_probs_k6_prof.json)、[summary](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/tools/looped_mtp/results/verify_pool50k_probs_k6_summary.json)
+  - `50K-Hidden` `K=3`：[e2e](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pool50k_hidden_k3_e2e.json)、[prof](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pool50k_hidden_k3_prof.json)、[summary](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pool50k_hidden_k3_summary.json)
+  - `50K-Hidden` `K=6`：[e2e](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pool50k_hidden_k6_e2e.json)、[prof](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pool50k_hidden_k6_prof.json)、[summary](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pool50k_hidden_k6_summary.json)
+  - `50K-Probs` `K=3`：[e2e](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pool50k_probs_k3_e2e.json)、[prof](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pool50k_probs_k3_prof.json)、[summary](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pool50k_probs_k3_summary.json)
+  - `50K-Probs` `K=6`：[e2e](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pool50k_probs_k6_e2e.json)、[prof](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pool50k_probs_k6_prof.json)、[summary](../code/qfn_looped_mtp/looped_mtp_archive/results/verify_pool50k_probs_k6_summary.json)
 - **远端 `musa` Checkpoint 与分片归档**：
   - `/data/s5000/looped_mtp_pool50k/shards/{train,val_1k}`（`426G + 9.7G`）
   - `/data/s5000/looped_mtp_pool50k/ckpts/{pool50k_full_hidden,pool50k_full_probs,stitched_pool50k_hidden,stitched_pool50k_probs}`（`30G`）

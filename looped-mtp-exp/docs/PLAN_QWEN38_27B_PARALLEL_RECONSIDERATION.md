@@ -4,7 +4,7 @@
 - **量化口径（实查 `config.json`）**：`quant_method="fp8"`, `fmt="e4m3"`, `activation_scheme="dynamic"`, `weight_block_size=[128, 128]`；主干与 `mtp.layers.0` 线性权重为 FP8，LayerNorm、GDN 递归参数（`conv1d / A_log / dt_bias / in_proj_*`）、视觉编码器及 `mtp.fc / mtp.*norm` 保留 BF16。
 - **理论与工程依据**：
   - 论文方案：《*Give the Drafter a Second Chance to Guess: Parallel Reconsideration for Speculative Decoding*》（`arXiv:2611.05724`，2026-11）及 NVIDIA `NeMo AutoModel` 参考实现（`nemo_automodel.components.speculative.eagle.parallel_reconsideration`）
-  - 前置经验教训：[ARCHIVE_QFN_LOOPED_MTP_2026-12-10.md](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/ARCHIVE_QFN_LOOPED_MTP_2026-12-10.md)（标记：`qfn-looped-mtp试验-循环本身无收益`）
+  - 前置经验教训：[ARCHIVE_QFN_LOOPED_MTP_2026-12-10.md](ARCHIVE_QFN_LOOPED_MTP_2026-12-10.md)（标记：`qfn-looped-mtp试验-循环本身无收益`）
 - **目标硬件**：`MTT S5000 80GB`（`MP31`，原生 FP8 峰值 **1,000 TFLOPS** / 1.6 TB/s = **625 FLOPs/Byte**，算力相对带宽比高于 H100 `591` / H200 `412` / B200 `562`）。**主战场为单卡 `TP=1` 部署**（权重仅 `~28.8 GB`，净留 `~50 GB` 给 KV/GDN 状态，且完全消除 TP All-Reduce 通讯延时），同时辅以 `TP=2`（`3.2 TB/s`）高带宽对比组。
 
 ---
@@ -31,7 +31,7 @@
   1. 校验 `/data/models/Qwen/Qwen3.8-27B-FP8` 全部 66 个 `.safetensors` 分片与 `model.safetensors.index.json` 映射一致性。
   2. 以 **单卡 `TP=1`**（~28.8 GB 权重 + ~50 GB KV/GDN 状态）为主、**`TP=2`**（3.2 TB/s 聚合带宽）为辅，在 `sgl-musa-0516` 上拉起 `Qwen3_5ForConditionalGeneration` + `Qwen3_5ForCausalLMMTP`。
   3. **重点兼容与 MUSA FP8 踩坑排雷**：
-     - **block-[128,128] FP8 GEMM 核校验**：参照 [MUSA_PERF_PITFALLS.md](file:///root/lvllm/repos/xiaotu-sglang-looped-mtp/dev-docs/MUSA_PERF_PITFALLS.md) 第 33 行教训（Triton FP8 MMA 仅 `0.5–3.4 TFLOPS`，而厂商 `_scaled_mm` / TileLang 可达 `256–365 TFLOPS`）和 `fp8_kernel` 配置，确认 Dense block-128×128 FP8 GEMM 实际走厂商高效核，而非退化为慢速 Triton FP8 路径或运行时全反量化回 BF16；
+     - **block-[128,128] FP8 GEMM 核校验**：参照 [MUSA_PERF_PITFALLS.md](MUSA_PERF_PITFALLS.md) 第 33 行教训（Triton FP8 MMA 仅 `0.5–3.4 TFLOPS`，而厂商 `_scaled_mm` / TileLang 可达 `256–365 TFLOPS`）和 `fp8_kernel` 配置，确认 Dense block-128×128 FP8 GEMM 实际走厂商高效核，而非退化为慢速 Triton FP8 路径或运行时全反量化回 BF16；
      - 检查 `qwen3_5_mtp.py:116` `get_model_config_for_expert_location()` 对非 MoE（无 `num_experts`）配置是否报错，以及 `qwen3_5_mtp.py` 对 `weight_block_size=[128,128]` FP8 权重（或反量化加载）的兼容性；
      - 运行 `ruler.py` 验证确定性/因果性/Prefill-Decode 一致性全 `0.0 PASS`。
 - **交付门控**：`TP=1` 与 `TP=2` 均可无错拉起、FP8 GEMM 跑在厂商/高效路径、`ruler.py` 全 `0.0`、`FREE_GPUS=8` 回收正常。

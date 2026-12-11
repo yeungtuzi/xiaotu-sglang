@@ -1,0 +1,13 @@
+{"step": 0, "val_distill_loss": 7.761, "val_samples": 8, "acc_r0": [0.7826, 0.6131, 0.4854], "acc_mix": [0.7811, 0.6131, 0.4854], "sim_gamma_r0": 2.4953, "sim_gamma_mix": 2.4924, "q_bar": [0.8808, 0.1192], "q_entropy": 0.3653}
+{"step": 1, "distill_loss": 3.8772, "reg_loss": -0.00731, "grad_norm": 138.0, "q_bar": [0.8808, 0.1192], "q_entropy": 0.3653, "lr_base": 6.67e-06, "lr_new": 0.00025, "step_s": 2.84, "max_mem_gb": 30.35}
+{"step": 2, "distill_loss": 2.5095, "reg_loss": -0.0067, "grad_norm": 104.5, "q_bar": [0.8954, 0.1046], "q_entropy": 0.3351, "lr_base": 1.333e-05, "lr_new": 0.0005, "step_s": 1.63, "max_mem_gb": 30.47}
+{"step": 3, "distill_loss": 2.6467, "reg_loss": -0.00819, "grad_norm": 93.0, "q_bar": [0.8574, 0.1426], "q_entropy": 0.4097, "lr_base": 2e-05, "lr_new": 0.0005, "step_s": 1.56, "max_mem_gb": 30.52}
+{"step": 4, "distill_loss": 2.007, "reg_loss": -0.01086, "grad_norm": 96.0, "q_bar": [0.767, 0.233], "q_entropy": 0.5428, "lr_base": 2e-05, "lr_new": 0.0004829, "step_s": 1.76, "max_mem_gb": 30.52}
+{"step": 5, "distill_loss": 1.1158, "reg_loss": -0.01312, "grad_norm": 48.75, "q_bar": [0.6357, 0.3643], "q_entropy": 0.6558, "lr_base": 1.911e-05, "lr_new": 0.0004341, "step_s": 1.56, "max_mem_gb": 30.56}
+{"step": 5, "val_distill_loss": 6.7447, "val_samples": 8, "acc_r0": [0.8126, 0.6222, 0.5054], "acc_mix": [0.8156, 0.6328, 0.4977], "sim_gamma_r0": 2.5737, "sim_gamma_mix": 2.5886, "q_bar": [0.5138, 0.4862], "q_entropy": 0.6928}
+{"step": 6, "distill_loss": 1.7655, "reg_loss": -0.01386, "grad_norm": 50.25, "q_bar": [0.5122, 0.4878], "q_entropy": 0.6929, "lr_base": 1.661e-05, "lr_new": 0.0003611, "step_s": 1.48, "max_mem_gb": 30.56}
+{"step": 7, "distill_loss": 2.5219, "reg_loss": -0.0135, "grad_norm": 65.0, "q_bar": [0.4055, 0.5945], "q_entropy": 0.6752, "lr_base": 1.3e-05, "lr_new": 0.000275, "step_s": 1.47, "max_mem_gb": 30.56}
+{"step": 8, "distill_loss": 1.1523, "reg_loss": -0.01137, "grad_norm": 37.75, "q_bar": [0.2555, 0.7445], "q_entropy": 0.5683, "lr_base": 9e-06, "lr_new": 0.0001889, "step_s": 1.43, "max_mem_gb": 30.56}
+{"step": 9, "distill_loss": 2.889, "reg_loss": -0.01178, "grad_norm": 66.0, "q_bar": [0.2756, 0.7244], "q_entropy": 0.5888, "lr_base": 5.39e-06, "lr_new": 0.0001159, "step_s": 1.26, "max_mem_gb": 30.56}
+{"step": 10, "distill_loss": 1.7316, "reg_loss": -0.0102, "grad_norm": 46.75, "q_bar": [0.207, 0.793], "q_entropy": 0.5099, "lr_base": 2.89e-06, "lr_new": 6.71e-05, "step_s": 1.29, "max_mem_gb": 30.56}
+{"step": 10, "val_distill_loss": 6.5138, "val_samples": 8, "acc_r0": [0.8276, 0.6328, 0.5054], "acc_mix": [0.8261, 0.6297, 0.49], "sim_gamma_r0": 2.616, "sim_gamma_mix": 2.6012, "q_bar": [0.2564, 0.7436], "q_entropy": 0.5693}
