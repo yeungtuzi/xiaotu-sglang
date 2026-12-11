@@ -1,0 +1,11 @@
+# 模型原始权重：不入 git（单个 811 MB，超 GitHub 100 MB 限制）。
+# 已切成 <=90 MiB 的分片（mtp.safetensors.part-NN）随 git 提交；
+# 用 python3 scripts/reassemble_models.py 还原并按 MANIFEST.json 校验 sha256。
+models/**/*.safetensors
+models/**/*.bin
+models/**/*.pt
+# 50K prompt 池原始 jsonl（67 MB）：不入 git，--with-data 可从远端还原。
+data/pool_final/*.jsonl
+# Python 缓存
+__pycache__/
+*.pyc

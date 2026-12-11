@@ -1,0 +1,1848 @@
+diff --git a/src/python/sglang/srt/layers/attention/qsa/metadata.py b/src/python/sglang/srt/layers/attention/qsa/metadata.py
+index d493884..15cec36 100644
+--- a/src/python/sglang/srt/layers/attention/qsa/metadata.py
++++ b/src/python/sglang/srt/layers/attention/qsa/metadata.py
+@@ -281,17 +281,17 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
+ def qsa_ring_stride(compress_ratio: int) -> int:
+     """Slots per request in the pending-group ring.
+ 
+-    The stride must exceed one group: a speculative verify forward stores its
+-    whole draft window into the ring BEFORE compressing the boundary group, so
+-    under a ``% ratio`` stride the window's later rows clobber the still
+-    needed members of that group (same class of bug DSWA fixed as
+-    ``ring_stride = window + max_spec_steps``). A stride of ``2 * ratio``
+-    keeps one full group plus one speculation window apart. The STRIDE (not
+-    just the base) must change: under ``% ratio`` positions p and p+ratio
+-    always alias. Request slot 0 stays the inert dump; ring rows
+-    [0, stride) belong to it and are never allocated.
++    The stride must exceed one boundary group tail plus one verify window: a
++    speculative verify forward stores its whole draft window into the ring
++    BEFORE compressing boundary groups, spanning up to
++    ``draft_tokens + (compress_ratio - 1)`` live positions when
++    ``base % compress_ratio == compress_ratio - 1``. With ``3 * compress_ratio``
++    (12 for ratio=4), ``stride >= draft_tokens + compress_ratio - 1`` holds for
++    all ``draft_tokens <= 2 * compress_ratio + 1 = 9`` (``K <= 8``). Request slot 0
++    stays the inert dump; ring rows [0, stride) belong to it and are never
++    allocated.
+     """
+-    return 2 * compress_ratio
++    return 3 * compress_ratio
+ 
+ 
+ def build_pending_ring_slots(
+diff --git a/src/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/src/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index bce8ebd..2404644 100644
+--- a/src/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/src/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -39,6 +39,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
+     build_pending_ring_slots,
+     build_rope_position_matrix,
+     compressed_decode_view,
++    qsa_ring_stride,
+ )
+ from sglang.srt.layers.attention.qsa.sparse_attn import (
+     pack_qsa_prefill_kv,
+@@ -187,18 +188,26 @@ class QSAMTPSharedSparseIndices:
+         self.tail_width = tail_width
+         self.trash_row = num_requests
+         # Logical index 0 keeps never-captured rows (graph warmup dummies)
+-        # attending exactly the first token instead of an empty/invalid set.
+-        self.indices = torch.zeros(
++        # attending exactly the first token instead of an empty/invalid set,
++        # while unused trailing slots hold -1 so downstream compacts only valid entries.
++        self.indices = torch.full(
+             (len(self.layer_slots), num_requests + 1, token_topk + tail_width),
++            -1,
+             dtype=torch.int32,
+             device=device,
+         )
++        self.indices[:, :, 0] = 0
+         self.captured_len = torch.ones(
+             (len(self.layer_slots), num_requests + 1),
+             dtype=torch.int32,
+             device=device,
+         )
+-        self._tail_offsets = torch.arange(tail_width, device=device)
++        self.valid_count = torch.ones(
++            (len(self.layer_slots), num_requests + 1),
++            dtype=torch.int32,
++            device=device,
++        )
++        self._tail_offsets = torch.arange(tail_width, device=device, dtype=torch.int64)
+ 
+     def capture(
+         self,
+@@ -209,10 +218,16 @@ class QSAMTPSharedSparseIndices:
+     ) -> None:
+         slot = self.layer_slots[int(layer_id)]
+         rows = req_pool_indices.to(torch.long)
++        captured = topk_indices.to(self.indices.dtype)
++        captured_lens_i32 = captured_lens.to(torch.int32)
+         self.indices[slot, :, : topk_indices.shape[1]].index_copy_(
+-            0, rows, topk_indices.to(self.indices.dtype)
++            0, rows, captured
+         )
+-        self.captured_len[slot].index_copy_(0, rows, captured_lens.to(torch.int32))
++        self.captured_len[slot].index_copy_(0, rows, captured_lens_i32)
++        valid_counts = (
++            (captured >= 0) & (captured < captured_lens_i32.to(captured.dtype).unsqueeze(1))
++        ).sum(dim=-1, dtype=torch.int32)
++        self.valid_count[slot].index_copy_(0, rows, valid_counts)
+ 
+     def lookup(
+         self,
+@@ -220,17 +235,23 @@ class QSAMTPSharedSparseIndices:
+         current_positions: torch.Tensor,
+         layer_id: int,
+     ) -> torch.Tensor:
+-        """Frozen selection plus a tail of positions drafted since the capture;
+-        tail slots past current_position hold -1, which downstream drops."""
++        """Frozen selection plus a left-packed tail of positions drafted since
++        capture; tail slots past current_position hold -1 and sit immediately
++        after the captured valid prefix without leaving -1 gaps."""
+         slot = self.layer_slots[int(layer_id)]
+         rows = req_pool_indices.to(torch.long)
+         out = self.indices[slot, rows]
+         base = self.captured_len[slot, rows].to(torch.int64)
++        insert_pos = (
++            self.valid_count[slot, rows]
++            .to(torch.int64)
++            .clamp(max=out.shape[1] - self.tail_width)
++        )
+         tail = base.unsqueeze(1) + self._tail_offsets.unsqueeze(0)
+         valid = tail <= current_positions.to(torch.int64).unsqueeze(1)
+-        out[:, out.shape[1] - self.tail_width :] = torch.where(valid, tail, -1).to(
+-            out.dtype
+-        )
++        tail_vals = torch.where(valid, tail, -1).to(out.dtype)
++        dst_cols = insert_pos.unsqueeze(1) + self._tail_offsets.unsqueeze(0)
++        out.scatter_(1, dst_cols, tail_vals)
+         return out
+ 
+ 
+@@ -703,17 +724,16 @@ class QwenSparseAttnBackend(AttentionBackend):
+                 "Qwen QSA target verification supports only speculative_eagle_topk=1"
+             )
+         draft_tokens = int(getattr(spec_info, "draft_token_num", 0) or 0)
+-        if draft_tokens > 2 * self.compress_ratio:
+-            # The pending-group ring strides 2*ratio positions (see
+-            # qsa_ring_stride): one full group plus one speculation window
+-            # never alias, so a verify window up to 2*ratio cannot clobber a
+-            # member still needed by this forward's compression. A wider
+-            # window could wrap onto one.
++        max_draft_tokens = qsa_ring_stride(self.compress_ratio) - self.compress_ratio + 1
++        if draft_tokens > max_draft_tokens:
++            # The pending-group ring strides 3*ratio positions (see
++            # qsa_ring_stride): a boundary group's (ratio - 1) prior members
++            # plus a verify window up to (2*ratio + 1) never alias. A wider
++            # window could wrap onto a needed group member.
+             raise NotImplementedError(
+-                "Qwen QSA requires speculative_num_draft_tokens <= 2 * the QSA "
+-                f"compress ratio ({2 * self.compress_ratio}): the pending "
+-                f"index-key ring holds one group plus a speculation window;"
+-                f" got {draft_tokens}"
++                "Qwen QSA requires speculative_num_draft_tokens <= "
++                f"{max_draft_tokens} (qsa_ring_stride({self.compress_ratio}) - "
++                f"{self.compress_ratio} + 1): got {draft_tokens}"
+             )
+ 
+     @staticmethod
+diff --git a/src/python/sglang/srt/models/qwen2_moe.py b/src/python/sglang/srt/models/qwen2_moe.py
+index 2377d9b..b874b2c 100644
+--- a/src/python/sglang/srt/models/qwen2_moe.py
++++ b/src/python/sglang/srt/models/qwen2_moe.py
+@@ -683,9 +683,29 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+         self,
+         hidden_states: torch.Tensor,
+         use_fused_gate: bool = False,
++        extra_dense_tp_partial_fn: Optional[Any] = None,
++        alt_stream: Optional[torch.cuda.Stream] = None,
+     ) -> torch.Tensor:
+         current_stream = torch.cuda.current_stream()
+-        self.alt_stream.wait_stream(current_stream)
++        _alt = alt_stream if alt_stream is not None else self.alt_stream
++        _alt.wait_stream(current_stream)
++        if extra_dense_tp_partial_fn is not None:
++            # Launch sparse MXFP4 router experts on alt stream FIRST so the heavy
++            # dense BF16 GEMMs and shared experts overlap on current_stream.
++            with torch.cuda.stream(_alt):
++                router_output = self._forward_router_experts(hidden_states)
++            shared_output = (
++                self._forward_shared_experts(
++                    hidden_states.clone(), apply_gate=not use_fused_gate
++                )
++                if self.shared_expert is not None
++                else None
++            )
++            extra_output = extra_dense_tp_partial_fn(hidden_states)
++            current_stream.wait_stream(_alt)
++            router_output.record_stream(current_stream)
++            return router_output + extra_output, shared_output
++
+         shared_output = (
+             self._forward_shared_experts(
+                 hidden_states.clone(), apply_gate=not use_fused_gate
+@@ -710,10 +730,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+                 staged = True
+         # ===== END TO BE REFACTORED ====
+ 
+-        with torch.cuda.stream(self.alt_stream):
++        with torch.cuda.stream(_alt):
+             router_output = self._forward_router_experts(hidden_states)
+ 
+-        current_stream.wait_stream(self.alt_stream)
++        current_stream.wait_stream(_alt)
+ 
+         if staged and unstage_shared_expert_add() is None:
+             # The dispatch consumed the staging (add already enqueued); skip the caller's add.
+@@ -726,6 +746,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+         hidden_states: torch.Tensor,
+         forward_batch: Optional[ForwardBatch] = None,
+         defer_finalize: bool = False,
++        extra_dense_tp_partial_fn: Optional[Any] = None,
++        extra_alt_stream: Optional[torch.cuda.Stream] = None,
+     ) -> torch.Tensor:
+         num_tokens, hidden_dim = hidden_states.shape
+         hidden_states = hidden_states.view(-1, hidden_dim)
+@@ -739,6 +761,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+             and not is_npu()
+         )
+ 
++        _dual_stream = (
++            extra_alt_stream if extra_alt_stream is not None else self.alt_stream
++        )
+         _did_replicated_ar = False
+         if hidden_states.shape[0] == 0:
+             # M=0 guard for idle DP ranks: skip shared_experts and gate
+@@ -747,15 +772,33 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+             shared_output = None
+             topk_output = self.topk.empty_topk_output(hidden_states.device)
+             final_hidden_states = self.experts(hidden_states, topk_output)
+-        elif self.alt_stream is not None and get_is_capture_mode():
++        elif _dual_stream is not None and get_is_capture_mode():
+             final_hidden_states, shared_output = self.forward_normal_dual_stream(
+-                hidden_states, use_fused_gate=use_fused_gate
++                hidden_states,
++                use_fused_gate=use_fused_gate,
++                extra_dense_tp_partial_fn=extra_dense_tp_partial_fn,
++                alt_stream=_dual_stream,
+             )
++            if (
++                extra_dense_tp_partial_fn is not None
++                and getattr(self, "_shared_expert_replicated", False)
++                and self.tp_size > 1
++                and not should_skip_post_experts_all_reduce(is_tp_path=True)
++                and not get_moe_a2a_backend().is_flashinfer()
++            ):
++                final_hidden_states = tensor_model_parallel_all_reduce(
++                    final_hidden_states
++                )
++                _did_replicated_ar = True
+         else:
+             shared_output = self._forward_shared_experts(
+                 hidden_states, apply_gate=not use_fused_gate
+             )
+             final_hidden_states = self._forward_router_experts(hidden_states)
++            if extra_dense_tp_partial_fn is not None:
++                final_hidden_states = final_hidden_states + extra_dense_tp_partial_fn(
++                    hidden_states
++                )
+             _qfnmx_moe_probe(
+                 "routed", final_hidden_states, getattr(self, "layer_id", -1)
+             )
+diff --git a/src/python/sglang/srt/models/qwen3_5.py b/src/python/sglang/srt/models/qwen3_5.py
+index 8a01ff0..d58bfc7 100644
+--- a/src/python/sglang/srt/models/qwen3_5.py
++++ b/src/python/sglang/srt/models/qwen3_5.py
+@@ -975,7 +975,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
+         gate = gate_out.view(seq_len, -1) if gate_out is not None else None
+         return q, k, v, gate
+ 
+-    def forward_prepare_native(self, positions, hidden_states):
++    def forward_prepare_native(self, positions, hidden_states, q_lora_fn=None):
+         qkv, _ = self.qkv_proj(hidden_states)
+         if self.attn_output_gate:
+             q_gate, k, v = qkv.split(
+@@ -990,6 +990,8 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
+             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+             gate = None
+ 
++        if q_lora_fn is not None:
++            q = q + q_lora_fn(hidden_states)
+         q, k = self._apply_qk_norm(q, k)
+         q, k = self.rotary_emb(positions, q, k)
+         return q, k, v, gate
+@@ -1046,18 +1048,25 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
+         positions: torch.Tensor,
+         hidden_states: torch.Tensor,
+         forward_batch: Optional[ForwardBatch] = None,
++        q_lora_fn=None,
+     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+         """QFNMX: 从 fork 回移的 q/k/v/gate 准备调度器（MUSA 走 native 分支）。"""
+         if _is_cuda and self.attn_output_gate:
+-            return self.forward_prepare_cuda_fused(
++            q, k, v, gate = self.forward_prepare_cuda_fused(
+                 positions=positions,
+                 hidden_states=hidden_states,
+             )
++            if q_lora_fn is not None:
++                q = q + q_lora_fn(hidden_states)
++            return q, k, v, gate
+         if (_is_hip or _is_xpu or _is_cpu) and self.attn_output_gate:
+-            return self.forward_prepare_fused_gate(
++            q, k, v, gate = self.forward_prepare_fused_gate(
+                 positions=positions,
+                 hidden_states=hidden_states,
+             )
++            if q_lora_fn is not None:
++                q = q + q_lora_fn(hidden_states)
++            return q, k, v, gate
+         if (
+             _is_npu
+             and self.attn_output_gate
+@@ -1069,6 +1078,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
+             return self.forward_prepare_native(
+                 positions=positions,
+                 hidden_states=hidden_states,
++                q_lora_fn=q_lora_fn,
+             )
+         return self.forward_prepare_npu(
+             positions=positions,
+diff --git a/src/python/sglang/srt/models/qwen4_exp.py b/src/python/sglang/srt/models/qwen4_exp.py
+index dc8cf78..31cafbf 100644
+--- a/src/python/sglang/srt/models/qwen4_exp.py
++++ b/src/python/sglang/srt/models/qwen4_exp.py
+@@ -43,11 +43,13 @@ from sglang.srt.layers.dp_attention import (
+ from sglang.srt.layers.fp8_shared_expert import (
+     quantize_shared_experts_fp8_block128,
+ )
++from sglang.srt.layers.activation import SiluAndMul
+ from sglang.srt.layers.hyperconnection import (
+     GatedResidual,
+     GroupedGemmaRMSNorm,
+     HyperConnectionConfig,
+ )
++from sglang.srt.layers.layernorm import GemmaRMSNorm
+ from sglang.srt.layers.layer_boundary import (
+     GatedResidualState,
+     SumGroup,
+@@ -57,13 +59,21 @@ from sglang.srt.layers.layer_boundary import (
+     get_attn_tp_context,
+ )
+ from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+-from sglang.srt.layers.linear import ReplicatedLinear
++from sglang.srt.layers.linear import (
++    ColumnParallelLinear,
++    MergedColumnParallelLinear,
++    ReplicatedLinear,
++    RowParallelLinear,
++)
+ from sglang.srt.layers.lm_head_quant import (
+     lm_head_block_size,
+     quantize_lm_head,
+ )
+ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+-from sglang.srt.layers.moe import post_experts_output_is_complete
++from sglang.srt.layers.moe import (
++    post_experts_output_is_complete,
++    should_skip_post_experts_all_reduce,
++)
+ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+ from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+ from sglang.srt.layers.quantization.base_config import QuantizationConfig
+@@ -116,9 +126,11 @@ from sglang.srt.runtime_context import (
+     get_exec,
+     get_forward,
+     get_parallel,
++    get_server_args,
++    get_stream,
+     linear_attn_parallel_group,
+ )
+-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, logger
++from sglang.srt.utils import add_prefix, get_bool_env_var, is_cuda, is_hip, logger
+ from sglang.srt.utils.common import is_musa
+ from torch import nn
+ 
+@@ -129,6 +141,412 @@ _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
+ # bound and serializing them on one stream is faster than contending.
+ _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD = 1024
+ 
++_VALID_MTP_LOOP_MODES = (
++    "dense_shared",
++    "ffn",
++    "full",
++    "dual_full",
++    "dense_heavy_attn",
++    "dense_heavy_ffn",
++)
++_VALID_MTP_LOOP_GATE_TYPES = ("static", "dynamic_sb")
++_VALID_MTP_LOOP_MIX_MODES = ("hidden", "logits", "probs")
++
++
++@dataclass
++class _MTPLoopConfig:
++    steps: int = 1
++    mode: str = "dense_shared"
++    gate: float = 1.0
++    anchor: float = 0.0
++    loop_extend: bool = True
++    gate_type: str = "static"
++    use_self_query: bool = False
++    self_query_rank: int = 640
++    mix_mode: str = "hidden"
++    halt_bias_init: float = 2.0
++    active_steps: Optional[Tuple[int, ...]] = None
++    round_ffn_size: int = 0
++    round_ffn_layers: int = 1
++    round_attn_lora_rank: int = 0
++
++
++def _parse_mtp_active_steps(raw: Optional[str]) -> Optional[Tuple[int, ...]]:
++    """Parse active draft step indices: None/'all' -> all steps, 'none' -> (), or '0,1'."""
++    if raw is None:
++        return None
++    s = str(raw).strip().lower()
++    if not s or s == "all":
++        return None
++    if s == "none":
++        return ()
++    out = []
++    for part in s.split(","):
++        p = part.strip()
++        if not p:
++            continue
++        idx = int(p)
++        if idx < 0:
++            raise ValueError(f"mtp_loop_active_steps indices must be >= 0, got {idx}")
++        out.append(idx)
++    return tuple(sorted(set(out)))
++
++
++def _resolve_mtp_loop_config() -> _MTPLoopConfig:
++    """Resolve Looped MTP settings with explicit CLI args taking precedence over env vars."""
++    try:
++        server_args = get_server_args()
++    except Exception:
++        server_args = None
++
++    cli_steps = getattr(server_args, "mtp_loop_steps", None) if server_args else None
++    steps = (
++        int(cli_steps)
++        if cli_steps is not None
++        else int(os.environ.get("QFNMX_MTP_LOOP_STEPS", "1") or 1)
++    )
++    if steps < 1:
++        raise ValueError(f"mtp_loop_steps must be >= 1, got {steps}")
++
++    cli_mode = getattr(server_args, "mtp_loop_mode", None) if server_args else None
++    mode = (
++        str(cli_mode)
++        if cli_mode is not None
++        else (os.environ.get("QFNMX_MTP_LOOP_MODE", "dense_shared") or "dense_shared")
++    )
++    if mode not in _VALID_MTP_LOOP_MODES:
++        raise ValueError(
++            f"mtp_loop_mode must be one of {_VALID_MTP_LOOP_MODES}, got {mode!r}"
++        )
++
++    cli_gate = getattr(server_args, "mtp_loop_gate", None) if server_args else None
++    gate = (
++        float(cli_gate)
++        if cli_gate is not None
++        else float(os.environ.get("QFNMX_MTP_LOOP_GATE", "1.0") or 1.0)
++    )
++
++    cli_anchor = getattr(server_args, "mtp_loop_anchor", None) if server_args else None
++    anchor = (
++        float(cli_anchor)
++        if cli_anchor is not None
++        else float(os.environ.get("QFNMX_MTP_LOOP_ANCHOR", "0.0") or 0.0)
++    )
++    if not (0.0 <= anchor <= 1.0):
++        raise ValueError(f"mtp_loop_anchor must be in [0, 1], got {anchor}")
++
++    disable_extend = (
++        bool(getattr(server_args, "disable_mtp_loop_extend", False))
++        if server_args
++        else False
++    )
++    loop_extend = (
++        False
++        if disable_extend
++        else (os.environ.get("QFNMX_MTP_LOOP_EXTEND", "1") != "0")
++    )
++
++    cli_gate_type = (
++        getattr(server_args, "mtp_loop_gate_type", None) if server_args else None
++    )
++    gate_type = (
++        str(cli_gate_type)
++        if cli_gate_type is not None
++        else (os.environ.get("QFNMX_MTP_LOOP_GATE_TYPE", "static") or "static")
++    )
++    if gate_type not in _VALID_MTP_LOOP_GATE_TYPES:
++        raise ValueError(
++            f"mtp_loop_gate_type must be one of {_VALID_MTP_LOOP_GATE_TYPES}, got {gate_type!r}"
++        )
++
++    cli_use_sq = (
++        bool(getattr(server_args, "mtp_use_self_query", False))
++        if server_args
++        else False
++    )
++    use_self_query = cli_use_sq or (
++        os.environ.get("QFNMX_MTP_USE_SELF_QUERY", "0") == "1"
++    )
++
++    cli_sq_rank = (
++        getattr(server_args, "mtp_self_query_rank", None) if server_args else None
++    )
++    self_query_rank = (
++        int(cli_sq_rank)
++        if cli_sq_rank is not None
++        else int(os.environ.get("QFNMX_MTP_SELF_QUERY_RANK", "640") or 640)
++    )
++    if self_query_rank < 0:
++        raise ValueError(f"mtp_self_query_rank must be >= 0, got {self_query_rank}")
++
++    cli_mix_mode = (
++        getattr(server_args, "mtp_loop_mix_mode", None) if server_args else None
++    )
++    mix_mode = (
++        str(cli_mix_mode)
++        if cli_mix_mode is not None
++        else (os.environ.get("QFNMX_MTP_LOOP_MIX_MODE", "hidden") or "hidden")
++    )
++    if mix_mode not in _VALID_MTP_LOOP_MIX_MODES:
++        raise ValueError(
++            f"mtp_loop_mix_mode must be one of {_VALID_MTP_LOOP_MIX_MODES}, got {mix_mode!r}"
++        )
++
++    cli_halt_bias = (
++        getattr(server_args, "mtp_halt_bias_init", None) if server_args else None
++    )
++    halt_bias_init = (
++        float(cli_halt_bias)
++        if cli_halt_bias is not None
++        else float(os.environ.get("QFNMX_MTP_HALT_BIAS_INIT", "2.0") or 2.0)
++    )
++
++    cli_active_steps = (
++        getattr(server_args, "mtp_loop_active_steps", None) if server_args else None
++    )
++    active_steps_raw = (
++        cli_active_steps
++        if cli_active_steps is not None
++        else os.environ.get("QFNMX_MTP_LOOP_ACTIVE_STEPS")
++    )
++    active_steps = _parse_mtp_active_steps(active_steps_raw)
++
++    cli_round_ffn_size = (
++        getattr(server_args, "mtp_round_ffn_size", None) if server_args else None
++    )
++    round_ffn_size = (
++        int(cli_round_ffn_size)
++        if cli_round_ffn_size is not None
++        else int(os.environ.get("QFNMX_MTP_ROUND_FFN_SIZE", "0") or 0)
++    )
++    if round_ffn_size < 0:
++        raise ValueError(f"mtp_round_ffn_size must be >= 0, got {round_ffn_size}")
++
++    cli_round_ffn_layers = (
++        getattr(server_args, "mtp_round_ffn_layers", None) if server_args else None
++    )
++    round_ffn_layers = (
++        int(cli_round_ffn_layers)
++        if cli_round_ffn_layers is not None
++        else int(os.environ.get("QFNMX_MTP_ROUND_FFN_LAYERS", "1") or 1)
++    )
++    if round_ffn_layers < 1:
++        raise ValueError(f"mtp_round_ffn_layers must be >= 1, got {round_ffn_layers}")
++
++    cli_round_attn_lora_rank = (
++        getattr(server_args, "mtp_round_attn_lora_rank", None) if server_args else None
++    )
++    round_attn_lora_rank = (
++        int(cli_round_attn_lora_rank)
++        if cli_round_attn_lora_rank is not None
++        else int(os.environ.get("QFNMX_MTP_ROUND_ATTN_LORA_RANK", "0") or 0)
++    )
++    if round_attn_lora_rank < 0:
++        raise ValueError(
++            f"mtp_round_attn_lora_rank must be >= 0, got {round_attn_lora_rank}"
++        )
++
++    return _MTPLoopConfig(
++        steps=steps,
++        mode=mode,
++        gate=gate,
++        anchor=anchor,
++        loop_extend=loop_extend,
++        gate_type=gate_type,
++        use_self_query=use_self_query,
++        self_query_rank=self_query_rank,
++        mix_mode=mix_mode,
++        halt_bias_init=halt_bias_init,
++        active_steps=active_steps,
++        round_ffn_size=round_ffn_size,
++        round_ffn_layers=round_ffn_layers,
++        round_attn_lora_rank=round_attn_lora_rank,
++    )
++
++
++class MTPSelfQuery(nn.Module):
++    """Lightweight BF16 Self-Query steering map Q(f_{r-1}) with zero-init output."""
++
++    def __init__(
++        self,
++        hidden_size: int,
++        rank: int = 640,
++        eps: float = 1e-6,
++        dtype: torch.dtype = torch.bfloat16,
++    ) -> None:
++        super().__init__()
++        self.hidden_size = hidden_size
++        self.rank = rank
++        self.eps = float(eps)
++        self.norm_weight = nn.Parameter(torch.ones(hidden_size, dtype=dtype))
++        if rank > 0:
++            self.down = nn.Linear(hidden_size, rank, bias=False, dtype=dtype)
++            self.up = nn.Linear(rank, hidden_size, bias=False, dtype=dtype)
++            nn.init.normal_(self.down.weight, mean=0.0, std=0.02)
++            nn.init.zeros_(self.up.weight)
++        else:
++            self.proj = nn.Linear(hidden_size, hidden_size, bias=False, dtype=dtype)
++            nn.init.zeros_(self.proj.weight)
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        x_f = x.float()
++        x_normed = (
++            x_f * torch.rsqrt(x_f.square().mean(dim=-1, keepdim=True) + self.eps)
++        ).to(x.dtype) * self.norm_weight
++        if self.rank > 0:
++            return self.up(F.silu(self.down(x_normed)))
++        return self.proj(x_normed)
++
++
++class MTPStickBreakingGate(nn.Module):
++    """Feature-driven Stick-Breaking halt gate computing per-round mix weights q(r)."""
++
++    def __init__(
++        self,
++        hidden_size: int,
++        num_steps: int,
++        bias_init: float = 2.0,
++        dtype: torch.dtype = torch.bfloat16,
++    ) -> None:
++        super().__init__()
++        assert num_steps >= 2
++        self.hidden_size = hidden_size
++        self.num_steps = num_steps
++        self.num_gates = num_steps - 1
++        self.proj = nn.Linear(hidden_size, self.num_gates, bias=True, dtype=dtype)
++        nn.init.zeros_(self.proj.weight)
++        nn.init.constant_(self.proj.bias, float(bias_init))
++
++    def compute_weights(self, round_features: list[torch.Tensor]) -> torch.Tensor:
++        """Compute [T, R] stick-breaking weights in FP32 without dynamic branching."""
++        rem = torch.ones(
++            (round_features[0].shape[0], 1),
++            dtype=torch.float32,
++            device=round_features[0].device,
++        )
++        w = self.proj.weight
++        b = self.proj.bias
++        q_list = []
++        for r in range(self.num_gates):
++            lam_r = torch.sigmoid(
++                F.linear(round_features[r], w[r : r + 1], b[r : r + 1]).float()
++            )
++            q_list.append(rem * lam_r)
++            rem = rem * (1.0 - lam_r)
++        q_list.append(rem)
++        return torch.cat(q_list, dim=-1)
++
++
++class MTPRoundSwiGLU(nn.Module):
++    """Round-2+ BF16 TP-sharded SwiGLU capacity block outputting TP-partial hidden states.
++
++    `gate_up_proj` is initialized with small random weights and `down_proj` with zeros
++    so output is strictly 0 at initialization while gradients flow from step 1.
++    """
++
++    def __init__(
++        self,
++        hidden_size: int,
++        intermediate_size: int,
++        prefix: str = "",
++    ) -> None:
++        super().__init__()
++        self.hidden_size = hidden_size
++        self.intermediate_size = intermediate_size
++        self.gate_up_proj = MergedColumnParallelLinear(
++            hidden_size,
++            [intermediate_size, intermediate_size],
++            bias=False,
++            quant_config=None,
++            prefix=add_prefix("gate_up_proj", prefix),
++        )
++        self.act_fn = SiluAndMul()
++        self.down_proj = RowParallelLinear(
++            intermediate_size,
++            hidden_size,
++            bias=False,
++            quant_config=None,
++            reduce_results=False,
++            prefix=add_prefix("down_proj", prefix),
++        )
++        nn.init.normal_(self.gate_up_proj.weight, std=0.02)
++        nn.init.zeros_(self.down_proj.weight)
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        gate_up, _ = self.gate_up_proj(x)
++        out, _ = self.down_proj(self.act_fn(gate_up))
++        return out
++
++
++class MTPRoundAttnAdapter(nn.Module):
++    """Round-2+ zero-init Q/O low-rank attention adapter with zero extra AllReduces.
++
++    - `forward_q`: `Replicated(H->r)` -> `ColumnParallel(r->Q_total)` matches TP-sharded `q`.
++    - `forward_o`: `RowParallel(Q_total->r, reduce_results=False)` -> `Replicated(r->H)`
++      produces TP-partial output summed into `o_proj` before `attn_boundary.finish`.
++    """
++
++    def __init__(
++        self,
++        hidden_size: int,
++        total_num_heads: int,
++        head_dim: int,
++        rank: int,
++        attn_tp_rank: int = 0,
++        attn_tp_size: int = 1,
++        prefix: str = "",
++    ) -> None:
++        super().__init__()
++        q_total = total_num_heads * head_dim
++        self.q_down = ReplicatedLinear(
++            hidden_size,
++            rank,
++            bias=False,
++            quant_config=None,
++            prefix=add_prefix("q_down", prefix),
++        )
++        self.q_up = ColumnParallelLinear(
++            rank,
++            q_total,
++            bias=False,
++            gather_output=False,
++            quant_config=None,
++            tp_rank=attn_tp_rank,
++            tp_size=attn_tp_size,
++            prefix=add_prefix("q_up", prefix),
++        )
++        self.o_down = RowParallelLinear(
++            q_total,
++            rank,
++            bias=False,
++            quant_config=None,
++            reduce_results=False,
++            tp_rank=attn_tp_rank,
++            tp_size=attn_tp_size,
++            prefix=add_prefix("o_down", prefix),
++        )
++        self.o_up = ReplicatedLinear(
++            rank,
++            hidden_size,
++            bias=False,
++            quant_config=None,
++            prefix=add_prefix("o_up", prefix),
++        )
++        nn.init.normal_(self.q_down.weight, std=0.02)
++        nn.init.zeros_(self.q_up.weight)
++        nn.init.normal_(self.o_down.weight, std=0.02)
++        nn.init.zeros_(self.o_up.weight)
++
++    def forward_q(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        h_low, _ = self.q_down(hidden_states)
++        q_delta, _ = self.q_up(h_low)
++        return q_delta
++
++    def forward_o(self, attn_output: torch.Tensor) -> torch.Tensor:
++        h_low, _ = self.o_down(attn_output)
++        o_delta, _ = self.o_up(h_low)
++        return o_delta
++
+ 
+ def _ple_table_is_fp8(
+     config: Qwen4ExpTextConfig,
+@@ -2495,15 +2913,47 @@ class Qwen4ExpLayerExtensionMixin:
+             self._ple_forward_batch = self._ple_batch = None
+ 
+     def _run_ffn_stage(
+-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
++        self,
++        hidden_states: torch.Tensor,
++        forward_batch: ForwardBatch,
++        extra_dense_tp_partial_fn: Optional[Any] = None,
++        extra_alt_stream: Optional[torch.cuda.Stream] = None,
++        dense_heavy_ffns: Optional[nn.ModuleList] = None,
++        dense_heavy_norms: Optional[nn.ModuleList] = None,
+     ) -> torch.Tensor:
+         if getattr(self, "layer_id", -1) in (0, 1, 2, 3):  # QFNMX_CAUSAL_DUMP 子阶段
+             _causal_layer(1002 + 10 * self.layer_id, hidden_states)
+         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+         if getattr(self, "layer_id", -1) in (0, 1, 2, 3):  # QFNMX_CAUSAL_DUMP 子阶段
+             _causal_layer(1004 + 10 * self.layer_id, hidden_states)
++        if dense_heavy_ffns is not None and len(dense_heavy_ffns) > 0:
++            if forward_batch.forward_mode.is_idle() or hidden_states.shape[0] == 0:
++                with self.ffn_boundary.exit(forward_batch) as ffn_exit:
++                    return ffn_exit.finish(hidden_states)
++            if (
++                len(dense_heavy_ffns) == 1
++                and not getattr(self.mlp, "_shared_expert_replicated", False)
++            ):
++                with self.ffn_boundary.exit(forward_batch) as ffn_exit:
++                    y_partial = self._compute_dense_heavy_y(
++                        hidden_states,
++                        dense_heavy_ffns,
++                        dense_heavy_norms,
++                        return_partial_single=True,
++                    )
++                    return ffn_exit.finish(y_partial)
++            y_total = self._compute_dense_heavy_y(
++                hidden_states,
++                dense_heavy_ffns,
++                dense_heavy_norms,
++                return_partial_single=False,
++            )
++            return self.ffn_boundary.complete_now(
++                y_total, forward_batch, already_reduced=True
++            )
+         if (
+-            self._decode_moe_comm is not None
++            extra_dense_tp_partial_fn is None
++            and self._decode_moe_comm is not None
+             and hidden_states.shape[0] == 1
+             and hidden_states.dtype == torch.bfloat16
+             and not get_attn_tp_context().input_scattered
+@@ -2580,6 +3030,8 @@ class Qwen4ExpLayerExtensionMixin:
+                             hidden_states,
+                             forward_batch,
+                             defer_finalize=ffn_exit.defer_moe_finalize,
++                            extra_dense_tp_partial_fn=extra_dense_tp_partial_fn,
++                            extra_alt_stream=extra_alt_stream,
+                         )
+             else:
+                 try:  # QFNMX_MOE_DUMP
+@@ -2648,6 +3100,155 @@ class Qwen4ExpLayerExtensionMixin:
+             _qfnmx_t_add("ffn", _qftime.perf_counter() - _qft0)
+         return ffn_exit.finish(hidden_states)
+ 
++    def _run_dense_shared_ffn_stage(
++        self,
++        hidden_states: torch.Tensor,
++        forward_batch: ForwardBatch,
++        query_bias: Optional[torch.Tensor] = None,
++    ) -> torch.Tensor:
++        """Pure dense BF16 shared-expert refinement (zero KV reads, zero MoE routing)."""
++        if forward_batch.forward_mode.is_idle() or hidden_states.shape[0] == 0:
++            return hidden_states
++        hc_in = hidden_states
++        if query_bias is not None:
++            hc_count = self.mlp_hyper_connection.hc_count
++            h_dim = self.mlp_hyper_connection.hidden_size
++            hc_in = (
++                hidden_states.unflatten(-1, (hc_count, h_dim))
++                + query_bias.unsqueeze(-2)
++            ).flatten(-2)
++        x_mixed, residuals = self.mlp_hyper_connection.mix(
++            hc_in, normalized_input=None
++        )
++        if (
++            isinstance(self.mlp, Qwen2MoeSparseMoeBlock)
++            and getattr(self.mlp, "shared_expert", None) is not None
++        ):
++            y = self.mlp._forward_shared_experts(x_mixed, apply_gate=True)
++            if (
++                not getattr(self.mlp, "_shared_expert_replicated", False)
++                and getattr(self.mlp, "tp_size", 1) > 1
++                and not should_skip_post_experts_all_reduce(is_tp_path=True)
++                and not get_moe_a2a_backend().is_flashinfer()
++            ):
++                y = tensor_model_parallel_all_reduce(y)
++        else:
++            y = self.mlp(x_mixed)
++        return self.mlp_hyper_connection.combine(y, residuals)
++
++    def _maybe_tp_all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
++        tp_size = getattr(self.mlp, "tp_size", 1)
++        if (
++            tp_size > 1
++            and not should_skip_post_experts_all_reduce(is_tp_path=True)
++            and not get_moe_a2a_backend().is_flashinfer()
++        ):
++            return tensor_model_parallel_all_reduce(tensor)
++        return tensor
++
++    def _compute_dense_heavy_y(
++        self,
++        x_mixed: torch.Tensor,
++        round_ffns: nn.ModuleList,
++        round_ffn_norms: Optional[nn.ModuleList] = None,
++        return_partial_single: bool = False,
++    ) -> torch.Tensor:
++        round0_out = round_ffns[0](x_mixed)
++        if (
++            isinstance(self.mlp, Qwen2MoeSparseMoeBlock)
++            and getattr(self.mlp, "shared_expert", None) is not None
++        ):
++            shared_out = self.mlp._forward_shared_experts(x_mixed, apply_gate=True)
++            if getattr(self.mlp, "_shared_expert_replicated", False):
++                round0_out = self._maybe_tp_all_reduce(round0_out)
++                y_total = shared_out + round0_out
++            else:
++                y_partial = shared_out + round0_out
++                if return_partial_single and len(round_ffns) == 1:
++                    return y_partial
++                y_total = self._maybe_tp_all_reduce(y_partial)
++        else:
++            if return_partial_single and len(round_ffns) == 1:
++                return round0_out
++            y_total = self._maybe_tp_all_reduce(round0_out)
++
++        for layer_idx in range(1, len(round_ffns)):
++            x_k = x_mixed + y_total
++            if round_ffn_norms is not None and (layer_idx - 1) < len(round_ffn_norms):
++                x_k = round_ffn_norms[layer_idx - 1](x_k)
++            y_k = self._maybe_tp_all_reduce(round_ffns[layer_idx](x_k))
++            y_total = y_total + y_k
++        return y_total
++
++    def _run_dense_heavy_ffn_stage(
++        self,
++        hidden_states: torch.Tensor,
++        forward_batch: ForwardBatch,
++        round_ffns: Optional[nn.ModuleList] = None,
++        round_ffn_norms: Optional[nn.ModuleList] = None,
++        query_bias: Optional[torch.Tensor] = None,
++    ) -> torch.Tensor:
++        """Route-B heavy contiguous BF16 FFN refinement (shared_expert + round_ffns)."""
++        if round_ffns is None or len(round_ffns) == 0:
++            return self._run_dense_shared_ffn_stage(
++                hidden_states, forward_batch, query_bias=query_bias
++            )
++        if forward_batch.forward_mode.is_idle() or hidden_states.shape[0] == 0:
++            return hidden_states
++        hc_in = hidden_states
++        if query_bias is not None:
++            hc_count = self.mlp_hyper_connection.hc_count
++            h_dim = self.mlp_hyper_connection.hidden_size
++            hc_in = (
++                hidden_states.unflatten(-1, (hc_count, h_dim))
++                + query_bias.unsqueeze(-2)
++            ).flatten(-2)
++        x_mixed, residuals = self.mlp_hyper_connection.mix(
++            hc_in, normalized_input=None
++        )
++        y_total = self._compute_dense_heavy_y(
++            x_mixed, round_ffns, round_ffn_norms, return_partial_single=False
++        )
++        return self.mlp_hyper_connection.combine(y_total, residuals)
++
++    def _run_ffn_refine_stage(
++        self,
++        hidden_states: torch.Tensor,
++        forward_batch: ForwardBatch,
++        query_bias: Optional[torch.Tensor] = None,
++    ) -> torch.Tensor:
++        """Boundary-free full-MLP refinement for Looped MTP rounds r>=1 (zero KV reads)."""
++        if forward_batch.forward_mode.is_idle() or hidden_states.shape[0] == 0:
++            return hidden_states
++        hc_in = hidden_states
++        if query_bias is not None:
++            hc_count = self.mlp_hyper_connection.hc_count
++            h_dim = self.mlp_hyper_connection.hidden_size
++            hc_in = (
++                hidden_states.unflatten(-1, (hc_count, h_dim))
++                + query_bias.unsqueeze(-2)
++            ).flatten(-2)
++        x_mixed, residuals = self.mlp_hyper_connection.mix(
++            hc_in, normalized_input=None
++        )
++        if (
++            self._decode_moe_comm is not None
++            and x_mixed.shape[0] == 1
++            and x_mixed.dtype == torch.bfloat16
++            and not get_attn_tp_context().input_scattered
++            and not torch.compiler.is_compiling()
++        ):
++            from sglang.srt.layers.moe.qwen4_decode import qwen4_decode_moe
++
++            y = qwen4_decode_moe(x_mixed, self.mlp, self._decode_moe_comm)
++        elif isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
++            # Outside ffn_boundary.exit: fuse_mlp_allreduce=False & defer_finalize=False,
++            # so Qwen2MoeSparseMoeBlock performs its single TP all-reduce once.
++            y = self.mlp(x_mixed, forward_batch, defer_finalize=False)
++        else:
++            y = self.mlp(x_mixed)
++        return self.mlp_hyper_connection.combine(y, residuals)
++
+ 
+ class Qwen4ExpLinearDecoderLayer(
+     Qwen4ExpLayerExtensionMixin, Qwen3_5LinearDecoderLayer
+@@ -2890,7 +3491,11 @@ class Qwen4ExpAttentionDecoderLayer(
+         positions: torch.Tensor,
+         hidden_states: torch.Tensor,
+         forward_batch: ForwardBatch,
+-    ) -> torch.Tensor:
++        save_kv_cache: bool = True,
++        cached_topk_indices: Optional[torch.Tensor] = None,
++        return_topk: bool = False,
++        round_attn_lora: Optional[Any] = None,
++    ) -> Union[torch.Tensor, Tuple[torch.Tensor, Optional[torch.Tensor]]]:
+         overlap_indexer = (
+             self.is_qsa
+             and self.alt_stream is not None
+@@ -2898,6 +3503,7 @@ class Qwen4ExpAttentionDecoderLayer(
+             # Graph breaks must stay off the decode overlap stream.
+             and not is_in_breakable_cuda_graph()
+             and hidden_states.shape[0] < _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD
++            and cached_topk_indices is None
+         )
+         attention_kwargs = {}
+         if overlap_indexer:
+@@ -2910,6 +3516,9 @@ class Qwen4ExpAttentionDecoderLayer(
+             positions=positions,
+             hidden_states=hidden_states,
+             forward_batch=forward_batch,
++            q_lora_fn=(
++                round_attn_lora.forward_q if round_attn_lora is not None else None
++            ),
+         )
+         # QFNMX_DBG_QKVG
+         if not globals().get('_qfnmx_dbg_qkvg'):
+@@ -2921,7 +3530,10 @@ class Qwen4ExpAttentionDecoderLayer(
+                 except Exception as e:
+                     print('[QFNMX_DBG_QKVG] %s failed %s' % (_nm, e), flush=True)
+ 
+-        if overlap_indexer:
++        if cached_topk_indices is not None:
++            if self.is_qsa:
++                attention_kwargs["topk_indices"] = cached_topk_indices
++        elif overlap_indexer:
+             with torch.cuda.stream(self.alt_stream):
+                 topk_indices = self._compute_qsa_topk_indices(
+                     hidden_states, positions, forward_batch
+@@ -2985,7 +3597,12 @@ class Qwen4ExpAttentionDecoderLayer(
+             _qa0 = _qft3.perf_counter()
+         import os as _qfos2
+ 
+-        attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
++        if save_kv_cache:
++            attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
++        else:
++            attn_output = self.attn(
++                q, k, v, forward_batch, save_kv_cache=False, **attention_kwargs
++            )
+         if _qft_timed:
+             torch.musa.synchronize()
+             _qfnmx_t_add("attn", _qft3.perf_counter() - _qa0)
+@@ -3020,6 +3637,8 @@ class Qwen4ExpAttentionDecoderLayer(
+             except Exception as e:
+                 print('[QFNMX_DBG_ATTN_INNER] gated failed %s' % (e,), flush=True)
+         output, _ = self.o_proj(attn_output)
++        if round_attn_lora is not None:
++            output = output + round_attn_lora.forward_o(attn_output)
+         if not globals().get('_qfnmx_dbg_oproj2'):
+             globals()['_qfnmx_dbg_oproj2'] = True
+             try:
+@@ -3027,6 +3646,8 @@ class Qwen4ExpAttentionDecoderLayer(
+                 print('[QFNMX_DBG_ATTN_INNER] o_proj std=%.4e absmax=%.4e' % (_f.std().item(), _f.abs().max().item()), flush=True)
+             except Exception as e:
+                 print('[QFNMX_DBG_ATTN_INNER] o_proj failed %s' % (e,), flush=True)
++        if return_topk:
++            return output, attention_kwargs.get("topk_indices")
+         return output
+ 
+     def forward(
+@@ -3042,18 +3663,57 @@ class Qwen4ExpAttentionDecoderLayer(
+         )
+         _qt_end(_qk)
+ 
++        save_kv_cache = kwargs.get("save_kv_cache", True)
++        cached_topk_indices = kwargs.get("cached_topk_indices", None)
++        return_topk = kwargs.get("return_topk", False)
++        round_attn_lora = kwargs.get("round_attn_lora", None)
++        extra_dense_tp_partial_fn = kwargs.get("extra_dense_tp_partial_fn", None)
++        extra_alt_stream = kwargs.get("extra_alt_stream", None)
++        dense_heavy_ffns = kwargs.get("dense_heavy_ffns", None)
++        dense_heavy_norms = kwargs.get("dense_heavy_norms", None)
++        _captured_topk = None
+         if not forward_batch.forward_mode.is_idle():
+             if get_forward().sp_active:
+-                hidden_states = layernorm_sp.run_replicated_token_rows(
+-                    hidden_states,
+-                    lambda full_tokens: self.self_attention(
+-                        positions=positions,
+-                        hidden_states=full_tokens,
+-                        forward_batch=forward_batch,
+-                    ),
+-                    output_is_tp_partial=True,
+-                    total_rows=positions.shape[-1],
+-                )
++                if (
++                    save_kv_cache
++                    and cached_topk_indices is None
++                    and not return_topk
++                    and round_attn_lora is None
++                ):
++                    hidden_states = layernorm_sp.run_replicated_token_rows(
++                        hidden_states,
++                        lambda full_tokens: self.self_attention(
++                            positions=positions,
++                            hidden_states=full_tokens,
++                            forward_batch=forward_batch,
++                        ),
++                        output_is_tp_partial=True,
++                        total_rows=positions.shape[-1],
++                    )
++                else:
++
++                    def _sp_attn(full_tokens):
++                        nonlocal _captured_topk
++                        res = self.self_attention(
++                            positions=positions,
++                            hidden_states=full_tokens,
++                            forward_batch=forward_batch,
++                            save_kv_cache=save_kv_cache,
++                            cached_topk_indices=cached_topk_indices,
++                            return_topk=return_topk,
++                            round_attn_lora=round_attn_lora,
++                        )
++                        if return_topk:
++                            out, _captured_topk = res
++                            return out
++                        return res
++
++                    hidden_states = layernorm_sp.run_replicated_token_rows(
++                        hidden_states,
++                        _sp_attn,
++                        output_is_tp_partial=True,
++                        total_rows=positions.shape[-1],
++                    )
+             else:
+                 _qk = _qt_begin('fullattn')
+                 import os as _os_fa
+@@ -3062,20 +3722,48 @@ class Qwen4ExpAttentionDecoderLayer(
+                     and hidden_states.shape[0] <= 16
+                 ):
+                     hidden_states = torch.zeros_like(hidden_states)  # 诊断：只测时间
+-                else:
++                elif (
++                    save_kv_cache
++                    and cached_topk_indices is None
++                    and not return_topk
++                    and round_attn_lora is None
++                ):
+                     hidden_states = self.self_attention(
+                         positions=positions,
+                         hidden_states=hidden_states,
+                         forward_batch=forward_batch,
+                     )
++                else:
++                    _attn_res = self.self_attention(
++                        positions=positions,
++                        hidden_states=hidden_states,
++                        forward_batch=forward_batch,
++                        save_kv_cache=save_kv_cache,
++                        cached_topk_indices=cached_topk_indices,
++                        return_topk=return_topk,
++                        round_attn_lora=round_attn_lora,
++                    )
++                    if return_topk:
++                        hidden_states, _captured_topk = _attn_res
++                    else:
++                        hidden_states = _attn_res
+                 _qt_end(_qk)
+ 
+         _qk = _qt_begin('boundary')
+         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+         _qt_end(_qk)
+         _qk = _qt_begin('ffn')
+-        _qout = self._run_ffn_stage(hidden_states, forward_batch)
++        _qout = self._run_ffn_stage(
++            hidden_states,
++            forward_batch,
++            extra_dense_tp_partial_fn=extra_dense_tp_partial_fn,
++            extra_alt_stream=extra_alt_stream,
++            dense_heavy_ffns=dense_heavy_ffns,
++            dense_heavy_norms=dense_heavy_norms,
++        )
+         _qt_end(_qk)
++        if return_topk:
++            return _qout, _captured_topk
+         return _qout
+ 
+ 
+@@ -3159,6 +3847,234 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+             if self.pp_group.is_last_rank
+             else PPMissingLayer()
+         )
++        self.is_nextn = bool(is_nextn)
++        if self.is_nextn:
++            loop_cfg = _resolve_mtp_loop_config()
++            self.mtp_loop_steps = loop_cfg.steps
++            self.mtp_loop_mode = loop_cfg.mode
++            self.mtp_loop_gate = loop_cfg.gate
++            self.mtp_loop_anchor = loop_cfg.anchor
++            self.mtp_loop_extend = loop_cfg.loop_extend
++            self.mtp_loop_gate_type = loop_cfg.gate_type
++            self.mtp_use_self_query = loop_cfg.use_self_query
++            self.mtp_self_query_rank = loop_cfg.self_query_rank
++            self.mtp_loop_mix_mode = loop_cfg.mix_mode
++            self.mtp_halt_bias_init = loop_cfg.halt_bias_init
++            self.mtp_loop_active_steps = loop_cfg.active_steps
++            self.mtp_round_ffn_size = loop_cfg.round_ffn_size
++            self.mtp_round_ffn_layers = loop_cfg.round_ffn_layers
++            self.mtp_round_attn_lora_rank = loop_cfg.round_attn_lora_rank
++            if self.mtp_loop_steps > 1:
++                if self.mtp_loop_gate_type == "static":
++                    self.mtp_loop_gates = nn.Parameter(
++                        torch.full(
++                            (self.mtp_loop_steps - 1,),
++                            float(self.mtp_loop_gate),
++                            dtype=torch.bfloat16,
++                        )
++                    )
++                    self.mtp_halt_gate = None
++                else:
++                    self.mtp_loop_gates = None
++                    self.mtp_halt_gate = MTPStickBreakingGate(
++                        self.hidden_size,
++                        self.mtp_loop_steps,
++                        bias_init=self.mtp_halt_bias_init,
++                        dtype=torch.bfloat16,
++                    )
++                if self.mtp_use_self_query:
++                    self.mtp_self_query = MTPSelfQuery(
++                        self.hidden_size,
++                        rank=self.mtp_self_query_rank,
++                        eps=config.rms_norm_eps,
++                        dtype=torch.bfloat16,
++                    )
++                else:
++                    self.mtp_self_query = None
++                if (
++                    self.mtp_round_ffn_size > 0
++                    and self.mtp_loop_mode in ("dual_full", "dense_heavy_attn", "dense_heavy_ffn")
++                ):
++                    self.mtp_round_ffns = nn.ModuleList(
++                        [
++                            MTPRoundSwiGLU(
++                                self.hidden_size,
++                                self.mtp_round_ffn_size,
++                                prefix=add_prefix(f"mtp_round_ffns.{idx}", prefix),
++                            )
++                            for idx in range(self.mtp_round_ffn_layers)
++                        ]
++                    )
++                    if self.mtp_round_ffn_layers > 1:
++                        self.mtp_round_ffn_norms = nn.ModuleList(
++                            [
++                                GemmaRMSNorm(
++                                    self.hidden_size,
++                                    eps=config.rms_norm_eps,
++                                )
++                                for _ in range(self.mtp_round_ffn_layers - 1)
++                            ]
++                        )
++                    else:
++                        self.mtp_round_ffn_norms = None
++                else:
++                    self.mtp_round_ffns = None
++                    self.mtp_round_ffn_norms = None
++
++                if (
++                    self.mtp_round_attn_lora_rank > 0
++                    and self.mtp_loop_mode in ("dual_full", "dense_heavy_attn")
++                ):
++                    first_layer = self.layers[self.start_layer]
++                    if hasattr(first_layer, "total_num_heads"):
++                        _tot_heads = first_layer.total_num_heads
++                        _h_dim = first_layer.head_dim
++                        _atp_rank = first_layer.attn_tp_rank
++                        _atp_size = first_layer.attn_tp_size
++                    else:
++                        _tot_heads = config.num_attention_heads
++                        _h_dim = config.head_dim or (self.hidden_size // _tot_heads)
++                        _par = get_parallel()
++                        _atp_rank = _par.attn_tp_rank
++                        _atp_size = _par.attn_tp_size
++                    self.mtp_round_attn_lora = MTPRoundAttnAdapter(
++                        hidden_size=self.hidden_size,
++                        total_num_heads=_tot_heads,
++                        head_dim=_h_dim,
++                        rank=self.mtp_round_attn_lora_rank,
++                        attn_tp_rank=_atp_rank,
++                        attn_tp_size=_atp_size,
++                        prefix=add_prefix("mtp_round_attn_lora", prefix),
++                    )
++                else:
++                    self.mtp_round_attn_lora = None
++
++                if self.mtp_loop_mode == "dual_full" and self.mtp_round_ffns is not None:
++                    try:
++                        self.mtp_dual_stream = get_stream("mtp_dual")
++                    except Exception:
++                        self.mtp_dual_stream = None
++                else:
++                    self.mtp_dual_stream = None
++                try:
++                    _tp_rank = get_parallel().tp_rank
++                except Exception:
++                    _tp_rank = 0
++                if _tp_rank == 0:
++                    logger.info(
++                        "[LOOPED_MTP] enabled: steps=%d mode=%s gate_type=%s self_query=%s(rank=%d) mix_mode=%s gate=%.4f halt_bias=%.2f anchor=%.4f loop_extend=%s active_steps=%s round_ffn=%d(layers=%d) round_attn_lora=%d dual_stream=%s",
++                        self.mtp_loop_steps,
++                        self.mtp_loop_mode,
++                        self.mtp_loop_gate_type,
++                        self.mtp_use_self_query,
++                        self.mtp_self_query_rank,
++                        self.mtp_loop_mix_mode,
++                        self.mtp_loop_gate,
++                        self.mtp_halt_bias_init,
++                        self.mtp_loop_anchor,
++                        self.mtp_loop_extend,
++                        self.mtp_loop_active_steps,
++                        self.mtp_round_ffn_size,
++                        self.mtp_round_ffn_layers,
++                        self.mtp_round_attn_lora_rank,
++                        self.mtp_dual_stream is not None,
++                    )
++            else:
++                self.mtp_loop_gates = None
++                self.mtp_halt_gate = None
++                self.mtp_self_query = None
++                self.mtp_round_ffns = None
++                self.mtp_round_ffn_norms = None
++                self.mtp_round_attn_lora = None
++                self.mtp_dual_stream = None
++        else:
++            self.mtp_loop_steps = 1
++            self.mtp_loop_mode = "dense_shared"
++            self.mtp_loop_gate = 1.0
++            self.mtp_loop_anchor = 0.0
++            self.mtp_loop_extend = True
++            self.mtp_loop_gate_type = "static"
++            self.mtp_use_self_query = False
++            self.mtp_self_query_rank = 640
++            self.mtp_loop_mix_mode = "hidden"
++            self.mtp_halt_bias_init = 2.0
++            self.mtp_loop_active_steps = None
++            self.mtp_round_ffn_size = 0
++            self.mtp_round_ffn_layers = 1
++            self.mtp_round_attn_lora_rank = 0
++            self.mtp_loop_gates = None
++            self.mtp_halt_gate = None
++            self.mtp_self_query = None
++            self.mtp_round_ffns = None
++            self.mtp_round_ffn_norms = None
++            self.mtp_round_attn_lora = None
++            self.mtp_dual_stream = None
++
++    def _run_loop_round_step(
++        self,
++        layer: nn.Module,
++        h_prev: torch.Tensor,
++        q_vec: Optional[torch.Tensor],
++        positions: torch.Tensor,
++        forward_batch: ForwardBatch,
++        ple_batch: Optional[Any],
++        cached_topk: Optional[torch.Tensor],
++        mtp_input_fusion: Optional[Any],
++    ) -> torch.Tensor:
++        """Execute one Looped MTP refinement round r>=1 for the configured loop_mode."""
++        mode = self.mtp_loop_mode
++        if mode == "dense_shared":
++            return layer._run_dense_shared_ffn_stage(
++                h_prev, forward_batch, query_bias=q_vec
++            )
++        if mode == "ffn":
++            return layer._run_ffn_refine_stage(
++                h_prev, forward_batch, query_bias=q_vec
++            )
++        if mode == "dense_heavy_ffn":
++            return layer._run_dense_heavy_ffn_stage(
++                h_prev,
++                forward_batch,
++                round_ffns=getattr(self, "mtp_round_ffns", None),
++                round_ffn_norms=getattr(self, "mtp_round_ffn_norms", None),
++                query_bias=q_vec,
++            )
++
++        if q_vec is not None and mtp_input_fusion is not None:
++            h_in = mtp_input_fusion(q_vec, h_prev)
++        elif q_vec is not None:
++            h_in = (
++                h_prev.unflatten(-1, (self.hc_count, self.hidden_size))
++                + q_vec.unsqueeze(-2)
++            ).flatten(-2)
++        else:
++            h_in = h_prev
++        # Reset residual_stream to the initial written state expected at layer entry.
++        residual_batch.start(forward_batch)
++
++        layer_kwargs: dict[str, Any] = dict(
++            positions=positions,
++            hidden_states=h_in,
++            forward_batch=forward_batch,
++            ple_batch=ple_batch,
++            save_kv_cache=False,
++            cached_topk_indices=cached_topk,
++            return_topk=False,
++        )
++        round_attn_lora = getattr(self, "mtp_round_attn_lora", None)
++        round_ffns = getattr(self, "mtp_round_ffns", None)
++        if mode in ("dual_full", "dense_heavy_attn") and round_attn_lora is not None:
++            layer_kwargs["round_attn_lora"] = round_attn_lora
++        if mode == "dual_full":
++            if round_ffns is not None and len(round_ffns) > 0:
++                layer_kwargs["extra_dense_tp_partial_fn"] = round_ffns[0]
++            layer_kwargs["extra_alt_stream"] = getattr(self, "mtp_dual_stream", None)
++        elif mode == "dense_heavy_attn":
++            layer_kwargs["dense_heavy_ffns"] = round_ffns
++            layer_kwargs["dense_heavy_norms"] = getattr(
++                self, "mtp_round_ffn_norms", None
++            )
++        return layer(**layer_kwargs)
+ 
+     def forward(
+         self,
+@@ -3167,7 +4083,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+         forward_batch: ForwardBatch,
+         inputs_embeds: Optional[torch.Tensor] = None,
+         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+-    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor], PPProxyTensors]:
++        mtp_input_fusion: Optional[Any] = None,
++        return_loop_outputs: bool = False,
++    ) -> Union[torch.Tensor, Tuple[Any, ...], PPProxyTensors]:
+         if self.pp_group.is_first_rank:
+             if inputs_embeds is not None:
+                 hidden_states = inputs_embeds
+@@ -3224,6 +4142,28 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+             )
+         aux_hidden_states = AuxHiddenStateList()
+         normalized_input = None
++        _fm = forward_batch.forward_mode
++        _is_draft_extend_v2 = (
++            _fm.is_draft_extend_v2() if hasattr(_fm, "is_draft_extend_v2") else False
++        )
++        _is_extend_like = _fm.is_extend() or _is_draft_extend_v2
++        _draft_step = getattr(forward_batch, "mtp_draft_step", None)
++        _active_steps = getattr(self, "mtp_loop_active_steps", None)
++        _step_active = (
++            _active_steps is None
++            or _is_extend_like
++            or (_draft_step is not None and _draft_step in _active_steps)
++        )
++        _do_mtp_loop = (
++            self.is_nextn
++            and self.mtp_loop_steps > 1
++            and not _fm.is_idle()
++            and (self.mtp_loop_extend or not _is_extend_like)
++            and _step_active
++        )
++        _sb_f_rounds = None
++        _sb_q_weights = None
++        _sb_f_mix = None
+         # QFNMX_CAUSAL_DUMP: layer=-1 表示 embedding 之后、第 0 层之前
+         _causal_layer(-1, hidden_states)
+         for i in range(self.start_layer, self.end_layer):
+@@ -3248,28 +4188,120 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                 next_layer = self.layers[i + 1]
+                 if next_layer.ple is None:
+                     next_norm = next_layer.attn_hyper_connection.hc_norm
+-            elif self.pp_group.is_last_rank:
++            elif self.pp_group.is_last_rank and not _do_mtp_loop:
+                 next_norm = self.hyper_connection_mixer.hc_norm
+             with (
+                 get_global_expert_distribution_recorder().with_current_layer(i),
+                 layer.hc_norms(normalized_input, next_norm) as norms,
+             ):
+-                hidden_states = layer(
+-                    positions=positions,
+-                    hidden_states=hidden_states,
+-                    forward_batch=forward_batch,
+-                    ple_batch=ple_batch,
+-                    captured_last_layer_outputs=(
+-                        aux_hidden_states
+-                        if getattr(layer, "_is_layer_to_capture", False)
+-                        else None
+-                    ),
+-                )
++                if _do_mtp_loop and self.mtp_loop_mode in ("full", "dual_full", "dense_heavy_attn"):
++                    hidden_states, _cached_topk = layer(
++                        positions=positions,
++                        hidden_states=hidden_states,
++                        forward_batch=forward_batch,
++                        ple_batch=ple_batch,
++                        captured_last_layer_outputs=(
++                            aux_hidden_states
++                            if getattr(layer, "_is_layer_to_capture", False)
++                            else None
++                        ),
++                        save_kv_cache=True,
++                        cached_topk_indices=None,
++                        return_topk=True,
++                    )
++                else:
++                    hidden_states = layer(
++                        positions=positions,
++                        hidden_states=hidden_states,
++                        forward_batch=forward_batch,
++                        ple_batch=ple_batch,
++                        captured_last_layer_outputs=(
++                            aux_hidden_states
++                            if getattr(layer, "_is_layer_to_capture", False)
++                            else None
++                        ),
++                    )
++                    _cached_topk = None
++
++            if _do_mtp_loop:
++                _use_sq = getattr(self, "mtp_self_query", None) is not None
++                _gate_type = getattr(self, "mtp_loop_gate_type", "static")
++                if _gate_type == "dynamic_sb" and getattr(self, "mtp_halt_gate", None) is not None:
++                    _f_0 = self.hyper_connection_mixer.mix(
++                        hidden_states, normalized_input=None
++                    )[0]
++                    _hc_rounds = [hidden_states]
++                    _f_rounds = [_f_0]
++                    for _loop_r in range(1, self.mtp_loop_steps):
++                        _h_prev = _hc_rounds[-1]
++                        _f_prev = _f_rounds[-1]
++                        _q_vec = self.mtp_self_query(_f_prev) if _use_sq else None
++                        _h_next = self._run_loop_round_step(
++                            layer,
++                            _h_prev,
++                            _q_vec,
++                            positions,
++                            forward_batch,
++                            ple_batch,
++                            _cached_topk,
++                            mtp_input_fusion,
++                        )
++                        _f_next = self.hyper_connection_mixer.mix(
++                            _h_next, normalized_input=None
++                        )[0]
++                        _hc_rounds.append(_h_next)
++                        _f_rounds.append(_f_next)
++                    _sb_q_weights = self.mtp_halt_gate.compute_weights(_f_rounds)
++                    _hc_mix = (
++                        _sb_q_weights[:, 0:1].to(_hc_rounds[0].dtype) * _hc_rounds[0]
++                    )
++                    _sb_f_mix = (
++                        _sb_q_weights[:, 0:1].to(_f_rounds[0].dtype) * _f_rounds[0]
++                    )
++                    for _r_idx in range(1, len(_hc_rounds)):
++                        _w_r_hc = _sb_q_weights[:, _r_idx : _r_idx + 1].to(
++                            _hc_rounds[_r_idx].dtype
++                        )
++                        _w_r_f = _sb_q_weights[:, _r_idx : _r_idx + 1].to(
++                            _f_rounds[_r_idx].dtype
++                        )
++                        _hc_mix = _hc_mix + _w_r_hc * _hc_rounds[_r_idx]
++                        _sb_f_mix = _sb_f_mix + _w_r_f * _f_rounds[_r_idx]
++                    _sb_f_rounds = _f_rounds
++                    hidden_states = _hc_mix
++                else:
++                    _h_anchor = hidden_states if self.mtp_loop_anchor > 0.0 else None
++                    for _loop_r in range(1, self.mtp_loop_steps):
++                        _h_prev = hidden_states
++                        _q_vec = None
++                        if _use_sq:
++                            _f_prev = self.hyper_connection_mixer.mix(
++                                _h_prev, normalized_input=None
++                            )[0]
++                            _q_vec = self.mtp_self_query(_f_prev)
++                        _h_cand = self._run_loop_round_step(
++                            layer,
++                            _h_prev,
++                            _q_vec,
++                            positions,
++                            forward_batch,
++                            ple_batch,
++                            _cached_topk,
++                            mtp_input_fusion,
++                        )
++                        _gate = self.mtp_loop_gates[_loop_r - 1].to(dtype=_h_prev.dtype)
++                        hidden_states = _h_prev + _gate * (_h_cand - _h_prev)
++                        if _h_anchor is not None:
++                            hidden_states = (
++                                (1.0 - self.mtp_loop_anchor) * hidden_states
++                                + self.mtp_loop_anchor * _h_anchor
++                            )
++                residual_batch.set_written(hidden_states, forward_batch)
+ 
+             # QFNMX_CAUSAL_DUMP: 逐层因果性判据（进程内比对，见文件头 _causal_layer）。
+             _causal_layer(i, hidden_states)
+ 
+-            normalized_input = norms.output
++            normalized_input = None if _do_mtp_loop else norms.output
+             # QFNMX_LAYER_PROBE
+             if i in (0, 1, 2, 3, 47) and not getattr(self, "_qfnmx_lp", None):
+                 pass
+@@ -3336,10 +4368,15 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+             return proxy_tensors
+ 
+         hc_hidden_states = hidden_states
++        _final_norm_fn = (
++            (lambda _x: _sb_f_mix)
++            if _sb_f_mix is not None
++            else _MixStreams(self.hyper_connection_mixer, normalized_input)
++        )
+         hidden_states = residual_batch.final_norm(
+             hidden_states,
+             forward_batch,
+-            _MixStreams(self.hyper_connection_mixer, normalized_input),
++            _final_norm_fn,
+         )
+         if shards_rows:
+             hidden_states = cp_gather_after_forward(hidden_states, forward_batch)
+@@ -3350,6 +4387,13 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                 if capture is not None and capture.need_capture()
+                 else None
+             )
++            if _sb_f_rounds is not None:
++                _sb_f_rounds = [
++                    cp_gather_after_forward(f_r, forward_batch) for f_r in _sb_f_rounds
++                ]
++                _sb_q_weights = cp_gather_after_forward(_sb_q_weights, forward_batch)
++        if return_loop_outputs and _sb_f_rounds is not None:
++            return hidden_states, hc_hidden_states, _sb_f_rounds, _sb_q_weights
+         if not forward_batch.forward_mode.is_idle():
+             return hidden_states, hc_hidden_states
+ 
+diff --git a/src/python/sglang/srt/models/qwen4_exp_mtp.py b/src/python/sglang/srt/models/qwen4_exp_mtp.py
+index da8a708..a9182b3 100644
+--- a/src/python/sglang/srt/models/qwen4_exp_mtp.py
++++ b/src/python/sglang/srt/models/qwen4_exp_mtp.py
+@@ -6,11 +6,13 @@ from contextlib import ExitStack
+ from typing import Optional
+ 
+ import torch
++import torch.nn.functional as F
+ from torch import nn
+ from transformers import PretrainedConfig
+ 
+ from sglang.srt.environ import envs
+ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
++from sglang.srt.layers.hyperconnection import GroupedGemmaRMSNorm
+ from sglang.srt.layers.layernorm import GemmaRMSNorm
+ from sglang.srt.layers.logits_processor import LogitsProcessor
+ from sglang.srt.layers.quantization.base_config import QuantizationConfig
+@@ -121,20 +123,55 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+                     "FP8 e4m3 with 128x128 block scales",
+                     n,
+                 )
++        if (
++            getattr(self.model, "mtp_loop_gates", None) is not None
++            and "model.mtp_loop_gates" not in loaded
++        ):
++            loaded.add("model.mtp_loop_gates")
++            logger.info(
++                "[LOOPED_MTP] model.mtp_loop_gates absent in checkpoint; "
++                "using default init %.4f (steps=%d, mode=%s)",
++                self.model.mtp_loop_gate,
++                self.model.mtp_loop_steps,
++                self.model.mtp_loop_mode,
++            )
++        for _opt_mod_attr, _opt_prefix in (
++            ("mtp_self_query", "model.mtp_self_query."),
++            ("mtp_halt_gate", "model.mtp_halt_gate."),
++            ("mtp_round_ffns", "model.mtp_round_ffns."),
++            ("mtp_round_ffn_norms", "model.mtp_round_ffn_norms."),
++            ("mtp_round_attn_lora", "model.mtp_round_attn_lora."),
++        ):
++            _opt_mod = getattr(self.model, _opt_mod_attr, None)
++            if _opt_mod is not None:
++                _missing_opt = []
++                for _sub_name, _ in _opt_mod.named_parameters():
++                    _full_name = _opt_prefix + _sub_name
++                    if _full_name not in loaded:
++                        loaded.add(_full_name)
++                        _missing_opt.append(_full_name)
++                if _missing_opt:
++                    logger.info(
++                        "[LOOPED_MTP] %s absent in checkpoint (%d params); using default init",
++                        _opt_mod_attr,
++                        len(_missing_opt),
++                    )
+         return loaded
+ 
+     def _init_pre_fc_norms(self, config: PretrainedConfig) -> None:
+         self.pre_fc_norm_embedding = GemmaRMSNorm(
+             config.hidden_size, eps=config.rms_norm_eps
+         )
+-        hidden_norm_size = (
+-            self.hc_count * config.hidden_size
+-            if self.hc_count > 1
+-            else config.hidden_size
+-        )
+-        self.pre_fc_norm_hidden = GemmaRMSNorm(
+-            hidden_norm_size, eps=config.rms_norm_eps
+-        )
++        if self.hc_count > 1:
++            self.pre_fc_norm_hidden = GroupedGemmaRMSNorm(
++                self.hc_count * config.hidden_size,
++                eps=config.rms_norm_eps,
++                group_size=config.hidden_size,
++            )
++        else:
++            self.pre_fc_norm_hidden = GemmaRMSNorm(
++                config.hidden_size, eps=config.rms_norm_eps
++            )
+ 
+     def _init_linear_projections(self, config: PretrainedConfig) -> None:
+         self.fc_embedding = nn.Linear(
+@@ -211,6 +248,23 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+             input_embeds = self.model.embed_tokens(input_ids)
+         return input_embeds
+ 
++    def _select_batch_rows(
++        self, tensor: torch.Tensor, forward_batch: ForwardBatch
++    ) -> torch.Tensor:
++        if forward_batch.forward_mode.is_draft_extend_v2():
++            select_index = forward_batch.spec_info.select_index
++            if select_index is not None:
++                return tensor[select_index]
++        elif (
++            forward_batch.extend_seq_lens is not None
++            and tensor.shape[0] != forward_batch.extend_seq_lens.shape[0]
++        ):
++            last_index = (
++                torch.cumsum(forward_batch.extend_seq_lens.to(torch.int64), dim=0) - 1
++            )
++            return tensor[last_index]
++        return tensor
++
+     def _set_hc_logits_hidden_states(
+         self,
+         logits_output,
+@@ -222,20 +276,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+ 
+         # The EAGLE v2 future map holds one hidden state per request;
+         # reduce a token-shaped draft-extend HC tensor to its last token per request.
+-        if forward_batch.forward_mode.is_draft_extend_v2():
+-            # Mirror LogitsProcessor: the graph path selects rows via
+-            # spec_info.select_index and the worker no longer re-indexes them.
+-            select_index = forward_batch.spec_info.select_index
+-            if select_index is not None:
+-                hc_hidden_states = hc_hidden_states[select_index]
+-        elif (
+-            forward_batch.extend_seq_lens is not None
+-            and hc_hidden_states.shape[0] != forward_batch.extend_seq_lens.shape[0]
+-        ):
+-            last_index = (
+-                torch.cumsum(forward_batch.extend_seq_lens.to(torch.int64), dim=0) - 1
+-            )
+-            hc_hidden_states = hc_hidden_states[last_index]
++        hc_hidden_states = self._select_batch_rows(hc_hidden_states, forward_batch)
+ 
+         assert hc_hidden_states.shape[-1] == self.hc_count * self.hidden_size
+         logits_output.hidden_states = hc_hidden_states
+@@ -249,6 +290,12 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+         input_embeds: Optional[torch.Tensor] = None,
+         **kwargs,
+     ):
++        _use_logits_mix = (
++            getattr(self.model, "mtp_loop_steps", 1) > 1
++            and getattr(self.model, "mtp_loop_gate_type", "static") == "dynamic_sb"
++            and getattr(self.model, "mtp_loop_mix_mode", "hidden") in ("logits", "probs")
++            and not forward_batch.forward_mode.is_idle()
++        )
+         with self._npu_quant_context():
+             input_embeds = self._prepare_input_embeds(
+                 input_ids, forward_batch, input_embeds
+@@ -263,17 +310,75 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+                     positions,
+                     forward_batch,
+                     hidden_states,
++                    mtp_input_fusion=self._mtp_input_fusion,
++                    return_loop_outputs=_use_logits_mix,
+                 )
+ 
+             hc_hidden_states = None
++            sb_f_rounds = None
++            sb_q_weights = None
+             if isinstance(model_output, tuple):
+-                hidden_states, hc_hidden_states = model_output
++                if len(model_output) == 4:
++                    hidden_states, hc_hidden_states, sb_f_rounds, sb_q_weights = (
++                        model_output
++                    )
++                else:
++                    hidden_states, hc_hidden_states = model_output
+             else:
+                 hidden_states = model_output
+ 
+-        logits_output = self.logits_processor(
+-            input_ids, hidden_states, self.lm_head, forward_batch
+-        )
++        if sb_f_rounds is not None and sb_q_weights is not None:
++            q_sel = self._select_batch_rows(sb_q_weights, forward_batch)
++            mix_mode = getattr(self.model, "mtp_loop_mix_mode", "logits")
++            n_rounds = len(sb_f_rounds)
++            logits_output = None
++            out_dtype = None
++            if mix_mode == "probs":
++                log_terms = []
++                for r_idx, f_r in enumerate(sb_f_rounds):
++                    out_r = self.logits_processor(
++                        input_ids, f_r, self.lm_head, forward_batch
++                    )
++                    logits_output = out_r
++                    out_dtype = out_r.next_token_logits.dtype
++                    # F.log_softmax allocates a fresh FP32 tensor, immune to shared logits buffer reuse
++                    lp_r = F.log_softmax(out_r.next_token_logits.float(), dim=-1)
++                    log_terms.append(
++                        torch.log(q_sel[:, r_idx : r_idx + 1].clamp_min(1e-7)) + lp_r
++                    )
++                mixed_logits = torch.logsumexp(
++                    torch.stack(log_terms, dim=0), dim=0
++                ).to(out_dtype)
++                logits_output.next_token_logits = mixed_logits
++            else:
++                round_logits = []
++                for r_idx, f_r in enumerate(sb_f_rounds):
++                    out_r = self.logits_processor(
++                        input_ids, f_r, self.lm_head, forward_batch
++                    )
++                    logits_output = out_r
++                    out_dtype = out_r.next_token_logits.dtype
++                    # Clone earlier rounds because LogitsProcessor may reuse a shared logits buffer
++                    t_r = (
++                        out_r.next_token_logits.clone()
++                        if r_idx < n_rounds - 1
++                        else out_r.next_token_logits
++                    )
++                    round_logits.append(t_r)
++                mixed_logits = (
++                    q_sel[:, 0:1].to(out_dtype) * round_logits[0]
++                )
++                for r_idx in range(1, n_rounds):
++                    mixed_logits = (
++                        mixed_logits
++                        + q_sel[:, r_idx : r_idx + 1].to(out_dtype)
++                        * round_logits[r_idx]
++                    )
++                logits_output.next_token_logits = mixed_logits
++        else:
++            logits_output = self.logits_processor(
++                input_ids, hidden_states, self.lm_head, forward_batch
++            )
+         self._set_hc_logits_hidden_states(
+             logits_output, hc_hidden_states, forward_batch
+         )

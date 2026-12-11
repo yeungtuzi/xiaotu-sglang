@@ -1,0 +1,53 @@
+{
+  "model_path": "/data/models/Qwen/Qwen3.8-27B-FP8",
+  "vocab_size": 248320,
+  "tokenizer_len": 248077,
+  "train_jsonl": "/d/qwen38_27b_pr/pool_final/train.jsonl",
+  "val_jsonl": "/d/qwen38_27b_pr/pool_final/val.jsonl",
+  "train_rows": 44055,
+  "val_rows": 5945,
+  "train_total_tokens": 14549330,
+  "train_unique_tokens": 97926,
+  "train_template_fallbacks": 0,
+  "val_template_fallbacks": 0,
+  "pinned_token_count": 273,
+  "elapsed_s": 39.33,
+  "maps": {
+    "32k": {
+      "target_size": 32768,
+      "path": "/h/qwen38_27b_pr/token_maps/qwen38_27b_hot_32k.pt",
+      "shape": [
+        32768
+      ],
+      "dtype": "torch.int64",
+      "min_id": 0,
+      "max_id": 248076,
+      "pinned_included_count": 273,
+      "train_occurrence_coverage_pct": 98.0071,
+      "val_total_tokens": 1956513,
+      "val_covered_tokens": 1908679,
+      "val_token_occurrence_coverage_pct": 97.5551,
+      "val_unique_tokens": 52171,
+      "val_covered_unique_tokens": 29254,
+      "val_unique_token_coverage_pct": 56.0733
+    },
+    "64k": {
+      "target_size": 65536,
+      "path": "/h/qwen38_27b_pr/token_maps/qwen38_27b_hot_64k.pt",
+      "shape": [
+        65536
+      ],
+      "dtype": "torch.int64",
+      "min_id": 0,
+      "max_id": 248076,
+      "pinned_included_count": 273,
+      "train_occurrence_coverage_pct": 99.6523,
+      "val_total_tokens": 1956513,
+      "val_covered_tokens": 1942081,
+      "val_token_occurrence_coverage_pct": 99.2624,
+      "val_unique_tokens": 52171,
+      "val_covered_unique_tokens": 43683,
+      "val_unique_token_coverage_pct": 83.7304
+    }
+  }
+}

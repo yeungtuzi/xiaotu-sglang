@@ -53,6 +53,14 @@ git -C "$SGL_ROOT" apply "$XIAOTU_SGLANG/patches/qfn_tp2_mtp_adaptive_2026-12-03
 git -C "$SGL_ROOT" apply "$XIAOTU_SGLANG/patches/qfn_vl_2026-12-04.patch" \
   || patch -d "$SGL_ROOT" -p1 < "$XIAOTU_SGLANG/patches/qfn_vl_2026-12-04.patch"
 
+# 2c) 应用 MUSA S5000 W8A8 Block-[128,128] FP8 Triton 默认回退优化（src/python 内的 MTT_S5000 JSON 已在步骤 1 自动覆盖）
+git -C "$SGL_ROOT" apply "$XIAOTU_SGLANG/patches/musa_s5000_fp8_triton_default_2026-12-10.patch" \
+  || patch -d "$SGL_ROOT" -p1 < "$XIAOTU_SGLANG/patches/musa_s5000_fp8_triton_default_2026-12-10.patch"
+
+# 2d) 修复 TritonAttnBackend 投机验证 cuda_graph_custom_mask 在 bs == max_bs 时缺少 + num_draft_tokens 的越界崩溃
+git -C "$SGL_ROOT" apply "$XIAOTU_SGLANG/patches/musa_triton_verify_custom_mask_2026-12-10.patch" \
+  || patch -d "$SGL_ROOT" -p1 < "$XIAOTU_SGLANG/patches/musa_triton_verify_custom_mask_2026-12-10.patch"
+
 # 3)（可选依赖缺失即跳过）当镜像缺少 mate / flash_attn_interface / deep_gemm / compressed_tensors 时执行
 python3.10 "$XIAOTU_SGLANG/tools/patch_optional_generic.py" "$SGL_ROOT/python/sglang"
 python3.10 "$XIAOTU_SGLANG/tools/patch_optional_ct.py"      "$SGL_ROOT/python/sglang"
@@ -69,7 +77,10 @@ export PATH="$MUSA_HOME/bin:/usr/local/bin:/usr/bin:/bin"
 export LD_LIBRARY_PATH="$MUSA_HOME/lib:/opt/musa52/lib:/opt/musa52/mudnn/lib:/opt/mkl/lib:/opt/py52/torch/lib"
 export PYTHONPATH="/opt/py52:$SGL_ROOT/python"
 export QFNMX_SO_DIR=/h/musa52_so
+export QFNMX_FP8_GEMV_MAXM=2  # M=1,2 走 libmp31_fp8_gemv.so；M>=3 切至已调优 Triton Block-FP8
 ```
+
+如需针对新 FP8 模型形状生成 `MTT_S5000` Triton 配置，可运行 `python3.10 "$XIAOTU_SGLANG/tools/tune_fp8_triton_s5000.py" --shapes N1xK1 ...`（详见 [`dev-docs/MUSA_S5000_FP8_TRITON_TUNING_2026-12-10.md`](dev-docs/MUSA_S5000_FP8_TRITON_TUNING_2026-12-10.md)）。
 
 如缺少纯 Python 运行依赖，可参考 [`tools/install_deps_52.sh`](tools/install_deps_52.sh) 自动逐个安装到 `/opt/py52`（注意使用 `--no-deps` 或避免覆盖 `torch`）。
 

@@ -1,0 +1,22 @@
+{
+  "source_ckpt": "/d/qwen38_27b_pr/ckpts/control_50k/best_gamma_ckpt.safetensors",
+  "enable_pr": false,
+  "exports": {
+    "bf16": {
+      "dir": "/d/qwen38_27b_pr/exports/control_50k/bf16",
+      "format": "bf16",
+      "mtp_tensors": 15,
+      "mtp_size_MiB": 810.05,
+      "pr_weights_path": null,
+      "pr_tensors": 0
+    },
+    "fp8": {
+      "dir": "/d/qwen38_27b_pr/exports/control_50k/fp8",
+      "format": "fp8_block128",
+      "mtp_tensors": 22,
+      "mtp_size_MiB": 455.1,
+      "pr_weights_path": null,
+      "pr_tensors": 0
+    }
+  }
+}
