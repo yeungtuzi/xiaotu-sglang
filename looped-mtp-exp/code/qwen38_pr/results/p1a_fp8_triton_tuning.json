@@ -1,0 +1,2377 @@
+{
+  "device_name": "MTT_S5000",
+  "written_configs": [
+    "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=34816,K=5120,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+    "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=5120,K=17408,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+    "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=16384,K=5120,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+    "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=5120,K=6144,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+    "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=14336,K=5120,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+    "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=17408,K=5120,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+    "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=5120,K=8704,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+    "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=8192,K=5120,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+    "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=5120,K=3072,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+    "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=7168,K=5120,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json"
+  ],
+  "shapes": {
+    "tp1_gate_up_proj": {
+      "N": 34816,
+      "K": 5120,
+      "config_path": "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=34816,K=5120,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "tune_time_s": 86.5,
+      "rows": [
+        {
+          "M": 1,
+          "default_us": 253.84,
+          "best_us": 148.96,
+          "gain_pct": 41.32,
+          "e2e_tuned_triton_us": 197.36,
+          "e2e_gemv_us": 184.44,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 2,
+          "default_us": 259.88,
+          "best_us": 151.44,
+          "gain_pct": 41.73,
+          "e2e_tuned_triton_us": 199.48,
+          "e2e_gemv_us": 264.44,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 4,
+          "default_us": 265.96,
+          "best_us": 153.08,
+          "gain_pct": 42.44,
+          "e2e_tuned_triton_us": 200.6,
+          "e2e_gemv_us": 394.76,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999677,
+          "rel_l2": 0.025407,
+          "acc_ok": true
+        },
+        {
+          "M": 8,
+          "default_us": 270.48,
+          "best_us": 154.24,
+          "gain_pct": 42.98,
+          "e2e_tuned_triton_us": 198.52,
+          "e2e_gemv_us": 896.08,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 16,
+          "default_us": 276.76,
+          "best_us": 153.24,
+          "gain_pct": 44.63,
+          "e2e_tuned_triton_us": 204.56,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999669,
+          "rel_l2": 0.025728,
+          "acc_ok": true
+        },
+        {
+          "M": 24,
+          "default_us": 334.08,
+          "best_us": 214.68,
+          "gain_pct": 35.74,
+          "e2e_tuned_triton_us": 226.32,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 32,
+          "default_us": 306.28,
+          "best_us": 183.96,
+          "gain_pct": 39.94,
+          "e2e_tuned_triton_us": 213.16,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 48,
+          "default_us": 282.0,
+          "best_us": 233.6,
+          "gain_pct": 17.16,
+          "e2e_tuned_triton_us": 297.04,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 64,
+          "default_us": 289.48,
+          "best_us": 182.76,
+          "gain_pct": 36.87,
+          "e2e_tuned_triton_us": 225.56,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 128,
+          "default_us": 496.4,
+          "best_us": 287.8,
+          "gain_pct": 42.02,
+          "e2e_tuned_triton_us": 329.72,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999669,
+          "rel_l2": 0.025727,
+          "acc_ok": true
+        },
+        {
+          "M": 256,
+          "default_us": 867.4,
+          "best_us": 481.76,
+          "gain_pct": 44.46,
+          "e2e_tuned_triton_us": 528.16,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 512,
+          "default_us": 1649.04,
+          "best_us": 1144.44,
+          "gain_pct": 30.6,
+          "e2e_tuned_triton_us": 1223.2,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        }
+      ]
+    },
+    "tp1_down_proj": {
+      "N": 5120,
+      "K": 17408,
+      "config_path": "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=5120,K=17408,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "tune_time_s": 18.4,
+      "rows": [
+        {
+          "M": 1,
+          "default_us": 450.4,
+          "best_us": 208.72,
+          "gain_pct": 53.66,
+          "e2e_tuned_triton_us": 182.72,
+          "e2e_gemv_us": 93.2,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 16,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 2,
+          "default_us": 459.2,
+          "best_us": 205.56,
+          "gain_pct": 55.24,
+          "e2e_tuned_triton_us": 243.68,
+          "e2e_gemv_us": 154.32,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 4,
+          "default_us": 469.92,
+          "best_us": 165.12,
+          "gain_pct": 64.86,
+          "e2e_tuned_triton_us": 207.52,
+          "e2e_gemv_us": 303.52,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999662,
+          "rel_l2": 0.025978,
+          "acc_ok": true
+        },
+        {
+          "M": 8,
+          "default_us": 416.2,
+          "best_us": 237.44,
+          "gain_pct": 42.95,
+          "e2e_tuned_triton_us": 255.76,
+          "e2e_gemv_us": 526.8,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 16,
+          "default_us": 476.72,
+          "best_us": 235.44,
+          "gain_pct": 50.61,
+          "e2e_tuned_triton_us": 211.44,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 16,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999669,
+          "rel_l2": 0.025717,
+          "acc_ok": true
+        },
+        {
+          "M": 24,
+          "default_us": 499.6,
+          "best_us": 248.32,
+          "gain_pct": 50.3,
+          "e2e_tuned_triton_us": 220.0,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 32,
+          "default_us": 480.28,
+          "best_us": 239.12,
+          "gain_pct": 50.21,
+          "e2e_tuned_triton_us": 222.36,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 48,
+          "default_us": 464.44,
+          "best_us": 192.52,
+          "gain_pct": 58.55,
+          "e2e_tuned_triton_us": 208.28,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 64,
+          "default_us": 462.56,
+          "best_us": 211.96,
+          "gain_pct": 54.18,
+          "e2e_tuned_triton_us": 220.44,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 128,
+          "default_us": 392.28,
+          "best_us": 239.64,
+          "gain_pct": 38.91,
+          "e2e_tuned_triton_us": 208.76,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.025758,
+          "acc_ok": true
+        },
+        {
+          "M": 256,
+          "default_us": 413.68,
+          "best_us": 264.52,
+          "gain_pct": 36.06,
+          "e2e_tuned_triton_us": 298.04,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 512,
+          "default_us": 819.56,
+          "best_us": 580.88,
+          "gain_pct": 29.12,
+          "e2e_tuned_triton_us": 658.68,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        }
+      ]
+    },
+    "tp1_gdn_qkvz": {
+      "N": 16384,
+      "K": 5120,
+      "config_path": "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=16384,K=5120,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "tune_time_s": 14.0,
+      "rows": [
+        {
+          "M": 1,
+          "default_us": 188.24,
+          "best_us": 121.04,
+          "gain_pct": 35.7,
+          "e2e_tuned_triton_us": 132.44,
+          "e2e_gemv_us": 105.08,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 2,
+          "default_us": 194.28,
+          "best_us": 122.48,
+          "gain_pct": 36.96,
+          "e2e_tuned_triton_us": 137.76,
+          "e2e_gemv_us": 139.8,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 4,
+          "default_us": 157.24,
+          "best_us": 84.44,
+          "gain_pct": 46.3,
+          "e2e_tuned_triton_us": 122.96,
+          "e2e_gemv_us": 200.8,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.99967,
+          "rel_l2": 0.025686,
+          "acc_ok": true
+        },
+        {
+          "M": 8,
+          "default_us": 183.96,
+          "best_us": 88.92,
+          "gain_pct": 51.66,
+          "e2e_tuned_triton_us": 128.72,
+          "e2e_gemv_us": 443.68,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 16,
+          "default_us": 202.56,
+          "best_us": 125.44,
+          "gain_pct": 38.07,
+          "e2e_tuned_triton_us": 141.32,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.025764,
+          "acc_ok": true
+        },
+        {
+          "M": 24,
+          "default_us": 203.68,
+          "best_us": 126.44,
+          "gain_pct": 37.92,
+          "e2e_tuned_triton_us": 139.44,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 32,
+          "default_us": 205.48,
+          "best_us": 127.96,
+          "gain_pct": 37.73,
+          "e2e_tuned_triton_us": 140.0,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 48,
+          "default_us": 207.84,
+          "best_us": 173.28,
+          "gain_pct": 16.63,
+          "e2e_tuned_triton_us": 185.16,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 64,
+          "default_us": 210.36,
+          "best_us": 148.76,
+          "gain_pct": 29.28,
+          "e2e_tuned_triton_us": 161.24,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 128,
+          "default_us": 313.84,
+          "best_us": 240.44,
+          "gain_pct": 23.39,
+          "e2e_tuned_triton_us": 229.52,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999669,
+          "rel_l2": 0.025731,
+          "acc_ok": true
+        },
+        {
+          "M": 256,
+          "default_us": 386.2,
+          "best_us": 295.12,
+          "gain_pct": 23.58,
+          "e2e_tuned_triton_us": 313.12,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 512,
+          "default_us": 763.16,
+          "best_us": 540.56,
+          "gain_pct": 29.17,
+          "e2e_tuned_triton_us": 585.36,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        }
+      ]
+    },
+    "tp1_out_o_proj": {
+      "N": 5120,
+      "K": 6144,
+      "config_path": "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=5120,K=6144,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "tune_time_s": 62.2,
+      "rows": [
+        {
+          "M": 1,
+          "default_us": 148.96,
+          "best_us": 83.88,
+          "gain_pct": 43.69,
+          "e2e_tuned_triton_us": 130.64,
+          "e2e_gemv_us": 49.68,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 16,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 2,
+          "default_us": 152.24,
+          "best_us": 91.72,
+          "gain_pct": 39.75,
+          "e2e_tuned_triton_us": 138.08,
+          "e2e_gemv_us": 66.68,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 4,
+          "default_us": 146.92,
+          "best_us": 93.0,
+          "gain_pct": 36.7,
+          "e2e_tuned_triton_us": 135.72,
+          "e2e_gemv_us": 124.32,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999672,
+          "rel_l2": 0.025618,
+          "acc_ok": true
+        },
+        {
+          "M": 8,
+          "default_us": 219.88,
+          "best_us": 90.68,
+          "gain_pct": 58.76,
+          "e2e_tuned_triton_us": 133.24,
+          "e2e_gemv_us": 194.44,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 16,
+          "default_us": 148.44,
+          "best_us": 91.28,
+          "gain_pct": 38.51,
+          "e2e_tuned_triton_us": 134.96,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999661,
+          "rel_l2": 0.026036,
+          "acc_ok": true
+        },
+        {
+          "M": 24,
+          "default_us": 148.08,
+          "best_us": 107.32,
+          "gain_pct": 27.53,
+          "e2e_tuned_triton_us": 127.36,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 32,
+          "default_us": 219.28,
+          "best_us": 92.0,
+          "gain_pct": 58.04,
+          "e2e_tuned_triton_us": 141.72,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 48,
+          "default_us": 220.32,
+          "best_us": 89.72,
+          "gain_pct": 59.28,
+          "e2e_tuned_triton_us": 143.88,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 16,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 64,
+          "default_us": 220.08,
+          "best_us": 102.24,
+          "gain_pct": 53.54,
+          "e2e_tuned_triton_us": 148.36,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 128,
+          "default_us": 201.76,
+          "best_us": 134.48,
+          "gain_pct": 33.35,
+          "e2e_tuned_triton_us": 154.24,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 16,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.02575,
+          "acc_ok": true
+        },
+        {
+          "M": 256,
+          "default_us": 210.32,
+          "best_us": 164.68,
+          "gain_pct": 21.7,
+          "e2e_tuned_triton_us": 160.6,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 512,
+          "default_us": 360.48,
+          "best_us": 286.28,
+          "gain_pct": 20.58,
+          "e2e_tuned_triton_us": 279.88,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        }
+      ]
+    },
+    "tp1_full_attn_qkv": {
+      "N": 14336,
+      "K": 5120,
+      "config_path": "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=14336,K=5120,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "tune_time_s": 12.9,
+      "rows": [
+        {
+          "M": 1,
+          "default_us": 157.8,
+          "best_us": 82.8,
+          "gain_pct": 47.53,
+          "e2e_tuned_triton_us": 126.4,
+          "e2e_gemv_us": 92.6,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 2,
+          "default_us": 189.8,
+          "best_us": 84.92,
+          "gain_pct": 55.26,
+          "e2e_tuned_triton_us": 127.64,
+          "e2e_gemv_us": 126.76,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 4,
+          "default_us": 190.92,
+          "best_us": 125.36,
+          "gain_pct": 34.34,
+          "e2e_tuned_triton_us": 139.4,
+          "e2e_gemv_us": 193.2,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999667,
+          "rel_l2": 0.025807,
+          "acc_ok": true
+        },
+        {
+          "M": 8,
+          "default_us": 192.72,
+          "best_us": 126.32,
+          "gain_pct": 34.45,
+          "e2e_tuned_triton_us": 136.16,
+          "e2e_gemv_us": 367.28,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 16,
+          "default_us": 194.8,
+          "best_us": 119.2,
+          "gain_pct": 38.81,
+          "e2e_tuned_triton_us": 133.4,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.025763,
+          "acc_ok": true
+        },
+        {
+          "M": 24,
+          "default_us": 160.08,
+          "best_us": 70.24,
+          "gain_pct": 56.12,
+          "e2e_tuned_triton_us": 116.8,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 32,
+          "default_us": 163.44,
+          "best_us": 124.04,
+          "gain_pct": 24.11,
+          "e2e_tuned_triton_us": 110.52,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 48,
+          "default_us": 168.32,
+          "best_us": 72.16,
+          "gain_pct": 57.13,
+          "e2e_tuned_triton_us": 148.8,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 64,
+          "default_us": 145.6,
+          "best_us": 77.36,
+          "gain_pct": 46.87,
+          "e2e_tuned_triton_us": 125.52,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 128,
+          "default_us": 304.8,
+          "best_us": 169.2,
+          "gain_pct": 44.49,
+          "e2e_tuned_triton_us": 161.24,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.025757,
+          "acc_ok": true
+        },
+        {
+          "M": 256,
+          "default_us": 434.36,
+          "best_us": 265.52,
+          "gain_pct": 38.87,
+          "e2e_tuned_triton_us": 283.92,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 512,
+          "default_us": 650.24,
+          "best_us": 465.16,
+          "gain_pct": 28.46,
+          "e2e_tuned_triton_us": 509.56,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        }
+      ]
+    },
+    "tp2_gate_up_proj": {
+      "N": 17408,
+      "K": 5120,
+      "config_path": "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=17408,K=5120,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "tune_time_s": 15.9,
+      "rows": [
+        {
+          "M": 1,
+          "default_us": 189.84,
+          "best_us": 129.28,
+          "gain_pct": 31.9,
+          "e2e_tuned_triton_us": 145.68,
+          "e2e_gemv_us": 109.92,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 2,
+          "default_us": 198.6,
+          "best_us": 131.72,
+          "gain_pct": 33.68,
+          "e2e_tuned_triton_us": 142.44,
+          "e2e_gemv_us": 148.6,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 4,
+          "default_us": 200.04,
+          "best_us": 132.0,
+          "gain_pct": 34.01,
+          "e2e_tuned_triton_us": 145.96,
+          "e2e_gemv_us": 207.24,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.025776,
+          "acc_ok": true
+        },
+        {
+          "M": 8,
+          "default_us": 205.32,
+          "best_us": 130.48,
+          "gain_pct": 36.45,
+          "e2e_tuned_triton_us": 144.6,
+          "e2e_gemv_us": 450.0,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 16,
+          "default_us": 179.04,
+          "best_us": 88.52,
+          "gain_pct": 50.56,
+          "e2e_tuned_triton_us": 152.88,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.99967,
+          "rel_l2": 0.0257,
+          "acc_ok": true
+        },
+        {
+          "M": 24,
+          "default_us": 208.12,
+          "best_us": 107.04,
+          "gain_pct": 48.57,
+          "e2e_tuned_triton_us": 149.68,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 32,
+          "default_us": 208.88,
+          "best_us": 136.76,
+          "gain_pct": 34.53,
+          "e2e_tuned_triton_us": 151.44,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 48,
+          "default_us": 212.64,
+          "best_us": 165.28,
+          "gain_pct": 22.27,
+          "e2e_tuned_triton_us": 181.04,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 64,
+          "default_us": 213.8,
+          "best_us": 168.12,
+          "gain_pct": 21.37,
+          "e2e_tuned_triton_us": 180.8,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 128,
+          "default_us": 315.92,
+          "best_us": 218.6,
+          "gain_pct": 30.81,
+          "e2e_tuned_triton_us": 242.12,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999667,
+          "rel_l2": 0.02579,
+          "acc_ok": true
+        },
+        {
+          "M": 256,
+          "default_us": 551.8,
+          "best_us": 348.88,
+          "gain_pct": 36.77,
+          "e2e_tuned_triton_us": 333.48,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 512,
+          "default_us": 884.16,
+          "best_us": 567.28,
+          "gain_pct": 35.84,
+          "e2e_tuned_triton_us": 616.88,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        }
+      ]
+    },
+    "tp2_down_proj": {
+      "N": 5120,
+      "K": 8704,
+      "config_path": "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=5120,K=8704,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "tune_time_s": 8.6,
+      "rows": [
+        {
+          "M": 1,
+          "default_us": 235.84,
+          "best_us": 102.32,
+          "gain_pct": 56.61,
+          "e2e_tuned_triton_us": 142.36,
+          "e2e_gemv_us": 54.52,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 16,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 2,
+          "default_us": 240.24,
+          "best_us": 109.84,
+          "gain_pct": 54.28,
+          "e2e_tuned_triton_us": 148.2,
+          "e2e_gemv_us": 82.04,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 4,
+          "default_us": 242.64,
+          "best_us": 112.68,
+          "gain_pct": 53.56,
+          "e2e_tuned_triton_us": 155.48,
+          "e2e_gemv_us": 150.56,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999664,
+          "rel_l2": 0.025924,
+          "acc_ok": true
+        },
+        {
+          "M": 8,
+          "default_us": 244.6,
+          "best_us": 110.04,
+          "gain_pct": 55.01,
+          "e2e_tuned_triton_us": 151.56,
+          "e2e_gemv_us": 265.72,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 16,
+          "default_us": 243.36,
+          "best_us": 116.36,
+          "gain_pct": 52.19,
+          "e2e_tuned_triton_us": 155.24,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999663,
+          "rel_l2": 0.025965,
+          "acc_ok": true
+        },
+        {
+          "M": 24,
+          "default_us": 221.96,
+          "best_us": 111.92,
+          "gain_pct": 49.58,
+          "e2e_tuned_triton_us": 151.12,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 32,
+          "default_us": 244.44,
+          "best_us": 112.52,
+          "gain_pct": 53.97,
+          "e2e_tuned_triton_us": 153.0,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 48,
+          "default_us": 246.4,
+          "best_us": 113.92,
+          "gain_pct": 53.77,
+          "e2e_tuned_triton_us": 154.32,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 64,
+          "default_us": 245.36,
+          "best_us": 116.12,
+          "gain_pct": 52.67,
+          "e2e_tuned_triton_us": 161.4,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 128,
+          "default_us": 255.52,
+          "best_us": 167.04,
+          "gain_pct": 34.63,
+          "e2e_tuned_triton_us": 182.16,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.025778,
+          "acc_ok": true
+        },
+        {
+          "M": 256,
+          "default_us": 212.12,
+          "best_us": 198.56,
+          "gain_pct": 6.39,
+          "e2e_tuned_triton_us": 194.12,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 512,
+          "default_us": 418.72,
+          "best_us": 305.76,
+          "gain_pct": 26.98,
+          "e2e_tuned_triton_us": 347.56,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        }
+      ]
+    },
+    "tp2_gdn_qkvz": {
+      "N": 8192,
+      "K": 5120,
+      "config_path": "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=8192,K=5120,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "tune_time_s": 7.7,
+      "rows": [
+        {
+          "M": 1,
+          "default_us": 182.32,
+          "best_us": 105.6,
+          "gain_pct": 42.08,
+          "e2e_tuned_triton_us": 123.88,
+          "e2e_gemv_us": 56.04,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 2,
+          "default_us": 185.24,
+          "best_us": 107.28,
+          "gain_pct": 42.09,
+          "e2e_tuned_triton_us": 124.88,
+          "e2e_gemv_us": 82.32,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 4,
+          "default_us": 186.12,
+          "best_us": 108.36,
+          "gain_pct": 41.78,
+          "e2e_tuned_triton_us": 125.24,
+          "e2e_gemv_us": 102.8,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999665,
+          "rel_l2": 0.025899,
+          "acc_ok": true
+        },
+        {
+          "M": 8,
+          "default_us": 188.16,
+          "best_us": 109.72,
+          "gain_pct": 41.69,
+          "e2e_tuned_triton_us": 126.04,
+          "e2e_gemv_us": 251.72,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 16,
+          "default_us": 186.56,
+          "best_us": 109.2,
+          "gain_pct": 41.47,
+          "e2e_tuned_triton_us": 127.4,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999665,
+          "rel_l2": 0.025866,
+          "acc_ok": true
+        },
+        {
+          "M": 24,
+          "default_us": 187.0,
+          "best_us": 113.32,
+          "gain_pct": 39.4,
+          "e2e_tuned_triton_us": 129.4,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 32,
+          "default_us": 186.76,
+          "best_us": 83.64,
+          "gain_pct": 55.22,
+          "e2e_tuned_triton_us": 126.08,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 48,
+          "default_us": 186.2,
+          "best_us": 111.08,
+          "gain_pct": 40.34,
+          "e2e_tuned_triton_us": 127.36,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 64,
+          "default_us": 186.44,
+          "best_us": 115.04,
+          "gain_pct": 38.3,
+          "e2e_tuned_triton_us": 131.48,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 128,
+          "default_us": 187.08,
+          "best_us": 138.36,
+          "gain_pct": 26.04,
+          "e2e_tuned_triton_us": 151.2,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999669,
+          "rel_l2": 0.025707,
+          "acc_ok": true
+        },
+        {
+          "M": 256,
+          "default_us": 299.92,
+          "best_us": 226.0,
+          "gain_pct": 24.65,
+          "e2e_tuned_triton_us": 240.48,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 512,
+          "default_us": 394.12,
+          "best_us": 349.88,
+          "gain_pct": 11.23,
+          "e2e_tuned_triton_us": 347.52,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        }
+      ]
+    },
+    "tp2_out_o_proj": {
+      "N": 5120,
+      "K": 3072,
+      "config_path": "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=5120,K=3072,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "tune_time_s": 4.1,
+      "rows": [
+        {
+          "M": 1,
+          "default_us": 112.76,
+          "best_us": 62.8,
+          "gain_pct": 44.31,
+          "e2e_tuned_triton_us": 106.12,
+          "e2e_gemv_us": 35.08,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 16,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 2,
+          "default_us": 116.48,
+          "best_us": 66.4,
+          "gain_pct": 42.99,
+          "e2e_tuned_triton_us": 108.36,
+          "e2e_gemv_us": 45.96,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 16,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 4,
+          "default_us": 117.84,
+          "best_us": 65.56,
+          "gain_pct": 44.37,
+          "e2e_tuned_triton_us": 107.12,
+          "e2e_gemv_us": 72.56,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999652,
+          "rel_l2": 0.0264,
+          "acc_ok": true
+        },
+        {
+          "M": 8,
+          "default_us": 117.28,
+          "best_us": 66.52,
+          "gain_pct": 43.28,
+          "e2e_tuned_triton_us": 108.6,
+          "e2e_gemv_us": 116.4,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 16,
+          "default_us": 116.84,
+          "best_us": 66.88,
+          "gain_pct": 42.76,
+          "e2e_tuned_triton_us": 110.2,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999665,
+          "rel_l2": 0.025883,
+          "acc_ok": true
+        },
+        {
+          "M": 24,
+          "default_us": 117.0,
+          "best_us": 68.4,
+          "gain_pct": 41.54,
+          "e2e_tuned_triton_us": 111.0,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 32,
+          "default_us": 117.24,
+          "best_us": 67.48,
+          "gain_pct": 42.44,
+          "e2e_tuned_triton_us": 110.04,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 48,
+          "default_us": 117.4,
+          "best_us": 67.08,
+          "gain_pct": 42.86,
+          "e2e_tuned_triton_us": 111.28,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 64,
+          "default_us": 117.76,
+          "best_us": 68.32,
+          "gain_pct": 41.98,
+          "e2e_tuned_triton_us": 111.4,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 128,
+          "default_us": 118.24,
+          "best_us": 74.0,
+          "gain_pct": 37.42,
+          "e2e_tuned_triton_us": 120.72,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.025762,
+          "acc_ok": true
+        },
+        {
+          "M": 256,
+          "default_us": 90.8,
+          "best_us": 69.72,
+          "gain_pct": 23.22,
+          "e2e_tuned_triton_us": 112.88,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 512,
+          "default_us": 169.6,
+          "best_us": 128.36,
+          "gain_pct": 24.32,
+          "e2e_tuned_triton_us": 174.44,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        }
+      ]
+    },
+    "tp2_full_attn_qkv": {
+      "N": 7168,
+      "K": 5120,
+      "config_path": "/h/sgl-musa-0516/python/sglang/kernels/ops/quantization/configs/N=7168,K=5120,device_name=MTT_S5000,dtype=fp8_w8a8,block_shape=[128, 128].json",
+      "tune_time_s": 7.0,
+      "rows": [
+        {
+          "M": 1,
+          "default_us": 162.32,
+          "best_us": 78.36,
+          "gain_pct": 51.72,
+          "e2e_tuned_triton_us": 125.4,
+          "e2e_gemv_us": 50.96,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 2,
+          "default_us": 166.76,
+          "best_us": 106.52,
+          "gain_pct": 36.12,
+          "e2e_tuned_triton_us": 154.2,
+          "e2e_gemv_us": 69.88,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 4,
+          "default_us": 192.32,
+          "best_us": 112.72,
+          "gain_pct": 41.39,
+          "e2e_tuned_triton_us": 133.32,
+          "e2e_gemv_us": 110.4,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999665,
+          "rel_l2": 0.025877,
+          "acc_ok": true
+        },
+        {
+          "M": 8,
+          "default_us": 168.28,
+          "best_us": 112.4,
+          "gain_pct": 33.21,
+          "e2e_tuned_triton_us": 131.64,
+          "e2e_gemv_us": 191.6,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 16,
+          "default_us": 168.88,
+          "best_us": 88.24,
+          "gain_pct": 47.75,
+          "e2e_tuned_triton_us": 135.04,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999666,
+          "rel_l2": 0.025833,
+          "acc_ok": true
+        },
+        {
+          "M": 24,
+          "default_us": 186.12,
+          "best_us": 109.44,
+          "gain_pct": 41.2,
+          "e2e_tuned_triton_us": 128.44,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 32,
+          "default_us": 186.4,
+          "best_us": 114.92,
+          "gain_pct": 38.35,
+          "e2e_tuned_triton_us": 131.16,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 16,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 48,
+          "default_us": 185.92,
+          "best_us": 85.08,
+          "gain_pct": 54.24,
+          "e2e_tuned_triton_us": 129.44,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 64,
+          "default_us": 185.36,
+          "best_us": 90.92,
+          "gain_pct": 50.95,
+          "e2e_tuned_triton_us": 137.48,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 128,
+          "default_us": 183.44,
+          "best_us": 134.84,
+          "gain_pct": 26.49,
+          "e2e_tuned_triton_us": 155.92,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.025757,
+          "acc_ok": true
+        },
+        {
+          "M": 256,
+          "default_us": 248.76,
+          "best_us": 139.72,
+          "gain_pct": 43.83,
+          "e2e_tuned_triton_us": 176.08,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        },
+        {
+          "M": 512,
+          "default_us": 390.72,
+          "best_us": 286.32,
+          "gain_pct": 26.72,
+          "e2e_tuned_triton_us": 308.6,
+          "e2e_gemv_us": null,
+          "best_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": null,
+          "rel_l2": null,
+          "acc_ok": true
+        }
+      ]
+    }
+  }
+}

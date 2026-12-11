@@ -1,0 +1,61 @@
+{
+  "unit": {
+    "fp8_roundtrip_cos": {
+      "mtp.layers.0.self_attn.q_proj.weight": 1.0,
+      "mtp.layers.0.self_attn.k_proj.weight": 1.0,
+      "mtp.layers.0.self_attn.v_proj.weight": 1.0,
+      "mtp.layers.0.self_attn.o_proj.weight": 1.0,
+      "mtp.layers.0.mlp.gate_proj.weight": 1.0,
+      "mtp.layers.0.mlp.up_proj.weight": 1.0,
+      "mtp.layers.0.mlp.down_proj.weight": 1.0
+    },
+    "fwd_cos": {
+      "f0": 0.999985,
+      "f1": 0.999948,
+      "f2": 0.999915,
+      "f_pr": 0.999954,
+      "halt_p": 1.0
+    },
+    "min_grad_cos": 0.999027,
+    "grad_cos": {
+      "pre_fc_norm_embedding.weight": 0.999743,
+      "pre_fc_norm_hidden.weight": 0.999787,
+      "fc.weight": 0.999758,
+      "input_layernorm.weight": 0.999858,
+      "q_proj.weight": 0.999874,
+      "k_proj.weight": 0.999314,
+      "v_proj.weight": 0.999939,
+      "o_proj.weight": 0.999924,
+      "q_norm.weight": 0.999194,
+      "k_norm.weight": 0.999027,
+      "post_attention_layernorm.weight": 0.999962,
+      "gate_proj.weight": 0.999857,
+      "up_proj.weight": 0.99988,
+      "down_proj.weight": 0.999874,
+      "norm.weight": 0.999972,
+      "pr_self_query_norm.weight": 0.999866,
+      "pr_self_query_down.weight": 0.999872,
+      "pr_self_query_up.weight": 0.99994,
+      "pr_halt_norm.weight": 0.99999,
+      "pr_halt_proj.weight": 0.999989,
+      "pr_halt_proj.bias": 1.0
+    }
+  },
+  "live": {
+    "target_bf16_lm_head_vs_fp8_sglang_top1": 0.9941,
+    "mtp_pos0": {
+      "tot_positions": 500,
+      "k0_top1_acc": 0.858,
+      "k0_k1_exact_prefix": 0.67,
+      "k0_k1_k2_exact_prefix": 0.514,
+      "sim_gamma_chain_k3": 3.042
+    },
+    "mtp_pos1": {
+      "tot_positions": 500,
+      "k0_top1_acc": 0.86,
+      "k0_k1_exact_prefix": 0.67,
+      "k0_k1_k2_exact_prefix": 0.516,
+      "sim_gamma_chain_k3": 3.046
+    }
+  }
+}

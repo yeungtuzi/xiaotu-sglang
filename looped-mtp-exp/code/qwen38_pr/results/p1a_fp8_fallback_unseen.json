@@ -1,0 +1,431 @@
+{
+  "device": "MTT S5000",
+  "shapes": {
+    "unseen_10240x5120": {
+      "N": 10240,
+      "K": 5120,
+      "rows": [
+        {
+          "M": 4,
+          "old_us": 144.16,
+          "new_us": 60.28,
+          "gain_pct": 58.19,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999661,
+          "rel_l2": 0.026022,
+          "acc_ok": true
+        },
+        {
+          "M": 8,
+          "old_us": 204.12,
+          "new_us": 86.96,
+          "gain_pct": 57.4,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999667,
+          "rel_l2": 0.025797,
+          "acc_ok": true
+        },
+        {
+          "M": 16,
+          "old_us": 162.76,
+          "new_us": 56.64,
+          "gain_pct": 65.2,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999666,
+          "rel_l2": 0.025827,
+          "acc_ok": true
+        },
+        {
+          "M": 32,
+          "old_us": 135.96,
+          "new_us": 58.32,
+          "gain_pct": 57.11,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999669,
+          "rel_l2": 0.025717,
+          "acc_ok": true
+        },
+        {
+          "M": 64,
+          "old_us": 212.52,
+          "new_us": 96.32,
+          "gain_pct": 54.68,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999666,
+          "rel_l2": 0.025843,
+          "acc_ok": true
+        },
+        {
+          "M": 128,
+          "old_us": 143.0,
+          "new_us": 98.2,
+          "gain_pct": 31.33,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.025759,
+          "acc_ok": true
+        },
+        {
+          "M": 256,
+          "old_us": 254.24,
+          "new_us": 172.48,
+          "gain_pct": 32.16,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999667,
+          "rel_l2": 0.025802,
+          "acc_ok": true
+        },
+        {
+          "M": 512,
+          "old_us": 507.76,
+          "new_us": 397.28,
+          "gain_pct": 21.76,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.025777,
+          "acc_ok": true
+        }
+      ]
+    },
+    "unseen_5120x12288": {
+      "N": 5120,
+      "K": 12288,
+      "rows": [
+        {
+          "M": 4,
+          "old_us": 278.6,
+          "new_us": 135.32,
+          "gain_pct": 51.43,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999659,
+          "rel_l2": 0.026134,
+          "acc_ok": true
+        },
+        {
+          "M": 8,
+          "old_us": 323.32,
+          "new_us": 139.32,
+          "gain_pct": 56.91,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999669,
+          "rel_l2": 0.025739,
+          "acc_ok": true
+        },
+        {
+          "M": 16,
+          "old_us": 324.04,
+          "new_us": 169.08,
+          "gain_pct": 47.82,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999666,
+          "rel_l2": 0.025835,
+          "acc_ok": true
+        },
+        {
+          "M": 32,
+          "old_us": 322.76,
+          "new_us": 141.64,
+          "gain_pct": 56.12,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999666,
+          "rel_l2": 0.025864,
+          "acc_ok": true
+        },
+        {
+          "M": 64,
+          "old_us": 274.12,
+          "new_us": 148.92,
+          "gain_pct": 45.67,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999667,
+          "rel_l2": 0.02579,
+          "acc_ok": true
+        },
+        {
+          "M": 128,
+          "old_us": 299.88,
+          "new_us": 154.64,
+          "gain_pct": 48.43,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.025758,
+          "acc_ok": true
+        },
+        {
+          "M": 256,
+          "old_us": 295.4,
+          "new_us": 185.56,
+          "gain_pct": 37.18,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.025783,
+          "acc_ok": true
+        },
+        {
+          "M": 512,
+          "old_us": 586.08,
+          "new_us": 434.48,
+          "gain_pct": 25.87,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.02577,
+          "acc_ok": true
+        }
+      ]
+    },
+    "unseen_28672x4096": {
+      "N": 28672,
+      "K": 4096,
+      "rows": [
+        {
+          "M": 4,
+          "old_us": 278.2,
+          "new_us": 155.44,
+          "gain_pct": 44.13,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999669,
+          "rel_l2": 0.025727,
+          "acc_ok": true
+        },
+        {
+          "M": 8,
+          "old_us": 217.36,
+          "new_us": 97.2,
+          "gain_pct": 55.28,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.02579,
+          "acc_ok": true
+        },
+        {
+          "M": 16,
+          "old_us": 222.56,
+          "new_us": 97.08,
+          "gain_pct": 56.38,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999666,
+          "rel_l2": 0.025825,
+          "acc_ok": true
+        },
+        {
+          "M": 32,
+          "old_us": 227.92,
+          "new_us": 157.08,
+          "gain_pct": 31.08,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.025748,
+          "acc_ok": true
+        },
+        {
+          "M": 64,
+          "old_us": 230.76,
+          "new_us": 116.64,
+          "gain_pct": 49.45,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999667,
+          "rel_l2": 0.02579,
+          "acc_ok": true
+        },
+        {
+          "M": 128,
+          "old_us": 316.44,
+          "new_us": 201.4,
+          "gain_pct": 36.35,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999667,
+          "rel_l2": 0.025807,
+          "acc_ok": true
+        },
+        {
+          "M": 256,
+          "old_us": 613.28,
+          "new_us": 408.92,
+          "gain_pct": 33.32,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.025781,
+          "acc_ok": true
+        },
+        {
+          "M": 512,
+          "old_us": 1052.2,
+          "new_us": 952.04,
+          "gain_pct": 9.52,
+          "new_cfg": {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 1
+          },
+          "cos_sim": 0.999668,
+          "rel_l2": 0.02576,
+          "acc_ok": true
+        }
+      ]
+    }
+  }
+}

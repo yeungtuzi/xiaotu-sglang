@@ -1,0 +1,72 @@
+{
+  "phase": "Phase 3 Rescue + Gate 3 (PR v2 + Logit Non-Dup + FP8 Requant Verification)",
+  "model_dir": "/data/models/Qwen/Qwen3.8-27B-FP8",
+  "val_shards": "/d/qwen38_27b_pr/shards_50k/val_1k",
+  "val_positions": 199219,
+  "val_positions_step2": 200212,
+  "phase1b_roofline_tp1_tuned": {
+    "M16_K5_tk2": {"draft_ms": 15.59, "verify_ms": 53.77, "ext_ms": 6.60, "total_ms": 75.97, "gamma": 4.3207, "tps": 50.92},
+    "M24_K5_tk3": {"verify_ms": 60.72, "total_ms": 87.05, "gamma": 4.4912, "tps": 46.47}
+  },
+  "training_pr_v2_50k_resumed": {
+    "init_ckpt": "/d/qwen38_27b_pr/ckpts/pr_v2_50k/best_gamma_ckpt.safetensors",
+    "winning_ckpt": "/d/qwen38_27b_pr/ckpts/pr_v2_50k_resumed/best_gamma_ckpt.safetensors",
+    "cumulative_steps": 2065,
+    "trainable_params": 16409601,
+    "freeze_backbone": true,
+    "pr_version": 2,
+    "pr_rank": 640,
+    "step_weights": [1.0, 0.85, 0.7, 0.55, 0.4],
+    "loss_weights": {"alpha_r1": 0.0, "alpha_mix": 0.0, "alpha_rescue": 1.0, "alpha_dup": 0.25, "alpha_halt": 0.2, "halt_neg_weight": 5.0, "beta": 0.0},
+    "source_weights": "real_dsh=4.0,agy_real=6.0,external=1.0",
+    "val_loss_progression": {"step_516": 2.5305, "step_516_plus_775": 2.4287, "step_516_plus_1550": 2.3955},
+    "sim_gamma_64k_M16_raw_progression": {"step_516": 4.9287, "step_516_plus_775": 4.9326, "step_516_plus_1550": 4.9331}
+  },
+  "offline_nondup_eval_64k": {
+    "depth_diag_k0": {
+      "r1_t2": 0.9529,
+      "P_rk34_given_miss2": 0.5121,
+      "P_pr_raw_t2_given_miss2": 0.1820,
+      "P_pr_nondup_t2_given_miss2": 0.4168,
+      "P_pr_nondup_novel_vs_rk34": 0.0559,
+      "PR_raw_dup_r1t2": 0.4030,
+      "PR_nondup_dup_r1t2": 0.0,
+      "halt_hit2": 0.9159,
+      "halt_miss2": 0.6647
+    },
+    "best_scale_64k_K5_M16": 1.0,
+    "K5_M16": {
+      "control": 4.9058,
+      "control_free_rk34_leaf": 4.9733,
+      "control_free_rk34_exp_honest": 5.0269,
+      "pr_v2_raw_sc2_leaf": 4.9325,
+      "pr_v2_raw_sc2_exp_honest": 4.9519,
+      "pr_v2_nondup_sc1_leaf": 4.9492,
+      "pr_v2_nondup_sc1_exp": 5.0078,
+      "pr_v2_nondup_sc1_exp_honest": 4.9784
+    },
+    "K5_M24": {
+      "control": 4.9323,
+      "control_free_rk34_leaf": 5.0651,
+      "control_free_rk34_exp_honest": 5.2039,
+      "pr_v2_nondup_sc1_leaf": 5.0386,
+      "pr_v2_nondup_sc1_exp_honest": 5.1365
+    },
+    "K6_M16": {
+      "control": 5.3915,
+      "control_free_rk34_leaf": 5.4541,
+      "control_free_rk34_exp_honest": 5.5009,
+      "pr_v2_nondup_sc1_leaf": 5.4277,
+      "pr_v2_nondup_sc1_exp_honest": 5.4485
+    }
+  },
+  "fp8_block128_requant_parity": {
+    "control_50k_fp8": {"dir": "/d/qwen38_27b_pr/exports/control_50k/fp8", "sim_gamma_64k_M16": 4.9064, "bf16_baseline": 4.9058, "delta": 0.0006, "sim_gamma_32k_M16": 4.7487},
+    "pr_v2_50k_fp8": {"dir": "/d/qwen38_27b_pr/exports/pr_v2_50k/fp8", "sim_gamma_64k_M16": 4.9327, "bf16_baseline": 4.9331, "delta": -0.0004, "exp_honest_64k_M16": 4.9527, "sim_gamma_32k_M16": 4.7746},
+    "pass_threshold_drop_le_0_03": true
+  },
+  "unit_tests": {
+    "script": "/h/qwen38_27b_pr/test_pr_engine_unit.py",
+    "status": "ALL PR ENGINE UNIT TESTS PASSED"
+  }
+}

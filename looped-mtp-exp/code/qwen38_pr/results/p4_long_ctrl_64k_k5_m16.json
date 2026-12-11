@@ -1,0 +1,54 @@
+{
+  "boot_wait_s": 44.31,
+  "ruler": {
+    "returncode": 0,
+    "passed": true,
+    "verdict": "PASS",
+    "c1_max_abs": 0.0,
+    "c2_max_abs": 0.0,
+    "c3_max_abs": 0.0,
+    "raw_output": "== C1 确定性（同一 L2 请求两次）==\nL2=60  n_lp=60  max|diff|=0.000e+00  ✅\n== C2 因果性（L1=51 vs L2=60 的前 L1 个 prompt logprob）==\n比对 49 个位置  max|diff|=0.000e+00 @k=49  ✅\n  top5: k=49 0.000e+00, k=48 0.000e+00, k=47 0.000e+00, k=46 0.000e+00, k=45 0.000e+00\n  首个位置 logprob: L1=-7.703404  L2=-7.703404\n== C3 prefill↔decode 一致（同一个 token 两条路径打分）==\n  k=50 token=5040 prefill=-0.000141 decode=-0.000141 diff=0.000e+00 ✅\n  k=59 token=29672 prefill=-0.005653 decode=-0.005653 diff=0.000e+00 ✅\n== 汇总 ==\n{\n \"C1\": 0.0,\n \"C2\": 0.0,\n \"C3_50\": 0.0,\n \"C3_59\": 0.0\n}\nVERDICT: PASS"
+  },
+  "bs_results": {
+    "1": {
+      "bs": 1,
+      "num_prompts_sent": 16,
+      "num_prompts_ok": 16,
+      "http_errors_count": 0,
+      "http_errors_head": [],
+      "total_completion_tokens": 2393,
+      "total_verify_ct": 580,
+      "gamma": 4.1259,
+      "wall_s": 58.569,
+      "agg_tok_s": 40.86,
+      "per_req_tok_s_mean": 35.29,
+      "p50_e2e_s": 4.074,
+      "graph_true": 596,
+      "graph_false": 0,
+      "musa_graph_true_pct": 100.0,
+      "error_lines_count": 0,
+      "error_lines_head": []
+    },
+    "4": {
+      "bs": 4,
+      "num_prompts_sent": 32,
+      "num_prompts_ok": 32,
+      "http_errors_count": 0,
+      "http_errors_head": [],
+      "total_completion_tokens": 3616,
+      "total_verify_ct": 845,
+      "gamma": 4.2793,
+      "wall_s": 55.703,
+      "agg_tok_s": 64.92,
+      "per_req_tok_s_mean": 15.22,
+      "p50_e2e_s": 2.251,
+      "graph_true": 251,
+      "graph_false": 0,
+      "musa_graph_true_pct": 100.0,
+      "error_lines_count": 0,
+      "error_lines_head": []
+    }
+  },
+  "full_log_error_lines_count": 0,
+  "full_log_error_lines_head": []
+}
