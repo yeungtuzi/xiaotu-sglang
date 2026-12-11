@@ -41,25 +41,6 @@ SGLANG_FILE_MAP = {
     "sm80_sparse_mla.py": "kernels/ops/attention/sm80_sparse_mla.py",
 }
 
-REPO_ROOT = HERE.parent
-
-# Trusted-llm-service sglang-tree source additions synced into the remote SGLang
-# tree. These live under the local repo's src/python/sglang tree (not a100/).
-# Each spec maps a local path (file or dir, relative to the repo root) to its
-# remote path relative to sglang/python/sglang. Dir specs are walked; subdir
-# names in `dir_excludes` (union SKIP_NAMES) are skipped.
-SGLANG_SOURCE_SYNC = [
-    {
-        "local": "src/python/sglang/srt/response_signing",
-        "remote": "srt/response_signing",
-        "dir_excludes": {"tests", "vectors"},
-    },
-    {
-        "local": "src/python/sglang/srt/entrypoints/openai/llm_signing_hook.py",
-        "remote": "srt/entrypoints/openai/llm_signing_hook.py",
-    },
-]
-
 SKIP_NAMES = {"__pycache__", ".DS_Store"}
 SKIP_SUFFIXES = (".pyc", ".pyo", ".log")
 
@@ -94,38 +75,6 @@ def collect_local_files() -> list[tuple[str, Path, str]]:
                 entries.append(
                     (f"sglang/python/sglang/{SGLANG_FILE_MAP[rel_a100]}", p, h)
                 )
-
-    # Sync trusted-llm-service sglang-tree source additions (the response_signing
-    # port layer + the serving hook). They live under src/python/sglang, not a100/.
-    for spec in SGLANG_SOURCE_SYNC:
-        local = REPO_ROOT / spec["local"]
-        remote_sub = spec["remote"]
-        if local.is_dir():
-            excludes = set(spec.get("dir_excludes", ())) | SKIP_NAMES
-            for root, dirs, files in os.walk(local):
-                dirs[:] = sorted(d for d in dirs if d not in excludes)
-                for fn in sorted(files):
-                    if fn.endswith(SKIP_SUFFIXES) or ".bak_" in fn:
-                        continue
-                    p = Path(root) / fn
-                    if p.is_symlink():
-                        continue
-                    sub = p.relative_to(local).parent.as_posix()
-                    remote_rel = f"sglang/python/sglang/{remote_sub}"
-                    if sub != ".":
-                        remote_rel += f"/{sub}"
-                    remote_rel += f"/{fn}"
-                    entries.append(
-                        (remote_rel, p, hashlib.sha256(p.read_bytes()).hexdigest())
-                    )
-        elif local.is_file():
-            entries.append(
-                (
-                    f"sglang/python/sglang/{remote_sub}",
-                    local,
-                    hashlib.sha256(local.read_bytes()).hexdigest(),
-                )
-            )
     return entries
 
 
