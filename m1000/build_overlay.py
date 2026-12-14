@@ -2496,15 +2496,19 @@ def build_overlay(vendor_src: Path, xiaotu_src: Path, overlay_root: Path) -> Non
     hook_files = patch_qwen4_hooks(overlay_sglang)
     print(f"[overlay] applied {len(hook_files)} Qwen4/QSA/PLE/NVFP4 hook patches", flush=True)
 
-    dsv41_patcher = REPO_ROOT / "tools" / "patch_dsv41_encoding_1214.py"
-    spec = importlib.util.spec_from_file_location("xts_patch_dsv41_1214", dsv41_patcher)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Failed to load common dsv41 patcher: {dsv41_patcher}")
-    dsv41_mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = dsv41_mod
-    spec.loader.exec_module(dsv41_mod)
-    if dsv41_mod.apply_or_check(overlay_sglang, check_only=False, allow_missing_dsv41=True) != 0:
-        raise RuntimeError("patch_dsv41_encoding_1214 failed on overlay")
+    for mod_name, fname, allow_kw in (
+        ("xts_patch_dsv41_1214", "patch_dsv41_encoding_1214.py", "allow_missing_dsv41"),
+        ("xts_patch_qwen4_serving_chat", "patch_qwen4_serving_chat.py", "allow_missing_target"),
+    ):
+        patcher = REPO_ROOT / "tools" / fname
+        spec = importlib.util.spec_from_file_location(mod_name, patcher)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Failed to load common patcher: {patcher}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        if mod.apply_or_check(overlay_sglang, check_only=False, **{allow_kw: True}) != 0:
+            raise RuntimeError(f"{fname} failed on overlay")
 
     dsv41_files = [
         p
