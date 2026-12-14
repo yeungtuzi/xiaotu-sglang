@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import shutil
 import sys
@@ -1363,6 +1364,19 @@ def main() -> int:
             check_only=check_only,
             stats=stats,
         )
+
+    dsv41_patcher = SCRIPT_DIR.parent / "tools" / "patch_dsv41_encoding_1214.py"
+    spec = importlib.util.spec_from_file_location("xts_patch_dsv41_1214", dsv41_patcher)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to load common dsv41 patcher: {dsv41_patcher}")
+    dsv41_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = dsv41_mod
+    spec.loader.exec_module(dsv41_mod)
+    if dsv41_mod.apply_or_check(sglang_root, check_only=check_only, allow_missing_dsv41=True) != 0:
+        if check_only:
+            stats.todo += 1
+        else:
+            stats.failed += 1
 
     print(
         f"Summary ({'check' if check_only else 'apply'}): "

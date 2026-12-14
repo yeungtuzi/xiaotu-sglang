@@ -25,10 +25,27 @@ import tarfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent
 SSH_CFG = os.environ.get("A100_SSH_CFG", "/root/lvllm/tmp/sshcfg")
 SSH_HOST = os.environ.get("A100_SSH_HOST", "gpu")
 REMOTE_BASE = os.environ.get("A100_REMOTE_BASE", "~/lvllm/xiaotu-sglang")
 REMOTE_SGLANG_PY = f"{REMOTE_BASE}/sglang/python/sglang"
+
+# Cross-platform encoding SSOT files synced over SSH alongside a100/.
+COMMON_DEPLOY_TARGETS = (
+    (
+        "src/python/sglang/srt/entrypoints/openai/encoding_dsv41.py",
+        REPO_ROOT / "src/python/sglang/srt/entrypoints/openai/encoding_dsv41.py",
+    ),
+    (
+        "sglang/python/sglang/srt/entrypoints/openai/encoding_dsv41.py",
+        REPO_ROOT / "src/python/sglang/srt/entrypoints/openai/encoding_dsv41.py",
+    ),
+    (
+        "tools/patch_dsv41_encoding_1214.py",
+        REPO_ROOT / "tools/patch_dsv41_encoding_1214.py",
+    ),
+)
 
 # Runtime files copied from a100/ into the remote SGLang tree as well.
 SGLANG_FILE_MAP = {
@@ -75,6 +92,10 @@ def collect_local_files() -> list[tuple[str, Path, str]]:
                 entries.append(
                     (f"sglang/python/sglang/{SGLANG_FILE_MAP[rel_a100]}", p, h)
                 )
+    for rel_remote, local_path in COMMON_DEPLOY_TARGETS:
+        if local_path.is_file():
+            h = hashlib.sha256(local_path.read_bytes()).hexdigest()
+            entries.append((rel_remote, local_path, h))
     return entries
 
 

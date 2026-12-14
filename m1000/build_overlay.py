@@ -7,9 +7,11 @@ All changes live in /home/lf/xiaotu-sglang-overlay/sglang (used via PYTHONPATH).
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import py_compile
 import shutil
+import sys
 from pathlib import Path
 
 VENDOR_SGLANG_DEFAULT = Path(
@@ -2494,7 +2496,26 @@ def build_overlay(vendor_src: Path, xiaotu_src: Path, overlay_root: Path) -> Non
     hook_files = patch_qwen4_hooks(overlay_sglang)
     print(f"[overlay] applied {len(hook_files)} Qwen4/QSA/PLE/NVFP4 hook patches", flush=True)
 
-    to_compile = sorted({p for p in (copied + shim_files + hook_files) if p.suffix == ".py"})
+    dsv41_patcher = REPO_ROOT / "tools" / "patch_dsv41_encoding_1214.py"
+    spec = importlib.util.spec_from_file_location("xts_patch_dsv41_1214", dsv41_patcher)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to load common dsv41 patcher: {dsv41_patcher}")
+    dsv41_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = dsv41_mod
+    spec.loader.exec_module(dsv41_mod)
+    if dsv41_mod.apply_or_check(overlay_sglang, check_only=False, allow_missing_dsv41=True) != 0:
+        raise RuntimeError("patch_dsv41_encoding_1214 failed on overlay")
+
+    dsv41_files = [
+        p
+        for p in (
+            overlay_sglang / "srt/entrypoints/openai/encoding_dsv41.py",
+            overlay_sglang / "srt/entrypoints/openai/serving_chat.py",
+            overlay_sglang / "srt/entrypoints/openai/chat_encoding.py",
+        )
+        if p.is_file()
+    ]
+    to_compile = sorted({p for p in (copied + shim_files + hook_files + dsv41_files) if p.suffix == ".py"})
     for py_path in to_compile:
         py_compile.compile(str(py_path), doraise=True)
     print(f"[overlay] py_compile OK ({len(to_compile)} overlay files)", flush=True)
