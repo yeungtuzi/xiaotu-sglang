@@ -61,6 +61,9 @@ git -C "$SGL_ROOT" apply "$XIAOTU_SGLANG/patches/musa_s5000_fp8_triton_default_2
 git -C "$SGL_ROOT" apply "$XIAOTU_SGLANG/patches/musa_triton_verify_custom_mask_2026-12-10.patch" \
   || patch -d "$SGL_ROOT" -p1 < "$XIAOTU_SGLANG/patches/musa_triton_verify_custom_mask_2026-12-10.patch"
 
+# 2e) 应用通用 DeepSeek-V4.1-Flash-1214 编码层防注入与多模态补丁（架构无关）
+python3 "$XIAOTU_SGLANG/tools/patch_dsv41_encoding_1214.py" --sglang-root "$SGL_ROOT/python/sglang"
+
 # 3)（可选依赖缺失即跳过）当镜像缺少 mate / flash_attn_interface / deep_gemm / compressed_tensors 时执行
 python3.10 "$XIAOTU_SGLANG/tools/patch_optional_generic.py" "$SGL_ROOT/python/sglang"
 python3.10 "$XIAOTU_SGLANG/tools/patch_optional_ct.py"      "$SGL_ROOT/python/sglang"

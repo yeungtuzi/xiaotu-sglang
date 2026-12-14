@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import hashlib
+import importlib.util
 from pathlib import Path
 import shutil
 import sys
@@ -261,6 +262,16 @@ def run_patcher(sglang_root: Path, check_only: bool) -> int:
             continue
         fpath.write_text(text.replace(p.old, p.new, 1), encoding="utf-8")
         print(f"[applied] {p.name}: patched {p.rel_path}")
+
+    dsv41_patcher = HERE.parent / "tools" / "patch_dsv41_encoding_1214.py"
+    spec = importlib.util.spec_from_file_location("xts_patch_dsv41_1214", dsv41_patcher)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to load common dsv41 patcher: {dsv41_patcher}")
+    dsv41_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = dsv41_mod
+    spec.loader.exec_module(dsv41_mod)
+    if dsv41_mod.apply_or_check(sglang_root, check_only=check_only, allow_missing_dsv41=True) != 0:
+        failures += 1
     return failures
 
 
