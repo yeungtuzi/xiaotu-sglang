@@ -2221,19 +2221,27 @@ def apply_or_check(sgl_root: pathlib.Path, check_only: bool) -> int:
             shutil.copy2(fpath, bak)
         fpath.write_text(text.replace(p.old, p.new, 1), encoding="utf-8")
         print(f"[ ok ] {p.name}")
-    ok = ok and _run_common_dsv41_patcher(sgl_root, check_only)
+    ok = ok and _run_common_patchers(sgl_root, check_only)
     return 0 if ok else 1
 
 
-def _run_common_dsv41_patcher(sgl_root: pathlib.Path, check_only: bool) -> bool:
-    patcher = pathlib.Path(__file__).resolve().parents[1] / "tools" / "patch_dsv41_encoding_1214.py"
-    spec = importlib.util.spec_from_file_location("xts_patch_dsv41_1214", patcher)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Failed to load common dsv41 patcher: {patcher}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod.apply_or_check(sgl_root, check_only=check_only, allow_missing_dsv41=True) == 0
+def _run_common_patchers(sgl_root: pathlib.Path, check_only: bool) -> bool:
+    tools_dir = pathlib.Path(__file__).resolve().parents[1] / "tools"
+    common_specs = (
+        ("xts_patch_dsv41_1214", tools_dir / "patch_dsv41_encoding_1214.py", "allow_missing_dsv41"),
+        ("xts_patch_qwen4_serving_chat", tools_dir / "patch_qwen4_serving_chat.py", "allow_missing_target"),
+    )
+    all_ok = True
+    for mod_name, patcher, allow_kw in common_specs:
+        spec = importlib.util.spec_from_file_location(mod_name, patcher)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Failed to load common patcher: {patcher}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        if mod.apply_or_check(sgl_root, check_only=check_only, **{allow_kw: True}) != 0:
+            all_ok = False
+    return all_ok
 
 
 def main(argv: list[str]) -> int:
