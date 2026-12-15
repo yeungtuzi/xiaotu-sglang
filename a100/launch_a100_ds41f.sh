@@ -45,7 +45,7 @@ esac
 BASE="${XTS_REMOTE_BASE:-$HOME/lvllm/xiaotu-sglang}"
 PYTHON="${XTS_PYTHON:-$HOME/anaconda3/envs/xiaotu-sglang/bin/python}"
 CONDA_LIB="${XTS_CONDA_LIB:-$HOME/anaconda3/envs/xiaotu-sglang/lib}"
-MODEL_PATH="${XTS_MODEL_PATH:-/home/user/lvllm/models/dsv41f-1017-weights}"
+MODEL_PATH="${XTS_MODEL_PATH:-/home/user/lvllm/models/DeepSeek-V4.1-Flash-1214}"
 KEY_FILE="${XTS_API_KEY_FILE:-/home/user/lvllm/gateway/upstream.key}"
 
 if [ "$MODE" = "smoke" ]; then
