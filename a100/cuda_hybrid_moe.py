@@ -504,6 +504,43 @@ def _coprefill_pin_views(
     )
 
 
+_ACTIVE_FLAGS_MAX_TOKENS = 256
+_ACTIVE_TOKEN_FLAGS: Dict[Tuple[str, int], torch.Tensor] = {}
+_ACTIVE_TOKEN_ARANGE: Dict[Tuple[str, int], torch.Tensor] = {}
+
+
+def get_active_token_flags(device: torch.device) -> torch.Tensor:
+    """Return persistent bool[256] token-active mask (True=active, False=skip MoE)."""
+    dev = torch.device(device)
+    key = (dev.type, int(dev.index or 0))
+    buf = _ACTIVE_TOKEN_FLAGS.get(key)
+    if buf is None:
+        buf = torch.ones(_ACTIVE_FLAGS_MAX_TOKENS, dtype=torch.bool, device=dev)
+        _ACTIVE_TOKEN_FLAGS[key] = buf
+        _ACTIVE_TOKEN_ARANGE[key] = torch.arange(
+            _ACTIVE_FLAGS_MAX_TOKENS, dtype=torch.int32, device=dev
+        )
+    return buf
+
+
+def mask_active_token_flags(n_valid: torch.Tensor, tier: int) -> Optional[torch.Tensor]:
+    """Set flags[:tier] = (arange[:tier] < n_valid) purely on GPU (zero CPU sync)."""
+    if tier <= 0 or tier > _ACTIVE_FLAGS_MAX_TOKENS:
+        return None
+    dev = torch.device(n_valid.device)
+    key = (dev.type, int(dev.index or 0))
+    flags = get_active_token_flags(dev)
+    arange = _ACTIVE_TOKEN_ARANGE[key]
+    flags[:tier].copy_(arange[:tier] < n_valid.to(dtype=torch.int32))
+    return flags
+
+
+def reset_active_token_flags(flags: Optional[torch.Tensor], tier: int) -> None:
+    """Restore flags[:tier] = True on the current stream after compact verify."""
+    if flags is not None and 0 < tier <= int(flags.shape[0]):
+        flags[:tier].fill_(True)
+
+
 def _get_or_create_decode_bufs(
     device: torch.device, max_tokens: int, hidden_size: int
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -547,6 +584,7 @@ def prealloc_tile_ring(
     H, I = int(hidden_size), int(inter_size)
     kmode = sm80_kernel_mode() if kernel_mode is None else kernel_mode
     layout = "rowmajor" if kmode == "cuda" else "kmajor"
+    get_active_token_flags(device)
 
     existing = _DEVICE_STATES.get(dev_idx)
     if (
@@ -1342,6 +1380,9 @@ def attach_cpu_moe_engine(layer: torch.nn.Module) -> None:
     layer._xts_decode_out_f32 = None
     layer._xts_hot_pool = None
 
+    if torch.cuda.is_available():
+        get_active_token_flags(torch.device(f"cuda:{torch.cuda.current_device()}"))
+
     if os.environ.get("XTS_RELEASE_SOURCE", "1") != "0":
         for pname in ("w13_weight", "w2_weight", "w13_weight_scale_inv", "w2_weight_scale_inv"):
             p = getattr(layer, pname)
@@ -2070,6 +2111,9 @@ def _cpu_decode_forward(
     h_bf16 = hidden_states.contiguous()
     E = int(layer.num_local_experts)
     valid_ids = (topk_ids >= 0) & (topk_ids < E)
+    flags = get_active_token_flags(hidden_states.device)
+    if T <= int(flags.shape[0]):
+        valid_ids = valid_ids & flags[:T].unsqueeze(1)
     safe_ids = torch.where(valid_ids, topk_ids, 0).to(torch.int32).contiguous()
 
     hot_pool: Optional[_HotPoolLayer] = getattr(layer, "_xts_hot_pool", None)

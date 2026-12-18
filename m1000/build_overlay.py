@@ -2499,6 +2499,8 @@ def build_overlay(vendor_src: Path, xiaotu_src: Path, overlay_root: Path) -> Non
     for mod_name, fname, allow_kw in (
         ("xts_patch_dsv41_1214", "patch_dsv41_encoding_1214.py", "allow_missing_dsv41"),
         ("xts_patch_qwen4_serving_chat", "patch_qwen4_serving_chat.py", "allow_missing_target"),
+        ("xts_patch_dsv41_output_edit", "patch_dsv41_output_edit.py", "allow_missing_target"),
+        ("xts_patch_drop_cache_default", "patch_drop_cache_default.py", "allow_missing_target"),
     ):
         patcher = REPO_ROOT / "tools" / fname
         spec = importlib.util.spec_from_file_location(mod_name, patcher)
@@ -2516,6 +2518,9 @@ def build_overlay(vendor_src: Path, xiaotu_src: Path, overlay_root: Path) -> Non
             overlay_sglang / "srt/entrypoints/openai/encoding_dsv41.py",
             overlay_sglang / "srt/entrypoints/openai/serving_chat.py",
             overlay_sglang / "srt/entrypoints/openai/chat_encoding.py",
+            overlay_sglang / "srt/models/deepseek_v4.py",
+            overlay_sglang / "srt/models/deepseek_v2.py",
+            overlay_sglang / "srt/arg_groups/fields/model.py",
         )
         if p.is_file()
     ]

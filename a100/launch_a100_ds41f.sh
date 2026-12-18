@@ -174,6 +174,14 @@ _do_start() {
     export XIAOTU_MOE_THREADS="${XIAOTU_MOE_THREADS:-95}"
     export XIAOTU_MOE_SPIN_IDLE_US="${XIAOTU_MOE_SPIN_IDLE_US:-500}"
 
+    # Output-side rank-2 edit (OpenUncensored)
+    DEFAULT_OUTPUT_EDIT="${MODEL_PATH%/}.edit.safetensors"
+    if [ "${XTS_DS41F_OUTPUT_EDIT_DISABLE:-0}" != "1" ] && [ -z "${XTS_DS41F_OUTPUT_EDIT_PATH+x}" ] && [ -f "$DEFAULT_OUTPUT_EDIT" ]; then
+        export XTS_DS41F_OUTPUT_EDIT_PATH="$DEFAULT_OUTPUT_EDIT"
+    fi
+    export XTS_DS41F_OUTPUT_EDIT_SCALE="${XTS_DS41F_OUTPUT_EDIT_SCALE:-1.0}"
+    export XTS_DS41F_OUTPUT_EDIT_DISABLE="${XTS_DS41F_OUTPUT_EDIT_DISABLE:-0}"
+
     # SM80 DeepSeek-V4.1 host Engram table + no DeepGEMM/SM90 paths
     export SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE="${SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE:-1}"
     export SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT="${XTS_ENGRAM_LAYOUT:-per_rank}"
@@ -188,6 +196,7 @@ _do_start() {
     export SGLANG_OPT_USE_FLASHINFER_MHC="${SGLANG_OPT_USE_FLASHINFER_MHC:-0}"
     if [ "$MODE" = "prod" ] && [ "${XTS_DSPARK:-1}" = "1" ]; then
         export SGLANG_RAGGED_VERIFY_MODE="${SGLANG_RAGGED_VERIFY_MODE:-compact}"
+        export XTS_DSPARK_TRUNCATE="${XTS_DSPARK_TRUNCATE:-0.25}"
         export XTS_DSPARK_ADAPTIVE_CONFIG="${XTS_DSPARK_ADAPTIVE_CONFIG:-$BASE/a100/ds41f_a100_adaptive_dspark.json}"
     fi
 
@@ -230,11 +239,17 @@ _do_start() {
             --cuda-graph-max-bs-decode "${XTS_CG_MAX_BS:-16}"
             --api-key "$api_key"
         )
+        if [ "${XTS_PREFILL_DECODE_INTERVAL:-16}" -gt 0 ] 2>/dev/null; then
+            SERVER_ARGS+=(--prefill-decode-interval "${XTS_PREFILL_DECODE_INTERVAL:-16}")
+        fi
         if [ "${XTS_DSPARK:-1}" = "1" ]; then
             SERVER_ARGS+=(
                 --speculative-algorithm DSPARK
                 --speculative-dspark-block-size "${XTS_DSPARK_BLOCK_SIZE:-5}"
             )
+            if [ -n "${XTS_DSPARK_SPS_TABLE:-}" ] && [ -f "${XTS_DSPARK_SPS_TABLE}" ]; then
+                SERVER_ARGS+=(--speculative-dspark-sps-table-path "${XTS_DSPARK_SPS_TABLE}")
+            fi
         fi
     fi
 
@@ -246,6 +261,12 @@ _do_start() {
         SERVER_ARGS+=(--no-enable-cache-report)
     else
         SERVER_ARGS+=(--enable-cache-report)
+    fi
+
+    if [ "${XTS_DROP_CACHE_AFTER_LOAD:-1}" = "0" ]; then
+        SERVER_ARGS+=(--no-weight-loader-drop-cache-after-load)
+    else
+        SERVER_ARGS+=(--weight-loader-drop-cache-after-load)
     fi
 
     if [ ${#EXTRA_ARGS[@]} -gt 0 ]; then

@@ -11,7 +11,75 @@ import os
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
+import torch
+
 logger = logging.getLogger(__name__)
+_TRUNCATE_LOGGED = False
+
+
+def get_dspark_truncate_threshold() -> float:
+    """Return confidence-survival cutoff in [0.0, 1.0] (0 disables truncation)."""
+    raw = os.environ.get("XTS_DSPARK_TRUNCATE", "0.25").strip().lower()
+    if not raw or raw in ("0", "0.0", "off", "false", "none"):
+        return 0.0
+    val = float(raw)
+    return max(0.0, min(1.0, val))
+
+
+def reset_truncate_log_state() -> None:
+    """Reset one-shot truncation banner logging (for unit tests)."""
+    global _TRUNCATE_LOGGED
+    _TRUNCATE_LOGGED = False
+
+
+def maybe_truncate_compact_layout(
+    layout,
+    confidence: Optional[torch.Tensor],
+    *,
+    verify_num_draft_tokens: int,
+    tp_sync=None,
+    bypass_draft: bool = False,
+    min_verify_len: int = 1,
+    tp_rank: int = 0,
+):
+    """Clamp compact RaggedVerifyLayout per-request verify lengths on GPU without CPU sync."""
+    global _TRUNCATE_LOGGED
+    thresh = get_dspark_truncate_threshold()
+    if (
+        thresh <= 0.0
+        or bypass_draft
+        or layout is None
+        or confidence is None
+        or getattr(layout, "verify_lens", None) is None
+        or not hasattr(type(layout), "from_verify_lens_device")
+    ):
+        return layout
+    if (
+        confidence.ndim != 2
+        or int(confidence.shape[0]) != int(layout.verify_lens.shape[0])
+        or int(confidence.shape[1]) + 1 != int(verify_num_draft_tokens)
+    ):
+        return layout
+
+    survival = torch.cumprod(confidence.float(), dim=1)
+    keep = (survival >= thresh).sum(dim=1).clamp_(min=1)
+    floor = max(1, int(min_verify_len))
+    cap = (keep + 1).clamp_(min=floor).to(dtype=layout.verify_lens.dtype)
+    clamped = torch.minimum(layout.verify_lens, cap)
+    if tp_sync is not None:
+        from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
+
+        tp_sync.sync(SpecTpSyncSite.DSPARK_PLAN, clamped)
+    if int(tp_rank) == 0 and not _TRUNCATE_LOGGED:
+        _TRUNCATE_LOGGED = True
+        logger.info(
+            "[xts-dspark-truncate] Pure-GPU compact confidence truncation active (threshold=%.3f)",
+            thresh,
+        )
+    return type(layout).from_verify_lens_device(
+        verify_lens=clamped,
+        graph_num_tokens=int(layout.graph_num_tokens),
+    )
 
 
 @dataclass(frozen=True)

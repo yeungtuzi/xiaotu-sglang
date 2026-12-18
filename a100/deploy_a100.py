@@ -49,6 +49,14 @@ COMMON_DEPLOY_TARGETS = (
         "tools/patch_qwen4_serving_chat.py",
         REPO_ROOT / "tools/patch_qwen4_serving_chat.py",
     ),
+    (
+        "tools/patch_dsv41_output_edit.py",
+        REPO_ROOT / "tools/patch_dsv41_output_edit.py",
+    ),
+    (
+        "tools/patch_drop_cache_default.py",
+        REPO_ROOT / "tools/patch_drop_cache_default.py",
+    ),
 )
 
 # Runtime files copied from a100/ into the remote SGLang tree as well.
