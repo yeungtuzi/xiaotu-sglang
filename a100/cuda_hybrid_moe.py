@@ -385,6 +385,20 @@ class _HotPoolLayer:
     refresh_count: int = 0
     hit_assigns: int = 0
     total_assigns: int = 0
+    pool_idx: int = -1
+    doorkeeper: Optional[List[bool]] = None
+    sketch: Optional[List[int]] = None
+    lifetime_counts: Optional[List[int]] = None
+    aging_ops: int = 0
+    hit_fast: float = 0.5
+    hit_slow: float = 0.5
+    hit_ema_init: bool = False
+    swaps_total: int = 0
+    burst_count: int = 0
+    burst_cooldown: int = 0
+    pin_e2s: Optional[torch.Tensor] = None
+    pin_mask: Optional[torch.Tensor] = None
+    swap_ev: Optional[torch.cuda.Event] = None
 
 
 @dataclass
@@ -434,6 +448,15 @@ class _DeviceRingState:
     pin_wts_f32: Optional[torch.Tensor] = field(default=None)
     pin_cpu_out_f32: Optional[torch.Tensor] = field(default=None)
     gpu_cpu_out_f32: Optional[torch.Tensor] = field(default=None)
+    hot_layers: List[torch.nn.Module] = field(default_factory=list)
+    hot_step_counts: Optional[torch.Tensor] = field(default=None)
+    hot_ones_i32: Optional[torch.Tensor] = field(default=None)
+    hot_counts_pin: Optional[torch.Tensor] = field(default=None)
+    hot_counts_ev: Optional[torch.cuda.Event] = field(default=None)
+    hot_counts_pending: bool = field(default=False)
+    hot_decode_steps: int = field(default=0)
+    hot_poll_rounds: int = field(default=0)
+    hot_warmup_done: bool = field(default=False)
 
 
 def _init_executors(st: _DeviceRingState, eng) -> None:
@@ -760,6 +783,385 @@ def _load_xtup_seed_table(path: Optional[str], expected_E: int) -> Optional[Dict
         return None
 
 
+def _ensure_wtinylfu_state(hot_pool: _HotPoolLayer, E: int) -> None:
+    if hot_pool.doorkeeper is None or len(hot_pool.doorkeeper) != E:
+        hot_pool.doorkeeper = [False] * E
+    if hot_pool.sketch is None or len(hot_pool.sketch) != E:
+        hot_pool.sketch = [0] * E
+    if hot_pool.lifetime_counts is None or len(hot_pool.lifetime_counts) != E:
+        hot_pool.lifetime_counts = [0] * E
+
+
+def _wtinylfu_update_and_plan_swaps(
+    hot_pool: _HotPoolLayer,
+    counts_cpu: List[int],
+    *,
+    allow_refresh: bool = True,
+    is_prefill: bool = False,
+) -> Tuple[List[Tuple[int, int]], bool]:
+    """Update W-TinyLFU (1-bit doorkeeper + 4-bit aging sketch + hit-drop burst) and plan swaps."""
+    E = int(hot_pool.is_hot_mask.numel())
+    S = int(hot_pool.w13_u8.shape[0])
+    _ensure_wtinylfu_state(hot_pool, E)
+
+    step_total = sum(int(c) for c in counts_cpu[:E] if c > 0)
+    if step_total <= 0:
+        return [], False
+
+    hot_set = set(hot_pool.hot_eids_cpu)
+    step_hits = sum(int(counts_cpu[e]) for e in hot_set if 0 <= e < E and counts_cpu[e] > 0)
+    hot_pool.hit_assigns += step_hits
+    hot_pool.total_assigns += step_total
+    hot_pool.samples_seen += step_total
+
+    for e in range(min(E, len(counts_cpu))):
+        c = int(counts_cpu[e])
+        if c > 0:
+            hot_pool.lifetime_counts[e] += c  # type: ignore[index]
+
+    hit_rate = float(step_hits) / float(step_total)
+    if not hot_pool.hit_ema_init:
+        hot_pool.hit_fast = hit_rate
+        hot_pool.hit_slow = hit_rate
+        hot_pool.hit_ema_init = True
+    elif not is_prefill:
+        hot_pool.hit_fast = 0.75 * hot_pool.hit_fast + 0.25 * hit_rate
+        hot_pool.hit_slow = 0.96 * hot_pool.hit_slow + 0.04 * hit_rate
+    else:
+        hot_pool.hit_fast = 0.85 * hot_pool.hit_fast + 0.15 * hit_rate
+        hot_pool.hit_slow = 0.98 * hot_pool.hit_slow + 0.02 * hit_rate
+
+    burst_drop = float(os.environ.get("XTS_HOT_BURST_DROP", "0.08"))
+    burst_floor = float(os.environ.get("XTS_HOT_BURST_FLOOR", "0.42"))
+    raw_burst = (
+        (not is_prefill)
+        and (hot_pool.samples_seen >= 128)
+        and (
+            (hot_pool.hit_slow - hot_pool.hit_fast >= burst_drop)
+            or (hot_pool.hit_fast < burst_floor)
+        )
+    )
+    is_burst = False
+    if hot_pool.burst_cooldown > 0 and not is_prefill:
+        hot_pool.burst_cooldown -= 1
+    elif raw_burst:
+        is_burst = True
+        hot_pool.burst_cooldown = max(1, int(os.environ.get("XTS_HOT_BURST_COOLDOWN", "2")))
+        hot_pool.burst_count += 1
+        # Gently decay dormant experts during genuine workload shift without thrashing steady-state residents.
+        for e in range(E):
+            c = int(counts_cpu[e]) if e < len(counts_cpu) else 0
+            if c <= 0 and hot_pool.sketch[e] > 0:  # type: ignore[index]
+                hot_pool.sketch[e] -= 1  # type: ignore[index]
+
+    doorkeeper = hot_pool.doorkeeper  # type: ignore[assignment]
+    sketch = hot_pool.sketch  # type: ignore[assignment]
+    for e in range(min(E, len(counts_cpu))):
+        c = int(counts_cpu[e])
+        if c <= 0:
+            continue
+        if (e in hot_set) or doorkeeper[e] or c >= 2 or is_prefill:
+            doorkeeper[e] = True
+            sketch[e] = min(15, sketch[e] + c)
+        else:
+            # Gate 1-hit cold noise with the 1-bit doorkeeper before admitting to sketch.
+            doorkeeper[e] = True
+
+    aging_window = max(64, int(os.environ.get("XTS_HOT_AGING_WINDOW", "2048")))
+    hot_pool.aging_ops += step_total
+    if not is_prefill:
+        while hot_pool.aging_ops >= aging_window:
+            for e in range(E):
+                sketch[e] >>= 1
+                doorkeeper[e] = False
+            hot_pool.aging_ops -= aging_window
+
+    if (
+        not allow_refresh
+        or os.environ.get("XTS_HOT_DYNAMIC", "1") == "0"
+        or S <= 0
+        or S >= E
+    ):
+        if is_prefill:
+            while hot_pool.aging_ops >= aging_window:
+                for e in range(E):
+                    sketch[e] >>= 1
+                    doorkeeper[e] = False
+                hot_pool.aging_ops -= aging_window
+        return [], is_burst
+
+    normal_cap = max(1, int(os.environ.get("XTS_HOT_MAX_SWAPS_PER_LAYER", "1")))
+    burst_cap = max(normal_cap, int(os.environ.get("XTS_HOT_BURST_MAX_SWAPS_PER_LAYER", "2")))
+    prewarm_cap = max(normal_cap, int(os.environ.get("XTS_HOT_PREWARM_MAX_SWAPS_PER_LAYER", "2")))
+    normal_margin = max(0, int(os.environ.get("XTS_HOT_MIN_MARGIN", "2")))
+
+    if is_prefill:
+        max_swaps = prewarm_cap
+        margin = 1
+        min_cand_cnt = 4
+    elif is_burst:
+        max_swaps = burst_cap
+        margin = 1
+        min_cand_cnt = 1
+    else:
+        max_swaps = normal_cap
+        margin = normal_margin
+        min_cand_cnt = 1
+
+    def _eff_score(eid: int, is_victim: bool = False) -> int:
+        cnt = int(counts_cpu[eid]) if eid < len(counts_cpu) else 0
+        if is_prefill:
+            boost = min(8, cnt) if (not is_victim and cnt >= 4) else (min(4, cnt) if is_victim and cnt > 0 else 0)
+            return sketch[eid] + boost
+        if is_burst and not is_victim:
+            return sketch[eid] + (min(4, cnt) if cnt >= 2 else 0)
+        return sketch[eid]
+
+    candidates = [
+        e
+        for e in range(E)
+        if (e not in hot_set)
+        and sketch[e] > 0
+        and (int(counts_cpu[e]) if e < len(counts_cpu) else 0) >= min_cand_cnt
+    ]
+    candidates.sort(
+        key=lambda e: (
+            -_eff_score(e, is_victim=False),
+            -(int(counts_cpu[e]) if e < len(counts_cpu) else 0),
+            e,
+        )
+    )
+
+    victims = list(enumerate(hot_pool.hot_eids_cpu))
+    victims.sort(
+        key=lambda pair: (
+            _eff_score(pair[1], is_victim=True),
+            int(counts_cpu[pair[1]]) if pair[1] < len(counts_cpu) else 0,
+            -pair[0],
+        )
+    )
+
+    swaps: List[Tuple[int, int]] = []
+    for cand, (slot, victim_eid) in zip(candidates, victims):
+        if len(swaps) >= max_swaps:
+            break
+        if _eff_score(cand, is_victim=False) >= _eff_score(victim_eid, is_victim=True) + margin:
+            swaps.append((slot, cand))
+        else:
+            break
+
+    if is_prefill:
+        while hot_pool.aging_ops >= aging_window:
+            for e in range(E):
+                sketch[e] >>= 1
+                doorkeeper[e] = False
+            hot_pool.aging_ops -= aging_window
+
+    return swaps, is_burst
+
+
+def _apply_hot_pool_swaps(
+    layer: torch.nn.Module,
+    hot_pool: _HotPoolLayer,
+    st: _DeviceRingState,
+    swaps: List[Tuple[int, int]],
+) -> int:
+    """Apply planned (slot, new_eid) swaps via non-blocking stream DMA without disturbing CUDA Graphs."""
+    if not swaps:
+        return 0
+    if hot_pool.swap_ev is not None and not hot_pool.swap_ev.query():
+        return 0
+    eng = getattr(layer, "_xts_cpu_moe_engine", None)
+    geo = getattr(layer, "_xts_shard_geo", None)
+    if eng is None or geo is None:
+        return 0
+
+    E = int(hot_pool.is_hot_mask.numel())
+    H, I = st.hidden_size, st.inter_size
+    cur = torch.cuda.current_stream(st.device) if st.device.type == "cuda" else None
+    cur_stream = cur.cuda_stream if cur is not None else 0
+
+    for slot, new_eid in swaps:
+        _dma_single_expert_rowmajor(hot_pool, slot, eng, geo, new_eid, H, I, cur_stream)
+        hot_pool.hot_eids_cpu[slot] = new_eid
+
+    if hot_pool.pin_e2s is None or int(hot_pool.pin_e2s.numel()) != E:
+        t = torch.full((E,), -1, dtype=torch.int32)
+        hot_pool.pin_e2s = t.pin_memory() if st.device.type == "cuda" else t
+    if hot_pool.pin_mask is None or int(hot_pool.pin_mask.numel()) != E:
+        m = torch.zeros((E,), dtype=torch.bool)
+        hot_pool.pin_mask = m.pin_memory() if st.device.type == "cuda" else m
+
+    hot_pool.pin_e2s.fill_(-1)
+    hot_pool.pin_mask.fill_(False)
+    for slot, eid in enumerate(hot_pool.hot_eids_cpu):
+        hot_pool.pin_e2s[eid] = slot
+        hot_pool.pin_mask[eid] = True
+
+    hot_pool.expert_to_slot.copy_(hot_pool.pin_e2s, non_blocking=(st.device.type == "cuda"))
+    hot_pool.is_hot_mask.copy_(hot_pool.pin_mask, non_blocking=(st.device.type == "cuda"))
+    if st.device.type == "cuda" and cur is not None:
+        if hot_pool.swap_ev is None:
+            hot_pool.swap_ev = torch.cuda.Event()
+        hot_pool.swap_ev.record(cur)
+
+    hot_pool.steps_since_refresh = 0
+    hot_pool.refresh_count += 1
+    hot_pool.swaps_total += len(swaps)
+    return len(swaps)
+
+
+def _dump_xtup_seed_table(path: str, hot_layers: List[torch.nn.Module]) -> None:
+    """Atomically write an XTUP v1 binary ranking table from observed lifetime expert counts."""
+    if not hot_layers:
+        return
+    try:
+        E = int(hot_layers[0].num_local_experts)
+        records = bytearray()
+        for idx, layer in enumerate(hot_layers):
+            hp: Optional[_HotPoolLayer] = getattr(layer, "_xts_hot_pool", None)
+            if hp is None or not hp.lifetime_counts:
+                continue
+            lid = int(getattr(layer, "layer_id", idx))
+            ranked = sorted(range(E), key=lambda e: (-hp.lifetime_counts[e], e))
+            for eid in ranked:
+                if hp.lifetime_counts[eid] > 0:
+                    records.extend(struct.pack("<HH", lid, eid))
+        n_entries = len(records) // 4
+        if n_entries <= 0:
+            return
+        hdr = struct.pack("<4s4I", b"XTUP", 1, len(hot_layers), E, n_entries)
+        tmp_path = f"{path}.tmp.{os.getpid()}"
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(tmp_path, "wb") as f:
+            f.write(hdr)
+            f.write(records)
+        os.replace(tmp_path, path)
+    except Exception as exc:
+        logger.warning("[xts-hot-seed] Failed to dump XTUP table to %s: %s", path, exc)
+
+
+def maybe_poll_decode_hot_pools(device: torch.device | str, tp_rank: int = 0) -> int:
+    """Poll non-blocking GPU decode routing histograms and swap hot experts between CUDA Graphs."""
+    if os.environ.get("XTS_HOT_DYNAMIC", "1") == "0":
+        return 0
+    if not isinstance(device, torch.device):
+        device = torch.device(device)
+    if device.type == "cuda":
+        if device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        if torch.cuda.is_current_stream_capturing():
+            return 0
+    st = _DEVICE_STATES.get(device.index or 0)
+    if st is None or st.hot_step_counts is None or not st.hot_layers:
+        return 0
+
+    if not st.hot_warmup_done:
+        # Discard dummy CUDA-Graph capture warmup counts before real decode requests arrive.
+        st.hot_warmup_done = True
+        st.hot_step_counts.zero_()
+        st.hot_counts_pending = False
+        st.hot_decode_steps = 0
+        st.hot_poll_rounds = 0
+        return 0
+
+    st.hot_decode_steps += 1
+    poll_steps = max(1, int(os.environ.get("XTS_HOT_DECODE_POLL_STEPS", "8")))
+    if st.hot_decode_steps % poll_steps != 0:
+        return 0
+
+    total_swaps = 0
+    E = int(st.hot_counts_pin.shape[1]) if st.hot_counts_pin is not None else int(st.hot_step_counts.shape[1]) - 1
+    if (
+        st.hot_counts_pending
+        and st.hot_counts_pin is not None
+        and st.hot_counts_ev is not None
+        and (st.device.type != "cuda" or st.hot_counts_ev.query())
+    ):
+        st.hot_counts_pending = False
+        st.hot_poll_rounds += 1
+        counts_2d = st.hot_counts_pin.tolist()
+
+        planned: List[Tuple[torch.nn.Module, _HotPoolLayer, List[Tuple[int, int]], bool]] = []
+        any_burst = False
+        burst_layers = 0
+        hit_fast_sum = 0.0
+        n_active = 0
+        l0_hit = -1.0
+        l20_hit = -1.0
+
+        for idx, layer in enumerate(st.hot_layers):
+            hp: Optional[_HotPoolLayer] = getattr(layer, "_xts_hot_pool", None)
+            if hp is None or idx >= len(counts_2d):
+                continue
+            swaps, is_burst = _wtinylfu_update_and_plan_swaps(
+                hp, counts_2d[idx], allow_refresh=True, is_prefill=False
+            )
+            n_active += 1
+            hit_fast_sum += hp.hit_fast
+            lid = int(getattr(layer, "layer_id", idx))
+            if lid == 0:
+                l0_hit = hp.hit_fast
+            elif lid == 20:
+                l20_hit = hp.hit_fast
+            if is_burst:
+                any_burst = True
+                burst_layers += 1
+            if swaps:
+                planned.append((layer, hp, swaps, is_burst))
+
+        if planned:
+            normal_global = max(1, int(os.environ.get("XTS_HOT_MAX_SWAPS_PER_POLL", "8")))
+            burst_global = max(normal_global, int(os.environ.get("XTS_HOT_BURST_MAX_SWAPS_PER_POLL", "20")))
+            global_cap = burst_global if any_burst else normal_global
+            # Prioritize bursting and worst-hitting layers first within the per-poll DMA budget.
+            planned.sort(key=lambda item: (not item[3], item[1].hit_fast))
+            remaining = global_cap
+            for layer, hp, swaps, _ in planned:
+                if remaining <= 0:
+                    break
+                take = swaps[:remaining]
+                done = _apply_hot_pool_swaps(layer, hp, st, take)
+                total_swaps += done
+                remaining -= done
+
+        if int(tp_rank) == 0 and n_active > 0 and (
+            st.hot_poll_rounds in (1, 3, 5, 10)
+            or st.hot_poll_rounds % 10 == 0
+        ):
+            avg_hit = 100.0 * hit_fast_sum / float(n_active)
+            cum_swaps = sum(
+                getattr(getattr(ly, "_xts_hot_pool", None), "swaps_total", 0)
+                for ly in st.hot_layers
+            )
+            logger.info(
+                "[xts-hot-decode] dev=%s round=%d steps=%d avg_hit=%.1f%% l0=%.1f%% l20=%.1f%% swapped=%d burst_layers=%d cum_swaps=%d",
+                st.device,
+                st.hot_poll_rounds,
+                st.hot_decode_steps,
+                avg_hit,
+                100.0 * max(0.0, l0_hit),
+                100.0 * max(0.0, l20_hit),
+                total_swaps,
+                burst_layers,
+                cum_swaps,
+            )
+
+        dump_path = os.environ.get("XTS_HOT_DUMP_SEED_PATH", "").strip()
+        if dump_path and int(tp_rank) == 0 and st.hot_poll_rounds % 50 == 0:
+            _dump_xtup_seed_table(dump_path, st.hot_layers)
+
+    if not st.hot_counts_pending and st.hot_counts_pin is not None and st.hot_counts_ev is not None:
+        st.hot_counts_pin.copy_(st.hot_step_counts[:, :E], non_blocking=(st.device.type == "cuda"))
+        st.hot_step_counts.zero_()
+        if st.device.type == "cuda":
+            cur = torch.cuda.current_stream(st.device)
+            st.hot_counts_ev.record(cur)
+        st.hot_counts_pending = True
+
+    return total_swaps
+
+
 def _maybe_update_and_refresh_hot_pool(
     layer: torch.nn.Module,
     hot_pool: _HotPoolLayer,
@@ -767,72 +1169,37 @@ def _maybe_update_and_refresh_hot_pool(
     st: _DeviceRingState,
     n_samples: int,
     allow_refresh: bool = True,
+    is_prefill: bool = False,
 ) -> None:
-    """Update routing EMA on GPU and swap hot slots in-place without breaking CUDA Graphs."""
+    """Update W-TinyLFU / EMA routing stats and swap hot slots in-place without breaking CUDA Graphs."""
     if torch.cuda.is_current_stream_capturing() or hot_pool.freq_ema is None:
         return
-    decay = float(os.environ.get("XTS_HOT_EMA_DECAY", "0.98"))
-    hot_pool.freq_ema.mul_(decay).add_(counts_e.float())
-    hot_pool.steps_since_refresh += 1
-    hot_pool.samples_seen += int(n_samples)
-
-    if not allow_refresh or os.environ.get("XTS_HOT_DYNAMIC", "1") == "0":
-        return
     S = int(hot_pool.w13_u8.shape[0])
-    E = int(hot_pool.freq_ema.numel())
+    E = int(hot_pool.is_hot_mask.numel())
     if S <= 0 or S >= E:
         return
-    interval = max(1, int(os.environ.get("XTS_HOT_REFRESH_INTERVAL", "200")))
-    need_initial = hot_pool.refresh_count == 0 and hot_pool.samples_seen >= 256
-    need_periodic = hot_pool.steps_since_refresh >= interval and hot_pool.samples_seen >= 256
-    if not (need_initial or need_periodic):
+
+    counts_cpu = counts_e[:E].detach().cpu().tolist()
+    prewarm_ok = allow_refresh and (not is_prefill or os.environ.get("XTS_HOT_PREWARM", "1") != "0")
+    swaps, _ = _wtinylfu_update_and_plan_swaps(
+        hot_pool, counts_cpu, allow_refresh=prewarm_ok, is_prefill=is_prefill
+    )
+    if not swaps:
+        hot_pool.steps_since_refresh += 1
         return
 
-    eng = getattr(layer, "_xts_cpu_moe_engine", None)
-    geo = getattr(layer, "_xts_shard_geo", None)
-    if eng is None or geo is None:
-        return
-
-    scores = hot_pool.freq_ema.detach().cpu().tolist()
-    ranked = sorted(range(E), key=lambda e: (-float(scores[e]), e))
-    new_top = ranked[:S]
-    new_set = set(new_top)
-    old_set = set(hot_pool.hot_eids_cpu)
-    overlap = len(new_set & old_set)
-    if hot_pool.refresh_count > 0 and overlap >= int(S * 0.90):
-        hot_pool.steps_since_refresh = 0
-        return
-
-    to_load = [e for e in new_top if e not in old_set]
-    free_slots = [slot for slot, e in enumerate(hot_pool.hot_eids_cpu) if e not in new_set]
-    cur_stream = torch.cuda.current_stream(st.device).cuda_stream
-    H, I = st.hidden_size, st.inter_size
-    for slot, new_eid in zip(free_slots, to_load):
-        _dma_single_expert_rowmajor(hot_pool, slot, eng, geo, new_eid, H, I, cur_stream)
-        hot_pool.hot_eids_cpu[slot] = new_eid
-
-    new_e2s = torch.full((E,), -1, dtype=torch.int32)
-    new_mask = torch.zeros((E,), dtype=torch.bool)
-    for slot, eid in enumerate(hot_pool.hot_eids_cpu):
-        new_e2s[eid] = slot
-        new_mask[eid] = True
-    hot_pool.expert_to_slot.copy_(new_e2s.to(device=st.device), non_blocking=False)
-    hot_pool.is_hot_mask.copy_(new_mask.to(device=st.device), non_blocking=False)
-
-    hot_pool.steps_since_refresh = 0
-    hot_pool.refresh_count += 1
-    if getattr(layer, "layer_id", -1) in (0, 20) and (
+    done = _apply_hot_pool_swaps(layer, hot_pool, st, swaps)
+    if done > 0 and getattr(layer, "layer_id", -1) in (0, 20) and (
         hot_pool.refresh_count <= 2 or hot_pool.refresh_count % 10 == 0
     ):
-        hit_pct = (
-            100.0 * hot_pool.hit_assigns / max(1, hot_pool.total_assigns)
-        )
+        hit_pct = 100.0 * hot_pool.hit_assigns / max(1, hot_pool.total_assigns)
         logger.info(
-            "[xts-hot] layer=%s dev=%s refresh#%d swapped=%d/%d samples=%d hit=%.1f%%",
+            "[xts-hot] layer=%s dev=%s refresh#%d (%s) swapped=%d/%d samples=%d hit=%.1f%%",
             getattr(layer, "layer_id", "?"),
             st.device,
             hot_pool.refresh_count,
-            len(to_load),
+            "prefill-prewarm" if is_prefill else "eager",
+            done,
             S,
             hot_pool.samples_seen,
             hit_pct,
@@ -979,6 +1346,13 @@ def allocate_hot_experts_from_model(
         e2s.copy_(e2s_cpu.to(device=dev))
         hot_mask.copy_(mask_cpu.to(device=dev))
 
+        init_sketch = [0] * E
+        if used_xtup:
+            for eid in seed_eids:
+                init_sketch[eid] = 4
+        pin_e2s = e2s_cpu.pin_memory() if dev.type == "cuda" else e2s_cpu.clone()
+        pin_mask = mask_cpu.pin_memory() if dev.type == "cuda" else mask_cpu.clone()
+
         layer._xts_hot_pool = _HotPoolLayer(
             expert_to_slot=e2s,
             is_hot_mask=hot_mask,
@@ -989,8 +1363,26 @@ def allocate_hot_experts_from_model(
             hot_eids_cpu=list(seed_eids),
             freq_ema=torch.zeros((E,), dtype=torch.float32, device=dev),
             refresh_count=(1 if used_xtup else 0),
+            pool_idx=idx,
+            doorkeeper=[False] * E,
+            sketch=init_sketch,
+            lifetime_counts=[0] * E,
+            pin_e2s=pin_e2s,
+            pin_mask=pin_mask,
         )
         total_bytes += S * bytes_per_exp
+
+    st.hot_layers = list(cpu_layers)
+    st.hot_step_counts = torch.zeros((len(cpu_layers), E0 + 1), dtype=torch.int32, device=dev)
+    max_ones = max(4096, int(st.max_decode_tokens) * max(16, int(getattr(cpu_layers[0], "top_k", 8))))
+    st.hot_ones_i32 = torch.ones((max_ones,), dtype=torch.int32, device=dev)
+    pin_counts = torch.zeros((len(cpu_layers), E0), dtype=torch.int32)
+    st.hot_counts_pin = pin_counts.pin_memory() if dev.type == "cuda" else pin_counts
+    st.hot_counts_ev = torch.cuda.Event() if dev.type == "cuda" else None
+    st.hot_counts_pending = False
+    st.hot_decode_steps = 0
+    st.hot_poll_rounds = 0
+    st.hot_warmup_done = False
 
     torch.cuda.synchronize(dev)
     if xtup_map is not None:
@@ -1601,7 +1993,7 @@ def _ensure_prefill_ring_and_sort(
     valid_flat = (flat_ids >= 0) & (flat_ids < E)
 
     if hot_pool is not None and st.layout == "rowmajor":
-        if update_hot and not torch.cuda.is_current_stream_capturing():
+        if update_hot and st.hot_warmup_done and not torch.cuda.is_current_stream_capturing():
             safe_ids_all = torch.where(valid_flat, flat_ids, E)
             counts_all = torch.bincount(safe_ids_all, minlength=E + 1)[:E]
             _maybe_update_and_refresh_hot_pool(
@@ -1610,7 +2002,8 @@ def _ensure_prefill_ring_and_sort(
                 counts_all,
                 st,
                 int(flat_ids.numel()),
-                allow_refresh=(T < 256),
+                allow_refresh=(T < 256) or (os.environ.get("XTS_HOT_PREWARM", "1") != "0" and T >= 256),
+                is_prefill=(T >= 256),
             )
         safe_zero = torch.where(valid_flat, flat_ids, 0).long()
         is_hot_flat: Optional[torch.Tensor] = valid_flat & hot_pool.is_hot_mask[safe_zero]
@@ -2118,12 +2511,6 @@ def _cpu_decode_forward(
 
     hot_pool: Optional[_HotPoolLayer] = getattr(layer, "_xts_hot_pool", None)
     dev_st = _DEVICE_STATES.get(hidden_states.device.index or 0)
-    if hot_pool is not None and dev_st is not None and not capturing:
-        dec_safe = torch.where(valid_ids.reshape(-1), safe_ids.reshape(-1), E)
-        dec_counts = torch.bincount(dec_safe, minlength=E + 1)[:E]
-        _maybe_update_and_refresh_hot_pool(
-            layer, hot_pool, dec_counts, dev_st, int(dec_safe.numel())
-        )
     use_hot = (hot_pool is not None) and (dev_st is not None) and (T <= 32)
 
     stream_ptr = torch.cuda.current_stream(hidden_states.device).cuda_stream
@@ -2158,6 +2545,17 @@ def _cpu_decode_forward(
                 hot_view,
                 float(getattr(layer, "_xts_swiglu_limit", 0.0) or 0.0),
             )
+            if (
+                dev_st.hot_step_counts is not None
+                and dev_st.hot_ones_i32 is not None
+                and hot_pool.pool_idx >= 0
+            ):
+                flat_idx = torch.where(valid_ids.reshape(-1), safe_ids.reshape(-1), E).long()
+                n_flat = int(flat_idx.numel())
+                if 0 < n_flat <= int(dev_st.hot_ones_i32.numel()):
+                    dev_st.hot_step_counts[hot_pool.pool_idx].scatter_add_(
+                        0, flat_idx, dev_st.hot_ones_i32[:n_flat]
+                    )
             ev_hot = torch.cuda.Event()
             ev_hot.record(hot_stream)
 
@@ -2195,6 +2593,20 @@ def _cpu_decode_forward(
     )
     if not capturing and int(rc) != 0:
         raise RuntimeError(f"xiaotu_moe.cpu_decode returned error code rc={rc}")
+
+    if (
+        hot_pool is not None
+        and dev_st is not None
+        and dev_st.hot_step_counts is not None
+        and dev_st.hot_ones_i32 is not None
+        and hot_pool.pool_idx >= 0
+    ):
+        flat_idx = torch.where(valid_ids.reshape(-1), safe_ids.reshape(-1), E).long()
+        n_flat = int(flat_idx.numel())
+        if 0 < n_flat <= int(dev_st.hot_ones_i32.numel()):
+            dev_st.hot_step_counts[hot_pool.pool_idx].scatter_add_(
+                0, flat_idx, dev_st.hot_ones_i32[:n_flat]
+            )
 
     if routed_scale != 1.0:
         return (out_view * routed_scale).to(hidden_states.dtype)

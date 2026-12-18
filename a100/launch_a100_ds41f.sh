@@ -167,12 +167,16 @@ _do_start() {
     export XTS_DSPARK="${XTS_DSPARK:-1}"
     export XTS_HOT_MTP_GPU="${XTS_HOT_MTP_GPU:-1}"
     export XTS_MEM_FRAC="${XTS_MEM_FRAC:-0.80}"
-    export XTS_KV_TARGET_TOKENS="${XTS_KV_TARGET_TOKENS:-2097152}"
+    export XTS_KV_TARGET_TOKENS="${XTS_KV_TARGET_TOKENS:-1048576}"
+    export XTS_KV_FIXED_RESERVE_GB="${XTS_KV_FIXED_RESERVE_GB:-0.55}"
     export XTS_HOT_REFRESH_INTERVAL="${XTS_HOT_REFRESH_INTERVAL:-200}"
+    export XTS_HOT_DECODE_POLL_STEPS="${XTS_HOT_DECODE_POLL_STEPS:-8}"
+    export XTS_HOT_PREWARM="${XTS_HOT_PREWARM:-1}"
     export XTS_HOT_SEED_TABLE="${XTS_HOT_SEED_TABLE:-/home/user/lvllm/tmp/pin_1017/expert_pin_freq_merged_20261125.bin}"
     export XIAOTU_MOE_NO_AUTO_EP=1
     export XIAOTU_MOE_THREADS="${XIAOTU_MOE_THREADS:-95}"
     export XIAOTU_MOE_SPIN_IDLE_US="${XIAOTU_MOE_SPIN_IDLE_US:-500}"
+    export XIAOTU_MOE_SHARD_HUGEPAGE="${XIAOTU_MOE_SHARD_HUGEPAGE:-0}"
 
     # Output-side rank-2 edit (OpenUncensored)
     DEFAULT_OUTPUT_EDIT="${MODEL_PATH%/}.edit.safetensors"
@@ -197,6 +201,7 @@ _do_start() {
     if [ "$MODE" = "prod" ] && [ "${XTS_DSPARK:-1}" = "1" ]; then
         export SGLANG_RAGGED_VERIFY_MODE="${SGLANG_RAGGED_VERIFY_MODE:-compact}"
         export XTS_DSPARK_TRUNCATE="${XTS_DSPARK_TRUNCATE:-0.25}"
+        export XTS_DSPARK_RECALL="${XTS_DSPARK_RECALL:-1}"
         export XTS_DSPARK_ADAPTIVE_CONFIG="${XTS_DSPARK_ADAPTIVE_CONFIG:-$BASE/a100/ds41f_a100_adaptive_dspark.json}"
     fi
 
