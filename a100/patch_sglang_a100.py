@@ -1020,6 +1020,89 @@ PATCHES: list[PatchEntry] = [
             "    return read_ragged_verify_mode() is not RaggedVerifyMode.STATIC\n"
         ),
     ),
+    # Patch 21a: Layer pure-GPU lossless Context Recall onto DSpark draft proposals.
+    PatchEntry(
+        name="dspark_worker_v2_context_recall",
+        rel_path="srt/speculative/dspark_components/dspark_worker_v2.py",
+        marker="XTS_DSPARK_CONTEXT_RECALL",
+        old=(
+            "        confidence = proposal.confidence\n"
+            "        if confidence is None:\n"
+            "            confidence = self._verify_planner.compute_confidence_tensor(\n"
+            "                draft_hidden=proposal.draft_hidden,\n"
+            "                anchor_tokens=draft_block_ids[:, 0],\n"
+            "                draft_tokens=draft_tokens,\n"
+            "                confidence_tap=proposal.confidence_tap,\n"
+            "            )\n"
+            "\n"
+            "        verify_token_budget = self._verify_planner.resolve_verify_token_budget(\n"
+        ),
+        new=(
+            "        confidence = proposal.confidence\n"
+            "        if confidence is None:\n"
+            "            confidence = self._verify_planner.compute_confidence_tensor(\n"
+            "                draft_hidden=proposal.draft_hidden,\n"
+            "                anchor_tokens=draft_block_ids[:, 0],\n"
+            "                draft_tokens=draft_tokens,\n"
+            "                confidence_tap=proposal.confidence_tap,\n"
+            "            )\n"
+            "        from sglang.srt.speculative.dspark_components.dspark_recall import (  # XTS_DSPARK_CONTEXT_RECALL\n"
+            "            DsparkContextRecall as _XtsDsparkRecall,\n"
+            "            is_dspark_recall_enabled as _xts_recall_enabled,\n"
+            "        )\n"
+            "        if _xts_recall_enabled():\n"
+            "            if getattr(self, \"_xts_recall\", None) is None:\n"
+            "                self._xts_recall = _XtsDsparkRecall(\n"
+            "                    gamma=self.gamma,\n"
+            "                    device=draft_tokens.device,\n"
+            "                    tp_rank=self.model_runner.tp_rank,\n"
+            "                )\n"
+            "            confidence = self._xts_recall.apply_proposal_override(\n"
+            "                batch=batch,\n"
+            "                draft_block_ids=draft_block_ids,\n"
+            "                draft_tokens=draft_tokens,\n"
+            "                confidence=confidence,\n"
+            "                corrected_logits=draft_block.corrected_logits,\n"
+            "                verify_epilogue=self._verify_executor.verify_epilogue,\n"
+            "                bypass_draft=bool(locals().get(\"adaptive_dec\") is not None and adaptive_dec.bypass_draft),\n"
+            "            )\n"
+            "\n"
+            "        verify_token_budget = self._verify_planner.resolve_verify_token_budget(\n"
+        ),
+    ),
+    # Patch 21b: Advance DSpark Recall rolling GPU window & poll decode hot-expert pools after verify.
+    PatchEntry(
+        name="dspark_worker_v2_post_verify_hooks",
+        rel_path="srt/speculative/dspark_components/dspark_worker_v2.py",
+        marker="XTS_DSPARK_POST_VERIFY_HOOKS",
+        old=(
+            "        self.model_runner.ngram_embedding_manager.update_after_verify(\n"
+            "            verify_ids_2d=verify_ids_2d,\n"
+            "            req_pool_indices=batch.req_pool_indices,\n"
+            "            commit_lens=accept.commit_lens,\n"
+            "        )\n"
+            "        if batch.return_logprob:\n"
+        ),
+        new=(
+            "        self.model_runner.ngram_embedding_manager.update_after_verify(\n"
+            "            verify_ids_2d=verify_ids_2d,\n"
+            "            req_pool_indices=batch.req_pool_indices,\n"
+            "            commit_lens=accept.commit_lens,\n"
+            "        )\n"
+            "        if getattr(self, \"_xts_recall\", None) is not None:  # XTS_DSPARK_POST_VERIFY_HOOKS\n"
+            "            self._xts_recall.update_after_verify(\n"
+            "                verify_ids_2d=verify_ids_2d,\n"
+            "                commit_lens=accept.commit_lens,\n"
+            "            )\n"
+            "        from sglang.srt.layers.moe.cuda_hybrid_moe import (\n"
+            "            is_enabled as _xts_moe_enabled,\n"
+            "            maybe_poll_decode_hot_pools as _xts_poll_hot_pools,\n"
+            "        )\n"
+            "        if _xts_moe_enabled():\n"
+            "            _xts_poll_hot_pools(verify_ids_2d.device, tp_rank=self.model_runner.tp_rank)\n"
+            "        if batch.return_logprob:\n"
+        ),
+    ),
     # Patch 22: Support RaggedVerifyMode.COMPACT in EngramHasher.forward (CUDA-Graph safe via qo_indptr_device).
     PatchEntry(
         name="engram_hasher_ragged_verify",
