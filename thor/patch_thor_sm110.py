@@ -1368,6 +1368,8 @@ def main() -> int:
     for mod_name, fname, allow_kw in (
         ("xts_patch_dsv41_1214", "patch_dsv41_encoding_1214.py", "allow_missing_dsv41"),
         ("xts_patch_qwen4_serving_chat", "patch_qwen4_serving_chat.py", "allow_missing_target"),
+        ("xts_patch_dsv41_output_edit", "patch_dsv41_output_edit.py", "allow_missing_target"),
+        ("xts_patch_drop_cache_default", "patch_drop_cache_default.py", "allow_missing_target"),
     ):
         patcher = SCRIPT_DIR.parent / "tools" / fname
         spec = importlib.util.spec_from_file_location(mod_name, patcher)

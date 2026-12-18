@@ -192,6 +192,12 @@ _do_start() {
         SERVER_ARGS+=(--enable-cache-report)
     fi
 
+    if [ "${XTS_DROP_CACHE_AFTER_LOAD:-1}" = "0" ]; then
+        SERVER_ARGS+=(--no-weight-loader-drop-cache-after-load)
+    else
+        SERVER_ARGS+=(--weight-loader-drop-cache-after-load)
+    fi
+
     echo "[aux-gpu0] launching model=$SERVED_MODEL gpu=0 port=$PORT log=$LOG_FILE"
     : > "$LOG_FILE"
     setsid nohup nice -n 5 "$PYTHON" -u "${SERVER_ARGS[@]}" >> "$LOG_FILE" 2>&1 < /dev/null &

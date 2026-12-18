@@ -67,6 +67,12 @@ python3 "$XIAOTU_SGLANG/tools/patch_dsv41_encoding_1214.py" --sglang-root "$SGL_
 # 2f) 应用通用 Qwen4 thinking / reasoning_effort 请求规范化补丁（架构无关）
 python3 "$XIAOTU_SGLANG/tools/patch_qwen4_serving_chat.py" --sglang-root "$SGL_ROOT/python/sglang"
 
+# 2g) 应用通用 DeepSeek-V4.1-Flash 输出侧 rank-2 编辑能力补丁（架构无关；运行时由 XTS_DS41F_OUTPUT_EDIT_PATH 控制）
+python3 "$XIAOTU_SGLANG/tools/patch_dsv41_output_edit.py" --sglang-root "$SGL_ROOT/python/sglang" --allow-missing-target
+
+# 2h) 默认启用权重加载后释放 OS 页缓存，避免大模型分片占满加载卡所属 NUMA 节点内存（可用 --no-weight-loader-drop-cache-after-load 关闭）
+python3 "$XIAOTU_SGLANG/tools/patch_drop_cache_default.py" --sglang-root "$SGL_ROOT/python/sglang" --allow-missing-target
+
 # 3)（可选依赖缺失即跳过）当镜像缺少 mate / flash_attn_interface / deep_gemm / compressed_tensors 时执行
 python3.10 "$XIAOTU_SGLANG/tools/patch_optional_generic.py" "$SGL_ROOT/python/sglang"
 python3.10 "$XIAOTU_SGLANG/tools/patch_optional_ct.py"      "$SGL_ROOT/python/sglang"

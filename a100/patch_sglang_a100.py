@@ -786,6 +786,92 @@ PATCHES: list[PatchEntry] = [
             "        if self._is_verify_all and self._ragged_verify_mode is RaggedVerifyMode.COMPACT:\n"
         ),
     ),
+    # Patch 17d: Apply pure-GPU confidence survival truncation on adaptive compact verify layouts.
+    PatchEntry(
+        name="dspark_planner_confidence_truncate_adaptive",
+        rel_path="srt/speculative/dspark_components/dspark_planner.py",
+        marker="XTS_DSPARK_CONFIDENCE_TRUNCATE_ADAPTIVE",
+        old=(
+            "            return self._uniform_layout_cache[key_a]\n"
+        ),
+        new=(
+            "            from sglang.srt.speculative.dspark_components.dspark_adaptive import maybe_truncate_compact_layout  # XTS_DSPARK_CONFIDENCE_TRUNCATE_ADAPTIVE\n"
+            "            return maybe_truncate_compact_layout(\n"
+            "                self._uniform_layout_cache[key_a],\n"
+            "                confidence,\n"
+            "                verify_num_draft_tokens=self.verify_num_draft_tokens,\n"
+            "                tp_sync=getattr(self, \"_tp_sync\", None),\n"
+            "                bypass_draft=bool(adaptive_dec.bypass_draft),\n"
+            "                min_verify_len=int(getattr(self._schedule_cfg, \"min_verify_len\", 1)),\n"
+            "                tp_rank=self._tp_rank,\n"
+            "            )\n"
+        ),
+    ),
+    # Patch 17e: Apply pure-GPU confidence survival truncation on native compact verify layouts.
+    PatchEntry(
+        name="dspark_planner_confidence_truncate_native",
+        rel_path="srt/speculative/dspark_components/dspark_planner.py",
+        marker="XTS_DSPARK_CONFIDENCE_TRUNCATE_NATIVE",
+        old=(
+            "            return RaggedVerifyLayout.from_verify_lens_device(\n"
+            "                verify_lens=verify_lens, graph_num_tokens=graph_num_tokens\n"
+            "            )\n"
+        ),
+        new=(
+            "            from sglang.srt.speculative.dspark_components.dspark_adaptive import maybe_truncate_compact_layout  # XTS_DSPARK_CONFIDENCE_TRUNCATE_NATIVE\n"
+            "            return maybe_truncate_compact_layout(\n"
+            "                RaggedVerifyLayout.from_verify_lens_device(\n"
+            "                    verify_lens=verify_lens, graph_num_tokens=graph_num_tokens\n"
+            "                ),\n"
+            "                confidence,\n"
+            "                verify_num_draft_tokens=self.verify_num_draft_tokens,\n"
+            "                tp_sync=getattr(self, \"_tp_sync\", None),\n"
+            "                bypass_draft=False,\n"
+            "                min_verify_len=int(getattr(self._schedule_cfg, \"min_verify_len\", 1)),\n"
+            "                tp_rank=getattr(self, \"_tp_rank\", 0),\n"
+            "            )\n"
+        ),
+    ),
+    # Patch 17f: Skip 40-layer routed MoE on dropped/padded rows inside compact verify CUDA graphs.
+    PatchEntry(
+        name="dspark_verify_compact_active_flags",
+        rel_path="srt/speculative/dspark_components/dspark_verify.py",
+        marker="XTS_DSPARK_COMPACT_ACTIVE_FLAGS",
+        old=(
+            "        if self.verify_epilogue is not None:\n"
+            "            self.verify_epilogue.begin_step(layout.verify_lens, armed=inject_gate)\n"
+            "        target_verify = self._run_ragged(\n"
+            "            batch=batch,\n"
+            "            layout=layout,\n"
+            "            ragged_window=ragged_window,\n"
+            "            sampling_info=sampling_info,\n"
+            "        )\n"
+        ),
+        new=(
+            "        if self.verify_epilogue is not None:\n"
+            "            self.verify_epilogue.begin_step(layout.verify_lens, armed=inject_gate)\n"
+            "        _xts_flags = None  # XTS_DSPARK_COMPACT_ACTIVE_FLAGS\n"
+            "        _xts_tier = int(layout.graph_num_tokens)\n"
+            "        if _xts_tier > 0 and (\n"
+            "            layout.total_verify_tokens is None or layout.total_verify_tokens < _xts_tier\n"
+            "        ):\n"
+            "            from sglang.srt.layers.moe.cuda_hybrid_moe import (\n"
+            "                mask_active_token_flags as _xts_mask_flags,\n"
+            "                reset_active_token_flags as _xts_reset_flags,\n"
+            "            )\n"
+            "            _xts_flags = _xts_mask_flags(layout.qo_indptr_device[-1], _xts_tier)\n"
+            "        try:\n"
+            "            target_verify = self._run_ragged(\n"
+            "                batch=batch,\n"
+            "                layout=layout,\n"
+            "                ragged_window=ragged_window,\n"
+            "                sampling_info=sampling_info,\n"
+            "            )\n"
+            "        finally:\n"
+            "            if _xts_flags is not None:\n"
+            "                _xts_reset_flags(_xts_flags, _xts_tier)\n"
+        ),
+    ),
     # Patch 18: Skip draft model forward when BS-adaptive policy triggers bypass_draft=True.
     PatchEntry(
         name="dspark_worker_v2_bypass_draft",
@@ -2230,6 +2316,8 @@ def _run_common_patchers(sgl_root: pathlib.Path, check_only: bool) -> bool:
     common_specs = (
         ("xts_patch_dsv41_1214", tools_dir / "patch_dsv41_encoding_1214.py", "allow_missing_dsv41"),
         ("xts_patch_qwen4_serving_chat", tools_dir / "patch_qwen4_serving_chat.py", "allow_missing_target"),
+        ("xts_patch_dsv41_output_edit", tools_dir / "patch_dsv41_output_edit.py", "allow_missing_target"),
+        ("xts_patch_drop_cache_default", tools_dir / "patch_drop_cache_default.py", "allow_missing_target"),
     )
     all_ok = True
     for mod_name, patcher, allow_kw in common_specs:
