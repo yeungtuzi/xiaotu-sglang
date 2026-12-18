@@ -130,3 +130,27 @@ Key architectural constraints preserved:
   `XTS_MEM_FRAC=0.80`, `XTS_KV_TARGET_TOKENS=2097152`, `XTS_DSPARK=1`, `XTS_HOT_MTP_GPU=1`, `SGLANG_RAGGED_VERIFY_MODE=compact`, `XTS_DSPARK_ADAPTIVE_CONFIG=$BASE/a100/ds41f_a100_adaptive_dspark.json`, `XTS_ENGRAM_FAST_LOAD=1`, `XTS_ENGRAM_FAST_LOAD_THREADS=4`, `XTS_TILE_E=48`, `XTS_COPREFILL=1`, `XTS_CPU_INT8_ACTIVATION=1`, `XIAOTU_MOE_THREADS=95`.
 - **Logs & Artifacts on `gpu`**:
   `~/lvllm/xiaotu-sglang/prod_8700.log`, `bench_opt_v2_dynamic.json`, `accuracy_opt_v2_roundtrip.json`, `roundtrip_bs8_bs1.json`, `profile_gpu0_v2.json`.
+
+---
+
+## 6. 2026-12-18 `DS41F-1214` Phase 1–3 Optimization Update & Hardware-Specialized Parameters
+
+Following migration to **`DeepSeek-V4.1-Flash-1214`** (with rank-2 output-side uncensored edit and default `--weight-loader-drop-cache-after-load=True` recovering NUMA Node 0/4 page cache), three additional optimization phases were verified live on `:8700`:
+
+- **Phase 1**: Pure-GPU `XTS_DSPARK_TRUNCATE=0.25` compact confidence truncation, zero-sync active-token MoE masks inside CUDA graphs, `--prefill-decode-interval 16`, and PAV SPS profiler ([sps_profile_a100.py](../a100/sps_profile_a100.py)).
+- **Phase 2**: Non-blocking `hot_stream` W-TinyLFU dynamic hot-pool tracking + `hot_warmup_done` capture guard, pure-GPU lossless Context Recall ([dspark_recall.py](../a100/dspark_recall.py), `18.50 MiB/GPU`), hot pool expanded `36 -> 42 slots/layer`.
+- **Phase 3**:
+  - **CPU `xiaotu_moe_zen4`** ([patch_xiaotu_moe_zen4.py](../a100/patch_xiaotu_moe_zen4.py)): AVX-512 vectorized `fast_exp_ps` + `silu_gate_to_bf16_range` (`_mm512_cvtneps_pbh`) eliminating scalar `expf@GLIBC_2.27` ZMM spills in `forward_many_nsliced` (`rel_l2 <= 4.75e-8`, decode `T=3/6/12` max rank time `-16% / -14% / -18%`), plus **`XIAOTU_MOE_SPIN_IDLE_US=2000`** + **`XIAOTU_MOE_THREADS=95`** + **`XIAOTU_MOE_SHARD_HUGEPAGE=0`** eliminating 40×/step futex wake spikes across `0.7 ms` inter-layer gaps (`T=3: 22.3 -> 13.1 ms`, `T=6: 41.9 -> 16.1 ms`, idle CPU `0.5%–1.5%`).
+  - **Hot Pool & XTUP v2** ([cuda_hybrid_moe.py](../a100/cuda_hybrid_moe.py), [launch_a100_ds41f.sh](../a100/launch_a100_ds41f.sh)): `XTS_MEM_FRAC=0.83` (`46` hot slots/layer = `16.109 GiB/GPU`, `985,344` KV tokens, `4.49 GB` post-graph headroom -> `843 MiB` free post-18K prefill), XTUP v2 (`<HHI` frequency table) dump to `/home/user/lvllm/tmp/pin_1214/expert_pin_freq_1214.bin` + `heapq` water-filling `_plan_per_layer_hot_slots` (`33..59` slots/layer; lifts `1214` cold hit rate from `22.56%` on `1017` seed to `60.81%`).
+
+| Benchmark (`:8700`, `DS41F-1214`) | Pre-Opt Baseline | Phase 1 | Phase 2.2 | **Phase 3 Live** |
+|---|---:|---:|---:|---:|
+| `c1_code_greedy` (cold / warm) | `58.63` | `62.32` | `59.19 / 62.75` | **`59.09 / 63.60 tok/s`** |
+| `c1_prose_greedy` (cold / warm) | `29.33` | `40.25` | `36.21 / 41.01` | **`37.03 / 39.92 tok/s`** |
+| `c1_prose_t06` (`T=0.6`) | `16.80` | `31.87` | `35.06` | **`36.13 tok/s`** (`+115.1%`) |
+| `c2_t06` / `c4_t06` | `37.22 / 58.81` | `53.51 / 77.74` | `52.73 / 83.63` | **`53.10 / 88.48 agg tok/s`** (peak `93.57`) |
+| `recall_code_edit_greedy` / `t06` | — | — | `57.59 / 63.91` | **`54.75 / 61.97 tok/s`** (peak `74.01`) |
+| `prefill_16k` (`18,379` tok) | — | — | `8.60s (2,138.1 tok/s)` | **`8.58s (2,142.7 tok/s)`** (`843 MiB` free) |
+
+> [!IMPORTANT]
+> **Updated Production Defaults & Hardware Portability**: Current defaults in [launch_a100_ds41f.sh](../a100/launch_a100_ds41f.sh) (`XTS_MEM_FRAC=0.83`, `XTS_KV_TARGET_TOKENS=1048576`, `XIAOTU_MOE_THREADS=95`, `XIAOTU_MOE_SPIN_IDLE_US=2000`, `XIAOTU_MOE_SHARD_HUGEPAGE=0`, `XTS_DSPARK_TRUNCATE=0.25`, `XTS_DSPARK_RECALL=1`, systemd service `a100-ds41f-8700.service`) are **tightly specialized** to `2× A100-PCIE-40GB PCIe SYS` + `2× EPYC 9654 192C NPS4`. **Before migrating to new hardware or weights**, follow the recalibration guide in [`HARDWARE_TUNING_GUIDE.md`](HARDWARE_TUNING_GUIDE.md).

@@ -191,7 +191,8 @@ GPU 热专家池、NUMA 本地化 CPU MoE 与 DSPARK 3 层 GPU 常驻草稿，�
 ### 3.2 相关文档
 
 - [`dev-docs/A100_DEPLOY_AND_PERF_REPORT.md`](dev-docs/A100_DEPLOY_AND_PERF_REPORT.md)（A100 SM80 CUDA 部署、优化拆解、完整对账表与运维手册）；
-- [`a100/launch_a100_ds41f.sh`](a100/launch_a100_ds41f.sh)、[`a100/deploy_a100.py`](a100/deploy_a100.py)（A100 一键补丁同步与生产启动脚本）。
+- [`dev-docs/HARDWARE_TUNING_GUIDE.md`](dev-docs/HARDWARE_TUNING_GUIDE.md)（**硬件特化参数全表与换机/换权重重标定手册**——`THREADS` / `SPIN_IDLE_US` / `NUMA H2D` / `SHARD_HUGEPAGE` / 显存预算 / `XTUP v2` / `TP` 拓扑）；
+- [`a100/launch_a100_ds41f.sh`](a100/launch_a100_ds41f.sh)、[`a100/deploy_a100.py`](a100/deploy_a100.py)（A100 一键补丁同步与生产启动脚本；`2026-12-18 DS41F-1214` 已升级 Phase 1–3 优化：`c1_prose_t06=36.13`、`c4_t06=88.48 tok/s`、46 槽注水热池、XTUP v2、`XIAOTU_MOE_SPIN_IDLE_US=2000`）。
 
 ---
 
@@ -239,6 +240,7 @@ GPU 热专家池、NUMA 本地化 CPU MoE 与 DSPARK 3 层 GPU 常驻草稿，�
 | `thor/` | NVIDIA Jetson AGX Thor（`sm_110`）`Qwen4-35B-A3B-NVFP4` 优化栈：Rowwise FP8 稠密层/Head、NVFP4 Draft Head、FlashInfer GDN 补丁、单测、启动脚本与报告（[`SM110_OPTIMIZATION_REPORT.md`](thor/SM110_OPTIMIZATION_REPORT.md)） |
 | [`dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md`](dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md) | 官方版 `Qwen4-35B-A3B-NVFP4` 在 MTT S5000 GPU 4（`MP31`）适配、补丁脚本（[`tools/patch_sglang_qwen4_s5000.py`](tools/patch_sglang_qwen4_s5000.py)）、启动与实测报告（[`tools/run52_qwen4_nvfp4_gpu4.sh`](tools/run52_qwen4_nvfp4_gpu4.sh)） |
 | [`dev-docs/A100_DEPLOY_AND_PERF_REPORT.md`](dev-docs/A100_DEPLOY_AND_PERF_REPORT.md) | 案例三（2× A100 PCIe 40GB）完整部署与性能报告 |
+| [`dev-docs/HARDWARE_TUNING_GUIDE.md`](dev-docs/HARDWARE_TUNING_GUIDE.md) | 硬件特化调优参数全表与换机/换权重重标定手册（线程/自旋/NUMA/显存/拓扑） |
 | `patches/` | 对上游的 diff 与新增文件 |
 | `probe/` | 独立探针：精度、带宽、图捕获、kernel 原型 |
 | `tools/` | 构建、启动、基准脚本（`launch52.sh`、`run52.sh`、`bench_bs.py`、`ruler.py` 等） |

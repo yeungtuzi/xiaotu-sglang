@@ -24,6 +24,7 @@ Architecture (A100 SM80 native — zero MUSA hacks, strict 4-bit MXFP4 residency
 from __future__ import annotations
 
 import concurrent.futures
+import heapq
 import logging
 import os
 import struct
@@ -740,20 +741,27 @@ def _dma_single_expert_rowmajor(
 DEFAULT_XTUP_SEED_TABLE = "/home/user/lvllm/tmp/pin_1017/expert_pin_freq_merged_20261125.bin"
 
 
-def _load_xtup_seed_table(path: Optional[str], expected_E: int) -> Optional[Dict[int, List[int]]]:
-    """Load XTUP v1 binary per-layer expert frequency rankings when present and shape-compatible."""
+def _load_xtup_seed_table_with_counts(
+    path: Optional[str], expected_E: int
+) -> Tuple[Optional[Dict[int, List[int]]], Optional[Dict[int, List[int]]]]:
+    """Load XTUP v1/v2 binary per-layer expert frequency rankings (and v2 raw counts)."""
     raw = (path if path is not None else os.environ.get("XTS_HOT_SEED_TABLE", DEFAULT_XTUP_SEED_TABLE)).strip()
     if not raw or raw.lower() in ("0", "off", "false", "none"):
-        return None
+        return None, None
     if not os.path.isfile(raw):
-        return None
+        return None, None
     try:
         with open(raw, "rb") as f:
             hdr = f.read(20)
             if len(hdr) < 20:
-                return None
+                return None, None
             magic, ver, _n_layers, num_e, n_entries = struct.unpack("<4s4I", hdr)
-            if magic != b"XTUP" or ver != 1 or int(num_e) != int(expected_E) or int(n_entries) <= 0:
+            if (
+                magic != b"XTUP"
+                or ver not in (1, 2)
+                or int(num_e) != int(expected_E)
+                or int(n_entries) <= 0
+            ):
                 logger.warning(
                     "[xts-hot-seed] Ignoring %s (magic=%r ver=%s E=%s expected=%s entries=%s)",
                     raw,
@@ -763,24 +771,108 @@ def _load_xtup_seed_table(path: Optional[str], expected_E: int) -> Optional[Dict
                     expected_E,
                     n_entries,
                 )
-                return None
-            need_bytes = int(n_entries) * 4
+                return None, None
+            entry_bytes = 4 if ver == 1 else 8
+            need_bytes = int(n_entries) * entry_bytes
             body = f.read(need_bytes)
         if len(body) < need_bytes:
-            return None
+            return None, None
         by_layer: Dict[int, List[int]] = {}
-        seen_by_layer: Dict[int, set] = {}
-        for lid, eid in struct.iter_unpack("<HH", body):
-            if eid >= expected_E:
+        if ver == 1:
+            seen_by_layer: Dict[int, set] = {}
+            for lid, eid in struct.iter_unpack("<HH", body[:need_bytes]):
+                if eid >= expected_E:
+                    continue
+                s = seen_by_layer.setdefault(lid, set())
+                if eid not in s:
+                    s.add(eid)
+                    by_layer.setdefault(lid, []).append(eid)
+            return by_layer, None
+
+        counts_by_layer: Dict[int, List[int]] = {}
+        for lid, eid, cnt in struct.iter_unpack("<HHI", body[:need_bytes]):
+            if eid >= expected_E or cnt <= 0:
                 continue
-            s = seen_by_layer.setdefault(lid, set())
-            if eid not in s:
-                s.add(eid)
-                by_layer.setdefault(lid, []).append(eid)
-        return by_layer
+            arr = counts_by_layer.get(lid)
+            if arr is None:
+                arr = [0] * expected_E
+                counts_by_layer[lid] = arr
+            arr[eid] += int(cnt)
+        for lid, arr in counts_by_layer.items():
+            by_layer[lid] = sorted(
+                (e for e in range(expected_E) if arr[e] > 0),
+                key=lambda e, a=arr: (-a[e], e),
+            )
+        return by_layer, counts_by_layer
     except Exception as exc:
         logger.warning("[xts-hot-seed] Failed to parse %s: %s", raw, exc)
-        return None
+        return None, None
+
+
+def _load_xtup_seed_table(path: Optional[str], expected_E: int) -> Optional[Dict[int, List[int]]]:
+    """Load XTUP v1/v2 binary per-layer expert frequency rankings when present and shape-compatible."""
+    return _load_xtup_seed_table_with_counts(path, expected_E)[0]
+
+
+def _plan_per_layer_hot_slots(
+    cpu_layers: List[torch.nn.Module],
+    total_slots: int,
+    counts_by_layer: Optional[Dict[int, List[int]]],
+    E0: int,
+) -> List[int]:
+    """Water-filling greedy per-layer hot-slot allocation maximizing expected global hit rate."""
+    L = len(cpu_layers)
+    if L <= 0:
+        return []
+    avg_s = min(E0, max(0, int(total_slots) // L))
+    uniform_slots = [avg_s] * L
+    if (
+        counts_by_layer is None
+        or os.environ.get("XTS_HOT_NONUNIFORM", "1") == "0"
+        or L <= 1
+        or avg_s <= 0
+        or avg_s >= E0
+    ):
+        return uniform_slots
+
+    sorted_probs: List[List[float]] = []
+    valid_layers = 0
+    for idx, layer in enumerate(cpu_layers):
+        lid = int(getattr(layer, "layer_id", idx))
+        raw = counts_by_layer.get(lid)
+        total_cnt = sum(int(c) for c in raw[:E0] if c > 0) if raw else 0
+        if raw and total_cnt > 0:
+            inv = 1.0 / float(total_cnt)
+            probs = sorted((float(max(0, int(c))) * inv for c in raw[:E0]), reverse=True)
+            if len(probs) < E0:
+                probs.extend([0.0] * (E0 - len(probs)))
+            sorted_probs.append(probs)
+            valid_layers += 1
+        else:
+            sorted_probs.append([1.0 / float(E0)] * E0)
+
+    if valid_layers * 2 < L:
+        return uniform_slots
+
+    s_min = max(1, min(avg_s, int(os.environ.get("XTS_HOT_MIN_SLOTS", str(max(1, avg_s // 2))))))
+    s_max = min(E0, max(avg_s, int(os.environ.get("XTS_HOT_MAX_SLOTS", str(min(E0, int(round(avg_s * 1.75))))))))
+    eff_total = min(int(total_slots), L * s_max)
+    if eff_total <= L * s_min:
+        return uniform_slots
+
+    slots = [s_min] * L
+    rem = eff_total - L * s_min
+    heap: List[Tuple[float, int]] = []
+    for idx in range(L):
+        if slots[idx] < s_max:
+            heapq.heappush(heap, (-sorted_probs[idx][slots[idx]], idx))
+    while rem > 0 and heap:
+        _neg_p, idx = heapq.heappop(heap)
+        slots[idx] += 1
+        rem -= 1
+        if slots[idx] < s_max:
+            heapq.heappush(heap, (-sorted_probs[idx][slots[idx]], idx))
+    return slots
 
 
 def _ensure_wtinylfu_state(hot_pool: _HotPoolLayer, E: int) -> None:
@@ -1012,7 +1104,7 @@ def _apply_hot_pool_swaps(
 
 
 def _dump_xtup_seed_table(path: str, hot_layers: List[torch.nn.Module]) -> None:
-    """Atomically write an XTUP v1 binary ranking table from observed lifetime expert counts."""
+    """Atomically write an XTUP v2 binary frequency table (<HHI lid, eid, count) from lifetime counts."""
     if not hot_layers:
         return
     try:
@@ -1025,12 +1117,13 @@ def _dump_xtup_seed_table(path: str, hot_layers: List[torch.nn.Module]) -> None:
             lid = int(getattr(layer, "layer_id", idx))
             ranked = sorted(range(E), key=lambda e: (-hp.lifetime_counts[e], e))
             for eid in ranked:
-                if hp.lifetime_counts[eid] > 0:
-                    records.extend(struct.pack("<HH", lid, eid))
-        n_entries = len(records) // 4
+                cnt = int(hp.lifetime_counts[eid])
+                if cnt > 0:
+                    records.extend(struct.pack("<HHI", lid, eid, min(0xFFFFFFFF, cnt)))
+        n_entries = len(records) // 8
         if n_entries <= 0:
             return
-        hdr = struct.pack("<4s4I", b"XTUP", 1, len(hot_layers), E, n_entries)
+        hdr = struct.pack("<4s4I", b"XTUP", 2, len(hot_layers), E, n_entries)
         tmp_path = f"{path}.tmp.{os.getpid()}"
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         with open(tmp_path, "wb") as f:
@@ -1148,7 +1241,9 @@ def maybe_poll_decode_hot_pools(device: torch.device | str, tp_rank: int = 0) ->
             )
 
         dump_path = os.environ.get("XTS_HOT_DUMP_SEED_PATH", "").strip()
-        if dump_path and int(tp_rank) == 0 and st.hot_poll_rounds % 50 == 0:
+        if dump_path and int(tp_rank) == 0 and (
+            st.hot_poll_rounds in (20, 50) or st.hot_poll_rounds % 50 == 0
+        ):
             _dump_xtup_seed_table(dump_path, st.hot_layers)
 
     if not st.hot_counts_pending and st.hot_counts_pin is not None and st.hot_counts_ev is not None:
@@ -1181,9 +1276,23 @@ def _maybe_update_and_refresh_hot_pool(
 
     counts_cpu = counts_e[:E].detach().cpu().tolist()
     prewarm_ok = allow_refresh and (not is_prefill or os.environ.get("XTS_HOT_PREWARM", "1") != "0")
+    prev_samples = int(hot_pool.samples_seen)
     swaps, _ = _wtinylfu_update_and_plan_swaps(
         hot_pool, counts_cpu, allow_refresh=prewarm_ok, is_prefill=is_prefill
     )
+    dump_path = os.environ.get("XTS_HOT_DUMP_SEED_PATH", "").strip()
+    if (
+        is_prefill
+        and dump_path
+        and hot_pool.pool_idx == 0
+        and st.hot_layers
+        and ((not torch.distributed.is_initialized()) or torch.distributed.get_rank() == 0)
+    ):
+        cur_samples = int(hot_pool.samples_seen)
+        crossed_init = (not os.path.exists(dump_path)) and cur_samples >= 100_000 and prev_samples < 100_000
+        crossed_epoch = (cur_samples // 500_000) > (prev_samples // 500_000)
+        if crossed_init or crossed_epoch:
+            _dump_xtup_seed_table(dump_path, st.hot_layers)
     if not swaps:
         hot_pool.steps_since_refresh += 1
         return
@@ -1244,36 +1353,41 @@ def allocate_hot_experts_from_model(
         avail_for_kv_and_hot = free_b - int(total_b * (1.0 - mem_frac))
         kv_reserve = int(kv_target * kv_bpt * 1.04) + int(kv_fixed_gb * (1024**3))
         budget_bytes = max(0, avail_for_kv_and_hot - kv_reserve)
-        total_slots = int(budget_bytes // bytes_per_exp)
-        slots_per_layer = min(E0, total_slots // len(cpu_layers))
+        total_slots = min(E0 * len(cpu_layers), int(budget_bytes // bytes_per_exp))
         if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
-            t_slots = torch.tensor([slots_per_layer], dtype=torch.int64, device=dev)
+            t_slots = torch.tensor([total_slots], dtype=torch.int64, device=dev)
             torch.distributed.all_reduce(t_slots, op=torch.distributed.ReduceOp.MIN)
-            slots_per_layer = int(t_slots.item())
+            total_slots = int(t_slots.item())
         logger.info(
             "Auto hot-pool sizing on %s: free=%.2fGiB mem_frac=%.2f kv_target=%d "
-            "kv_reserve=%.2fGiB hot_budget=%.2fGiB => slots=%d/layer",
+            "kv_reserve=%.2fGiB hot_budget=%.2fGiB => total_slots=%d (avg=%d/layer)",
             dev,
             free_b / (1024**3),
             mem_frac,
             kv_target,
             kv_reserve / (1024**3),
             budget_bytes / (1024**3),
-            slots_per_layer,
+            total_slots,
+            total_slots // len(cpu_layers),
         )
     else:
         budget_gb = float(raw_budget)
         if budget_gb <= 0.0:
             return
-        total_slots = int((budget_gb * (1024**3)) // bytes_per_exp)
-        slots_per_layer = min(E0, total_slots // len(cpu_layers))
+        total_slots = min(E0 * len(cpu_layers), int((budget_gb * (1024**3)) // bytes_per_exp))
 
-    if slots_per_layer <= 0:
+    if total_slots // len(cpu_layers) <= 0:
         return
 
     sm80.prealloc_smallm_scratch(dev, I, max_bs=min(32, st.max_decode_tokens))
 
-    xtup_map = _load_xtup_seed_table(None, E0)
+    xtup_map, xtup_counts = _load_xtup_seed_table_with_counts(None, E0)
+    per_layer_slots = _plan_per_layer_hot_slots(cpu_layers, total_slots, xtup_counts, E0)
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        t_per = torch.tensor(per_layer_slots, dtype=torch.int64, device=dev)
+        torch.distributed.broadcast(t_per, src=0)
+        per_layer_slots = [int(v) for v in t_per.tolist()]
+
     cur_stream = torch.cuda.current_stream(dev).cuda_stream
     total_bytes = 0
     xtup_seeded_layers = 0
@@ -1281,7 +1395,7 @@ def allocate_hot_experts_from_model(
 
     for idx, layer in enumerate(cpu_layers):
         E = int(layer.num_local_experts)
-        S = min(slots_per_layer, E)
+        S = min(int(per_layer_slots[idx]), E)
         eng = layer._xts_cpu_moe_engine
         geo = layer._xts_shard_geo
 
@@ -1385,20 +1499,30 @@ def allocate_hot_experts_from_model(
     st.hot_warmup_done = False
 
     torch.cuda.synchronize(dev)
+    allocated_slots = [int(getattr(ly, "_xts_hot_pool").w13_u8.shape[0]) for ly in st.hot_layers]
+    min_s = min(allocated_slots)
+    max_s = max(allocated_slots)
+    avg_s = sum(allocated_slots) / max(1, len(allocated_slots))
     if xtup_map is not None:
         logger.info(
-            "[xts-hot-seed] dev=%s loaded XTUP table (%d/%d layers seeded, slots=%d, l0_top8=%s)",
+            "[xts-hot-seed] dev=%s loaded XTUP v%s (%d/%d layers seeded, slots=%d..%d avg=%.1f, l0_top8=%s)",
             dev,
+            2 if xtup_counts is not None else 1,
             xtup_seeded_layers,
             len(cpu_layers),
-            slots_per_layer,
+            min_s,
+            max_s,
+            avg_s,
             sample_l0_eids,
         )
     logger.info(
-        "Allocated 4-bit MXFP4 hot-expert pool on %s: %d experts/layer x %d layers = %.3f GiB (%.2f MiB/expert)",
+        "Allocated 4-bit MXFP4 hot-expert pool on %s: %.1f experts/layer (%d..%d) x %d layers (%d slots) = %.3f GiB (%.2f MiB/expert)",
         dev,
-        slots_per_layer,
+        avg_s,
+        min_s,
+        max_s,
         len(cpu_layers),
+        sum(allocated_slots),
         total_bytes / (1024**3),
         bytes_per_exp / (1024**2),
     )

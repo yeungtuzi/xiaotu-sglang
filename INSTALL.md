@@ -28,7 +28,7 @@
 | 组件 | 版本 / 要求 | 说明 |
 |---|---|---|
 | GPU 与驱动 | 摩尔线程 MTT S5000（80 GiB, arch `mp_31`），MUSA 5.2.0 + MCCL 2.4.0 + muDNN 3.4 | `nvidia-smi` 不可用，使用 `mthreads-gmi` 查看显存与进程 |
-| CPU（案例二用） | x86_64（推荐支持 AVX-512 BF16/VBMI，例如 AMD EPYC 9T34 Zen 4） | 全核绑定 + 大页内存（`XIAOTU_MOE_SHARD_HUGEPAGE=1`） |
+| CPU（案例二用） | x86_64（推荐支持 AVX-512 BF16/VBMI，例如 AMD EPYC 9T34 Zen 4） | 全核绑定；`XIAOTU_MOE_SHARD_HUGEPAGE`（`0` vs `1`）及 `XIAOTU_MOE_SPIN_IDLE_US` / `THREADS` 需按硬件实测标定（例如 A100+EPYC 9654 实测 `SHARD_HUGEPAGE=0` 与 `SPIN_IDLE_US=2000` 更优），详见 [`dev-docs/HARDWARE_TUNING_GUIDE.md`](dev-docs/HARDWARE_TUNING_GUIDE.md) |
 | 基础容器 / Python | `python 3.10`，`torch 2.11.0.post2+musa5.2.0` + `torch_musa 2.11` | **切勿用 PyPI `torch 2.11` 覆盖镜像内 torch**（PyPI wheel 不再导出 `handle_torch_function`，会导致 `torch_musa` 缺符号加载失败） |
 | 关键 Python 依赖 | `transformers==5.6.0`、`numpy==1.26.4`、`triton`（MUSA 5.2 适配版） | 其余缺失纯 Python 包可按 `tools/install_deps_52.sh` 循环补齐 |
 

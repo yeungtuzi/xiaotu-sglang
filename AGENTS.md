@@ -230,9 +230,12 @@ wedge 的已知风险（`MUSA_PERF_PITFALLS.md` §20），须先正面解决。
 AGENTS.md                本文件
 README.md                项目简介与结果速览
 dev-docs/                报告（append-only）、协议引用、状态台账
+  HARDWARE_TUNING_GUIDE.md ⭐ 混合推理硬件特化参数与换机重标定手册（线程/NUMA/自旋/显存/拓扑/XTUP）
+  A100_DEPLOY_AND_PERF_REPORT.md  A100 SM80 + EPYC 9654 部署与实测报告
   MUSA_PERF_PITFALLS.md  ⭐ MUSA/torch_musa/Triton-MUSA 的坑清单（实测+判据+正确写法）
                          ——发现"厂家算子/torch 实现不对劲"时先查它，并把新发现补进去
   REPORT_QWEN38_SGLANG_MUSA_2026-11-17.md
+a100/                    CUDA SM80 (A100) 混合推理优化栈与运维脚本（launch_a100_ds41f.sh 等）
 probe/                   独立探针脚本（fp8 展开/带宽标定/图捕获/MoE 原型…）
 patches/                 对 sglang fork 的 unified diff + 新文件全文
 scripts/                 启动脚本、基准脚本、质量检查
@@ -254,3 +257,25 @@ notes/                   零散记录
 - **最大缺口**：decode 单流（qfn 31.0 vs 目标 500）；ds41f decode 尚无基线数据。
 - **进行中/下一步**：**decode**（用户 11-29 指定）。开工前先确认口径（qfn 还是 ds41f、单流还是并发、
   目标 tok/s），并先解决 ds41f `/generate` 带 `max_new_tokens>=1` 的 wedge 风险（`MUSA_PERF_PITFALLS` §20）。
+
+---
+
+## 8. 硬件特化参数与换机重标定清单（CUDA A100/EPYC 混合栈 · Agent 必读）
+
+> ⚠️ **强约束**：`a100/` 下的默认值（见 [`a100/launch_a100_ds41f.sh`](a100/launch_a100_ds41f.sh)、[`a100/patch_xiaotu_moe_zen4.py`](a100/patch_xiaotu_moe_zen4.py)、[`a100/build_xiaotu_moe_zen4.sh`](a100/build_xiaotu_moe_zen4.sh)、[`a100/ds41f_a100_adaptive_dspark.json`](a100/ds41f_a100_adaptive_dspark.json)）均为**当前基准硬件（`2× A100-PCIE-40GB PCIe SYS` + `2× EPYC 9654 192C NPS4` + `RAID5 NVMe` + `DeepSeek-V4.1-Flash-1214`）深度特化**的结果。
+> **任何时候只要更换 GPU、CPU、显存容量、NUMA/NPS 模式、卡间互联、磁盘或模型 Checkpoint**，启动或优化前**必须先重查拓扑并按 [`dev-docs/HARDWARE_TUNING_GUIDE.md`](dev-docs/HARDWARE_TUNING_GUIDE.md) 逐项重标定**，严禁原封不动直接套用并靠重启试错。
+
+| 关键参数 / 文件 | 当前特化值 | 绑定的硬件 / 模型特征 | 换机 / 换权重必须检查与调整的点 |
+|---|---|---|---|
+| `XIAOTU_MOE_THREADS` | `95` | `96 核/socket`（EPYC 9654 `NPS4`，TP=2 独享 1 socket）扣 1 个 `h2d_core` | 按 `每 rank 独占物理核数 - 1` 设上限，扫描 `75%~100%` 防止线程超订 |
+| `target_node` (`a100/patch_xiaotu_moe_zen4.py`) | `(world_ > 1) ? ((rank_ % 2) * 4) : -1` | **硬编码假设 8 节点 NPS4 且 GPU1→Node0、GPU2→Node4** | 换机务必先看 `nvidia-smi topo -m` 与 `/sys/bus/pci/devices/*/numa_node` 更新绑定节点 |
+| `XIAOTU_MOE_SPIN_IDLE_US` | `2000` µs | 本机层间 GPU+A2R+Engram 空窗 `~0.5–1.5 ms`（旧 `500` 会每层 futex 唤醒拖慢 `9–25 ms`） | 设为新机最大层间间隙的 `1.5×–3×`，并用带 `gap_us` 离线微基准 + 停流空载 `< 2%` CPU 验证 |
+| `XIAOTU_MOE_SHARD_HUGEPAGE` | `0` | EPYC 9654 在 `T=3` 下开大页实测反慢 `+2.4 ms/step` | 严禁拍脑袋设 `0` 或 `1`：换 CPU/内核必须对 `0/1` 做 `T=3/6/12` 离线 A/B 实测 |
+| `-march` / SM 编译标志 (`build_xiaotu_moe_zen4.sh`) | GCC 16 `-march=znver4` + `sm_80` + AVX-512BF16/VNNI | AMD Zen4 + A100 SM80 | 换 Zen5/Intel AMX/新代 GPU 必须改 `-march` 与 `--gencode=sm_XX` 并重编 |
+| `XTS_MEM_FRAC` / `XTS_KV_TARGET_TOKENS` | `0.83` / `1048576` | 单卡 `40 GB` 预算下挤 `46 槽/层` 热池 + 保 ~1M KV + 18K Prefill 余量 `~4.49→0.84 GB` | 换 `24/72/80/96/141 GB` 显存卡必须按显存恒等式重算并做最大 chunk Prefill 压测 |
+| `XTS_HOT_SEED_TABLE` / `XTUP v2` | 自动优选 `pin_1214` (`ver=2`) + 注水分配 | 强绑定具体权重版本（`1017` 在 `1214` 仅 `22.6%`，重采 `1214` 注水达 **`60.81%`**） | 换模型 Checkpoint 或业务域后须开启 `XTS_HOT_DUMP_SEED_PATH` 重采 `> 100K` 样本再生 |
+| `--tp-size 2` + `--disable-custom-all-reduce` | `TP=2`，禁 Custom AR（不用 EP/DP） | `2×40 GB` + PCIe `SYS` 无 P2P；`K=6` 下 `EP=2` 不省通信且增 `31%` 倾斜 | 若换 **≥72–80 GB 单卡**，优先切 `TP=1` 省 ~10–14 ms A2R；若有 **NVLink**，去掉禁用 Custom AR |
+| `a100/ds41f_a100_adaptive_dspark.json` | `bs 1–2→6`, `3–7→4`, `≥8→1 bypass` | 本机 CPU MoE 斜率 vs Draft 延迟 | 换硬件后用 `a100/sps_profile_a100.py` 重采各 batch 步时标定断点 |
+| `XTS_ENGRAM_FAST_LOAD_THREADS` & `drop-cache` | `4`（`O_DIRECT`）+ 默认释放页缓存 | RAID5 NVMe 并发度 + 475 GiB 模型防挤爆 Node 0/4 | 换高速 PCIe 5.0 NVMe RAID 可压测调大；若容器挂载不支持 `O_DIRECT` 可降回 `0` |
+
+> **标准换机顺序**：`硬件/NUMA/PCIe 拓扑探测 → 重编 C++/CUDA → 离线带间隙 CPU 微基准定 THREADS/SPIN_IDLE_US/HUGEPAGE → 重算 TP 拓扑与显存配额 → 采样 XTUP v2 注水表 → 校准 DSpark 阈值`。详细公式、依据与已证伪反模式见 [`dev-docs/HARDWARE_TUNING_GUIDE.md`](dev-docs/HARDWARE_TUNING_GUIDE.md) 与 [`dev-docs/A100_DEPLOY_AND_PERF_REPORT.md`](dev-docs/A100_DEPLOY_AND_PERF_REPORT.md)。
