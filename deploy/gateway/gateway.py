@@ -18,10 +18,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
 import sqlite3
+import sys
 import time
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
@@ -64,7 +66,79 @@ DEFAULT_AUTO_MODE_ENABLED = os.environ.get("AUTO_MODE_ENABLED", "1") == "1"
 MASTER_KEY = os.environ.get("GATEWAY_MASTER_KEY", "")
 DB_PATH = os.environ.get("GATEWAY_DB", "/home/user/lvllm/gateway/gateway.db")
 INJECT_USAGE = os.environ.get("INJECT_STREAM_USAGE", "0") == "1"
-OPEN_PATHS = ("/metrics", "/docs", "/openapi.json", "/redoc")
+ENABLE_ADMIN_UI = os.environ.get("GATEWAY_ENABLE_ADMIN_UI", "0") == "1"
+
+# 仅放行标准 OpenAI 推理代理端点（GET /v1/models 与 GET /v1/models/{model_id} 由专用路由处理）
+ALLOWED_PROXY_ENDPOINTS: dict[str, frozenset[str]] = {
+    "/v1/chat/completions": frozenset({"POST"}),
+    "/v1/completions": frozenset({"POST"}),
+    "/v1/responses": frozenset({"POST"}),
+    "/v1/embeddings": frozenset({"POST"}),
+}
+
+_sec_logger = logging.getLogger("gateway.security")
+if not _sec_logger.handlers:
+    _sec_handler = logging.StreamHandler(sys.stderr)
+    _sec_handler.setFormatter(
+        logging.Formatter("%(asctime)s [SECURITY] %(message)s", "%Y-%m-%d %H:%M:%S")
+    )
+    _sec_logger.addHandler(_sec_handler)
+    _sec_logger.setLevel(logging.WARNING)
+    _sec_logger.propagate = False
+
+
+def _sanitize_log(s: str, max_len: int = 160) -> str:
+    cleaned = "".join(" " if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in s)
+    return cleaned[:max_len]
+
+
+def _log_sec(event: str, request: Request, detail: str = "") -> None:
+    raw_bytes = request.scope.get("raw_path")
+    raw_path = (
+        raw_bytes.decode("latin-1")
+        if isinstance(raw_bytes, (bytes, bytearray))
+        else (request.url.path or "")
+    )
+    client_host = request.client.host if request.client else "-"
+    msg = (
+        f"event={event} method={_sanitize_log(request.method, 16)} "
+        f"path={_sanitize_log(raw_path)} client={_sanitize_log(client_host, 64)}"
+    )
+    if detail:
+        msg += f" detail={_sanitize_log(detail, 80)}"
+    _sec_logger.warning(msg)
+
+
+def _is_unsafe_path(raw_path: str, decoded_path: str) -> str | None:
+    if raw_path and not raw_path.startswith("/"):
+        return "missing_leading_slash"
+    if "//" in raw_path or "//" in decoded_path:
+        return "double_slash"
+    if "\\" in raw_path or "\\" in decoded_path:
+        return "backslash"
+    raw_l = raw_path.lower()
+    for bad in ("%2e", "%2f", "%5c", "%00"):
+        if bad in raw_l:
+            return f"encoded_{bad[1:]}"
+    for p in (raw_path, decoded_path):
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in p):
+            return "control_char"
+        if any(seg in (".", "..") for seg in p.split("/")):
+            return "dot_segment"
+    return None
+
+
+def _assert_safe_upstream_request(
+    client: httpx.AsyncClient, req: httpx.Request, expected_path: str
+) -> None:
+    base = client.base_url
+    if (
+        req.url.scheme != base.scheme
+        or req.url.host != base.host
+        or req.url.port != base.port
+        or req.url.path != expected_path
+    ):
+        raise HTTPException(status_code=400, detail="upstream URL mismatch")
 
 HOP = {
     "connection",
@@ -524,6 +598,125 @@ class RouteDecision:
     body_modified: bool
 
 
+_AUX_TOP_EFFORT_MAP = {
+    "none": "none",
+    "off": "none",
+    "disabled": "none",
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "mid": "high",
+    "default": "high",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "xhigh",
+}
+_AUX_CTK_EFFORT_MAP = {
+    "none": "off",
+    "off": "off",
+    "disabled": "off",
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "mid": "high",
+    "default": "high",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "xhigh",
+}
+_AUX_ALLOWED_CTK_KEYS = {"enable_thinking", "reasoning_effort", "preserve_thinking"}
+
+
+def _parse_thinking_flag(v: Any) -> bool | None:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, dict):
+        t = str(v.get("type", "")).strip().lower()
+        if t == "enabled":
+            return True
+        if t == "disabled":
+            return False
+        if isinstance(v.get("enabled"), bool):
+            return v["enabled"]
+    return None
+
+
+def _normalize_aux_thinking_payload(d: dict[str, Any]) -> bool:
+    changed = False
+    had_ctk = "chat_template_kwargs" in d
+    orig_ctk = d.get("chat_template_kwargs")
+    ctk: dict[str, Any] = dict(orig_ctk) if isinstance(orig_ctk, dict) else {}
+
+    if "thinking" in d:
+        top_t = _parse_thinking_flag(d.pop("thinking"))
+        changed = True
+        if top_t is not None:
+            ctk.setdefault("enable_thinking", top_t)
+
+    if isinstance(orig_ctk, dict):
+        if "thinking" in ctk:
+            tv = ctk.pop("thinking")
+            changed = True
+            pt = _parse_thinking_flag(tv)
+            if pt is not None:
+                ctk.setdefault("enable_thinking", pt)
+        if "clear_thinking" in ctk:
+            cv = ctk.pop("clear_thinking")
+            changed = True
+            if isinstance(cv, bool):
+                ctk.setdefault("preserve_thinking", not cv)
+        if "reasoning_effort" in ctk and isinstance(ctk["reasoning_effort"], str):
+            mapped = _AUX_CTK_EFFORT_MAP.get(ctk["reasoning_effort"].strip().lower())
+            if mapped is not None and mapped != ctk["reasoning_effort"]:
+                ctk["reasoning_effort"] = mapped
+                changed = True
+        filtered = {k: v for k, v in ctk.items() if k in _AUX_ALLOWED_CTK_KEYS}
+        if len(filtered) != len(ctk):
+            ctk = filtered
+            changed = True
+
+    if "reasoning_effort" in d and isinstance(d["reasoning_effort"], str):
+        mapped = _AUX_TOP_EFFORT_MAP.get(d["reasoning_effort"].strip().lower())
+        if mapped is not None and mapped != d["reasoning_effort"]:
+            d["reasoning_effort"] = mapped
+            changed = True
+        if d["reasoning_effort"] == "none" and ctk.get("enable_thinking") is not False:
+            ctk["enable_thinking"] = False
+            changed = True
+
+    r_obj = d.get("reasoning")
+    if isinstance(r_obj, dict) and isinstance(r_obj.get("effort"), str):
+        mapped = _AUX_TOP_EFFORT_MAP.get(r_obj["effort"].strip().lower())
+        if mapped is not None:
+            if mapped != r_obj["effort"]:
+                d["reasoning"] = {**r_obj, "effort": mapped}
+                changed = True
+            if mapped == "none" and ctk.get("enable_thinking") is not False:
+                ctk["enable_thinking"] = False
+                changed = True
+
+    if ctk.get("reasoning_effort") == "off" and ctk.get("enable_thinking") is True:
+        ctk["enable_thinking"] = False
+        changed = True
+    elif ctk.get("enable_thinking") is False:
+        if "reasoning_effort" in d and d.get("reasoning_effort") not in (None, "none"):
+            d["reasoning_effort"] = "none"
+            changed = True
+        if ctk.get("reasoning_effort") not in (None, "off"):
+            ctk["reasoning_effort"] = "off"
+            changed = True
+
+    if ctk:
+        if not isinstance(orig_ctk, dict) or orig_ctk != ctk:
+            d["chat_template_kwargs"] = ctk
+            changed = True
+    elif had_ctk:
+        d.pop("chat_template_kwargs", None)
+        changed = True
+
+    return changed
+
+
 def decide_route(
     method: str,
     path: str,
@@ -610,6 +803,8 @@ def decide_route(
         if orig_model != AUX_MODEL:
             d["model"] = AUX_MODEL
             modified = True
+        if _normalize_aux_thinking_payload(d):
+            modified = True
         if (
             AUX_FAST_DISABLE_THINKING
             and path.rstrip("/").endswith("/chat/completions")
@@ -617,10 +812,13 @@ def decide_route(
                 reason in ("auto_compact", "auto_extract", "auto_light", "auto_short")
                 or norm_model in AUX_FAST_ALIASES
             )
-            and "chat_template_kwargs" not in d
+            and "enable_thinking" not in (d.get("chat_template_kwargs") or {})
             and "reasoning_effort" not in d
+            and "reasoning" not in d
         ):
-            d["chat_template_kwargs"] = {"enable_thinking": False}
+            ctk = dict(d.get("chat_template_kwargs") or {})
+            ctk["enable_thinking"] = False
+            d["chat_template_kwargs"] = ctk
             modified = True
     else:
         if orig_model is not None and orig_model != PRIMARY_MODEL:
@@ -698,6 +896,20 @@ app = FastAPI(
     openapi_url=None,
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def reject_unsafe_paths(request: Request, call_next):
+    raw_bytes = request.scope.get("raw_path")
+    raw_str = (
+        raw_bytes.decode("latin-1") if isinstance(raw_bytes, (bytes, bytearray)) else ""
+    )
+    decoded_str = request.url.path or ""
+    reason = _is_unsafe_path(raw_str, decoded_str)
+    if reason is not None:
+        _log_sec("unsafe_path_rejected", request, detail=reason)
+        return err(400, "非法请求路径", code="invalid_request_error")
+    return await call_next(request)
 
 
 # ── 内置管理页（同源，零依赖） ───────────────────────────────────────────
@@ -931,12 +1143,16 @@ $("rows").addEventListener("click", e => {
 
 @app.get("/admin/ui", response_class=HTMLResponse)
 async def admin_ui() -> HTMLResponse:
+    if not ENABLE_ADMIN_UI:
+        raise HTTPException(status_code=404, detail="not found")
     return HTMLResponse(_UI_HTML)
 
 
 # ── 管理面 ───────────────────────────────────────────────────────────────
 def need_master(request: Request) -> None:
-    if bearer(request) != MASTER_KEY:
+    tok = bearer(request)
+    if not MASTER_KEY or not tok or not secrets.compare_digest(tok, MASTER_KEY):
+        _log_sec("admin_auth_failed", request)
         raise HTTPException(status_code=401, detail="master key required")
 
 
@@ -1120,26 +1336,26 @@ async def update_routing(request: Request) -> dict[str, Any]:
 
 # ── 健康检查与 /v1/models 聚合 ────────────────────────────────────────────
 @app.get("/health")
-async def health() -> JSONResponse:
+async def health(request: Request) -> JSONResponse:
     p_ok, a_ok = await asyncio.gather(
         probe_health(_primary_client), is_aux_healthy(force=True)
     )
+    tok = bearer(request)
+    is_admin = bool(MASTER_KEY and tok and secrets.compare_digest(tok, MASTER_KEY))
+    status_code = 200 if p_ok else 503
+    if not is_admin:
+        return JSONResponse(
+            {"status": "ok" if p_ok else "degraded"}, status_code=status_code
+        )
     payload = {
         "status": "ok" if p_ok else "degraded",
         "primary": {"ok": p_ok, "model": PRIMARY_MODEL, "url": UPSTREAM},
         "aux": {"ok": a_ok, "model": AUX_MODEL, "url": AUX_UPSTREAM},
     }
-    return JSONResponse(payload, status_code=200 if p_ok else 503)
+    return JSONResponse(payload, status_code=status_code)
 
 
-@app.get("/v1/models")
-async def models(request: Request) -> Response:
-    tok = bearer(request)
-    if not tok:
-        return err(401, "缺少 Authorization: Bearer <key>")
-    if key_id_for(tok) is None:
-        return err(401, "无效或已吊销的 key")
-
+async def _fetch_merged_models() -> list[dict[str, Any]]:
     async def _fetch(client: httpx.AsyncClient | None, key: str) -> list[dict[str, Any]]:
         if client is None:
             return []
@@ -1175,25 +1391,63 @@ async def models(request: Request) -> Response:
                 "routing_targets": [PRIMARY_MODEL, AUX_MODEL],
             }
         )
-    return JSONResponse({"object": "list", "data": merged}, status_code=200)
+    return merged
+
+
+@app.get("/v1/models")
+async def models(request: Request) -> Response:
+    tok = bearer(request)
+    if not tok:
+        _log_sec("models_auth_missing", request)
+        return err(401, "缺少 Authorization: Bearer <key>")
+    if key_id_for(tok) is None:
+        _log_sec("models_auth_invalid", request)
+        return err(401, "无效或已吊销的 key")
+    return JSONResponse({"object": "list", "data": await _fetch_merged_models()}, status_code=200)
+
+
+@app.get("/v1/models/{model_id:str}")
+async def model_detail(model_id: str, request: Request) -> Response:
+    tok = bearer(request)
+    if not tok:
+        _log_sec("models_auth_missing", request)
+        return err(401, "缺少 Authorization: Bearer <key>")
+    if key_id_for(tok) is None:
+        _log_sec("models_auth_invalid", request)
+        return err(401, "无效或已吊销的 key")
+    for item in await _fetch_merged_models():
+        if item.get("id") == model_id:
+            return JSONResponse(item, status_code=200)
+    return err(404, f"模型不存在: {model_id}", code="model_not_found")
 
 
 # ── 代理转发 ─────────────────────────────────────────────────────────────
-@app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+@app.api_route(
+    "/{path:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+)
 async def proxy(path: str, request: Request) -> Response:
     full = "/" + path
-    if full.startswith("/admin"):
-        raise HTTPException(status_code=404, detail="not found")
 
-    open_path = any(full == p or full.startswith(p + "/") for p in OPEN_PATHS)
-    key_id = None
-    if not open_path:
-        tok = bearer(request)
-        if not tok:
-            return err(401, "缺少 Authorization: Bearer <key>")
-        key_id = key_id_for(tok)
-        if key_id is None:
-            return err(401, "无效或已吊销的 key")
+    # 所有代理路径必须先通过虚拟 key 鉴权，绝不向未鉴权请求注入上游密钥
+    tok = bearer(request)
+    if not tok:
+        _log_sec("proxy_auth_missing", request)
+        return err(401, "缺少 Authorization: Bearer <key>")
+    key_id = key_id_for(tok)
+    if key_id is None:
+        _log_sec("proxy_auth_invalid", request)
+        return err(401, "无效或已吊销的 key")
+
+    allowed_methods = ALLOWED_PROXY_ENDPOINTS.get(full)
+    if allowed_methods is None:
+        _log_sec("proxy_endpoint_blocked", request)
+        return err(404, "未开放的接口路径", code="not_found")
+    if request.method.upper() not in allowed_methods:
+        _log_sec("proxy_method_blocked", request)
+        return err(
+            405, f"不支持的 HTTP 方法: {request.method}", code="method_not_allowed"
+        )
 
     raw = await body_bytes(request)
     aux_ok = await is_aux_healthy()
@@ -1216,7 +1470,10 @@ async def proxy(path: str, request: Request) -> Response:
     t0 = time.time()
     try:
         req = client.build_request(request.method, url, content=fwd_body, headers=hdrs)  # type: ignore[union-attr]
+        _assert_safe_upstream_request(client, req, full)  # type: ignore[arg-type]
         up = await client.send(req, stream=True)  # type: ignore[union-attr]
+    except HTTPException:
+        raise
     except Exception as exc:  # noqa: BLE001
         if dec.target == "aux" and dec.reason.startswith("auto_"):
             global _aux_health_ts, _aux_health_ok
@@ -1244,7 +1501,10 @@ async def proxy(path: str, request: Request) -> Response:
             hdrs = upstream_headers(request, UPSTREAM_KEY)
             try:
                 req = client.build_request(request.method, url, content=fb_body, headers=hdrs)  # type: ignore[union-attr]
+                _assert_safe_upstream_request(client, req, full)  # type: ignore[arg-type]
                 up = await client.send(req, stream=True)  # type: ignore[union-attr]
+            except HTTPException:
+                raise
             except Exception as exc2:  # noqa: BLE001
                 return err(502, f"主/备上游均不可达：{type(exc2).__name__}: {exc2}", "bad_gateway")
         else:
