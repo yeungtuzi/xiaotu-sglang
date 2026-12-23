@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""deploy_a100.py — Sync local a100/ SSOT to the A100 server incrementally.
+"""deploy_a100.py — Sync local cuda/a100/ SSOT to the A100 server incrementally.
 
-Local /root/lvllm/repos/xiaotu-sglang/a100/ is the Single Source of Truth.
+Local /root/lvllm/repos/xiaotu-sglang/cuda/a100/ is the Single Source of Truth.
 This script computes local sha256 checksums, compares them against the A100
 server via a single SSH call, streams only changed/missing files via tar,
 installs runtime modules into ~/lvllm/xiaotu-sglang/sglang/python/sglang/,
 and optionally applies/checks the idempotent SGLang source patches.
 
 Usage:
-  python3 a100/deploy_a100.py                 # sync changed files
-  python3 a100/deploy_a100.py --apply-patches # sync + apply SGLang patches
-  python3 a100/deploy_a100.py --check         # verify 0 drift + patches [skip]
+  python3 cuda/a100/deploy_a100.py                 # sync changed files
+  python3 cuda/a100/deploy_a100.py --apply-patches # sync + apply SGLang patches
+  python3 cuda/a100/deploy_a100.py --check         # verify 0 drift + patches [skip]
 """
 from __future__ import annotations
 
@@ -25,37 +25,39 @@ import tarfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-REPO_ROOT = HERE.parent
+REPO_ROOT = HERE.parents[1]
 SSH_CFG = os.environ.get("A100_SSH_CFG", "/root/lvllm/tmp/sshcfg")
 SSH_HOST = os.environ.get("A100_SSH_HOST", "gpu")
 REMOTE_BASE = os.environ.get("A100_REMOTE_BASE", "~/lvllm/xiaotu-sglang")
 REMOTE_SGLANG_PY = f"{REMOTE_BASE}/sglang/python/sglang"
 
-# Cross-platform encoding SSOT files synced over SSH alongside a100/.
+# Cross-platform encoding SSOT files synced over SSH alongside cuda/a100/.
+# Remote destination layout (a100/, tools/, src/python/...) is preserved verbatim
+# so remote systemd service ~/lvllm/xiaotu-sglang/a100/launch_a100_ds41f.sh stays intact.
 COMMON_DEPLOY_TARGETS = (
     (
         "src/python/sglang/srt/entrypoints/openai/encoding_dsv41.py",
-        REPO_ROOT / "src/python/sglang/srt/entrypoints/openai/encoding_dsv41.py",
+        REPO_ROOT / "musa/src/python/sglang/srt/entrypoints/openai/encoding_dsv41.py",
     ),
     (
         "sglang/python/sglang/srt/entrypoints/openai/encoding_dsv41.py",
-        REPO_ROOT / "src/python/sglang/srt/entrypoints/openai/encoding_dsv41.py",
+        REPO_ROOT / "musa/src/python/sglang/srt/entrypoints/openai/encoding_dsv41.py",
     ),
     (
         "tools/patch_dsv41_encoding_1214.py",
-        REPO_ROOT / "tools/patch_dsv41_encoding_1214.py",
+        REPO_ROOT / "common/patches/patch_dsv41_encoding_1214.py",
     ),
     (
         "tools/patch_qwen4_serving_chat.py",
-        REPO_ROOT / "tools/patch_qwen4_serving_chat.py",
+        REPO_ROOT / "common/patches/patch_qwen4_serving_chat.py",
     ),
     (
         "tools/patch_dsv41_output_edit.py",
-        REPO_ROOT / "tools/patch_dsv41_output_edit.py",
+        REPO_ROOT / "common/patches/patch_dsv41_output_edit.py",
     ),
     (
         "tools/patch_drop_cache_default.py",
-        REPO_ROOT / "tools/patch_drop_cache_default.py",
+        REPO_ROOT / "common/patches/patch_drop_cache_default.py",
     ),
 )
 

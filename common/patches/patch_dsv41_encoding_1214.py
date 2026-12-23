@@ -21,9 +21,23 @@ import shutil
 import sys
 from typing import NamedTuple
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 ENCODING_REL = Path("srt/entrypoints/openai/encoding_dsv41.py")
-ENCODING_SRC = REPO_ROOT / "src" / "python" / "sglang" / ENCODING_REL
+
+
+def _resolve_encoding_src() -> Path:
+    here = Path(__file__).resolve()
+    candidates = (
+        here.parents[2] / "musa" / "src" / "python" / "sglang" / ENCODING_REL,
+        here.parents[1] / "src" / "python" / "sglang" / ENCODING_REL,
+    )
+    for c in candidates:
+        if c.is_file():
+            return c
+    return candidates[0]
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ENCODING_SRC = _resolve_encoding_src()
 
 
 class TextPatch(NamedTuple):

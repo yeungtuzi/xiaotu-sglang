@@ -42,7 +42,7 @@ def _write_model_fields_stub(root: Path) -> Path:
 
 
 def test_patch_drop_cache_default_apply_check_and_cli(tmp_path: Path) -> None:
-    patcher_path = REPO_ROOT / "tools" / "patch_drop_cache_default.py"
+    patcher_path = REPO_ROOT / "common" / "patches" / "patch_drop_cache_default.py"
     mod = _load_mod("patch_drop_cache_default", patcher_path)
 
     # Empty tree with allow_missing_target skips cleanly
@@ -88,7 +88,7 @@ def test_patch_drop_cache_default_apply_check_and_cli(tmp_path: Path) -> None:
 
 
 def test_maybe_truncate_compact_layout_bs1_and_bs2(monkeypatch) -> None:
-    da = _load_mod("dspark_adaptive", REPO_ROOT / "a100" / "dspark_adaptive.py")
+    da = _load_mod("dspark_adaptive", REPO_ROOT / "cuda" / "a100" / "dspark_adaptive.py")
     da.reset_truncate_log_state()
 
     class _FakeLayout:
@@ -143,7 +143,7 @@ def test_maybe_truncate_compact_layout_bs1_and_bs2(monkeypatch) -> None:
 
 
 def test_active_token_flags_mask_and_reset() -> None:
-    chm = _load_mod("cuda_hybrid_moe", REPO_ROOT / "a100" / "cuda_hybrid_moe.py")
+    chm = _load_mod("cuda_hybrid_moe", REPO_ROOT / "cuda" / "a100" / "cuda_hybrid_moe.py")
     flags = chm.get_active_token_flags(torch.device("cpu"))
     assert flags.shape == (256,)
     assert flags.dtype == torch.bool
@@ -160,7 +160,7 @@ def test_active_token_flags_mask_and_reset() -> None:
 
 
 def test_pav_isotonic_nondecreasing() -> None:
-    prof = _load_mod("sps_profile_a100", REPO_ROOT / "a100" / "sps_profile_a100.py")
+    prof = _load_mod("sps_profile_a100", REPO_ROOT / "cuda" / "a100" / "sps_profile_a100.py")
     fixed = prof._isotonic_nondecreasing({1: 0.0, 2: -0.002, 3: 0.005})
     assert fixed[1] == 0.0
     assert fixed[2] == 0.0

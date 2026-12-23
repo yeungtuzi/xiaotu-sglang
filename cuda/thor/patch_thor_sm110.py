@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Idempotent patcher applying Qwen4Moe compat + Thor SM110 optimizations to sglang-qsa."""
+"""Idempotent patcher applying Qwen4Moe compat + Thor SM110 optimizations to sglang-qsa.
+
+Usage:
+  python3 cuda/thor/patch_thor_sm110.py --sglang-root /path/to/sglang/python/sglang --check
+  python3 cuda/thor/patch_thor_sm110.py --sglang-root /path/to/sglang/python/sglang --apply
+"""
 from __future__ import annotations
 
 import argparse
@@ -1371,7 +1376,9 @@ def main() -> int:
         ("xts_patch_dsv41_output_edit", "patch_dsv41_output_edit.py", "allow_missing_target"),
         ("xts_patch_drop_cache_default", "patch_drop_cache_default.py", "allow_missing_target"),
     ):
-        patcher = SCRIPT_DIR.parent / "tools" / fname
+        patcher = SCRIPT_DIR.parents[1] / "common" / "patches" / fname
+        if not patcher.is_file():
+            patcher = SCRIPT_DIR.parent / "tools" / fname
         spec = importlib.util.spec_from_file_location(mod_name, patcher)
         if spec is None or spec.loader is None:
             raise RuntimeError(f"Failed to load common patcher: {patcher}")

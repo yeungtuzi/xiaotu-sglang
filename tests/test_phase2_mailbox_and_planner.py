@@ -14,8 +14,8 @@ import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-TOOLS_DIR = REPO_ROOT / "tools"
-PROBE_DIR = REPO_ROOT / "probe"
+TOOLS_DIR = REPO_ROOT / "musa" / "tools"
+PROBE_DIR = REPO_ROOT / "musa" / "probe"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 

@@ -14,8 +14,8 @@ GPU-resident layers (and MTP FP8 layers) keep the native SGLang / SM120 NVFP4 ex
 100% untouched. Zero hot-expert pool is used — strictly whole-layer residency.
 
 Usage:
-  python3 sm120/patch_sglang_sm120_hybrid.py --sglang-root /path/to/sglang/python/sglang --check
-  python3 sm120/patch_sglang_sm120_hybrid.py --sglang-root /path/to/sglang/python/sglang --apply
+  python3 cuda/sm120/patch_sglang_sm120_hybrid.py --sglang-root /path/to/sglang/python/sglang --check
+  python3 cuda/sm120/patch_sglang_sm120_hybrid.py --sglang-root /path/to/sglang/python/sglang --apply
 """
 from __future__ import annotations
 
@@ -269,7 +269,9 @@ def run_patcher(sglang_root: Path, check_only: bool) -> int:
         ("xts_patch_dsv41_output_edit", "patch_dsv41_output_edit.py", "allow_missing_target"),
         ("xts_patch_drop_cache_default", "patch_drop_cache_default.py", "allow_missing_target"),
     ):
-        patcher = HERE.parent / "tools" / fname
+        patcher = HERE.parents[1] / "common" / "patches" / fname
+        if not patcher.is_file():
+            patcher = HERE.parent / "tools" / fname
         spec = importlib.util.spec_from_file_location(mod_name, patcher)
         if spec is None or spec.loader is None:
             raise RuntimeError(f"Failed to load common patcher: {patcher}")

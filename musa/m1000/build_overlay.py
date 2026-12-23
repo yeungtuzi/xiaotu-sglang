@@ -17,8 +17,9 @@ from pathlib import Path
 VENDOR_SGLANG_DEFAULT = Path(
     "/home/lf/miniforge3/envs/sglang-py310/lib/python3.10/site-packages/sglang"
 )
-REPO_ROOT = Path(__file__).resolve().parents[1]
-XIAOTU_SGLANG = REPO_ROOT / "src" / "python" / "sglang"
+MUSA_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = MUSA_ROOT.parent
+XIAOTU_SGLANG = MUSA_ROOT / "src" / "python" / "sglang"
 OVERLAY_ROOT_DEFAULT = Path("/home/lf/xiaotu-sglang-overlay")
 
 
@@ -2502,7 +2503,9 @@ def build_overlay(vendor_src: Path, xiaotu_src: Path, overlay_root: Path) -> Non
         ("xts_patch_dsv41_output_edit", "patch_dsv41_output_edit.py", "allow_missing_target"),
         ("xts_patch_drop_cache_default", "patch_drop_cache_default.py", "allow_missing_target"),
     ):
-        patcher = REPO_ROOT / "tools" / fname
+        patcher = REPO_ROOT / "common" / "patches" / fname
+        if not patcher.is_file():
+            patcher = MUSA_ROOT / "tools" / fname
         spec = importlib.util.spec_from_file_location(mod_name, patcher)
         if spec is None or spec.loader is None:
             raise RuntimeError(f"Failed to load common patcher: {patcher}")

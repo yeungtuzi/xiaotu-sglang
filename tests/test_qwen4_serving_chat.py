@@ -1,4 +1,4 @@
-"""GPU-agnostic tests for tools/patch_qwen4_serving_chat.py."""
+"""GPU-agnostic tests for common/patches/patch_qwen4_serving_chat.py."""
 from __future__ import annotations
 
 import ast
@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PATCHER_PATH = REPO_ROOT / "tools" / "patch_qwen4_serving_chat.py"
+PATCHER_PATH = REPO_ROOT / "common" / "patches" / "patch_qwen4_serving_chat.py"
 UPSTREAM_SERVING_CHAT = Path(
     "/root/lvllm/repos/sglang-src/python/sglang/srt/entrypoints/openai/serving_chat.py"
 )

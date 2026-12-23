@@ -4,13 +4,13 @@
 后端（MUSA 后端运行时自动检测 `MP31` / `MP22` 架构及统一内存特性）；权重既可全驻留 GPU，也可按层在 GPU 与 CPU 之间调度。混合推理与显存管理方法引自同作者项目
 [Xiaotu-LLM](https://github.com/yeungtuzi/Xiaotu-LLM)。
 
-> **新增平台与模型支持**：支持 **MTT M1000（`MP22`）** 平台（aarch64 统一内存架构），并在 **CUDA / MTT M1000 / MTT S5000（`MP31`）** 全线适配官方未修改版 **`Qwen4-35B-A3B-NVFP4`**（含原生 `libmusa_nvfp4_moe.so` 融合算子、128 分片 PLE Pinned/Mmap 零拷贝加载、QSA 稀疏注意力及 S5000/M1000 自动检测；M1000 详见 [`m1000/M1000_COMPAT_REPORT.md`](m1000/M1000_COMPAT_REPORT.md) 与 [`m1000/launch_qwen4_nvfp4.sh`](m1000/launch_qwen4_nvfp4.sh)；MTT S5000 单卡实测 Decode `bs=1` `41.6–42.0 tok/s`、`bs=8` `95.7 tok/s`、Prefill `~2.1k tok/s`，详见 [`dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md`](dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md)）。
+> **新增平台与模型支持**：支持 **MTT M1000（`MP22`）** 平台（aarch64 统一内存架构），并在 **CUDA / MTT M1000 / MTT S5000（`MP31`）** 全线适配官方未修改版 **`Qwen4-35B-A3B-NVFP4`**（含原生 `libmusa_nvfp4_moe.so` 融合算子、128 分片 PLE Pinned/Mmap 零拷贝加载、QSA 稀疏注意力及 S5000/M1000 自动检测；M1000 详见 [`musa/m1000/M1000_COMPAT_REPORT.md`](musa/m1000/M1000_COMPAT_REPORT.md) 与 [`musa/m1000/launch_qwen4_nvfp4.sh`](musa/m1000/launch_qwen4_nvfp4.sh)；MTT S5000 单卡实测 Decode `bs=1` `41.6–42.0 tok/s`、`bs=8` `95.7 tok/s`、Prefill `~2.1k tok/s`，详见 [`dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md`](dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md)）。
 
 > **最近更新**：
 > - **单卡 NVIDIA A100 PCIe 40GB（`sm_80`）`Qwen4-35B-A3B-NVFP4` 优化提速**：NEXTN MTP（`steps=3, draft=4`）+ 私有 NVFP4 W4A16 Draft `lm_head` & MTP 专家 + 选择性 FP8-Marlin 大稠密投影/Target `lm_head` + 自研 Direct Paged QSA 稀疏注意力 Decode 内核（支持 **BF16 与原生 SM80 `fp8_e4m3`/`fp8_e5m2` KV**）：
 >   - **16 并发 `256K` BF16 KV 态**：保持 `~256K`（`261,760`）BF16 KV Cache，实测 **Prefill 10.1k–12.6k tok/s**、**单流 Decode 179–241 tok/s**、**`bs=8` 并发聚合 Decode 981 tok/s**；
->   - **4 并发 `4×256K`（`1M`）FP8 KV 态**：启用原生 `fp8_e4m3` KV 池（`1,048,576` tokens，单请求最高 `256K`，超出 4 并发自动排队），实测 **17.2K 多块 Prefill 10.8k tok/s**、**单流 Decode 162–223 tok/s**、**`bs=4` 满并发聚合 `559 tok/s`**，详见 [`a100/SM80_QWEN4_OPTIMIZATION_REPORT.md`](a100/SM80_QWEN4_OPTIMIZATION_REPORT.md) 与 [`a100/launch_a100_gpu0_aux.sh`](a100/launch_a100_gpu0_aux.sh)。
-> - **NVIDIA Jetson AGX Thor（`sm_110`）`Qwen4-35B-A3B-NVFP4` 优化**：PLE 放 SSD（mmap 2 GiB RSS 上限）+ Rowwise FP8 稠密层/Target `lm_head` + NVFP4 W4A16 Draft `lm_head` + MXFP8 HC Mix + FlashInfer BF16 GDN（MTP NEXTN），实测 **Prefill ~3,700 tok/s**、**单流 Decode 70–100 tok/s**（`bs=2` 并发聚合 `98.2 tok/s`，系统保留 `~69–70 GiB` 可用内存），详见 [`thor/SM110_OPTIMIZATION_REPORT.md`](thor/SM110_OPTIMIZATION_REPORT.md) 与 [`thor/run_qwen4.sh`](thor/run_qwen4.sh)。
+>   - **4 并发 `4×256K`（`1M`）FP8 KV 态**：启用原生 `fp8_e4m3` KV 池（`1,048,576` tokens，单请求最高 `256K`，超出 4 并发自动排队），实测 **17.2K 多块 Prefill 10.8k tok/s**、**单流 Decode 162–223 tok/s**、**`bs=4` 满并发聚合 `559 tok/s`**，详见 [`cuda/a100/SM80_QWEN4_OPTIMIZATION_REPORT.md`](cuda/a100/SM80_QWEN4_OPTIMIZATION_REPORT.md) 与 [`cuda/a100/launch_a100_gpu0_aux.sh`](cuda/a100/launch_a100_gpu0_aux.sh)。
+> - **NVIDIA Jetson AGX Thor（`sm_110`）`Qwen4-35B-A3B-NVFP4` 优化**：PLE 放 SSD（mmap 2 GiB RSS 上限）+ Rowwise FP8 稠密层/Target `lm_head` + NVFP4 W4A16 Draft `lm_head` + MXFP8 HC Mix + FlashInfer BF16 GDN（MTP NEXTN），实测 **Prefill ~3,700 tok/s**、**单流 Decode 70–100 tok/s**（`bs=2` 并发聚合 `98.2 tok/s`，系统保留 `~69–70 GiB` 可用内存），详见 [`cuda/thor/SM110_OPTIMIZATION_REPORT.md`](cuda/thor/SM110_OPTIMIZATION_REPORT.md) 与 [`cuda/thor/run_qwen4.sh`](cuda/thor/run_qwen4.sh)。
 
 项目以三类部署形态作为验证案例：**案例一** 为 MUSA 单机多卡（TP=2 / TP=4）、权重全驻留 GPU 的典型 GPU 推理；
 **案例二** 为 MUSA 单卡、权重分层的典型 GPU+CPU 混合推理；**案例三** 为 `2× NVIDIA A100 PCIe 40GB`
@@ -28,8 +28,8 @@ CUDA 后端上同款 `ds41f` 模型的 TP=2 混合推理参照，用以印证本
 开启 `--cuda-graph-backend-decode full`（覆盖 `bs=1..256`）、Triton FP8 `num_stages=1` IMA 修复、
 Overlap WAR 栅栏与自研 MP31 MXFP4 MoE / FP8 & BF16 GEMV / HC Fused / Multi-row QSA / LSA AR 算子。
 TP=4 自适应 MTP 额外启用三档 256B 对齐 Wide LSA AR（`<= 245,760 B` 覆盖 `bs<=48`，超出回退 MCCL）与 `QFNMX_QSA_EXTEND_GRAPH=0`。
-对比基准（同一环境实测）：Prefill 与单流 `4K+128` 见 [`tools/bench.py`](tools/bench.py)（TP=2：`warmup + 5` 轮去极值均值；TP=4：`1024+16` x3、`4096+128` x3、`16384+16` x2 `warmup +` 均值），
-并发纯解码见 [`tools/bench_bs.py`](tools/bench_bs.py)（`data/ids_src.json`，`n=512, new=128, base=64` 边际法，扣除 prefill；长距口径参见 [`dev-docs/BENCH_PROTOCOL.md`](dev-docs/BENCH_PROTOCOL.md)）。
+对比基准（同一环境实测）：Prefill 与单流 `4K+128` 见 [`musa/tools/bench.py`](musa/tools/bench.py)（TP=2：`warmup + 5` 轮去极值均值；TP=4：`1024+16` x3、`4096+128` x3、`16384+16` x2 `warmup +` 均值），
+并发纯解码见 [`musa/tools/bench_bs.py`](musa/tools/bench_bs.py)（`data/ids_src.json`，`n=512, new=128, base=64` 边际法，扣除 prefill；长距口径参见 [`dev-docs/BENCH_PROTOCOL.md`](dev-docs/BENCH_PROTOCOL.md)）。
 
 ### 1.1 结果
 
@@ -66,11 +66,11 @@ TP=4 自适应 MTP 额外启用三档 256B 对齐 Wide LSA AR（`<= 245,760 B` �
 
 ### 1.2 观察
 
-1. **三档 BS 自适应 MTP（[`tools/qfn_tp2_adaptive_mtp.json`](tools/qfn_tp2_adaptive_mtp.json)）消除高并发退化并覆盖 `bs=1..256`**：
+1. **三档 BS 自适应 MTP（[`musa/tools/qfn_tp2_adaptive_mtp.json`](musa/tools/qfn_tp2_adaptive_mtp.json)）消除高并发退化并覆盖 `bs=1..256`**：
    - `bs < 16` 启用 `steps=3`（TP=2 `bs=1` 边际 `38.5 → 63.1 tok/s`，`4096+128` `35.81 → 52.80 tok/s`）；
    - `16 <= bs < 48` 切至 `steps=1`（规避 `steps=3` 在 `bs=16` 起因 `M=64 > QSA_PACK_MAXM=32` 导致的 `-4.3%~-8.8%` 负收益，稳住净加速）；
    - `bs >= 48` 动态降为 `steps=0` 并走原地 GDN 解码 + 跳过 `draft_extend`，将 `mamba_spec_state_size` 上限由 `256` 剪枝为 `32`（`intermediate_ssm` 由 `~54.8 GB` 降至 `6.96 GB`），在 `bs=64..256` 全档保持高并发吞吐。
-2. **原 `bs=256` 回落已解决**：早期 `tools/run52.sh` 使用 `--cuda-graph-max-bs-decode 192` 导致 `bs=256` 回退 eager（曾由 `695.6` 跌至 `578.7 tok/s`）；将 `256` 纳入 `--cuda-graph-bs-decode` 后，TP=2（`909.0 / 988.0 tok/s`）与 TP=4（`1,166.0 / 1,253.3 tok/s`）均随并发单调上升，不再回落。
+2. **原 `bs=256` 回落已解决**：早期 `musa/tools/run52.sh` 使用 `--cuda-graph-max-bs-decode 192` 导致 `bs=256` 回退 eager（曾由 `695.6` 跌至 `578.7 tok/s`）；将 `256` 纳入 `--cuda-graph-bs-decode` 后，TP=2（`909.0 / 988.0 tok/s`）与 TP=4（`1,166.0 / 1,253.3 tok/s`）均随并发单调上升，不再回落。
 3. **单流 decode 仍主要受限于片间通信与内核发射串联**：早期干净栈上每步执行 147 次约 5 KB 的 all-reduce（MCCL 2.4.0 约 24.2 µs/次，纯数据搬运占 0.39%，关闭 AR 上限曾为 26.98 vs 18.5 tok/s）；叠加本轮算子优化后非 MTP 单流升至 `35.81–38.5 tok/s`、MTP 升至 `52.80–63.1 tok/s`。
 4. **TP=4 下 MCCL AllReduce 延迟制约、256B 对齐三档 LSA 扩展与图挂死根治**：
    - 4 卡条件下 MCCL 2.30.4 在 `5–240 KB`（`1..48` tokens）每步 98 次 AllReduce 固定延迟高达 `40.48–53.53 µs/AR`，致使关闭 LSA 时 TP=4 单流反比 TP=2 慢（`33.48` vs `35.81 tok/s`，`bs=1` `36.3` vs `38.5`）。
@@ -192,7 +192,7 @@ GPU 热专家池、NUMA 本地化 CPU MoE 与 DSPARK 3 层 GPU 常驻草稿，�
 
 - [`dev-docs/A100_DEPLOY_AND_PERF_REPORT.md`](dev-docs/A100_DEPLOY_AND_PERF_REPORT.md)（A100 SM80 CUDA 部署、优化拆解、完整对账表与运维手册）；
 - [`dev-docs/HARDWARE_TUNING_GUIDE.md`](dev-docs/HARDWARE_TUNING_GUIDE.md)（**硬件特化参数全表与换机/换权重重标定手册**——`THREADS` / `SPIN_IDLE_US` / `NUMA H2D` / `SHARD_HUGEPAGE` / 显存预算 / `XTUP v2` / `TP` 拓扑）；
-- [`a100/launch_a100_ds41f.sh`](a100/launch_a100_ds41f.sh)、[`a100/deploy_a100.py`](a100/deploy_a100.py)（A100 一键补丁同步与生产启动脚本；`2026-12-18 DS41F-1214` 已升级 Phase 1–3 优化：`c1_prose_t06=36.13`、`c4_t06=88.48 tok/s`、46 槽注水热池、XTUP v2、`XIAOTU_MOE_SPIN_IDLE_US=2000`）。
+- [`cuda/a100/launch_a100_ds41f.sh`](cuda/a100/launch_a100_ds41f.sh)、[`cuda/a100/deploy_a100.py`](cuda/a100/deploy_a100.py)（A100 一键补丁同步与生产启动脚本；`2026-12-18 DS41F-1214` 已升级 Phase 1–3 优化：`c1_prose_t06=36.13`、`c4_t06=88.48 tok/s`、46 槽注水热池、XTUP v2、`XIAOTU_MOE_SPIN_IDLE_US=2000`）。
 
 ---
 
@@ -201,15 +201,15 @@ GPU 热专家池、NUMA 本地化 CPU MoE 与 DSPARK 3 层 GPU 常驻草稿，�
 | 项 | 实测值 | 来源 |
 |---|---:|---|
 | FP8 峰值 | 1,000 TFLOPS（厂商标称） | 厂商规格 |
-| 厂商 FP8 GEMM（4096³） | 703 TFLOPS（峰值 70%） | `probe/fp8_orient.py` |
+| 厂商 FP8 GEMM（4096³） | 703 TFLOPS（峰值 70%） | `musa/probe/fp8_orient.py` |
 | 厂商 BF16 GEMM | 374–397 TFLOPS | 同上 |
-| BF16 GEMV 带宽 | 1,278–1,297 GB/s | `probe/fp8_bw.py` |
-| Triton `tl.dot` bf16 / fp8 | 90–95 / 74 TFLOPS（均发 SQMMA） | `probe/tdot_sweep.py` |
+| BF16 GEMV 带宽 | 1,278–1,297 GB/s | `musa/probe/fp8_bw.py` |
+| Triton `tl.dot` bf16 / fp8 | 90–95 / 74 TFLOPS（均发 SQMMA） | `musa/probe/tdot_sweep.py` |
 | Triton fp8 + `num_stages≥3` | 非法访存（后端缺陷） | 同上 |
-| MXFP4→FP8 LUT 展开 | 0 误差（6,553,600 元素） | `probe/fp8_expand.py` |
-| MUSA 图捕获 | 不支持捕获期分配；零分配可用，48 层算子链 2.90× | `probe/gcap_poc.py` |
-| 自研 MP31 FP8 Prefill | `wq_b 603.3 TFLOPS`（较原版 Triton `w8a8_block_fp8` 快 `12.7×`），省 `10.52 GB` 显存 | `tools/fp8_prefill_gemm.py` |
-| 原生 MXFP4 GPU MoE | `17.95 MiB/专家`（省半显存），`537 GB/s`（`T=6,K=6`），`cos=1.000000` | `tools/csrc/mp31_mxfp4_moe.mu` |
+| MXFP4→FP8 LUT 展开 | 0 误差（6,553,600 元素） | `musa/probe/fp8_expand.py` |
+| MUSA 图捕获 | 不支持捕获期分配；零分配可用，48 层算子链 2.90× | `musa/probe/gcap_poc.py` |
+| 自研 MP31 FP8 Prefill | `wq_b 603.3 TFLOPS`（较原版 Triton `w8a8_block_fp8` 快 `12.7×`），省 `10.52 GB` 显存 | `musa/tools/fp8_prefill_gemm.py` |
+| 原生 MXFP4 GPU MoE | `17.95 MiB/专家`（省半显存），`537 GB/s`（`T=6,K=6`），`cos=1.000000` | `musa/tools/csrc/mp31_mxfp4_moe.mu` |
 
 结论：硬件算力与带宽充足，瓶颈位于通信延迟、显存容量与 kernel 实现，而非器件规格。
 
@@ -220,32 +220,37 @@ GPU 热专家池、NUMA 本地化 CPU MoE 与 DSPARK 3 层 GPU 常驻草稿，�
 | # | 问题 | 影响 | 处置 |
 |---|---|---|---|
 | 1 | 厂商 pip 源对本机返回 403 | 无法获取 `sglang-kernel` / `MATE` / `TileLang` 的 5.2 官方 wheel | 沿用源码编译 + 可选依赖方案 |
-| 2 | `mate` / `compressed_tensors` / FA3 / `deep_gemm` 未安装 | 多模态、DeepGEMM、biased-grouped-topk 路径不可用 | `tools/patch_optional_*.py` 缺失即跳过 |
+| 2 | `mate` / `compressed_tensors` / FA3 / `deep_gemm` 未安装 | 多模态、DeepGEMM、biased-grouped-topk 路径不可用 | `musa/tools/patch_optional_*.py` 缺失即跳过 |
 | 3 | MTLink 未承载数据 | 16 MB all-reduce 实测 563 µs（31 GB/s），PCIe 5.0 x16 为实际通路 | 需厂商确认 MT2 链路行为 |
 | 4 | kernel 内通信未验证 | LSA / Window / DevComm 头文件已具备（`mcclCommRegister` / `mcclWinGetUserPtr` 等） | 单流 decode 的下一改进方向 |
-| 5 | MTP 大并发退化 | 未开自适应时 `steps=3` 在 `bs≥16` 转负；`4K bs≥48` 时 `steps=1` 亦转负 | **已通过 `--speculative-adaptive` 扫描并锁定三档策略**（[`tools/qfn_tp2_adaptive_mtp.json`](tools/qfn_tp2_adaptive_mtp.json)：`bs<16→3`, `16≤bs<48→1`, `bs≥48→0`，见 [`dev-docs/QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md`](dev-docs/QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md)） |
+| 5 | MTP 大并发退化 | 未开自适应时 `steps=3` 在 `bs≥16` 转负；`4K bs≥48` 时 `steps=1` 亦转负 | **已通过 `--speculative-adaptive` 扫描并锁定三档策略**（[`musa/tools/qfn_tp2_adaptive_mtp.json`](musa/tools/qfn_tp2_adaptive_mtp.json)：`bs<16→3`, `16≤bs<48→1`, `bs≥48→0`，见 [`dev-docs/QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md`](dev-docs/QFN_TP2_MTP_ADAPTIVE_REPORT_2026-12-03.md)） |
 | 6 | ds41f decode 距离 `50 / 150 tok/s` 目标仍有差距 | 已打通全流程：非 MTP `BS=1 18.43 / BS=4 43.74 tok/s`，MTP 达 `BS=1 21.76 / BS=4 40.43 tok/s` | 继续压缩冷专家 CPU 带宽（`~40 ms/步` 瓶颈）并优化 verify 动态宽度与前缀热表匹配度；据 `xiaotu-llm` 经验，在 EPYC 9T34 (Zen 4) 上使用 `gcc/g++ 16 + -march=znver4` 编译 `xiaotu-moe` CPU 引擎可获额外 ~3% 收益（当前宿主机仅装 `gcc-11/12`，后续升级工具链时重编验证） |
-| 7 | 并发 decode 在 bs=256 回落 | 原 `bs=256` 相对 `192` 回落（578.7 vs 695.6 tok/s） | **已解决**：原 `tools/run52.sh` `--cuda-graph-max-bs-decode 192` 导致 `bs=256` 回退 eager；纳入 `--cuda-graph-bs-decode ... 256` 后，非 MTP / 自适应 MTP 分别提升至 `909.0 / 988.0 tok/s` |
+| 7 | 并发 decode 在 bs=256 回落 | 原 `bs=256` 相对 `192` 回落（578.7 vs 695.6 tok/s） | **已解决**：原 `musa/tools/run52.sh` `--cuda-graph-max-bs-decode 192` 导致 `bs=256` 回退 eager；纳入 `--cuda-graph-bs-decode ... 256` 后，非 MTP / 自适应 MTP 分别提升至 `909.0 / 988.0 tok/s` |
 
 ---
 
-## 6 仓库结构
+## 6 仓库结构（方案 B：单仓解耦 Monorepo）
 
 | 路径 | 内容 |
 |---|---|
 | [`INSTALL.md`](INSTALL.md) | 安装与复现指南（`sglang-musa` 基线叠加、MP31 `.mu` 编译与 `xiaotu-moe` 构建接入） |
-| `src/` | 引擎源码（SGLang 分支） |
-| `a100/` | CUDA SM80（A100）独立优化栈：4-bit MXFP4 CUDA 算子、`O_DIRECT` 加载、自适应 DSPARK 补丁与运维脚本 |
-| `m1000/` | MTT M1000（`MP22`）平台适配与兼容报告（[`M1000_COMPAT_REPORT.md`](m1000/M1000_COMPAT_REPORT.md)）、`Qwen4-35B-A3B-NVFP4` overlay 构建、启动与单测脚本 |
-| `thor/` | NVIDIA Jetson AGX Thor（`sm_110`）`Qwen4-35B-A3B-NVFP4` 优化栈：Rowwise FP8 稠密层/Head、NVFP4 Draft Head、FlashInfer GDN 补丁、单测、启动脚本与报告（[`SM110_OPTIMIZATION_REPORT.md`](thor/SM110_OPTIMIZATION_REPORT.md)） |
-| [`dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md`](dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md) | 官方版 `Qwen4-35B-A3B-NVFP4` 在 MTT S5000 GPU 4（`MP31`）适配、补丁脚本（[`tools/patch_sglang_qwen4_s5000.py`](tools/patch_sglang_qwen4_s5000.py)）、启动与实测报告（[`tools/run52_qwen4_nvfp4_gpu4.sh`](tools/run52_qwen4_nvfp4_gpu4.sh)） |
+| [`cuda/`](cuda/README.md) | NVIDIA CUDA 后端总目录（含独立 `pyproject.toml` 与 [`cuda/AGENTS.md`](cuda/AGENTS.md)） |
+| `cuda/a100/` | CUDA SM80（A100）独立优化栈：4-bit MXFP4 CUDA 算子、`O_DIRECT` 加载、自适应 DSPARK 补丁与 `deploy_a100.py` |
+| `cuda/sm120/` | CUDA SM120（RTX PRO 6000）整层混合卸载与 Colab 脚本 |
+| `cuda/thor/` | NVIDIA Jetson AGX Thor（`sm_110`）`Qwen4-35B-A3B-NVFP4` 优化栈与报告（[`SM110_OPTIMIZATION_REPORT.md`](cuda/thor/SM110_OPTIMIZATION_REPORT.md)） |
+| [`musa/`](musa/README.md) | 摩尔线程 MUSA 后端总目录（含 [`musa/AGENTS.md`](musa/AGENTS.md)） |
+| `musa/src/` | `sglang-musa` 引擎源码 overlay |
+| `musa/m1000/` | MTT M1000（`MP22`）平台适配与兼容报告（[`M1000_COMPAT_REPORT.md`](musa/m1000/M1000_COMPAT_REPORT.md)）、`Qwen4-35B-A3B-NVFP4` overlay 构建与启动 |
+| `musa/patches/` | 对上游 `sglang-musa` 的 diff 与新增文件（含 `musa_graph_alloc/`） |
+| `musa/probe/` | 独立探针：精度、带宽、图捕获、kernel 原型 |
+| `musa/tools/` | MUSA 构建（`build_musa_so.sh`）、启动、基准脚本（`launch52.sh`、`run52.sh`、`bench_bs.py`、`ruler.py` 等） |
+| [`common/`](common/README.md) | 跨后端共享：4 个 GPU 无关 SGLang 补丁器（`common/patches/`）及双上游网关/粘性路由（`common/deploy/`） |
+| `tests/` | 覆盖 `cuda/`、`musa/`、`common/` 的离线单元测试套件 |
+| [`dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md`](dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md) | 官方版 `Qwen4-35B-A3B-NVFP4` 在 MTT S5000 GPU 4（`MP31`）适配、补丁脚本（[`musa/tools/patch_sglang_qwen4_s5000.py`](musa/tools/patch_sglang_qwen4_s5000.py)）、启动与实测报告（[`musa/tools/run52_qwen4_nvfp4_gpu4.sh`](musa/tools/run52_qwen4_nvfp4_gpu4.sh)） |
 | [`dev-docs/A100_DEPLOY_AND_PERF_REPORT.md`](dev-docs/A100_DEPLOY_AND_PERF_REPORT.md) | 案例三（2× A100 PCIe 40GB）完整部署与性能报告 |
 | [`dev-docs/HARDWARE_TUNING_GUIDE.md`](dev-docs/HARDWARE_TUNING_GUIDE.md) | 硬件特化调优参数全表与换机/换权重重标定手册（线程/自旋/NUMA/显存/拓扑） |
-| `patches/` | 对上游的 diff 与新增文件 |
-| `probe/` | 独立探针：精度、带宽、图捕获、kernel 原型 |
-| `tools/` | 构建、启动、基准脚本（`launch52.sh`、`run52.sh`、`bench_bs.py`、`ruler.py` 等） |
-| [`AGENTS.md`](AGENTS.md) | 项目约定、环境事实、方法纪律、运维纪律 |
+| [`AGENTS.md`](AGENTS.md) | 根级项目约定与方法纪律（按后端分流到 `cuda/AGENTS.md` 与 `musa/AGENTS.md`） |
 | [`dev-docs/JOURNAL.md`](dev-docs/JOURNAL.md) | 逐轮实验日志 |
 | [`dev-docs/HISTORY.md`](dev-docs/HISTORY.md) | 历史基线、MUSA 5.2 升级过程、已推翻结论 |
 | [`dev-docs/MUSA_PERF_PITFALLS.md`](dev-docs/MUSA_PERF_PITFALLS.md) | MUSA / torch_musa / Triton-MUSA 实测问题清单 |
-| [`dev-docs/repro/`](dev-docs/repro/) | 可复现实验脚本（`mccl_bench_thr.c`、`p2p_copy.py`、`h2d_bw.py` 等） |
+| [`dev-docs/repro/`](dev-docs/repro/) | 可复现实验脚本（含供 MUSA 容器构建归档的 `ar_cpp/*.mu`） |

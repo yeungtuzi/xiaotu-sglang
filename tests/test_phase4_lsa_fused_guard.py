@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-TOOLS_DIR = REPO_ROOT / "tools"
+TOOLS_DIR = REPO_ROOT / "musa" / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
@@ -122,7 +122,7 @@ class TestPhase4LsaFusedGuard(unittest.TestCase):
         )
 
     def test_mu_source_invariants(self) -> None:
-        src = (REPO_ROOT / "probe" / "qfnmx_lsa_ar.mu").read_text(encoding="utf-8")
+        src = (REPO_ROOT / "musa" / "probe" / "qfnmx_lsa_ar.mu").read_text(encoding="utf-8")
         for token in (
             "GRID_F1 = 1",
             "GRID_F2 = 2",
@@ -138,7 +138,7 @@ class TestPhase4LsaFusedGuard(unittest.TestCase):
             self.assertIn(token, src)
 
     def test_py_compile(self) -> None:
-        for rel in ("tools/qfnmx_lsa_fused.py", "probe/bench_lsa_hc_fused_mp.py"):
+        for rel in ("musa/tools/qfnmx_lsa_fused.py", "musa/probe/bench_lsa_hc_fused_mp.py"):
             py_compile.compile(str(REPO_ROOT / rel), doraise=True)
 
 

@@ -2,7 +2,8 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+MUSA_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$MUSA_ROOT/.." && pwd)"
 
 if [ -z "${MUSA_HOME:-}" ]; then
     if [ -d /opt/musa-sglang/usr/local/musa-5.2.0 ]; then
@@ -67,7 +68,10 @@ compile_mu() {
     local out_name="$2"
     shift 2
     local extra_flags=("$@")
-    local src="$REPO_ROOT/$rel_src"
+    local src="$MUSA_ROOT/$rel_src"
+    if [ ! -f "$src" ] && [ -f "$REPO_ROOT/$rel_src" ]; then
+        src="$REPO_ROOT/$rel_src"
+    fi
     local out="$QFNMX_SO_DIR/$out_name"
     local log_file="$QFNMX_SO_DIR/${out_name}.build.log"
 
@@ -103,7 +107,10 @@ compile_mu() {
 compile_c_arena() {
     local rel_src="patches/musa_graph_alloc/arena_alloc.c"
     local out_name="libmusa_graph_arena.so"
-    local src="$REPO_ROOT/$rel_src"
+    local src="$MUSA_ROOT/$rel_src"
+    if [ ! -f "$src" ] && [ -f "$REPO_ROOT/$rel_src" ]; then
+        src="$REPO_ROOT/$rel_src"
+    fi
     local out="$QFNMX_SO_DIR/$out_name"
     local log_file="$QFNMX_SO_DIR/${out_name}.build.log"
 
@@ -145,7 +152,7 @@ compile_c_arena
 if [ "$ARCH" = "mp_31" ]; then
     if [ -d /opt/sglk/third_party/mutlass/include ]; then
         compile_mu "tools/csrc/mp31_fp8_block_gemm.mu" "_mp31_fp8_block_gemm.so" \
-            -I"$REPO_ROOT/tools/csrc" \
+            -I"$MUSA_ROOT/tools/csrc" \
             -I/opt/sglk/third_party/mutlass/include \
             -I/opt/sglk/third_party/mutlass/tools/util/include
     else

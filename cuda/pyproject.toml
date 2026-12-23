@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xiaotu-sglang-cuda"
+version = "0.1.0"
+description = "NVIDIA CUDA (SM80/SM110/SM120) hybrid inference stack and patchers for xiaotu-sglang"
+requires-python = ">=3.11"
+readme = "README.md"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["xiaotu_sglang_cuda*"]
+
+# Future SGLang v1.0+ plugin migration placeholder:
+# [project.entry-points."sglang.srt.plugins"]
+# xiaotu_cuda = "xiaotu_sglang_cuda:register"

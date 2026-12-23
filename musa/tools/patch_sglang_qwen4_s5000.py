@@ -2092,11 +2092,14 @@ def apply_or_check(sgl_root: pathlib.Path, check_only: bool) -> int:
         fpath.write_text(text.replace(p.old, p.new, 1), encoding="utf-8")
         print(f"[ ok ] {p.name}")
     tools_dir = pathlib.Path(__file__).resolve().parent
+    common_dir = tools_dir.parents[1] / "common" / "patches"
     for mod_name, fname, allow_kw in (
         ("xts_patch_dsv41_1214", "patch_dsv41_encoding_1214.py", "allow_missing_dsv41"),
         ("xts_patch_qwen4_serving_chat", "patch_qwen4_serving_chat.py", "allow_missing_target"),
     ):
-        patcher = tools_dir / fname
+        patcher = common_dir / fname
+        if not patcher.is_file():
+            patcher = tools_dir / fname
         spec = importlib.util.spec_from_file_location(mod_name, patcher)
         if spec is None or spec.loader is None:
             raise RuntimeError(f"Failed to load common patcher: {patcher}")

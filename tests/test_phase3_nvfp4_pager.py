@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover - local CPU test host has stdlib only
     torch = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-M1000_DIR = REPO_ROOT / "m1000"
+M1000_DIR = REPO_ROOT / "musa" / "m1000"
 if str(M1000_DIR) not in sys.path:
     sys.path.insert(0, str(M1000_DIR))
 

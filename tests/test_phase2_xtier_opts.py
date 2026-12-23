@@ -45,7 +45,7 @@ def _make_dummy_hot_pool(chm, E: int = 16, S: int = 4):
 
 
 def test_wtinylfu_doorkeeper_and_aging(monkeypatch) -> None:
-    chm = _load_mod("cuda_hybrid_moe", REPO_ROOT / "a100" / "cuda_hybrid_moe.py")
+    chm = _load_mod("cuda_hybrid_moe", REPO_ROOT / "cuda" / "a100" / "cuda_hybrid_moe.py")
     monkeypatch.setenv("XTS_HOT_DYNAMIC", "1")
     monkeypatch.setenv("XTS_HOT_AGING_WINDOW", "100")
 
@@ -79,7 +79,7 @@ def test_wtinylfu_doorkeeper_and_aging(monkeypatch) -> None:
 
 
 def test_wtinylfu_burst_swap_on_hit_drop(monkeypatch) -> None:
-    chm = _load_mod("cuda_hybrid_moe", REPO_ROOT / "a100" / "cuda_hybrid_moe.py")
+    chm = _load_mod("cuda_hybrid_moe", REPO_ROOT / "cuda" / "a100" / "cuda_hybrid_moe.py")
     monkeypatch.setenv("XTS_HOT_DYNAMIC", "1")
     monkeypatch.setenv("XTS_HOT_BURST_DROP", "0.08")
     monkeypatch.setenv("XTS_HOT_BURST_FLOOR", "0.42")
@@ -117,7 +117,7 @@ def test_wtinylfu_burst_swap_on_hit_drop(monkeypatch) -> None:
 
 
 def test_wtinylfu_prefill_prewarm(monkeypatch) -> None:
-    chm = _load_mod("cuda_hybrid_moe", REPO_ROOT / "a100" / "cuda_hybrid_moe.py")
+    chm = _load_mod("cuda_hybrid_moe", REPO_ROOT / "cuda" / "a100" / "cuda_hybrid_moe.py")
     monkeypatch.setenv("XTS_HOT_DYNAMIC", "1")
     monkeypatch.setenv("XTS_HOT_PREWARM", "1")
     monkeypatch.setenv("XTS_HOT_PREWARM_MAX_SWAPS_PER_LAYER", "4")
@@ -137,7 +137,7 @@ def test_wtinylfu_prefill_prewarm(monkeypatch) -> None:
 
 
 def test_decode_step_counts_scatter_ignores_masked_rows(monkeypatch) -> None:
-    chm = _load_mod("cuda_hybrid_moe", REPO_ROOT / "a100" / "cuda_hybrid_moe.py")
+    chm = _load_mod("cuda_hybrid_moe", REPO_ROOT / "cuda" / "a100" / "cuda_hybrid_moe.py")
 
     E, H, I, S = 8, 64, 32, 2
     hp = _make_dummy_hot_pool(chm, E=E, S=S)
@@ -248,7 +248,7 @@ def test_decode_step_counts_scatter_ignores_masked_rows(monkeypatch) -> None:
 
 
 def test_dspark_recall_4gram_3gram_and_overlap_ctx(monkeypatch) -> None:
-    dr = _load_mod("dspark_recall", REPO_ROOT / "a100" / "dspark_recall.py")
+    dr = _load_mod("dspark_recall", REPO_ROOT / "cuda" / "a100" / "dspark_recall.py")
     monkeypatch.setenv("XTS_DSPARK_RECALL", "1")
     monkeypatch.setenv("XTS_DSPARK_RECALL_INGEST_STEP", "16")
 
@@ -335,7 +335,7 @@ def test_dspark_recall_4gram_3gram_and_overlap_ctx(monkeypatch) -> None:
 
 
 def test_dspark_recall_lossless_sampling_logits(monkeypatch) -> None:
-    dr = _load_mod("dspark_recall", REPO_ROOT / "a100" / "dspark_recall.py")
+    dr = _load_mod("dspark_recall", REPO_ROOT / "cuda" / "a100" / "dspark_recall.py")
     monkeypatch.setenv("XTS_DSPARK_RECALL", "1")
 
     for dtype in (torch.float32, torch.float16, torch.bfloat16):
@@ -373,7 +373,7 @@ def test_dspark_recall_lossless_sampling_logits(monkeypatch) -> None:
 
 
 def test_dspark_recall_bypass_and_disable(monkeypatch) -> None:
-    dr = _load_mod("dspark_recall", REPO_ROOT / "a100" / "dspark_recall.py")
+    dr = _load_mod("dspark_recall", REPO_ROOT / "cuda" / "a100" / "dspark_recall.py")
     recall = dr.DsparkContextRecall(gamma=4, device="cpu", max_slots=4, table_cap=256, tp_rank=0)
 
     req = types.SimpleNamespace(

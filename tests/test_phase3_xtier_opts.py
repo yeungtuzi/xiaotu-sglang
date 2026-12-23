@@ -23,7 +23,7 @@ def _load_mod(name: str, path: Path):
 
 
 def test_xtup_v1_backward_compatibility(tmp_path) -> None:
-    chm = _load_mod("cuda_hybrid_moe", REPO_ROOT / "a100" / "cuda_hybrid_moe.py")
+    chm = _load_mod("cuda_hybrid_moe", REPO_ROOT / "cuda" / "a100" / "cuda_hybrid_moe.py")
     E = 16
     p = tmp_path / "seed_v1.bin"
     records = struct.pack("<HHHHHH", 0, 5, 0, 2, 1, 9)
@@ -37,7 +37,7 @@ def test_xtup_v1_backward_compatibility(tmp_path) -> None:
 
 
 def test_xtup_v2_dump_and_parse_roundtrip(tmp_path) -> None:
-    chm = _load_mod("cuda_hybrid_moe", REPO_ROOT / "a100" / "cuda_hybrid_moe.py")
+    chm = _load_mod("cuda_hybrid_moe", REPO_ROOT / "cuda" / "a100" / "cuda_hybrid_moe.py")
     E = 16
     counts_l0 = [0] * E
     counts_l0[3] = 500
@@ -74,7 +74,7 @@ def test_xtup_v2_dump_and_parse_roundtrip(tmp_path) -> None:
 
 
 def test_plan_per_layer_hot_slots_water_filling(monkeypatch) -> None:
-    chm = _load_mod("cuda_hybrid_moe", REPO_ROOT / "a100" / "cuda_hybrid_moe.py")
+    chm = _load_mod("cuda_hybrid_moe", REPO_ROOT / "cuda" / "a100" / "cuda_hybrid_moe.py")
     E0 = 64
     layers = [types.SimpleNamespace(layer_id=i, num_local_experts=E0) for i in range(4)]
 
@@ -110,7 +110,7 @@ def test_plan_per_layer_hot_slots_water_filling(monkeypatch) -> None:
 
 
 def test_patch_xiaotu_moe_zen4_idempotent(tmp_path) -> None:
-    px = _load_mod("patch_xiaotu_moe_zen4", REPO_ROOT / "a100" / "patch_xiaotu_moe_zen4.py")
+    px = _load_mod("patch_xiaotu_moe_zen4", REPO_ROOT / "cuda" / "a100" / "patch_xiaotu_moe_zen4.py")
     by_rel: Dict[str, List[str]] = {}
     for p in px.PATCHES:
         by_rel.setdefault(p.rel_path, []).append(p.anchor)

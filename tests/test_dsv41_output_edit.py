@@ -12,7 +12,7 @@ import pytest
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PATCHER_PATH = REPO_ROOT / "tools" / "patch_dsv41_output_edit.py"
+PATCHER_PATH = REPO_ROOT / "common" / "patches" / "patch_dsv41_output_edit.py"
 
 
 def _load_patcher():

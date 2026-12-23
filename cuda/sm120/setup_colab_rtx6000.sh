@@ -20,7 +20,7 @@ XIAOTU_LLM_REPO="${XIAOTU_LLM_REPO:-https://github.com/yeungtuzi/Xiaotu-LLM.git}
 SKIP_MODEL_DOWNLOAD="${SKIP_MODEL_DOWNLOAD:-0}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOCAL_XTS_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+LOCAL_XTS_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 mkdir -p "${WORKSPACE}" "${MODEL_DIR}"
@@ -46,7 +46,7 @@ echo "=== [3/6] Syncing repositories ==="
 if [[ ! -d "${SGLANG_DIR}/.git" ]]; then
   git clone --depth 1 --branch "${SGLANG_BRANCH}" "${SGLANG_REPO}" "${SGLANG_DIR}"
 fi
-if [[ -f "${LOCAL_XTS_ROOT}/sm120/patch_sglang_sm120_hybrid.py" ]]; then
+if [[ -f "${LOCAL_XTS_ROOT}/cuda/sm120/patch_sglang_sm120_hybrid.py" ]]; then
   XTS_DIR="${LOCAL_XTS_ROOT}"
   echo "Using local xiaotu-sglang at ${XTS_DIR}"
 elif [[ ! -d "${XTS_DIR}/.git" ]]; then
@@ -61,15 +61,15 @@ if [[ -d "${SGLANG_DIR}/python" ]]; then
   # Install sglang python deps without overwriting Colab's working torch/cuda if already present
   "${PYTHON_BIN}" -c "import sglang" 2>/dev/null || "${PYTHON_BIN}" -m pip install -q --no-build-isolation -e "${SGLANG_DIR}/python"
 fi
-"${PYTHON_BIN}" "${XTS_DIR}/sm120/patch_sglang_sm120_hybrid.py" \
+"${PYTHON_BIN}" "${XTS_DIR}/cuda/sm120/patch_sglang_sm120_hybrid.py" \
   --sglang-root "${SGLANG_DIR}/python/sglang" --apply
-"${PYTHON_BIN}" "${XTS_DIR}/sm120/patch_sglang_sm120_hybrid.py" \
+"${PYTHON_BIN}" "${XTS_DIR}/cuda/sm120/patch_sglang_sm120_hybrid.py" \
   --sglang-root "${SGLANG_DIR}/python/sglang" --check
 
 echo "=== [5/6] Patching & building xiaotu_moe (with NVFP4 gk=16 fast path) ==="
-"${PYTHON_BIN}" "${XTS_DIR}/sm120/patch_xiaotu_moe_nvfp4_gk16.py" \
+"${PYTHON_BIN}" "${XTS_DIR}/cuda/sm120/patch_xiaotu_moe_nvfp4_gk16.py" \
   --xiaotu-moe-root "${XLLM_DIR}/xiaotu_moe/csrc" --apply
-"${PYTHON_BIN}" "${XTS_DIR}/sm120/patch_xiaotu_moe_nvfp4_gk16.py" \
+"${PYTHON_BIN}" "${XTS_DIR}/cuda/sm120/patch_xiaotu_moe_nvfp4_gk16.py" \
   --xiaotu-moe-root "${XLLM_DIR}/xiaotu_moe/csrc" --check
 
 ISA_VARIANT="$("${PYTHON_BIN}" -c "

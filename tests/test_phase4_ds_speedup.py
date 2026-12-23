@@ -42,7 +42,7 @@ def _fake_tp_sync_env(monkeypatch, captured: list):
 
 
 def test_recall_multimodal_sentinel_sanitization(monkeypatch) -> None:
-    dr = _load_mod("dspark_recall", REPO_ROOT / "a100" / "dspark_recall.py")
+    dr = _load_mod("dspark_recall", REPO_ROOT / "cuda" / "a100" / "dspark_recall.py")
     monkeypatch.setenv("XTS_DSPARK_RECALL", "1")
     vocab = 129_280
     rec = dr.DsparkContextRecall(
@@ -96,7 +96,7 @@ def test_recall_multimodal_sentinel_sanitization(monkeypatch) -> None:
 
 
 def test_recall_has_grammar_bypass(monkeypatch) -> None:
-    dr = _load_mod("dspark_recall", REPO_ROOT / "a100" / "dspark_recall.py")
+    dr = _load_mod("dspark_recall", REPO_ROOT / "cuda" / "a100" / "dspark_recall.py")
     monkeypatch.setenv("XTS_DSPARK_RECALL", "1")
     rec = dr.DsparkContextRecall(gamma=4, device="cpu", max_slots=4, table_cap=256)
     req = types.SimpleNamespace(rid="g-1", origin_input_ids=[1, 2, 3, 4, 5, 6, 7, 1, 2, 3], output_ids=[4])
@@ -118,7 +118,7 @@ def test_recall_has_grammar_bypass(monkeypatch) -> None:
 @pytest.mark.parametrize("temp", [0.2, 0.6, 1.0])
 @pytest.mark.parametrize("alpha", [0.3, 0.75])
 def test_stochastic_sam_mix_strict_tvd_zero(dtype, temp, alpha) -> None:
-    dr = _load_mod("dspark_recall", REPO_ROOT / "a100" / "dspark_recall.py")
+    dr = _load_mod("dspark_recall", REPO_ROOT / "cuda" / "a100" / "dspark_recall.py")
     torch.manual_seed(1234)
     bs, g, V = 2, 3, 64
     base_logits = torch.randn((bs, g, V), dtype=torch.float32).to(dtype)
@@ -168,7 +168,7 @@ def test_stochastic_sam_mix_strict_tvd_zero(dtype, temp, alpha) -> None:
 
 
 def test_stochastic_sam_mix_edge_cases() -> None:
-    dr = _load_mod("dspark_recall", REPO_ROOT / "a100" / "dspark_recall.py")
+    dr = _load_mod("dspark_recall", REPO_ROOT / "cuda" / "a100" / "dspark_recall.py")
     V = 16
     base = torch.randn((1, 2, V), dtype=torch.float32)
     ow = torch.tensor([[True, True]], dtype=torch.bool)
@@ -207,7 +207,7 @@ def test_stochastic_sam_mix_edge_cases() -> None:
 
 
 def test_recall_superblock_mixed_prefix_and_onehot_extension(monkeypatch) -> None:
-    dr = _load_mod("dspark_recall", REPO_ROOT / "a100" / "dspark_recall.py")
+    dr = _load_mod("dspark_recall", REPO_ROOT / "cuda" / "a100" / "dspark_recall.py")
     monkeypatch.setenv("XTS_DSPARK_RECALL", "1")
     monkeypatch.setenv("XTS_DSPARK_RECALL_STOCHASTIC_ALPHA", "0.75")
     gamma, ng, V = 11, 5, 32
@@ -254,7 +254,7 @@ def test_recall_superblock_mixed_prefix_and_onehot_extension(monkeypatch) -> Non
 
 
 def test_dinkelbach_renewal_exact_match_and_sps_table() -> None:
-    da = _load_mod("dspark_adaptive", REPO_ROOT / "a100" / "dspark_adaptive.py")
+    da = _load_mod("dspark_adaptive", REPO_ROOT / "cuda" / "a100" / "dspark_adaptive.py")
     da.reset_dinkelbach_cache()
 
     class _MockSps:
@@ -292,7 +292,7 @@ def test_dinkelbach_renewal_exact_match_and_sps_table() -> None:
 
 
 def test_maybe_truncate_dinkelbach_and_superblock_tiers(monkeypatch) -> None:
-    da = _load_mod("dspark_adaptive", REPO_ROOT / "a100" / "dspark_adaptive.py")
+    da = _load_mod("dspark_adaptive", REPO_ROOT / "cuda" / "a100" / "dspark_adaptive.py")
     da.reset_truncate_log_state()
     da.reset_dinkelbach_cache()
 
@@ -341,7 +341,7 @@ def test_maybe_truncate_dinkelbach_and_superblock_tiers(monkeypatch) -> None:
 
 
 def test_superblock_resolve_and_widen_and_buckets(monkeypatch) -> None:
-    sb = _load_mod("dspark_superblock", REPO_ROOT / "a100" / "dspark_superblock.py")
+    sb = _load_mod("dspark_superblock", REPO_ROOT / "cuda" / "a100" / "dspark_superblock.py")
     sb.reset_superblock_state()
 
     @dataclasses.dataclass(frozen=True)
@@ -413,7 +413,7 @@ def test_superblock_resolve_and_widen_and_buckets(monkeypatch) -> None:
 
 
 def test_superblock_tp2_sync_and_fail_closed(monkeypatch) -> None:
-    sb = _load_mod("dspark_superblock", REPO_ROOT / "a100" / "dspark_superblock.py")
+    sb = _load_mod("dspark_superblock", REPO_ROOT / "cuda" / "a100" / "dspark_superblock.py")
     sb.reset_superblock_state()
 
     sent_val = [0]
@@ -447,7 +447,7 @@ def test_superblock_tp2_sync_and_fail_closed(monkeypatch) -> None:
 
 
 def test_draft_lmhead_nvfp4_4over6_quality_and_dispatch() -> None:
-    lm = _load_mod("dspark_draft_lmhead", REPO_ROOT / "a100" / "dspark_draft_lmhead.py")
+    lm = _load_mod("dspark_draft_lmhead", REPO_ROOT / "cuda" / "a100" / "dspark_draft_lmhead.py")
     torch.manual_seed(7)
     for dist_name, w in [
         ("gaussian", torch.randn((128, 256), dtype=torch.float32) * 0.05),
@@ -476,13 +476,13 @@ def test_draft_lmhead_nvfp4_4over6_quality_and_dispatch() -> None:
 
 
 def test_patch_sglang_a100_and_deploy_integrity() -> None:
-    patcher_path = REPO_ROOT / "a100" / "patch_sglang_a100.py"
-    deploy_path = REPO_ROOT / "a100" / "deploy_a100.py"
+    patcher_path = REPO_ROOT / "cuda" / "a100" / "patch_sglang_a100.py"
+    deploy_path = REPO_ROOT / "cuda" / "a100" / "deploy_a100.py"
     for p in (
-        REPO_ROOT / "a100" / "dspark_recall.py",
-        REPO_ROOT / "a100" / "dspark_superblock.py",
-        REPO_ROOT / "a100" / "dspark_adaptive.py",
-        REPO_ROOT / "a100" / "dspark_draft_lmhead.py",
+        REPO_ROOT / "cuda" / "a100" / "dspark_recall.py",
+        REPO_ROOT / "cuda" / "a100" / "dspark_superblock.py",
+        REPO_ROOT / "cuda" / "a100" / "dspark_adaptive.py",
+        REPO_ROOT / "cuda" / "a100" / "dspark_draft_lmhead.py",
         patcher_path,
         deploy_path,
     ):
@@ -499,3 +499,6 @@ def test_patch_sglang_a100_and_deploy_integrity() -> None:
     dep = _load_mod("deploy_a100", deploy_path)
     assert "dspark_superblock.py" in dep.SGLANG_FILE_MAP
     assert "dspark_draft_lmhead.py" in dep.SGLANG_FILE_MAP
+    assert dep.COMMON_DEPLOY_TARGETS, "COMMON_DEPLOY_TARGETS must not be empty"
+    for remote_rel, local_path in dep.COMMON_DEPLOY_TARGETS:
+        assert local_path.is_file(), f"Missing local deploy source for {remote_rel}: {local_path}"

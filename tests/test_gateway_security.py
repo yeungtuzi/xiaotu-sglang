@@ -1,4 +1,4 @@
-"""Offline ASGI security & regression tests for deploy/gateway/gateway.py."""
+"""Offline ASGI security & regression tests for common/deploy/gateway/gateway.py."""
 from __future__ import annotations
 
 import asyncio
@@ -15,7 +15,7 @@ import httpx
 import pytest
 
 
-GATEWAY_PATH = Path(__file__).resolve().parents[1] / "deploy" / "gateway" / "gateway.py"
+GATEWAY_PATH = Path(__file__).resolve().parents[1] / "common" / "deploy" / "gateway" / "gateway.py"
 
 
 async def asgi_request(

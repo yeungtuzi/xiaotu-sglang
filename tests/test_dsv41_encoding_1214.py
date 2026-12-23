@@ -11,9 +11,9 @@ from unittest.mock import Mock
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PATCHER_PATH = REPO_ROOT / "tools" / "patch_dsv41_encoding_1214.py"
+PATCHER_PATH = REPO_ROOT / "common" / "patches" / "patch_dsv41_encoding_1214.py"
 ENCODING_PATH = (
-    REPO_ROOT / "src" / "python" / "sglang" / "srt" / "entrypoints" / "openai" / "encoding_dsv41.py"
+    REPO_ROOT / "musa" / "src" / "python" / "sglang" / "srt" / "entrypoints" / "openai" / "encoding_dsv41.py"
 )
 UPSTREAM_OPENAI_DIR = Path(
     "/root/lvllm/repos/sglang-src/python/sglang/srt/entrypoints/openai"

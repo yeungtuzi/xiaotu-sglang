@@ -2754,13 +2754,24 @@ def apply_or_check(sgl_root: pathlib.Path, check_only: bool) -> int:
     return 0 if ok else 1
 
 
+def _resolve_common_patcher(fname: str) -> pathlib.Path:
+    here = pathlib.Path(__file__).resolve()
+    candidates = (
+        here.parents[2] / "common" / "patches" / fname,
+        here.parents[1] / "tools" / fname,
+    )
+    for c in candidates:
+        if c.is_file():
+            return c
+    return candidates[0]
+
+
 def _run_common_patchers(sgl_root: pathlib.Path, check_only: bool) -> bool:
-    tools_dir = pathlib.Path(__file__).resolve().parents[1] / "tools"
     common_specs = (
-        ("xts_patch_dsv41_1214", tools_dir / "patch_dsv41_encoding_1214.py", "allow_missing_dsv41"),
-        ("xts_patch_qwen4_serving_chat", tools_dir / "patch_qwen4_serving_chat.py", "allow_missing_target"),
-        ("xts_patch_dsv41_output_edit", tools_dir / "patch_dsv41_output_edit.py", "allow_missing_target"),
-        ("xts_patch_drop_cache_default", tools_dir / "patch_drop_cache_default.py", "allow_missing_target"),
+        ("xts_patch_dsv41_1214", _resolve_common_patcher("patch_dsv41_encoding_1214.py"), "allow_missing_dsv41"),
+        ("xts_patch_qwen4_serving_chat", _resolve_common_patcher("patch_qwen4_serving_chat.py"), "allow_missing_target"),
+        ("xts_patch_dsv41_output_edit", _resolve_common_patcher("patch_dsv41_output_edit.py"), "allow_missing_target"),
+        ("xts_patch_drop_cache_default", _resolve_common_patcher("patch_drop_cache_default.py"), "allow_missing_target"),
     )
     all_ok = True
     for mod_name, patcher, allow_kw in common_specs:

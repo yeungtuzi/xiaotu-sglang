@@ -4,7 +4,7 @@
 # vendor /home/lf/sglang-m1000 or system /usr/local/musa.
 
 _M1000_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export XIAOTU_SGLANG_ROOT="${XIAOTU_SGLANG_ROOT:-$(cd "$_M1000_SCRIPT_DIR/.." && pwd)}"
+export XIAOTU_SGLANG_ROOT="${XIAOTU_SGLANG_ROOT:-$(cd "$_M1000_SCRIPT_DIR/../.." && pwd)}"
 
 if [ -f /home/lf/sglang-m1000/env.sh ]; then
     source /home/lf/sglang-m1000/env.sh

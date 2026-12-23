@@ -15,10 +15,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT / "deploy") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "deploy"))
-if str(REPO_ROOT / "tools") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "tools"))
+if str(REPO_ROOT / "common" / "deploy") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "common" / "deploy"))
+if str(REPO_ROOT / "musa" / "tools") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "musa" / "tools"))
 
 import sticky_router as sr  # noqa: E402
 import numa_mem_guard as nmg  # noqa: E402
@@ -540,7 +540,7 @@ class StickyRouterAndNumaTests(unittest.TestCase):
 
         # Live local CLI --inspect --json
         proc = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "tools" / "numa_mem_guard.py"), "--inspect", "--json"],
+            [sys.executable, str(REPO_ROOT / "musa" / "tools" / "numa_mem_guard.py"), "--inspect", "--json"],
             check=False,
             capture_output=True,
             text=True,
