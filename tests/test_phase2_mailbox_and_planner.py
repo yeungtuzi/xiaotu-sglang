@@ -207,11 +207,20 @@ class Phase2MailboxAndPlannerTests(unittest.TestCase):
             py_compile.compile(str(fp), doraise=True)
 
         qfnmx_src = (TOOLS_DIR / "qfnmx_cpu_moe.py").read_text(encoding="utf-8")
-        self.assertNotIn('_env("XTS_DECODE_MAILBOX"', qfnmx_src)
-        matches = re.findall(r'_env\(\s*["\']DECODE_MAILBOX["\']\s*,\s*["\']([^"\']*)["\']\s*\)', qfnmx_src)
-        self.assertTrue(len(matches) >= 3)
-        self.assertTrue(all(val == "0" for val in matches), msg=f"Unexpected defaults: {matches}")
-        self.assertIn('_env("HOT_EXPERTS_PLAN_JSON", "")', qfnmx_src)
+        self.assertNotIn("DECODE_MAILBOX", qfnmx_src)
+        env_keys = set(re.findall(r'os\.environ\.get\(\s*["\']([^"\']+)["\']', qfnmx_src))
+        self.assertEqual(
+            env_keys,
+            {
+                "XTS_CPU_MOE_THREADS",
+                "XTS_PIN_WEIGHTS_GB",
+                "XTS_HOT_EXPERTS_TABLE",
+                "XTS_HOT_EXPERTS_BUDGET",
+                "XTS_HOT_EXPERTS_PER_LAYER",
+            },
+        )
+        self.assertIn('os.environ.get("XTS_HOT_EXPERTS_TABLE", "")', qfnmx_src)
+        self.assertIn("def arm_cpu_engine() -> None:", qfnmx_src)
 
         pool_src = (TOOLS_DIR / "hot_expert_pool.py").read_text(encoding="utf-8")
         self.assertIn("do_d2h: bool = True", pool_src)
