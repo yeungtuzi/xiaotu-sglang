@@ -162,7 +162,8 @@ class QfnmxLsaFusedClient:
     """Thin ctypes binding around ``libqfnmx_lsa_ar.so`` including Regime-A fused APIs."""
 
     def __init__(self, so_path: Optional[str] = None) -> None:
-        resolved = so_path or os.environ.get("QFNMX_LSA_SO", "") or "/h/musa52_so/libqfnmx_lsa_ar.so"
+        so_dir = os.environ.get("QFNMX_SO_DIR", "/opt/tokenz/lib").strip()
+        resolved = so_path or os.path.join(so_dir, "libqfnmx_lsa_ar.so")
         self.so_path = resolved
         lib = ctypes.CDLL(resolved)
         u64, i32, f32, vp = ctypes.c_uint64, ctypes.c_int32, ctypes.c_float, ctypes.c_void_p

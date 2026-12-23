@@ -473,7 +473,7 @@ class S5000MtpNvFp4MoEMethod(FusedMoEMethodBase, nn.Module):
         s2_u8 = layer.w2_weight_scale.data
         gs2_d = layer.w2_weight_scale_2.data
 
-        max_gemv_m = int(os.environ.get("XTS_NVFP4_GEMV_MAX_M", "32"))
+        max_gemv_m = 16
         if M <= max_gemv_m:
             lib = _get_nvfp4_lib()
             if lib is None:
@@ -524,148 +524,14 @@ class S5000MtpNvFp4MoEMethod(FusedMoEMethodBase, nn.Module):
 
 @torch.no_grad()
 def quantize_qwen4_target_s5000(model: nn.Module) -> None:
-    """One-shot target optimization after `load_weights`: Rowwise FP8 `lm_head` + shared MoE scratch."""
-    if os.environ.get("XTS_QWEN4_S5000_OPT", "0") != "1" or not torch.musa.is_available():
-        return
-
-    lm_ok = quantize_lm_head_rowwise_fp8_s5000(getattr(model, "lm_head", None))
-
-    scratch_info = "none"
-    for mod in model.modules():
-        if isinstance(mod, FusedMoE) and hasattr(mod, "w13_weight"):
-            w13 = mod.w13_weight.data
-            if w13.dim() == 3:
-                E = int(w13.shape[0])
-                I = int(getattr(mod, "intermediate_size_per_partition", w13.shape[1] // 2))
-                H = int(w13.shape[2]) * (2 if w13.dtype == torch.uint8 else 1)
-                ensure_nvfp4_large_m_scratch(w13.device, E, H, I)
-                scratch_gb = (E * 2 * I * H + E * H * I) * 2 / (1024**3)
-                scratch_info = f"E={E},H={H},I={I} ({scratch_gb:.2f} GiB)"
-                break
-
-    # Pre-allocate shared flat QSA split-K scratch (~32 MiB) so graph capture never reallocates.
-    _get_qsa_scratch(model.lm_head.weight.device if hasattr(model, "lm_head") and model.lm_head is not None else torch.device("musa:0"), 4096, 8, 256)
-    torch.musa.empty_cache()
-    print(
-        f"[S5000_QWEN4_OPT] target optimized: lm_head_fp8={lm_ok}, moe_scratch={scratch_info}",
-        flush=True,
-    )
+    """Disabled in clean production runtime (kept as no-op API)."""
+    return
 
 
 @torch.no_grad()
 def quantize_qwen4_mtp_s5000(mtp_model: nn.Module) -> int:
-    """Quantize BF16 MTP MoE experts (`mtp.layers.0.mlp.experts`) to ModelOpt NVFP4 on GPU."""
-    if os.environ.get("XTS_QWEN4_S5000_OPT", "0") != "1" or not torch.musa.is_available():
-        return 0
-
-    lib = _get_nvfp4_lib()
-    if lib is None:
-        print("[S5000_QWEN4_OPT] skip mtp quant: libmusa_nvfp4_moe.so missing", flush=True)
-        return 0
-
-    n_quant = 0
-    for name, mod in mtp_model.named_modules():
-        if not isinstance(mod, FusedMoE):
-            continue
-        w13_param = getattr(mod, "w13_weight", None)
-        w2_param = getattr(mod, "w2_weight", None)
-        if (
-            w13_param is None
-            or w2_param is None
-            or w13_param.dtype != torch.bfloat16
-            or w2_param.dtype != torch.bfloat16
-        ):
-            continue
-
-        w13_bf16 = w13_param.data.contiguous()
-        w2_bf16 = w2_param.data.contiguous()
-        E, two_I, H = int(w13_bf16.shape[0]), int(w13_bf16.shape[1]), int(w13_bf16.shape[2])
-        I = two_I // 2
-        if H % 32 != 0 or I % 32 != 0 or two_I != 2 * I:
-            continue
-
-        device = w13_bf16.device
-        stream_ptr = _stream_ptr(device)
-
-        gs_gate = (w13_bf16[:, :I, :].abs().amax(dim=(1, 2)).float() / (448.0 * 6.0)).clamp(min=1e-8)
-        gs_up = (w13_bf16[:, I:, :].abs().amax(dim=(1, 2)).float() / (448.0 * 6.0)).clamp(min=1e-8)
-        gs13_d = torch.stack([gs_gate, gs_up], dim=1).contiguous()
-        gs2_d = (w2_bf16.abs().amax(dim=(1, 2)).float() / (448.0 * 6.0)).clamp(min=1e-8).contiguous()
-
-        w13_u8 = torch.empty((E, 2 * I, H // 2), dtype=torch.uint8, device=device)
-        s13_u8 = torch.empty((E, 2 * I, H // 16), dtype=torch.uint8, device=device)
-        w2_u8 = torch.empty((E, H, I // 2), dtype=torch.uint8, device=device)
-        s2_u8 = torch.empty((E, H, I // 16), dtype=torch.uint8, device=device)
-
-        gs_gate_cpu = gs_gate.cpu().tolist()
-        gs_up_cpu = gs_up.cpu().tolist()
-        gs2_cpu = gs2_d.cpu().tolist()
-
-        for e in range(E):
-            rc1 = int(
-                lib.musa_nvfp4_quant_mat(
-                    stream_ptr,
-                    w13_bf16[e, :I].data_ptr(),
-                    w13_u8[e, :I].data_ptr(),
-                    s13_u8[e, :I].data_ptr(),
-                    float(gs_gate_cpu[e]),
-                    I,
-                    H,
-                )
-            )
-            rc2 = int(
-                lib.musa_nvfp4_quant_mat(
-                    stream_ptr,
-                    w13_bf16[e, I:].data_ptr(),
-                    w13_u8[e, I:].data_ptr(),
-                    s13_u8[e, I:].data_ptr(),
-                    float(gs_up_cpu[e]),
-                    I,
-                    H,
-                )
-            )
-            rc3 = int(
-                lib.musa_nvfp4_quant_mat(
-                    stream_ptr,
-                    w2_bf16[e].data_ptr(),
-                    w2_u8[e].data_ptr(),
-                    s2_u8[e].data_ptr(),
-                    float(gs2_cpu[e]),
-                    H,
-                    I,
-                )
-            )
-            if rc1 != 0 or rc2 != 0 or rc3 != 0:
-                raise RuntimeError(f"musa_nvfp4_quant_mat failed for expert {e}: rc=({rc1},{rc2},{rc3})")
-
-        torch.musa.synchronize(device)
-        bf16_bytes = w13_bf16.numel() * 2 + w2_bf16.numel() * 2
-        fp4_bytes = w13_u8.numel() + s13_u8.numel() + gs13_d.numel() * 4 + w2_u8.numel() + s2_u8.numel() + gs2_d.numel() * 4
-
-        mod.w13_weight = nn.Parameter(w13_u8, requires_grad=False)
-        mod.w2_weight = nn.Parameter(w2_u8, requires_grad=False)
-        mod.register_parameter("w13_weight_scale", nn.Parameter(s13_u8, requires_grad=False))
-        mod.register_parameter("w13_weight_scale_2", nn.Parameter(gs13_d, requires_grad=False))
-        mod.register_parameter("w2_weight_scale", nn.Parameter(s2_u8, requires_grad=False))
-        mod.register_parameter("w2_weight_scale_2", nn.Parameter(gs2_d, requires_grad=False))
-        mod.quant_method = S5000MtpNvFp4MoEMethod(mod.moe_runner_config)
-        mod.runner = None
-        mod._musa_gs13_list = gs_gate_cpu if False else gs13_d.detach().cpu().tolist()
-        mod._musa_gs2_list = gs2_cpu
-        mod.intermediate_size_per_partition = I
-        mod.hidden_size = H
-        ensure_nvfp4_large_m_scratch(device, E, H, I)
-        del w13_bf16, w2_bf16
-        n_quant += 1
-        print(
-            f"[S5000_QWEN4_OPT] mtp quantized {name} (E={E},H={H},I={I}): "
-            f"{bf16_bytes / 1e9:.3f} GB -> {fp4_bytes / 1e9:.3f} GB NVFP4",
-            flush=True,
-        )
-
-    if n_quant > 0:
-        torch.musa.empty_cache()
-    return n_quant
+    """Disabled in clean production runtime (kept as no-op API)."""
+    return 0
 
 
 def _get_qsa_paged_lib():
@@ -869,7 +735,7 @@ def mp31_qsa_paged_sparse_decode(
     if seq_lens.dtype != torch.int32 or not seq_lens.is_contiguous():
         seq_lens = seq_lens.to(torch.int32).contiguous()
 
-    chosen_backend = (backend or os.environ.get("XTS_S5000_QSA_BACKEND", "triton_tc")).strip().lower()
+    chosen_backend = (backend or "triton_tc").strip().lower()
     if (
         chosen_backend == "triton_tc"
         and group_size == 8
@@ -881,15 +747,12 @@ def mp31_qsa_paged_sparse_decode(
         if q3.dtype != torch.bfloat16 or q3.stride(-1) != 1:
             q3 = q3.to(torch.bfloat16).contiguous()
 
-        bn = int(block_n) if block_n > 0 else int(os.environ.get("XTS_S5000_QSA_BLOCK_N", "0"))
+        bn = int(block_n) if block_n > 0 else 0
         if bn <= 0:
             bn = 64 if k_buffer.dtype == torch.bfloat16 else 32
 
         if num_splits <= 0:
-            env_s = int(os.environ.get("XTS_S5000_QSA_SPLITS", "0"))
-            if env_s > 0:
-                num_splits = env_s
-            elif B <= 2:
+            if B <= 2:
                 num_splits = 32
             elif B <= 8:
                 num_splits = 16
@@ -972,22 +835,14 @@ def mp31_qsa_paged_sparse_decode(
         raise ValueError(f"Unsupported QSA KV dtype on MP31: {k_buffer.dtype}")
 
     if warps_per_cta <= 0:
-        env_w = int(os.environ.get("XTS_S5000_QSA_WARPS", "0"))
-        if env_w > 0:
-            warps_per_cta = env_w
-        else:
-            warps_per_cta = 4 if (B >= 8 or (B == 1 and kv_mode != 0)) else 2
+        warps_per_cta = 4 if (B >= 8 or (B == 1 and kv_mode != 0)) else 2
     if num_splits <= 0:
-        env_s = int(os.environ.get("XTS_S5000_QSA_SPLITS", "0"))
-        if env_s > 0:
-            num_splits = env_s
-        elif B == 1 and kv_mode == 1:
+        if B == 1 and kv_mode == 1:
             num_splits = 16
         elif B <= 8:
             num_splits = 32 if B <= 2 else 16
         else:
-            target_ctas = int(os.environ.get("XTS_S5000_QSA_CTAS", "256"))
-            num_splits = min(64, max(4, (target_ctas + B * num_kv_heads - 1) // (B * num_kv_heads)))
+            num_splits = min(64, max(4, (256 + B * num_kv_heads - 1) // (B * num_kv_heads)))
 
     po, pl = _get_qsa_scratch(q3.device, B * num_kv_heads * num_splits, group_size, head_dim)
     out = torch.empty((B, num_q_heads, head_dim), dtype=q3.dtype, device=q3.device)

@@ -43,10 +43,7 @@ def find_mailbox_library(explicit_path: str | Path | None = None) -> Path:
     candidates: list[Path] = []
     if explicit_path:
         candidates.append(Path(explicit_path))
-    env_so = os.environ.get("XTS_MAILBOX_SO", "").strip()
-    if env_so:
-        candidates.append(Path(env_so))
-    so_dir = os.environ.get("QFNMX_SO_DIR", "").strip()
+    so_dir = os.environ.get("QFNMX_SO_DIR", "/opt/tokenz/lib").strip()
     if so_dir:
         candidates.append(Path(so_dir) / "libmusa_moe_mailbox.so")
 
@@ -55,9 +52,6 @@ def find_mailbox_library(explicit_path: str | Path | None = None) -> Path:
         [
             here / "libmusa_moe_mailbox.so",
             here / "csrc" / "libmusa_moe_mailbox.so",
-            Path("/h/musa52_qwen4_so/libmusa_moe_mailbox.so"),
-            Path("/h/transfer/libmusa_moe_mailbox.so"),
-            Path("/h/route_a_p2/libmusa_moe_mailbox.so"),
         ]
     )
     for cand in candidates:
@@ -272,7 +266,7 @@ class MusaMoeMailbox:
         if self._closed or not self._handle:
             raise RuntimeError("mailbox is closed")
         if spin_limit is None:
-            spin_limit = int(os.environ.get("XTS_MAILBOX_SPIN_LIMIT", "1000000000"))
+            spin_limit = 1000000000
         out_is_bf16 = 1 if out_gpu.dtype == torch.bfloat16 else 0
         hot_ptr = int(hot_gpu_f32.data_ptr()) if hot_gpu_f32 is not None else 0
         shared_ptr = int(shared_bf16.data_ptr()) if shared_bf16 is not None else 0

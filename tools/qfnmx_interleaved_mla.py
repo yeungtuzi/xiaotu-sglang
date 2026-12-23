@@ -431,111 +431,68 @@ def accumulate_interleaved_decode(
     candidate_offset: int = 0,
     head_block_size: int = 4,
 ) -> None:
-    import os as _os
     T, H, D = q.shape
     fp8_dim = 448
     scale_off = fp8_dim + 2 * (D - fp8_dim)   # 448 + 128 = 576
     block_stride = int(k_cache.stride(0))
-    use_block = (
-        _os.environ.get("QFNMX_STORE_LAYOUT", "block") == "block"
-        or k_cache.ndim == 2
-        or int(k_cache.stride(1)) < 576
-    )
-    if use_block:
-        # Derive effective page_size from bytes_per_page so both main (256) and c128 extra (16) caches work!
-        bytes_per_page = int(k_cache.shape[-1]) if k_cache.ndim == 2 else block_stride
-        eff_page = page_size
-        if bytes_per_page < page_size * 584:
-            eff_page = max(1, bytes_per_page // 584)
-        hb = max(head_block_size, 4)
-        C = int(slot_ids.shape[1])
-        # Use Split-K for small-T decode (6x-27x faster than serial candidate loop!)
-        if T <= 8 and C >= 32 and _os.environ.get("XTS_DECODE_MLA_SPLITK", "1") == "1":
-            sk = 16 if C >= 256 else 8
-            pm, pd, pa = _get_splitk_bufs(T, sk, H, D, q.device)
-            b_d = min(1024, triton.next_power_of_2(D))
-            _block_decode_splitk_kernel[(T, triton.cdiv(H, hb), sk)](
-                q,
-                k_cache,
-                slot_ids,
-                lens,
-                pm,
-                pd,
-                pa,
-                q.stride(0),
-                q.stride(1),
-                q.stride(2),
-                slot_ids.stride(0),
-                slot_ids.stride(1),
-                eff_page,
-                block_stride,
-                fp8_dim,
-                64,
-                H,
-                D,
-                C,
-                candidate_offset,
-                scale,
-                SPLIT_K=sk,
-                HEAD_BLOCK=hb,
-                BLOCK_D=b_d,
-                num_warps=4,
-            )
-            _merge_splitk_kernel[(T, H)](
-                pm,
-                pd,
-                pa,
-                max_score,
-                denom,
-                acc,
-                max_score.stride(0),
-                max_score.stride(1),
-                acc.stride(0),
-                acc.stride(1),
-                acc.stride(2),
-                H,
-                D,
-                SPLIT_K=sk,
-                BLOCK_D=b_d,
-                num_warps=4,
-            )
-            return
-        grid = (T, triton.cdiv(H, hb))
-        _block_decode_kernel[grid](
+    bytes_per_page = int(k_cache.shape[-1]) if k_cache.ndim == 2 else block_stride
+    eff_page = page_size
+    if bytes_per_page < page_size * 584:
+        eff_page = max(1, bytes_per_page // 584)
+    hb = max(head_block_size, 4)
+    C = int(slot_ids.shape[1])
+    if T <= 8 and C >= 32:
+        sk = 16 if C >= 256 else 8
+        pm, pd, pa = _get_splitk_bufs(T, sk, H, D, q.device)
+        b_d = min(1024, triton.next_power_of_2(D))
+        _block_decode_splitk_kernel[(T, triton.cdiv(H, hb), sk)](
             q,
             k_cache,
             slot_ids,
             lens,
-            max_score,
-            denom,
-            acc,
+            pm,
+            pd,
+            pa,
             q.stride(0),
             q.stride(1),
             q.stride(2),
             slot_ids.stride(0),
             slot_ids.stride(1),
-            max_score.stride(0),
-            max_score.stride(1),
-            acc.stride(0),
-            acc.stride(1),
-            acc.stride(2),
             eff_page,
             block_stride,
             fp8_dim,
             64,
             H,
             D,
-            slot_ids.shape[1],
+            C,
             candidate_offset,
             scale,
+            SPLIT_K=sk,
             HEAD_BLOCK=hb,
-            BLOCK_D=min(1024, triton.next_power_of_2(D)),
+            BLOCK_D=b_d,
+            num_warps=4,
+        )
+        _merge_splitk_kernel[(T, H)](
+            pm,
+            pd,
+            pa,
+            max_score,
+            denom,
+            acc,
+            max_score.stride(0),
+            max_score.stride(1),
+            acc.stride(0),
+            acc.stride(1),
+            acc.stride(2),
+            H,
+            D,
+            SPLIT_K=sk,
+            BLOCK_D=b_d,
             num_warps=4,
         )
         return
-    token_stride = int(k_cache.stride(1))
-    grid = (T, triton.cdiv(H, head_block_size))
-    _interleaved_decode_kernel[grid](
+    grid = (T, triton.cdiv(H, hb))
+    _block_decode_kernel[grid](
         q,
         k_cache,
         slot_ids,
@@ -553,18 +510,17 @@ def accumulate_interleaved_decode(
         acc.stride(0),
         acc.stride(1),
         acc.stride(2),
-        page_size,
-        token_stride,
+        eff_page,
         block_stride,
         fp8_dim,
-        scale_off,
         64,
         H,
         D,
         slot_ids.shape[1],
         candidate_offset,
         scale,
-        HEAD_BLOCK=head_block_size,
+        HEAD_BLOCK=hb,
         BLOCK_D=min(1024, triton.next_power_of_2(D)),
-        num_warps=8,
+        num_warps=4,
     )
+    return

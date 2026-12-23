@@ -1408,11 +1408,7 @@ _MLA2P_BUF = {"dev": None, "cap": 0, "s": None, "p": None}
 
 
 def _mla_2p_enabled() -> bool:
-    try:
-        from sglang.srt.layers.moe.qfnmx_cpu_moe import _env as _qenv
-        return _qenv("MLA_2PASS", "1") == "1"
-    except Exception:
-        return os.environ.get("XTS_MLA_2PASS", "1") == "1"
+    return True
 
 
 def _mla_2p_scratch(device, tc: int, H: int, C: int):
@@ -1465,7 +1461,7 @@ def accumulate_indexed_sparse_mla_attention_chunk(
     block_d = min(1024, next_power_of_2(head_dim))
     head_block = _PREFILL_INDEXED_HEAD_BLOCK
 
-    # 2026-11-29 2-Pass Zero-Spill Sparse MLA (hot-toggleable via MLA_2PASS=1 in xts_env)
+    # 2026-11-29 2-Pass Zero-Spill Sparse MLA (always enabled)
     if (
         _mla_2p_enabled()
         and head_dim == 512

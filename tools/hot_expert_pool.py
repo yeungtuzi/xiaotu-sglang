@@ -19,8 +19,6 @@ Design:
 """
 from __future__ import annotations
 
-import os as _os
-
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -50,26 +48,6 @@ def _unpack_mxfp4_to_fp8_kernel(
     tl.store(dst_u16_ptr + offs, lo | (hi << 8), mask=mask)
 
 
-
-
-@triton.jit
-def _unpack_scatter_kernel(src_u8_ptr, idx_ptr, dst_u16_ptr, lut_u8_ptr,
-                           n_pairs: tl.constexpr, BLOCK: tl.constexpr):
-    """One launch unpacks every selected slot: row p of dst = unpack(src[idx[p]]).
-
-    The per-slot Python loop needed 12 launches of a 23k-block grid and measured 1329 us;
-    folding the selection into the grid makes it two launches, which is what the 213 us
-    figure was measured with.
-    """
-    p = tl.program_id(0)
-    pid = tl.program_id(1)
-    e = tl.load(idx_ptr + p).to(tl.int64)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_pairs
-    b = tl.load(src_u8_ptr + e * n_pairs + offs, mask=mask, other=0).to(tl.int32)
-    lo = tl.load(lut_u8_ptr + (b & 0xF)).to(tl.uint16)
-    hi = tl.load(lut_u8_ptr + ((b >> 4) & 0xF)).to(tl.uint16)
-    tl.store(dst_u16_ptr + p * n_pairs + offs, lo | (hi << 8), mask=mask)
 
 
 @triton.jit
@@ -446,75 +424,6 @@ def _deq_e2m1(nib):
 
 
 @triton.jit
-def _swiglu_scatter_kernel(gu_ptr, o_ptr, tok_ptr, wt_ptr,
-                           I: tl.constexpr, H: tl.constexpr, LIM: tl.constexpr,
-                           BLK: tl.constexpr):
-    """act = clamp(g,±LIM) * sigmoid * clamp(u,±LIM), written straight into out[tok].
-
-    Replaces a five-launch torch chain (two clamps, sigmoid, two multiplies) plus an
-    index_add_ with a single kernel; at P=6 the launches cost more than the arithmetic,
-    which is why the pool path measured 950 us while its two GEMVs only take 680.
-    """
-    pid = tl.program_id(0)
-    blk = tl.program_id(1)
-    offs = blk * BLK + tl.arange(0, BLK)
-    row = tl.load(tok_ptr + pid).to(tl.int64)
-    w = tl.load(wt_ptr + pid)
-    g = tl.load(gu_ptr + pid * (2 * I) + offs).to(tl.float32)
-    u = tl.load(gu_ptr + pid * (2 * I) + I + offs).to(tl.float32)
-    g = tl.minimum(tl.maximum(g, -LIM), LIM)
-    u = tl.minimum(tl.maximum(u, -LIM), LIM)
-    act = g * tl.sigmoid(g) * u * w
-    tl.store(o_ptr + row * H + offs, act.to(tl.bfloat16), mask=offs < H)
-
-
-def _fused_act_scatter(gu, out, tok, wt, I: int, H: int, lim: float, stream):
-    BLK = 256
-    _swiglu_scatter_kernel[(gu.shape[0], triton.cdiv(H, BLK))](
-        gu, out, tok, wt, I, H, lim, BLK, num_warps=4)
-
-
-@triton.jit
-def _packed_gemv_join_kernel(p_ptr, s_ptr, x_ptr, e_ptr, o_ptr,
-                             K: tl.constexpr, N: tl.constexpr, BM: tl.constexpr,
-                             NB: tl.constexpr):
-    """Join-tree variant: assemble all eight nibbles of a word into one vector.
-
-    NB words are processed per iteration (NB*8 elements = 32 when NB=4, exactly one MXFP4
-    scale block), so the multiply and the reduction happen once per 32 elements instead of
-    four times per word. x must be laid out as (K/8, 8) with the last axis permuted by
-    _JOIN_PERM so that it lines up with the order nested tl.join produces.
-    """
-    slot = tl.program_id(0)
-    nb = tl.program_id(1)
-    e = tl.load(e_ptr + slot).to(tl.int64)
-    rn = nb * BM + tl.arange(0, BM)
-    acc = tl.zeros((BM,), dtype=tl.float32)
-    pbase = (e * N * (K // 8) + rn * (K // 8)).to(tl.int32)
-    sbase = (e * N * (K // 32) + rn * (K // 32)).to(tl.int32)
-    TB: tl.constexpr = K // 8
-    xb = x_ptr + slot * (8 * TB)
-    for k0 in range(0, K // 8, NB):
-        w = tl.load(p_ptr + pbase[:, None] + (k0 + tl.arange(0, NB))[None, :]).to(tl.int32)
-        t0 = _deq_e2m1(w & 0xF)
-        t1 = _deq_e2m1((w >> 4) & 0xF)
-        t2 = _deq_e2m1((w >> 8) & 0xF)
-        t3 = _deq_e2m1((w >> 12) & 0xF)
-        t4 = _deq_e2m1((w >> 16) & 0xF)
-        t5 = _deq_e2m1((w >> 20) & 0xF)
-        t6 = _deq_e2m1((w >> 24) & 0xF)
-        t7 = _deq_e2m1((w >> 28) & 0xF)
-        j = tl.join(tl.join(tl.join(t0, t1), tl.join(t2, t3)),
-                    tl.join(tl.join(t4, t5), tl.join(t6, t7)))
-        nib = tl.reshape(j, (BM, NB * 8))
-        # x tile for the same 32 elements, already in the join order
-        xt = tl.load(xb + k0 * 8 + tl.arange(0, NB * 8)).to(tl.float32)
-        mul = tl.load(s_ptr + sbase + (k0 // 4))
-        acc += tl.sum(nib * xt[None, :], axis=1) * mul
-    tl.store(o_ptr + slot * N + rn, acc.to(tl.bfloat16))
-
-
-@triton.jit
 def _packed_gemv_kernel(p_ptr, s_ptr, vt_ptr, x_ptr, e_ptr, o_ptr,
                         K: tl.constexpr, N: tl.constexpr,
                         BM: tl.constexpr, MB: tl.constexpr, XCOAL: tl.constexpr = 0,
@@ -584,23 +493,7 @@ def _packed_gemv_kernel(p_ptr, s_ptr, vt_ptr, x_ptr, e_ptr, o_ptr,
     tl.store(o_ptr + slot * N + rn, acc.to(tl.bfloat16))
 
 
-_JOIN_PERM = [0, 4, 2, 6, 1, 5, 3, 7]
-
-
-def _xt8_into(buf, x_slots):
-    """Copy (P, K) into the preallocated (P, 8, K//8) buffer, no allocation.
-
-    Allocating inside the hot stream invalidated the allocator's stream ordering and the
-    output assembly silently read a stale buffer, so the transposed copy target is
-    allocated once in _get_dev_state and reused.
-    """
-    p, k = x_slots.shape
-    perm = torch.tensor(_JOIN_PERM, device=x_slots.device)
-    buf[:p].copy_(x_slots.view(p, k // 8, 8).index_select(2, perm).transpose(1, 2))
-    return buf
-
-
-def packed_gemv(packed, scales, x_slots, eidx, N: int, K: int, x_pre_t=None,
+def packed_gemv(packed, scales, x_slots, eidx, N: int, K: int,
                 BM: int = 16, MB: int = 16, warps: int = 8) -> torch.Tensor:
     """packed [S?, N, K/2] uint8 + scales [S?, N, K/32] uint8, x_slots [S, K] bf16,
     eidx [S] int64 -> [S, N] bf16. Static shapes, no host sync.
@@ -610,16 +503,6 @@ def packed_gemv(packed, scales, x_slots, eidx, N: int, K: int, x_pre_t=None,
     """
     S = x_slots.shape[0]
     o = torch.empty((S, N), dtype=torch.bfloat16, device=packed.device)
-    mode = _os.environ.get("XTS_HOT_GEMV", "v1")
-    if mode == "join":
-        # x must be in the join order: (S, 8, K//8) with the last 8 permuted
-        if x_pre_t is None:
-            x_pre_t = _xt8_into(torch.empty((S, 8, K // 8), dtype=torch.bfloat16,
-                                            device=packed.device), x_slots)
-        _packed_gemv_join_kernel[(S, triton.cdiv(N, BM))](
-            packed.view(torch.int32), scales, x_pre_t, eidx, o, K, N, BM, 4,
-            num_warps=warps)
-        return o
     _packed_gemv_kernel[(S, triton.cdiv(N, BM))](
         packed.view(torch.int32), scales, _vt(packed.device), x_slots, eidx, o,
         K, N, BM, MB, num_warps=warps)
@@ -702,20 +585,6 @@ def _load_mxfp4_moe_fn():
         print(f"[hot-pool] _mp31_mxfp4_moe.so load skipped: {_e}", flush=True)
         _MXFP4_MOE_FN = None
     return _MXFP4_MOE_FN
-
-
-def _ensure_packed_scratch(st: dict, device: torch.device) -> None:
-    """Lazily allocate staged/xcoal scratch buffers only when packed mode uses them."""
-    if "w13s" in st:
-        return
-    mp, H, I = st["max_p"], st["H"], st["I"]
-    st["w13s"] = torch.empty((mp, 2 * I, H), dtype=torch.float8_e4m3fn, device=device)
-    st["w2s"] = torch.empty((mp, H, I), dtype=torch.float8_e4m3fn, device=device)
-    st["s13s"] = torch.empty((mp, 2 * I, H // 32), dtype=torch.uint8, device=device)
-    st["s2s"] = torch.empty((mp, H, I // 32), dtype=torch.uint8, device=device)
-    st["xt_h"] = torch.empty((mp, 8, H // 8), dtype=torch.bfloat16, device=device)
-    st["xt_i"] = torch.empty((mp, 8, I // 8), dtype=torch.bfloat16, device=device)
-    st["ident"] = torch.arange(mp, dtype=torch.int32, device=device)
 
 
 class LayerHotPool:
@@ -958,8 +827,6 @@ def launch_gpu_hot_experts(
     """
     P = len(gpu_toks)
     st = _get_dev_state(pool.device, pool.H, pool.I, max_p=P, max_t=T)
-    if getattr(pool, "packed_mode", False):
-        _ensure_packed_scratch(st, pool.device)
     cur_stream = torch.musa.current_stream()
     hot_stream = st["stream"]
     done_ev = st["done_ev"]
@@ -976,84 +843,28 @@ def launch_gpu_hot_experts(
         BN, BK, NG_K = 16, 256, 8
 
     out = st["out"][:T]
-    # Each launch currently pays a cross-stream handshake (wait_stream + event record) and
-    # three pinned staging copies; at P=6 those cost more than the kernels themselves, so
-    # they can be bypassed while keeping the same kernels and buffers.
-    # Measured on 2026-12-01: the cross-stream handshake (wait_stream + event record)
-    # plus the event synchronise cost ~280 us per launch at P=6 - more than twice the
-    # kernels themselves - so running on the caller's stream is the default now.
-    # Set XTS_HOT_NOSTREAM=0 to restore the old hot-stream behaviour.
-    nostream = _os.environ.get("XTS_HOT_NOSTREAM", "1") == "1"
-    if not nostream:
-        hot_stream.wait_stream(cur_stream)
-    import contextlib as _ctx
-    _scope = _ctx.nullcontext() if nostream else torch.musa.stream(hot_stream)
-    with _scope:
+    # Run consistently on hot_stream with event sync and index_add_ so multi-expert
+    # hits for the same token accumulate without cross-stream races.
+    hot_stream.wait_stream(cur_stream)
+    with torch.musa.stream(hot_stream):
         st["tok_gpu"][:P].copy_(st["tok_cpu"][:P], non_blocking=True)
         st["slot_gpu"][:P].copy_(st["slot_cpu"][:P], non_blocking=True)
         st["wt_gpu"][:P].copy_(st["wt_cpu"][:P], non_blocking=True)
         out.zero_()
-        if getattr(pool, "packed_mode", False) and _os.environ.get("XTS_HOT_STAGED") == "1":
-            # Packed residency, fp8 compute: unpack the selected slots into a scratch
-            # buffer each step (213 us measured at 1.49 TB/s), then run the fp8 kernels
-            # that already reach 1.49 TB/s on their own.
-            lut = st["lut_fp8_u8"]
-            sl = st["slot_gpu"][:P]
-            xs = x.index_select(0, st["tok_gpu"][:P])
-            n13 = (2 * pool.I) * (pool.H // 2)
-            _unpack_scatter_kernel[(P, triton.cdiv(n13, 512))](
-                pool.w13_packed.view(torch.uint8).reshape(pool.w13_packed.shape[0], -1),
-                sl, st["w13s"].view(torch.uint16).reshape(P, -1), lut, n13, 512, num_warps=4)
-            n2 = pool.H * (pool.I // 2)
-            _unpack_scatter_kernel[(P, triton.cdiv(n2, 512))](
-                pool.w2_packed.view(torch.uint8).reshape(pool.w2_packed.shape[0], -1),
-                sl, st["w2s"].view(torch.uint16).reshape(P, -1), lut, n2, 512, num_warps=4)
-            st["s13s"][:P].copy_(torch.index_select(pool.s13, 0, sl))
-            st["s2s"][:P].copy_(torch.index_select(pool.s2, 0, sl))
-            ident = st["ident"][:P]
-            _fp8_blk32_gu_v2_kernel[(P, triton.cdiv(pool.I, BN))](
-                xs, st["w13s"], st["s13s"], st["tok_gpu"], ident, st["act"],
-                pool.H, pool.I, swiglu_limit, BN, BK, NG_K, num_warps=4)
-            _fp8_blk32_down_v2_kernel[(P, triton.cdiv(pool.H, BN))](
-                st["act"], st["w2s"], st["s2s"], st["tok_gpu"], ident, st["wt_gpu"],
-                out, pool.H, pool.I, BN, BK, NG_K, num_warps=4)
-            if not nostream:
-                st["done_ev"].record(hot_stream)
-            return st["out"][:T], done_ev
         if getattr(pool, "packed_mode", False):
             xs = x.index_select(0, st["tok_gpu"][:P])
             gu = packed_gemv(pool.w13_packed, pool.s13, xs, st["slot_gpu"][:P],
-                             2 * pool.I, pool.H,
-                             x_pre_t=(_xt8_into(st["xt_h"], xs)
-                                      if _os.environ.get("XTS_HOT_XCOAL") == "1" else None))
-            if _os.environ.get("XTS_HOT_FUSED_ACT", "1") == "1":
-                # act lives in st["act"] and is produced by one fused kernel
-                _fused_act_scatter(gu, st["act"], st["tok_gpu"][:P], st["wt_gpu"][:P],
-                                   pool.I, pool.I, swiglu_limit, hot_stream)
-                act = st["act"][:P]
-            else:
-                g, u = gu[:, :pool.I], gu[:, pool.I:]
-                g = torch.clamp(g, -swiglu_limit, swiglu_limit)
-                u = torch.clamp(u, -swiglu_limit, swiglu_limit)
-                act = (g * torch.sigmoid(g)) * u
+                             2 * pool.I, pool.H)
+            g, u = gu[:, :pool.I], gu[:, pool.I:]
+            g = torch.clamp(g, -swiglu_limit, swiglu_limit)
+            u = torch.clamp(u, -swiglu_limit, swiglu_limit)
+            act = (g * torch.sigmoid(g)) * u
             dn = packed_gemv(pool.w2_packed, pool.s2, act, st["slot_gpu"][:P],
-                             pool.H, pool.I,
-                             x_pre_t=(_xt8_into(st["xt_i"], act)
-                                      if _os.environ.get("XTS_HOT_XCOAL") == "1" else None))
-            if _os.environ.get("XTS_HOT_DEBUG") == "1":  # diagnostic only
-                print(f"[hot-dbg] P={P} gu={gu.abs().max().item():.4g} "
-                      f"act={act.abs().max().item():.4g} dn={dn.abs().max().item():.4g} "
-                      f"wt={st['wt_gpu'][:P].tolist()}", flush=True)
-            if _os.environ.get("XTS_HOT_FUSED_ACT", "1") == "1":
-                # tokens in a decode step are distinct, so a plain scatter suffices and
-                # the weight/token multiply is already applied
-                out.index_copy_(0, st["tok_gpu"][:P].to(torch.int64), dn.to(out.dtype))
-            else:
-                out.index_add_(0, st["tok_gpu"][:P].to(torch.int64),
-                               dn * st["wt_gpu"][:P].unsqueeze(1))
-            if not nostream:
-                st["done_ev"].record(hot_stream)
-            return st["out"][:T], done_ev
+                             pool.H, pool.I)
+            out.index_add_(0, st["tok_gpu"][:P].to(torch.int64),
+                           dn * st["wt_gpu"][:P].unsqueeze(1))
+            done_ev.record(hot_stream)
+            return out, done_ev
         _fp8_blk32_gu_v2_kernel[(P, triton.cdiv(pool.I, BN))](
             x,
             pool.w13_fp8,
@@ -1084,8 +895,7 @@ def launch_gpu_hot_experts(
             NG_K,
             num_warps=4,
         )
-        if not nostream:
-            done_ev.record(hot_stream)
+        done_ev.record(hot_stream)
     return out, done_ev
 
 

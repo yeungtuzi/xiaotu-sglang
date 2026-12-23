@@ -6,8 +6,6 @@ fp8 量化与 ue8m0 block scale 与 `qfnmx_store_v4.store_v4` 完全一致。
 """
 from __future__ import annotations
 
-import os
-
 import torch
 import triton
 import triton.language as tl
@@ -84,26 +82,11 @@ def k_norm_rope_store(kv: torch.Tensor, weight: torch.Tensor, eps: float,
     if T == 0:
         return
     idx = out_loc.to(torch.int64).view(-1)
-    # J347：`bool(neg.any())` 是一次 device→host 同步，每层排空一次流水线。
-    # 服务里实测 `[who] store idx: neg=0`（连续 10+ 请求都是 0），所以默认跳过检查；
-    # 怀疑有 -1 槽位（chunked prefill 填充位）时用 QFNMX_STORE_NEG_CHECK=1 打开。
-    neg = idx < 0
-    if os.environ.get("QFNMX_STORE_NEG_CHECK", "0") == "1" and bool(neg.any()):
-        keep = ~neg
-        kv = kv[keep]
-        positions = positions[keep]
-        idx = idx[keep]
-        T = kv.shape[0]
-        if T == 0:
-            return
-    layout = os.environ.get("XTS_STORE_LAYOUT", os.environ.get("QFNMX_STORE_LAYOUT", "legacy"))
+    # Canonical block layout: [page_size*576 data][page_size*8 scale][page_size pad].
     block_base = (idx // page_size) * cache.stride(0)
     pos_in_page = idx % page_size
     data_base = block_base + pos_in_page * TOKEN_BYTES
-    if layout == "block":
-        s_base = block_base + page_size * TOKEN_BYTES + pos_in_page * SCALE_DIM
-    else:
-        s_base = data_base + TOKEN_BYTES
+    s_base = block_base + page_size * TOKEN_BYTES + pos_in_page * SCALE_DIM
     freq_real = torch.view_as_real(freqs_cis).flatten(-2)
     _k_store[(T,)](kv, weight, freq_real, positions, cache.reshape(-1), data_base, s_base,
                    float(eps), D=kv.shape[1], RP=ROPE_DIM // 2, NOPE=NOPE_DIM,

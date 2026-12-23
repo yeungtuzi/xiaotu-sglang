@@ -1,15 +1,12 @@
 """MUSA S5000 prefill optimizations for DeepSeek-V4.1-Flash (ds41f).
 
-Hot-toggleable via /h/probe/xts_env (read dynamically through qfnmx_cpu_moe._env):
-  - FAST_BLK32=1 (default 1): Replace 22-32 TFLOPS Triton W8A8 block-[32,32] FP8
-    GEMM with on-the-fly BF16 weight dequant + vendor BF16 F.linear (340-403 TFLOPS,
-    ~13-16x faster, 0 extra VRAM). Set FAST_BLK32=2 for Hopper-exact input FP8
-    quant-dequant semantics; FAST_BLK32=0 restores original Triton path.
-  - MUSA_MHC=1 (default 1): Replace unfused PyTorch FP32 mHC fallbacks on MUSA
-    (caused by torch.version.cuda is None / is_blackwell == False):
-      1) post(): use repo's Triton mhc_post_split_h (724 ms -> 24 ms, -2.68 GiB peak).
-      2) _mix_stats_impl(): single-pass Triton rsqrt + cached bf16x2 compensated
-         torch.mm(..., out_dtype=fp32) (178 ms -> 26 ms, max_diff < 8e-4).
+Hardwired production optimizations:
+  - FAST_BLK32: Replace slow Triton W8A8 block-[32,32] FP8 GEMM with MP31 FP8 prefill,
+    small-M GEMV, or on-the-fly BF16 dequant + vendor BF16 F.linear.
+  - MUSA_MHC: Triton mhc_post_split_h + SplitK40 sinkhorn / bf16x2 mix_stats.
+  - MUSA_SAFE_FIX: Safe H2D, contiguous gather, clamped write_prefill/idx_reduce/kv_mla.
+  - FAST_DECODE_INDEXER / FAST_Q_NORM_ROPE / FAST_VISION_TOPK.
+  - Auto-arms the xiaotu_moe CPU engine after Scheduler.init_all_cuda_graphs().
 """
 from __future__ import annotations
 
@@ -27,14 +24,8 @@ _KEPT_INDEXER_REFS: list = []
 _CAND_BLOCKS_BUFS: dict[tuple, torch.Tensor] = {}
 _STATS = {"blk32_fast": 0, "blk32_fb": 0, "mhc_post": 0, "mhc_mix": 0}
 
-
-def _get_env(name: str, default: str = "1") -> str:
-    try:
-        from sglang.srt.layers.moe.qfnmx_cpu_moe import _env as _qenv
-        v = _qenv(name, default)
-        return str(v) if v is not None else default
-    except Exception:
-        return os.environ.get("XTS_" + name, default)
+_FP8_MIN_M = 128
+_FP8_MIN_N = 2048
 
 
 @triton.jit
@@ -247,33 +238,15 @@ def _fast_blk32_dequant_linear(
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
     bias: torch.Tensor | None,
-    mode: str,
     layer=None,
 ) -> torch.Tensor:
-    """Block-[32,32] FP8 dispatch: cached BF16 (when FAST_BLK32_CACHE_BF16=1), custom
-    MP31 FP8 prefill (when FAST_BLK32_PREFILL_FP8=1), native FP8 small-M GEMV (M=1..8),
-    or on-the-fly BF16 dequant + F.linear fallback."""
+    """Block-[32,32] FP8 dispatch: MP31 FP8 prefill, native small-M GEMV, or BF16 dequant + F.linear."""
     m = input_2d.shape[0]
     n, k = weight.shape
     if (
-        mode == "1"
-        and layer is not None
-        and _get_env("FAST_BLK32_CACHE_BF16", "1") == "1"
-    ):
-        w_bf16 = getattr(layer, "_xts_w_bf16_cache", None)
-        if w_bf16 is None:
-            w_bf16 = (
-                weight.to(torch.bfloat16).view(n // 32, 32, k // 32, 32)
-                * weight_scale.to(torch.bfloat16)[:, None, :, None]
-            ).view(n, k).contiguous()
-            layer._xts_w_bf16_cache = w_bf16
-        return F.linear(input_2d, w_bf16, bias)
-    if (
-        mode == "1"
-        and layer is not None
-        and _get_env("FAST_BLK32_PREFILL_FP8", "1") == "1"
-        and m >= int(_get_env("FAST_BLK32_FP8_MIN_M", "128"))
-        and n >= int(_get_env("FAST_BLK32_FP8_MIN_N", "2048"))
+        layer is not None
+        and m >= _FP8_MIN_M
+        and n >= _FP8_MIN_N
         and not torch.musa.is_current_stream_capturing()
     ):
         prep = getattr(layer, "_xts_mp31_fp8", None)
@@ -313,23 +286,18 @@ def _fast_blk32_dequant_linear(
                 return _fp8_lin(x_c, w_fp8, sb_col, mode_id, bm, gk, bias=bias, meta=meta)
             except Exception as _exc:
                 print(f"[mp31-fp8] forward fallback ({m}x{n}x{k}): {_exc}", flush=True)
-    if (
-        mode == "1"
-        and 1 <= m <= 8
-        and _get_env("FAST_FP8_GEMV", "1") == "1"
-    ):
+    if 1 <= m <= 8:
         x_c = input_2d if input_2d.is_contiguous() else input_2d.contiguous()
-        if _get_env("FAST_FP8_GEMV_NATIVE", "1") == "1":
-            try:
-                from sglang.srt.layers.moe.fp8_prefill_gemm import (
-                    mp31_fp8_blk32_smallm as _fp8_smallm,
-                )
+        try:
+            from sglang.srt.layers.moe.fp8_prefill_gemm import (
+                mp31_fp8_blk32_smallm as _fp8_smallm,
+            )
 
-                out_sm = _fp8_smallm(x_c, weight, weight_scale, bias=bias)
-                if out_sm is not None:
-                    return out_sm
-            except Exception:
-                pass
+            out_sm = _fp8_smallm(x_c, weight, weight_scale, bias=bias)
+            if out_sm is not None:
+                return out_sm
+        except Exception:
+            pass
         if m <= 4:
             out = torch.empty((m, n), dtype=torch.bfloat16, device=x_c.device)
             BN = 16 if n >= 4096 else 8
@@ -359,18 +327,7 @@ def _fast_blk32_dequant_linear(
         weight.to(torch.bfloat16).view(n // 32, 32, k // 32, 32)
         * weight_scale.to(torch.bfloat16)[:, None, :, None]
     ).view(n, k)
-    if mode == "2":
-        from sglang.kernels.ops.quantization.fp8_kernel import (
-            dequant_group_fp8_to_bf16,
-            sglang_per_token_group_quant_fp8,
-        )
-        q_in, x_sc = sglang_per_token_group_quant_fp8(
-            input_2d, 32, scale_ue8m0=True
-        )
-        x_eff = dequant_group_fp8_to_bf16(q_in, x_sc)
-    else:
-        x_eff = input_2d
-    return F.linear(x_eff, w_bf16, bias)
+    return F.linear(input_2d, w_bf16, bias)
 
 
 def _can_use_fast_blk32(
@@ -400,11 +357,16 @@ def _can_use_fast_blk32(
 
 
 def install() -> None:
-    """Idempotently install MUSA prefill optimizations (hot-toggleable via xts_env)."""
+    """Idempotently install MUSA prefill optimizations and ds41f hooks."""
     global _INSTALLED
     if _INSTALLED:
         return
     _INSTALLED = True
+
+    # Ensure top-level ds41f sglang dispatch hooks are active without external shell env.
+    os.environ.setdefault("QFNMX_CPU_EXPERTS", "1")
+    os.environ.setdefault("QFNMX_MUSA_MLA", "1")
+    os.environ.setdefault("QFNMX_NO_FLASHMLA", "1")
 
     # 1. Dense W8A8 block-[32,32] FP8 -> on-the-fly BF16 dequant + vendor F.linear
     try:
@@ -414,14 +376,11 @@ def install() -> None:
         _orig_apply = _fp8_mod.Fp8LinearMethod.apply
 
         def _fast_fp8_apply(self, layer, x, bias=None):
-            mode = _get_env("FAST_BLK32", "1")
             if (
-                mode in ("1", "2")
-                and getattr(self, "block_quant", False)
+                getattr(self, "block_quant", False)
                 and not getattr(self, "use_npu_block_fp8", False)
                 and not isinstance(x, tuple)
             ):
-                min_t = int(_get_env("FAST_BLK32_MIN_T", "1"))
                 w = getattr(layer, "weight", None)
                 ws = getattr(layer, "weight_scale_inv", None)
                 bs = getattr(self, "weight_block_size", None)
@@ -429,11 +388,11 @@ def install() -> None:
                     w is not None
                     and ws is not None
                     and bs is not None
-                    and _can_use_fast_blk32(x, w, ws, bs, min_t)
+                    and _can_use_fast_blk32(x, w, ws, bs, 1)
                 ):
                     orig_shape = [*x.shape[:-1], w.shape[0]]
                     x2d = x.reshape(-1, x.shape[-1])
-                    out = _fast_blk32_dequant_linear(x2d, w, ws, bias, mode, layer=layer)
+                    out = _fast_blk32_dequant_linear(x2d, w, ws, bias, layer=layer)
                     _STATS["blk32_fast"] += 1
                     return out.view(*orig_shape)
             _STATS["blk32_fb"] += 1
@@ -453,22 +412,14 @@ def install() -> None:
             act_scale_ue8m0=False,
             weight_bf16=None,
         ):
-            mode = _get_env("FAST_BLK32", "1")
             if (
-                mode in ("1", "2")
-                and input_scale is None
+                input_scale is None
                 and weight_bf16 is None
-                and _can_use_fast_blk32(
-                    input,
-                    weight,
-                    weight_scale,
-                    block_size,
-                    int(_get_env("FAST_BLK32_MIN_T", "1")),
-                )
+                and _can_use_fast_blk32(input, weight, weight_scale, block_size, 1)
             ):
                 orig_shape = [*input.shape[:-1], weight.shape[0]]
                 x2d = input.reshape(-1, input.shape[-1])
-                out = _fast_blk32_dequant_linear(x2d, weight, weight_scale, bias, mode)
+                out = _fast_blk32_dequant_linear(x2d, weight, weight_scale, bias)
                 _STATS["blk32_fast"] += 1
                 return out.view(*orig_shape)
             return _orig_triton_lin(
@@ -494,12 +445,10 @@ def install() -> None:
         from sglang.kernels.ops.layernorm.mhc import hc_split_sinkhorn
 
         _orig_post = _mhc_mod.post
-        _nan_post_seq = [0]
 
         def _fast_mhc_post(cfg, x, residual, post_mix, comb):
             if (
-                _get_env("MUSA_MHC", "1") == "1"
-                and x.shape[0] > 0
+                x.shape[0] > 0
                 and cfg.mult == 4
                 and x.dtype == torch.bfloat16
                 and residual.dtype == torch.bfloat16
@@ -508,29 +457,13 @@ def install() -> None:
                 and residual.shape == (x.shape[0], 4, x.shape[1])
             ):
                 _STATS["mhc_post"] += 1
-                res = mhc_post_split_h(
+                return mhc_post_split_h(
                     x.contiguous(),
                     residual.contiguous(),
                     post_mix.contiguous(),
                     comb.contiguous(),
                 )
-            else:
-                res = _orig_post(cfg, x, residual, post_mix, comb)
-            if _get_env("NAN_PROBE", "0") == "1" and x.shape[0] >= 128:
-                _k = _nan_post_seq[0]
-                _nan_post_seq[0] = _k + 1
-                if _k < 10:
-                    xn = int(torch.isnan(x).sum().item())
-                    rn = int(torch.isnan(residual).sum().item())
-                    on = int(torch.isnan(res).sum().item())
-                    pn = int(torch.isnan(post_mix).sum().item())
-                    cn = int(torch.isnan(comb).sum().item())
-                    xmx = float(x.abs().max().item()) if x.numel() else 0.0
-                    omx = float(res.abs().max().item()) if res.numel() else 0.0
-                    print(f"[nan-probe] mhc_post#{_k} T={x.shape[0]} x_nan={xn} res_in_nan={rn} pm_nan={pn} cb_nan={cn} out_nan={on} x_max={xmx:.3g} out_max={omx:.3g}", flush=True)
-            elif _nan_post_seq[0] != 0 and _get_env("NAN_PROBE", "0") != "1":
-                _nan_post_seq[0] = 0
-            return res
+            return _orig_post(cfg, x, residual, post_mix, comb)
 
         _mhc_mod.post = _fast_mhc_post
 
@@ -538,10 +471,9 @@ def install() -> None:
 
         def _fast_mix_stats_impl(hc, x):
             if (
-                _get_env("MUSA_MHC", "1") == "1"
-                and x.dtype == torch.bfloat16
+                x.dtype == torch.bfloat16
                 and hc.cfg.mult == 4
-                and x.shape[0] >= int(_get_env("MUSA_MHC_MIN_T", "1"))
+                and x.shape[0] >= 1
                 and hc.fn.ndim == 2
                 and hc.fn.shape[0] == 24
                 and hc.fn.dtype == torch.float32
@@ -624,16 +556,12 @@ def install() -> None:
         _orig_async_h2d_stack = getattr(_dev_mod, "async_h2d_stack", None)
 
         def _safe_async_h2d(args, *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-            if _get_env("MUSA_SAFE_FIX", "1") == "1":
-                return torch.tensor(args, dtype=dtype).to(device, non_blocking=False)
-            return _orig_async_h2d(args, dtype=dtype, device=device)
+            return torch.tensor(args, dtype=dtype).to(device, non_blocking=False)
 
         def _safe_async_h2d_stack(tensors, *, device: torch.device) -> torch.Tensor:
-            if _get_env("MUSA_SAFE_FIX", "1") == "1":
-                if not tensors[0].is_cpu:
-                    return torch.stack(tensors).to(device)
-                return torch.stack(tensors).to(device, non_blocking=False)
-            return _orig_async_h2d_stack(tensors, device=device)
+            if not tensors[0].is_cpu:
+                return torch.stack(tensors).to(device)
+            return torch.stack(tensors).to(device, non_blocking=False)
 
         _dev_mod.async_h2d = _safe_async_h2d
         if _orig_async_h2d_stack is not None:
@@ -664,8 +592,6 @@ def install() -> None:
             k: int,
             block_size: int = _cb_mod.CANDIDATE_BLOCK_SIZE,
         ) -> torch.Tensor:
-            if _get_env("MUSA_SAFE_FIX", "1") != "1":
-                return _orig_cand_topk(scores, blocks, k, block_size)
             if scores.shape[1] == 0 or blocks.shape[1] == 0:
                 return torch.full(
                     (scores.shape[0], k), -1, dtype=torch.int64, device=scores.device
@@ -691,8 +617,6 @@ def install() -> None:
             k: int,
             block_size: int,
         ) -> torch.Tensor:
-            if _get_env("MUSA_SAFE_FIX", "1") != "1":
-                return _orig_topk_among(scores, lens, blocks, k, block_size)
             rows, width = scores.shape
             n = blocks.shape[1]
             if width == 0 or n == 0:
@@ -729,8 +653,6 @@ def install() -> None:
             _orig_write_prefill = _sc_mod.write_prefill
 
             def _safe_write_prefill(inputs, request, chunk, idx):
-                if _get_env("MUSA_SAFE_FIX", "1") != "1":
-                    return _orig_write_prefill(inputs, request, chunk, idx)
                 k, lc = request.k, request.lc
                 idx = idx.sort(dim=-1).values
                 reach = (idx >= 0) & (idx < chunk.lens[:, None])
@@ -762,9 +684,7 @@ def install() -> None:
             _orig_reduce = _isr_mod.reduce_head_scores
 
             def _safe_reduce_head_scores(scores: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
-                if _get_env("MUSA_SAFE_FIX", "1") == "1" and _get_env("SAFE_IDX_REDUCE", "1") == "1":
-                    return (scores.relu() * weights.unsqueeze(-1)).sum(dim=1).float()
-                return _orig_reduce(scores, weights)
+                return (scores.relu() * weights.unsqueeze(-1)).sum(dim=1).float()
 
             _isr_mod.reduce_head_scores = _safe_reduce_head_scores
             if hasattr(_sp_mod, "reduce_head_scores"):
@@ -780,17 +700,16 @@ def install() -> None:
                 _psize = int(getattr(_qops_mod, "_PAGE_SIZE", 256))
 
                 def _safe_kv_mla(q, k_cache, head_dim_v, *a, indices=None, extra_k_cache=None, extra_indices_in_kvcache=None, **kw):
-                    if _get_env("MUSA_SAFE_FIX", "1") == "1":
-                        if indices is not None and k_cache is not None:
-                            _max_s = int(k_cache.shape[0]) * _psize
-                            indices = torch.where((indices >= 0) & (indices < _max_s), indices, torch.full_like(indices, -1))
-                        if extra_indices_in_kvcache is not None and extra_k_cache is not None:
-                            _max_es = int(extra_k_cache.shape[0]) * _psize
-                            extra_indices_in_kvcache = torch.where(
-                                (extra_indices_in_kvcache >= 0) & (extra_indices_in_kvcache < _max_es),
-                                extra_indices_in_kvcache,
-                                torch.full_like(extra_indices_in_kvcache, -1),
-                            )
+                    if indices is not None and k_cache is not None:
+                        _max_s = int(k_cache.shape[0]) * _psize
+                        indices = torch.where((indices >= 0) & (indices < _max_s), indices, torch.full_like(indices, -1))
+                    if extra_indices_in_kvcache is not None and extra_k_cache is not None:
+                        _max_es = int(extra_k_cache.shape[0]) * _psize
+                        extra_indices_in_kvcache = torch.where(
+                            (extra_indices_in_kvcache >= 0) & (extra_indices_in_kvcache < _max_es),
+                            extra_indices_in_kvcache,
+                            torch.full_like(extra_indices_in_kvcache, -1),
+                        )
                     return _orig_kv_mla(
                         q, k_cache, head_dim_v, *a,
                         indices=indices,
@@ -895,10 +814,9 @@ def install() -> None:
         _orig_ft_decode = _ft_mod.FullTopKIndexer._torch_decode
 
         def _fast_ft_decode(self, inputs):
-            if _get_env("FAST_DECODE_INDEXER", "1") == "1":
-                ok, _, _ = _exact_short_decode_write(inputs, self.req_to_token)
-                if ok:
-                    return
+            ok, _, _ = _exact_short_decode_write(inputs, self.req_to_token)
+            if ok:
+                return
             return _orig_ft_decode(self, inputs)
 
         _ft_mod.FullTopKIndexer._torch_decode = _fast_ft_decode
@@ -907,7 +825,7 @@ def install() -> None:
         _orig_db_con = _db_mod.DenseBlocksBackend.consume_decode
 
         def _fast_db_pub(self, inputs):
-            if _get_env("FAST_DECODE_INDEXER", "1") == "1" and not torch.musa.is_current_stream_capturing():
+            if not torch.musa.is_current_stream_capturing():
                 req, pos = inputs.req_rows, inputs.positions
                 bs = int(req.shape[0])
                 ratio = int(inputs.compress_ratio)
@@ -921,10 +839,9 @@ def install() -> None:
             return _orig_db_pub(self, inputs)
 
         def _fast_db_con(self, inputs, published):
-            if _get_env("FAST_DECODE_INDEXER", "1") == "1":
-                ok, _, _ = _exact_short_decode_write(inputs, self.req_to_token)
-                if ok:
-                    return
+            ok, _, _ = _exact_short_decode_write(inputs, self.req_to_token)
+            if ok:
+                return
             return _orig_db_con(self, inputs, published)
 
         _db_mod.DenseBlocksBackend.publish_decode = _fast_db_pub
@@ -960,11 +877,10 @@ def install() -> None:
             ratio = int(layer.compress_ratio)
             topk = int(layer.indexer.index_topk)
             bs = int(req.shape[0])
-            enabled = _get_env("FAST_DECODE_INDEXER", "1") == "1"
-            live_max = _LIVE_DECODE_MAX_SEQ[0] if enabled else None
-            if enabled and live_max is None and bs > 0:
+            live_max = _LIVE_DECODE_MAX_SEQ[0]
+            if live_max is None and bs > 0:
                 live_max = int(pos.max().item()) + 1
-            if enabled and live_max is not None and bs > 0 and (live_max // ratio) <= topk:
+            if live_max is not None and bs > 0 and (live_max // ratio) <= topk:
                 if (live_max // ratio) == 0:
                     out_page_indices[:bs].fill_(-1)
                 else:
@@ -973,7 +889,7 @@ def install() -> None:
                     )
                 return
 
-            if enabled and live_max is not None:
+            if live_max is not None:
                 cap_len = max(topk + 1, live_max // ratio)
                 cap_len = min(cap_len, int(orig_pg_meta.max_compressed_seq_len), int(backend.req_to_token.shape[1]) // ratio)
                 pg_meta = _PagedMetaProxy(orig_pg_meta, cap_len)
@@ -1021,8 +937,7 @@ def install() -> None:
         ):
             mode = forward_batch.forward_mode
             if (
-                _get_env("FAST_DECODE_INDEXER", "1") == "1"
-                and (mode.is_decode() or mode.is_target_verify())
+                (mode.is_decode() or mode.is_target_verify())
                 and _is_in_bcg()
             ):
                 from sglang.srt.model_executor.runner_utils.capture_mode import (
@@ -1140,8 +1055,7 @@ def install() -> None:
 
         def _fast_q_norm_rope_triton(q_input, q_output, eps, freqs_cis, positions):
             if (
-                _get_env("FAST_Q_NORM_ROPE", "1") == "1"
-                and q_input.ndim == 3
+                q_input.ndim == 3
                 and q_output.ndim == 3
                 and q_input.dtype == torch.bfloat16
                 and q_output.dtype in (torch.bfloat16, torch.float8_e4m3fn)
@@ -1242,39 +1156,38 @@ def install() -> None:
             moe, logits, input_ids,
             num_token_non_padded=None, expert_location_dispatch_info=None,
         ):
-            if _get_env("FAST_VISION_TOPK", "1") == "1":
-                bound, dinfo = moe.topk.routing_inputs()
-                ntnp = bound if num_token_non_padded is None else num_token_non_padded
-                eld = dinfo if expert_location_dispatch_info is None else expert_location_dispatch_info
-                cfg = moe.topk.topk_config
-                if (
-                    ntnp is None
-                    and eld is None
-                    and cfg.num_shared_topk_slots == 0
-                    and cfg.top_k == 6
-                    and logits.ndim == 2
-                    and 1 <= logits.shape[0] <= 16
-                    and logits.shape[1] == 384
-                    and not _vlr_mod.routing_simulation_enabled()
-                    and (input_ids is None or (input_ids.ndim == 1 and input_ids.shape[0] == logits.shape[0]))
-                ):
-                    T = logits.shape[0]
-                    lc = logits if logits.is_contiguous() else logits.contiguous()
-                    bc = moe.gate.e_score_correction_bias
-                    bc = bc if bc.is_contiguous() else bc.contiguous()
-                    bvl = moe.gate.e_score_correction_bias_vl
-                    bvl = bvl if bvl.is_contiguous() else bvl.contiguous()
-                    has_ids = input_ids is not None
-                    ids_arg = input_ids.contiguous() if has_ids else bc
-                    img_id = int(moe.config.image_token_id) if has_ids else 0
-                    out_w = torch.empty((T, 6), dtype=torch.float32, device=lc.device)
-                    out_i = torch.empty((T, 6), dtype=torch.int32, device=lc.device)
-                    sc = float(cfg.routed_scaling_factor) if cfg.apply_routed_scaling_factor_on_output else 1.0
-                    _fused_vision_topk_kernel[(T,)](
-                        lc, bc, bvl, ids_arg, out_w, out_i, lc.stride(0),
-                        384, 512, 6, bool(cfg.renormalize), sc, has_ids, img_id, num_warps=4,
-                    )
-                    return _vlr_mod.StandardTopKOutput(out_w, out_i, logits)
+            bound, dinfo = moe.topk.routing_inputs()
+            ntnp = bound if num_token_non_padded is None else num_token_non_padded
+            eld = dinfo if expert_location_dispatch_info is None else expert_location_dispatch_info
+            cfg = moe.topk.topk_config
+            if (
+                ntnp is None
+                and eld is None
+                and cfg.num_shared_topk_slots == 0
+                and cfg.top_k == 6
+                and logits.ndim == 2
+                and 1 <= logits.shape[0] <= 16
+                and logits.shape[1] == 384
+                and not _vlr_mod.routing_simulation_enabled()
+                and (input_ids is None or (input_ids.ndim == 1 and input_ids.shape[0] == logits.shape[0]))
+            ):
+                T = logits.shape[0]
+                lc = logits if logits.is_contiguous() else logits.contiguous()
+                bc = moe.gate.e_score_correction_bias
+                bc = bc if bc.is_contiguous() else bc.contiguous()
+                bvl = moe.gate.e_score_correction_bias_vl
+                bvl = bvl if bvl.is_contiguous() else bvl.contiguous()
+                has_ids = input_ids is not None
+                ids_arg = input_ids.contiguous() if has_ids else bc
+                img_id = int(moe.config.image_token_id) if has_ids else 0
+                out_w = torch.empty((T, 6), dtype=torch.float32, device=lc.device)
+                out_i = torch.empty((T, 6), dtype=torch.int32, device=lc.device)
+                sc = float(cfg.routed_scaling_factor) if cfg.apply_routed_scaling_factor_on_output else 1.0
+                _fused_vision_topk_kernel[(T,)](
+                    lc, bc, bvl, ids_arg, out_w, out_i, lc.stride(0),
+                    384, 512, 6, bool(cfg.renormalize), sc, has_ids, img_id, num_warps=4,
+                )
+                return _vlr_mod.StandardTopKOutput(out_w, out_i, logits)
             return _orig_vtopk(
                 moe, logits, input_ids,
                 num_token_non_padded=num_token_non_padded,
@@ -1296,84 +1209,23 @@ def install() -> None:
     except Exception as _e:
         print(f"[musa-opt] FAST_VISION_TOPK install skipped: {type(_e).__name__}: {_e}", flush=True)
 
-    # ------------------------------------------------------------------
-    # 7. Overlap shared_experts GPU GEMMs with blocking CPU xiaotu_moe
-    # ------------------------------------------------------------------
+    # 7. Auto-arm xiaotu_moe CPU engine strictly after target & draft graphs are captured.
     try:
-        from sglang.srt.models import deepseek_v2 as _dv2_mod
-        from sglang.srt.layers.moe import qfnmx_cpu_moe as _moe_mod
-        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
-            is_in_breakable_cuda_graph,
-        )
+        from sglang.srt.managers.scheduler import Scheduler as _Sched
 
-        _orig_dv2_forward_normal = _dv2_mod.DeepseekV2MoE.forward_normal
-        _SPECIAL_SCALE_QMETHODS = (
-            "Mxfp4FlashinferTrtllmMoEMethod",
-            "Mxfp4FlashinferCutlassMoEMethod",
-            "Mxfp4MarlinMoEMethod",
-            "ExpertPackMoEMethod",
-            "KTEPWrapperMethod",
-        )
+        if not getattr(_Sched.init_all_cuda_graphs, "_xts_arm_wrapped", False):
+            _orig_init_graphs = _Sched.init_all_cuda_graphs
 
-        def _overlapped_forward_normal(
-            self,
-            hidden_states: torch.Tensor,
-            gemm_output_zero_allocator=None,
-            input_ids=None,
-            input_ids_global=None,
-            skip_shared_experts: bool = False,
-            use_vision_topk: bool = False,
-            return_moe_output: bool = False,
-            leave_output_sum: bool = False,
-        ):
-            if (
-                _get_env("OVERLAP_SHARED_EXPERTS", "0") == "1"
-                and os.environ.get("QFNMX_CPU_EXPERTS") == "1"
-                and is_in_breakable_cuda_graph()
-                and gemm_output_zero_allocator is None
-                and not skip_shared_experts
-                and not return_moe_output
-                and not leave_output_sum
-                and hidden_states.shape[0] > 0
-                and self.shared_experts is not None
-                and self.num_fused_shared_experts == 0
-                and not getattr(self, "_fuse_shared_experts_inside_sbo", False)
-                and not getattr(self, "_shared_expert_tp1", False)
-                and getattr(self, "tp_size", 1) == 1
-                and not getattr(self, "is_hash", False)
-                and (_dv2_mod._is_musa or _dv2_mod._is_cuda)
-                and not _dv2_mod._is_hip
-                and not _dv2_mod.use_intel_amx_backend(self.shared_experts.gate_up_proj)
-                and getattr(
-                    getattr(self.experts, "quant_method", None), "__class__", object
-                ).__name__
-                not in _SPECIAL_SCALE_QMETHODS
-                and self._maybe_quant_moe_input_once(hidden_states) is None
-            ):
-                router_logits = self.gate(hidden_states, None)
-                if use_vision_topk:
-                    topk_output = _dv2_mod.vision_topk(
-                        self, router_logits, input_ids_global
-                    )
-                else:
-                    topk_output = self.topk(hidden_states, router_logits)
-                return _moe_mod.cpu_moe_forward_with_shared(
-                    self.experts, self, hidden_states, topk_output
-                )
+            def _wrapped_init_all_cuda_graphs(self, *args, **kwargs):
+                res = _orig_init_graphs(self, *args, **kwargs)
+                from sglang.srt.layers.moe.qfnmx_cpu_moe import arm_cpu_engine
 
-            return _orig_dv2_forward_normal(
-                self,
-                hidden_states,
-                gemm_output_zero_allocator=gemm_output_zero_allocator,
-                input_ids=input_ids,
-                input_ids_global=input_ids_global,
-                skip_shared_experts=skip_shared_experts,
-                use_vision_topk=use_vision_topk,
-                return_moe_output=return_moe_output,
-                leave_output_sum=leave_output_sum,
-            )
+                arm_cpu_engine()
+                print("[qfnmx engine] auto-armed after Scheduler.init_all_cuda_graphs", flush=True)
+                return res
 
-        _dv2_mod.DeepseekV2MoE.forward_normal = _overlapped_forward_normal
-        print("[musa-opt] installed OVERLAP_SHARED_EXPERTS decode hook", flush=True)
+            _wrapped_init_all_cuda_graphs._xts_arm_wrapped = True
+            _Sched.init_all_cuda_graphs = _wrapped_init_all_cuda_graphs
+            print("[musa-opt] installed Scheduler.init_all_cuda_graphs auto-arm hook", flush=True)
     except Exception as _e:
-        print(f"[musa-opt] OVERLAP_SHARED_EXPERTS install skipped: {type(_e).__name__}: {_e}", flush=True)
+        print(f"[musa-opt] auto-arm hook skipped: {type(_e).__name__}: {_e}", flush=True)
