@@ -63,7 +63,9 @@ COMMON_DEPLOY_TARGETS = (
 SGLANG_FILE_MAP = {
     "cuda_hybrid_moe.py": "srt/layers/moe/cuda_hybrid_moe.py",
     "dspark_adaptive.py": "srt/speculative/dspark_components/dspark_adaptive.py",
+    "dspark_draft_lmhead.py": "srt/speculative/dspark_components/dspark_draft_lmhead.py",
     "dspark_recall.py": "srt/speculative/dspark_components/dspark_recall.py",
+    "dspark_superblock.py": "srt/speculative/dspark_components/dspark_superblock.py",
     "sm80_mxfp4_bf16.cu": "srt/layers/moe/sm80_mxfp4_bf16.cu",
     "sm80_mxfp4_ops.py": "srt/layers/moe/sm80_mxfp4_ops.py",
     "sm80_qwen4_kernels.cu": "srt/layers/sm80_qwen4_kernels.cu",

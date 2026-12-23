@@ -6,9 +6,14 @@ so overlap scheduling, CUDA-Graph folded epilogue, compact confidence
 truncation, and TP=2 all stay deterministic with zero host-device syncs on
 decode steps.
 
-Non-greedy sampling stays 100% mathematically lossless by setting
-`corrected_logits` on recalled positions to an exact one-hot (`0` at recalled
-token, `-inf` elsewhere) while leaving neural miss rows untouched.
+Non-greedy sampling stays 100% mathematically lossless (`TVD = 0`) via
+exact causal mixture ``stochastic_sam_mix`` (shifting ``z[t_sam]`` first in
+``corrected_logits.dtype``, reading it back, and computing exact ``alpha_eff``
+even in BF16) on neural-backed draft slots ``[0:neural_gamma]``, and exact
+one-hot (``0`` at recalled token, ``-inf`` elsewhere) on superblock extension
+slots ``[neural_gamma:gamma]``. Multimodal ``pad_value`` sentinels
+(``>= 1_000_000`` or ``< 0``) are sanitized to ``-1`` before hashing,
+``recent_ctx`` updates, or continuation slicing.
 """
 from __future__ import annotations
 
@@ -20,7 +25,17 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+    tl = None
+
 logger = logging.getLogger(__name__)
+
+# SGLang shifts multimodal image pad_values to >= MM_PAD_SHIFT_VALUE (62-bit).
+MM_PAD_SHIFT_VALUE = 1_000_000
 
 # Odd/coprime 64-bit mixing constants (bit-identical in PyTorch CPU & CUDA int64).
 _C1 = 0x9E3779B97F4A7C15 - (1 << 64)
@@ -37,6 +52,247 @@ _RECALL_BANNER_LOGGED = False
 def is_dspark_recall_enabled() -> bool:
     raw = os.environ.get("XTS_DSPARK_RECALL", "1").strip().lower()
     return raw not in ("0", "off", "false", "no", "none", "")
+
+
+def get_recall_stochastic_alpha() -> float:
+    raw = os.environ.get("XTS_DSPARK_RECALL_STOCHASTIC_ALPHA", "0.75").strip()
+    try:
+        return max(0.0, min(1.0, float(raw)))
+    except ValueError:
+        return 0.75
+
+
+def _resolve_max_token_id(max_token_id: Optional[int] = None) -> int:
+    if max_token_id is not None and int(max_token_id) > 0:
+        return min(int(max_token_id), MM_PAD_SHIFT_VALUE)
+    raw = os.environ.get("XTS_DSPARK_RECALL_MAX_TOKEN_ID", "").strip()
+    if raw:
+        try:
+            v = int(raw)
+            if v > 0:
+                return min(v, MM_PAD_SHIFT_VALUE)
+        except ValueError:
+            pass
+    return MM_PAD_SHIFT_VALUE
+
+
+def _sanitize_seq_to_i64(seq, max_token_id: int, device: torch.device) -> torch.Tensor:
+    """Convert raw token sequence to int64 tensor, mapping <0 or >=max_token_id to -1."""
+    if isinstance(seq, torch.Tensor):
+        t = seq.to(dtype=torch.int64, device=device).reshape(-1)
+    else:
+        t = torch.tensor(list(seq), dtype=torch.int64, device=device)
+    if t.numel() == 0:
+        return t
+    bad = (t < 0) | (t >= int(max_token_id))
+    if bool(bad.any()):
+        t = t.masked_fill(bad, -1)
+    return t
+
+
+def _onehot_masked_inplace(
+    logits: torch.Tensor,
+    override_mask: torch.Tensor,
+    tokens: torch.Tensor,
+) -> None:
+    """Set overridden rows in logits [bs, g, V] to exact one-hot (0 at token, -inf elsewhere)."""
+    if logits.numel() == 0 or override_mask.numel() == 0:
+        return
+    vocab = int(logits.shape[-1])
+    tok_idx = tokens.clamp(0, vocab - 1).to(torch.int64).unsqueeze(-1)
+    ov_3d = override_mask.to(torch.bool).unsqueeze(-1)
+    orig_vals = logits.gather(-1, tok_idx)
+    logits.masked_fill_(ov_3d, float("-inf"))
+    new_vals = torch.where(ov_3d, torch.zeros_like(orig_vals), orig_vals)
+    logits.scatter_(-1, tok_idx, new_vals)
+
+
+if triton is not None:
+    @triton.jit
+    def _stochastic_sam_mix_kernel(
+        LOGITS,
+        OVERWRITE,
+        SAM_TOKENS,
+        NEURAL_TOKENS,
+        OUT_TOKENS,
+        TEMPS,
+        GREEDY_MASK,
+        COINS,
+        stride_b,
+        stride_g,
+        ow_stride_b,
+        sam_stride_b,
+        neural_stride_b,
+        out_stride_b,
+        coin_stride_b,
+        V,
+        ALPHA,
+        BLOCK_V: tl.constexpr,
+    ):
+        """Exact TVD=0 causal mixture q_mix = (1 - alpha_eff) * softmax(z / T) + alpha_eff * e_{t_sam}."""
+        b = tl.program_id(0)
+        j = tl.program_id(1)
+        if tl.load(OVERWRITE + b * ow_stride_b + j) == 0:
+            return
+        is_greedy = tl.load(GREEDY_MASK + b)
+        T = tl.load(TEMPS + b).to(tl.float32)
+        sam_tok = tl.load(SAM_TOKENS + b * sam_stride_b + j).to(tl.int64)
+        sam_tok = tl.maximum(0, tl.minimum(sam_tok, V - 1))
+        if is_greedy != 0 or T <= 1e-6:
+            tl.store(OUT_TOKENS + b * out_stride_b + j, sam_tok.to(OUT_TOKENS.dtype.element_ty))
+            return
+
+        inv_T = 1.0 / T
+        row = LOGITS + b.to(tl.int64) * stride_b + j.to(tl.int64) * stride_g
+        m_max = tl.full((), -1e30, tl.float32)
+        for v in range(0, V, BLOCK_V):
+            offs = v + tl.arange(0, BLOCK_V)
+            mask = offs < V
+            zv = tl.load(row + offs, mask=mask, other=-1e30).to(tl.float32) * inv_T
+            zv = tl.where(mask & (zv > -1e30), zv, -1e30)
+            m_max = tl.maximum(m_max, tl.max(zv, axis=0))
+        s_exp = tl.full((), 0.0, tl.float32)
+        for v in range(0, V, BLOCK_V):
+            offs = v + tl.arange(0, BLOCK_V)
+            mask = offs < V
+            zv = tl.load(row + offs, mask=mask, other=-1e30).to(tl.float32) * inv_T
+            valid = mask & (zv > -1e29)
+            s_exp = s_exp + tl.sum(tl.where(valid, tl.exp(zv - m_max), 0.0), axis=0)
+        lse = m_max + tl.log(tl.maximum(s_exp, 1e-38))
+        z_t_raw = tl.load(row + sam_tok).to(tl.float32)
+        z_t = z_t_raw * inv_T
+        q_t = tl.where(z_t > -1e29, tl.exp(z_t - lse), 0.0)
+        odds = ALPHA / (1.0 - ALPHA)
+        new_z_t = T * (lse + tl.log(q_t + odds))
+        z_stored_typed = new_z_t.to(LOGITS.dtype.element_ty)
+        z_stored = z_stored_typed.to(tl.float32)
+        if z_stored < z_t_raw:
+            z_stored_typed = z_t_raw.to(LOGITS.dtype.element_ty)
+            z_stored = z_stored_typed.to(tl.float32)
+        tl.store(row + sam_tok, z_stored_typed)
+
+        delta = tl.maximum(0.0, tl.exp(z_stored * inv_T - lse) - q_t)
+        alpha_eff = delta / (1.0 + delta)
+        u = tl.load(COINS + b * coin_stride_b + j).to(tl.float32)
+        chosen = tl.where(u < alpha_eff, sam_tok, tl.load(NEURAL_TOKENS + b * neural_stride_b + j).to(tl.int64))
+        tl.store(OUT_TOKENS + b * out_stride_b + j, chosen.to(OUT_TOKENS.dtype.element_ty))
+
+
+def stochastic_sam_mix(
+    logits: Optional[torch.Tensor],
+    overwrite: torch.Tensor,
+    sam_tokens: torch.Tensor,
+    neural_tokens: torch.Tensor,
+    out_tokens: torch.Tensor,
+    temperatures: Optional[torch.Tensor],
+    greedy_mask: Optional[torch.Tensor],
+    *,
+    alpha: float = 0.75,
+    coins: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Apply exact TVD=0 causal mixture q_mix = (1-alpha_eff)*q_neural + alpha_eff*e_{t_sam}.
+
+    Modifies `logits[b, j, sam_tok]` in-place (preserving finite logits on all other
+    vocab entries), writes selected tokens into `out_tokens`, and returns the exact
+    per-position `alpha_eff` tensor on the PyTorch path (or None on the Triton fast path).
+    """
+    if logits is None or logits.dim() != 3 or temperatures is None or greedy_mask is None:
+        return None
+    bs, g = int(sam_tokens.shape[0]), int(sam_tokens.shape[1])
+    if bs <= 0 or g <= 0 or int(logits.shape[0]) < bs or int(logits.shape[1]) < g:
+        return None
+    a = float(alpha)
+    if a >= 0.999:
+        ov_b = overwrite[:, :g].to(torch.bool)
+        out_tokens[:, :g].copy_(torch.where(ov_b, sam_tokens[:, :g], neural_tokens[:, :g]))
+        _onehot_masked_inplace(logits[:, :g, :], ov_b, out_tokens[:, :g])
+        return ov_b.to(torch.float32)
+    if a <= 1e-6:
+        out_tokens[:, :g].copy_(neural_tokens[:, :g])
+        return torch.zeros((bs, g), dtype=torch.float32, device=logits.device)
+
+    V = int(logits.shape[2])
+    if coins is None:
+        coins_t = torch.rand((bs, g), dtype=torch.float32, device=logits.device)
+    else:
+        coins_t = coins[:bs, :g].to(dtype=torch.float32, device=logits.device).contiguous()
+
+    if triton is not None and logits.is_cuda and logits.stride(2) == 1:
+        ow_u8 = overwrite[:bs, :g].to(torch.uint8)
+        temps_f = temperatures[:bs].float().contiguous()
+        gmask_i32 = greedy_mask[:bs].to(torch.int32).contiguous()
+        _stochastic_sam_mix_kernel[(bs, g)](
+            logits,
+            ow_u8,
+            sam_tokens,
+            neural_tokens,
+            out_tokens,
+            temps_f,
+            gmask_i32,
+            coins_t,
+            logits.stride(0),
+            logits.stride(1),
+            ow_u8.stride(0),
+            sam_tokens.stride(0),
+            neural_tokens.stride(0),
+            out_tokens.stride(0),
+            coins_t.stride(0),
+            V,
+            a,
+            BLOCK_V=4096,
+        )
+        return None
+
+    # Exact PyTorch reference (CPU or CUDA fallback without Triton).
+    alpha_eff_out = torch.zeros((bs, g), dtype=torch.float32, device=logits.device)
+    odds = a / (1.0 - a)
+    ov_bool = overwrite[:bs, :g].to(torch.bool)
+    temps_cpu = temperatures[:bs].float().reshape(-1)
+    gmask_cpu = greedy_mask[:bs].bool().reshape(-1)
+    for b in range(bs):
+        T = float(temps_cpu[b].item())
+        is_g = bool(gmask_cpu[b].item())
+        for j in range(g):
+            if not bool(ov_bool[b, j].item()):
+                out_tokens[b, j] = neural_tokens[b, j]
+                continue
+            sam_tok = int(sam_tokens[b, j].item())
+            sam_tok = max(0, min(sam_tok, V - 1))
+            if is_g or T <= 1e-6:
+                out_tokens[b, j] = sam_tok
+                alpha_eff_out[b, j] = 1.0
+                continue
+            inv_T = 1.0 / T
+            row = logits[b, j]
+            zv = row.float() * inv_T
+            valid = zv > -1e29
+            if bool(valid.any()):
+                m_max = zv.masked_fill(~valid, -1e30).max()
+                s_exp = torch.where(valid, torch.exp(zv - m_max), torch.zeros_like(zv)).sum()
+                lse = m_max + torch.log(s_exp.clamp_min(1e-38))
+            else:
+                lse = torch.tensor(0.0, dtype=torch.float32, device=logits.device)
+            z_t_raw = row[sam_tok].float()
+            z_t = z_t_raw * inv_T
+            q_t = torch.exp(z_t - lse) if float(z_t.item()) > -1e29 else torch.tensor(
+                0.0, dtype=torch.float32, device=logits.device
+            )
+            new_z_t = T * (lse + torch.log(q_t + odds))
+            z_stored_typed = new_z_t.to(logits.dtype)
+            z_stored = z_stored_typed.float()
+            if float(z_stored.item()) < float(z_t_raw.item()):
+                z_stored_typed = z_t_raw.to(logits.dtype)
+                z_stored = z_stored_typed.float()
+            row[sam_tok] = z_stored_typed
+
+            delta = (torch.exp(z_stored * inv_T - lse) - q_t).clamp_min(0.0)
+            a_eff = delta / (1.0 + delta)
+            alpha_eff_out[b, j] = a_eff
+            if float(coins_t[b, j].item()) < float(a_eff.item()):
+                out_tokens[b, j] = sam_tok
+            else:
+                out_tokens[b, j] = neural_tokens[b, j]
+    return alpha_eff_out
 
 
 def _hash4(t0: torch.Tensor, t1: torch.Tensor, t2: torch.Tensor, t3: torch.Tensor) -> torch.Tensor:
@@ -72,11 +328,14 @@ class DsparkContextRecall:
         table_cap: Optional[int] = None,
         min_ngram: Optional[int] = None,
         max_index_tokens: Optional[int] = None,
+        max_token_id: Optional[int] = None,
         tp_rank: int = 0,
     ) -> None:
         global _RECALL_BANNER_LOGGED
         self.gamma = max(1, int(gamma))
         self.device = torch.device(device)
+        self.max_token_id = _resolve_max_token_id(max_token_id)
+        self.last_override_mask: Optional[torch.Tensor] = None
         self.max_slots = max(
             4,
             int(max_slots if max_slots is not None else os.environ.get("XTS_DSPARK_RECALL_SLOTS", "32")),
@@ -203,7 +462,7 @@ class DsparkContextRecall:
         if M < 4:
             return
 
-        tok_gpu = torch.tensor(chunk, dtype=torch.int64, device=self.device)
+        tok_gpu = _sanitize_seq_to_i64(chunk, self.max_token_id, self.device)
         padded = torch.cat(
             [tok_gpu, torch.full((self.gamma,), -1, dtype=torch.int64, device=self.device)],
             dim=0,
@@ -217,25 +476,44 @@ class DsparkContextRecall:
 
         if M >= 5:
             idx4 = torch.arange(0, M - 4, dtype=torch.int64, device=self.device)
-            k4 = _hash4(padded[idx4], padded[idx4 + 1], padded[idx4 + 2], padded[idx4 + 3])
-            v4 = padded[idx4[:, None] + 3 + offs[None, :]].to(torch.int32)
-            l4 = (M - (idx4 + 4)).clamp(min=1, max=self.gamma).to(torch.uint8)
-            p4 = ((state.next_pos + idx4 + 4) * 2 + 1).to(torch.int64)
-            all_keys.append(k4)
-            all_vals.append(v4)
-            all_lens.append(l4)
-            all_pos.append(p4)
+            t0 = padded[idx4]
+            t1 = padded[idx4 + 1]
+            t2 = padded[idx4 + 2]
+            t3 = padded[idx4 + 3]
+            v4_raw = padded[idx4[:, None] + 3 + offs[None, :]]
+            valid4 = (t0 >= 0) & (t1 >= 0) & (t2 >= 0) & (t3 >= 0) & (v4_raw[:, 0] >= 0)
+            if bool(valid4.any()):
+                idx4 = idx4[valid4]
+                k4 = _hash4(t0[valid4], t1[valid4], t2[valid4], t3[valid4])
+                v4_ok = v4_raw[valid4]
+                run4 = (v4_ok >= 0).to(torch.int64).cumprod(dim=1)
+                v4 = torch.where(run4.bool(), v4_ok, torch.full_like(v4_ok, -1)).to(torch.int32)
+                l4 = run4.sum(dim=1).clamp(min=1, max=self.gamma).to(torch.uint8)
+                p4 = ((state.next_pos + idx4 + 4) * 2 + 1).to(torch.int64)
+                all_keys.append(k4)
+                all_vals.append(v4)
+                all_lens.append(l4)
+                all_pos.append(p4)
 
         if self.min_ngram <= 3 and M >= 4:
             idx3 = torch.arange(0, M - 3, dtype=torch.int64, device=self.device)
-            k3 = _hash3(padded[idx3], padded[idx3 + 1], padded[idx3 + 2])
-            v3 = padded[idx3[:, None] + 2 + offs[None, :]].to(torch.int32)
-            l3 = (M - (idx3 + 3)).clamp(min=1, max=self.gamma).to(torch.uint8)
-            p3 = ((state.next_pos + idx3 + 3) * 2).to(torch.int64)
-            all_keys.append(k3)
-            all_vals.append(v3)
-            all_lens.append(l3)
-            all_pos.append(p3)
+            t1 = padded[idx3]
+            t2 = padded[idx3 + 1]
+            t3 = padded[idx3 + 2]
+            v3_raw = padded[idx3[:, None] + 2 + offs[None, :]]
+            valid3 = (t1 >= 0) & (t2 >= 0) & (t3 >= 0) & (v3_raw[:, 0] >= 0)
+            if bool(valid3.any()):
+                idx3 = idx3[valid3]
+                k3 = _hash3(t1[valid3], t2[valid3], t3[valid3])
+                v3_ok = v3_raw[valid3]
+                run3 = (v3_ok >= 0).to(torch.int64).cumprod(dim=1)
+                v3 = torch.where(run3.bool(), v3_ok, torch.full_like(v3_ok, -1)).to(torch.int32)
+                l3 = run3.sum(dim=1).clamp(min=1, max=self.gamma).to(torch.uint8)
+                p3 = ((state.next_pos + idx3 + 3) * 2).to(torch.int64)
+                all_keys.append(k3)
+                all_vals.append(v3)
+                all_lens.append(l3)
+                all_pos.append(p3)
 
         if all_keys:
             self._scatter_insert_ngrams(
@@ -271,8 +549,8 @@ class DsparkContextRecall:
                 tail7 = ctx_seq[-7:]
                 if tail7:
                     m = len(tail7)
-                    self.recent_ctx[slot, 7 - m : 7] = torch.tensor(
-                        tail7, dtype=torch.int64, device=self.device
+                    self.recent_ctx[slot, 7 - m : 7] = _sanitize_seq_to_i64(
+                        tail7, self.max_token_id, self.device
                     )
 
                 state = _RecallSlotState(
@@ -332,9 +610,20 @@ class DsparkContextRecall:
         corrected_logits: Optional[torch.Tensor] = None,
         verify_epilogue=None,
         bypass_draft: bool = False,
+        neural_gamma: Optional[int] = None,
+        greedy_mask: Optional[torch.Tensor] = None,
+        temperatures: Optional[torch.Tensor] = None,
+        stochastic_alpha: Optional[float] = None,
+        coins: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         """Override matching draft suffix tokens on GPU; returns updated confidence tensor."""
-        if not is_dspark_recall_enabled() or batch is None or not getattr(batch, "reqs", None):
+        self.last_override_mask = None
+        if (
+            not is_dspark_recall_enabled()
+            or batch is None
+            or not getattr(batch, "reqs", None)
+            or getattr(batch, "has_grammar", False)
+        ):
             return confidence
         bs = int(draft_tokens.shape[0])
         gamma = int(draft_tokens.shape[1])
@@ -352,6 +641,11 @@ class DsparkContextRecall:
         self._last_slots_t = slots_t
 
         anchor = draft_block_ids[:bs, 0].to(torch.int64)
+        anchor = torch.where(
+            (anchor >= 0) & (anchor < self.max_token_id),
+            anchor,
+            torch.full_like(anchor, -1),
+        )
         self.recent_ctx[slots_t, 7] = anchor
         if bypass_draft:
             return confidence
@@ -373,11 +667,68 @@ class DsparkContextRecall:
             hit_vals = val4
 
         pos = self.gamma_arange.unsqueeze(0)
-        override_mask = (pos < hit_len.unsqueeze(1)) & (hit_vals >= 0)
-        row_has_hit = hit_len > 0
+        valid_vals = (hit_vals >= 0) & (hit_vals < self.max_token_id)
+        override_mask = (pos < hit_len.unsqueeze(1)) & valid_vals
+        # Truncate continuation mask at first invalid/sentinel position if any slipped in.
+        override_mask = override_mask.to(torch.int64).cumprod(dim=1).bool()
+        eff_hit_len = override_mask.to(torch.int64).sum(dim=1)
+        row_has_hit = eff_hit_len > 0
+        self.last_override_mask = override_mask
 
-        new_drafts = torch.where(override_mask, hit_vals.to(draft_tokens.dtype), draft_tokens)
-        draft_tokens.copy_(new_drafts)
+        ng = gamma if neural_gamma is None else max(0, min(gamma, int(neural_gamma)))
+        alpha = get_recall_stochastic_alpha() if stochastic_alpha is None else max(0.0, min(1.0, float(stochastic_alpha)))
+        use_stochastic = (
+            corrected_logits is not None
+            and corrected_logits.ndim == 3
+            and int(corrected_logits.shape[0]) == bs
+            and int(corrected_logits.shape[1]) == gamma
+            and greedy_mask is not None
+            and temperatures is not None
+            and 0.0 < alpha < 0.999
+            and ng > 0
+        )
+
+        if use_stochastic:
+            neural_prefix = draft_tokens[:, :ng].clone()
+            sam_prefix = torch.where(
+                override_mask[:, :ng],
+                hit_vals[:, :ng].to(draft_tokens.dtype),
+                neural_prefix,
+            )
+            stochastic_sam_mix(
+                corrected_logits[:, :ng, :],
+                override_mask[:, :ng],
+                sam_prefix,
+                neural_prefix,
+                draft_tokens[:, :ng],
+                temperatures,
+                greedy_mask,
+                alpha=alpha,
+                coins=coins,
+            )
+            if ng < gamma:
+                ext_ov = override_mask[:, ng:]
+                ext_tok = torch.where(
+                    ext_ov,
+                    hit_vals[:, ng:].to(draft_tokens.dtype),
+                    draft_tokens[:, ng:],
+                )
+                draft_tokens[:, ng:].copy_(ext_tok)
+                _onehot_masked_inplace(corrected_logits[:, ng:, :], ext_ov, hit_vals[:, ng:])
+            # Update confidence on the finalized tokens: extension recall hits get 1.0,
+            # mixed prefix slots where draft_tokens changed to a recalled token get 1.0.
+            final_recalled = override_mask & (draft_tokens == hit_vals.to(draft_tokens.dtype))
+        else:
+            new_drafts = torch.where(override_mask, hit_vals.to(draft_tokens.dtype), draft_tokens)
+            draft_tokens.copy_(new_drafts)
+            if (
+                corrected_logits is not None
+                and corrected_logits.ndim == 3
+                and int(corrected_logits.shape[0]) == bs
+                and int(corrected_logits.shape[1]) == gamma
+            ):
+                _onehot_masked_inplace(corrected_logits, override_mask, hit_vals)
+            final_recalled = override_mask
 
         if verify_epilogue is not None and getattr(verify_epilogue, "draft_tokens_buf", None) is not None:
             epi_view = verify_epilogue.draft_tokens_buf[: bs * gamma].view(bs, gamma)
@@ -386,26 +737,24 @@ class DsparkContextRecall:
 
         out_conf = confidence
         if confidence is not None and confidence.ndim == 2 and tuple(confidence.shape) == (bs, gamma):
-            tail_mask = row_has_hit.unsqueeze(1) & (~override_mask)
-            out_conf = torch.where(
-                override_mask,
-                torch.ones_like(confidence),
-                torch.where(tail_mask, torch.zeros_like(confidence), confidence),
-            )
-
-        if (
-            corrected_logits is not None
-            and corrected_logits.ndim == 3
-            and int(corrected_logits.shape[0]) == bs
-            and int(corrected_logits.shape[1]) == gamma
-        ):
-            vocab = int(corrected_logits.shape[2])
-            tok_idx = hit_vals.clamp(0, vocab - 1).unsqueeze(-1)
-            ov_3d = override_mask.unsqueeze(-1)
-            orig_vals = corrected_logits.gather(-1, tok_idx)
-            corrected_logits.masked_fill_(ov_3d, float("-inf"))
-            new_vals = torch.where(ov_3d, torch.zeros_like(orig_vals), orig_vals)
-            corrected_logits.scatter_(-1, tok_idx, new_vals)
+            if use_stochastic:
+                # Only mark tokens actually emitted from SAM on extension/recalled slots;
+                # keep neural prefix confidence where the stochastic coin kept neural_dt.
+                ext_tail_mask = torch.zeros_like(override_mask)
+                if ng < gamma:
+                    ext_tail_mask[:, ng:] = row_has_hit.unsqueeze(1) & (~override_mask[:, ng:])
+                out_conf = torch.where(
+                    final_recalled & (torch.arange(gamma, device=self.device).unsqueeze(0) >= ng),
+                    torch.ones_like(confidence),
+                    torch.where(ext_tail_mask, torch.zeros_like(confidence), confidence),
+                )
+            else:
+                tail_mask = row_has_hit.unsqueeze(1) & (~override_mask)
+                out_conf = torch.where(
+                    override_mask,
+                    torch.ones_like(confidence),
+                    torch.where(tail_mask, torch.zeros_like(confidence), confidence),
+                )
 
         self._stat_steps += 1
         self._stat_rows += bs

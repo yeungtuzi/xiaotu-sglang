@@ -2361,6 +2361,366 @@ PATCHES: list[PatchEntry] = [
             "        return loaded_params\n"
         ),
     ),
+    # ------------------------------------------------------------------
+    # Phase 4 (xtier v0.2.2 - v0.2.5): Strictly lossless (TVD=0) DS4.1
+    # speedups — incremental idempotent patches matching SGLang 98fce73d
+    # and Phase 1-3 patched trees.
+    # ------------------------------------------------------------------
+    # Patch 31: Attach private SM80 W4A16 NVFP4 (4/6-MSE) draft LM head
+    # without modifying target lm_head.weight (strict TVD=0).
+    PatchEntry(
+        name="dspark_draft_lmhead_attach",
+        rel_path="srt/models/deepseek_v4_dspark.py",
+        marker="XTS_DSPARK_DRAFT_LMHEAD_FP4_ATTACH",
+        old=(
+            "        if not self.uses_own_vocab_modules:\n"
+            "            self.embed_tokens = embed_tokens\n"
+            "            self.lm_head = lm_head\n"
+            "        self.markov_head.configure_tp_shard(lm_head=self.lm_head)\n"
+        ),
+        new=(
+            "        if not self.uses_own_vocab_modules:\n"
+            "            self.embed_tokens = embed_tokens\n"
+            "            self.lm_head = lm_head\n"
+            "        self.markov_head.configure_tp_shard(lm_head=self.lm_head)\n"
+            "        from sglang.srt.speculative.dspark_components.dspark_draft_lmhead import (  # XTS_DSPARK_DRAFT_LMHEAD_FP4_ATTACH\n"
+            "            attach_sm80_nvfp4_draft_lm_head,\n"
+            "        )\n"
+            "        attach_sm80_nvfp4_draft_lm_head(self.lm_head)\n"
+        ),
+    ),
+    # Patch 32: Route DSpark draft projection through private NVFP4 head if attached.
+    PatchEntry(
+        name="dspark_draft_lmhead_project",
+        rel_path="srt/models/dspark.py",
+        marker="XTS_DSPARK_DRAFT_LMHEAD_FP4_PROJECT",
+        old=(
+            "def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:\n"
+            '    """Project draft hidden states through the target head; a quantized head\n'
+            '    stores `weight` packed, so it needs its own kernel instead of a matmul."""\n'
+            "    quant_method = lm_head.quant_method\n"
+        ),
+        new=(
+            "def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:\n"
+            '    """Project draft hidden states through the target head; a quantized head\n'
+            '    stores `weight` packed, so it needs its own kernel instead of a matmul."""\n'
+            "    from sglang.srt.speculative.dspark_components.dspark_draft_lmhead import (  # XTS_DSPARK_DRAFT_LMHEAD_FP4_PROJECT\n"
+            "        project_draft_lm_head,\n"
+            "    )\n"
+            "    _xts_out = project_draft_lm_head(hidden, lm_head)\n"
+            "    if _xts_out is not None:\n"
+            "        return _xts_out\n"
+            "    quant_method = lm_head.quant_method\n"
+        ),
+    ),
+    # Patch 33: Pin DeepseekV4ForCausalLMDSpark draft gamma to native dspark_block_size when decoupled.
+    PatchEntry(
+        name="dspark_superblock_model_init",
+        rel_path="srt/models/deepseek_v4_dspark.py",
+        marker="XTS_DSPARK_SUPERBLOCK_MODEL_INIT",
+        old=(
+            "        self.sample_from_anchor = get_dspark_sample_from_anchor(config)\n"
+            "        self.block_size = self.gamma\n"
+        ),
+        new=(
+            "        self.sample_from_anchor = get_dspark_sample_from_anchor(config)\n"
+            "        self.block_size = self.gamma\n"
+            "        from sglang.srt.speculative.dspark_components.dspark_superblock import (  # XTS_DSPARK_SUPERBLOCK_MODEL_INIT\n"
+            "            maybe_resolve_draft_model_gamma,\n"
+            "        )\n"
+            "        maybe_resolve_draft_model_gamma(self)\n"
+        ),
+    ),
+    # Patch 34: Pin draft ModelRunner decode_num_tokens_per_req to native draft_gamma when decoupled.
+    PatchEntry(
+        name="dspark_superblock_runner_decode_tokens",
+        rel_path="srt/model_executor/model_runner.py",
+        marker="XTS_DSPARK_SUPERBLOCK_RUNNER_TOKENS",
+        old=(
+            "                if not get_dspark_sample_from_anchor(self.model_config.hf_config):\n"
+            "                    if num_draft_tokens is None:\n"
+            "                        num_draft_tokens = get_spec().speculative_num_draft_tokens\n"
+            "                    return int(num_draft_tokens)\n"
+        ),
+        new=(
+            "                _xts_sample_anchor = get_dspark_sample_from_anchor(self.model_config.hf_config)\n"
+            "                from sglang.srt.speculative.dspark_components.dspark_superblock import (  # XTS_DSPARK_SUPERBLOCK_RUNNER_TOKENS\n"
+            "                    resolve_draft_decode_num_tokens_per_req,\n"
+            "                )\n"
+            "                _xts_dg_tokens = resolve_draft_decode_num_tokens_per_req(\n"
+            "                    self.model_config.hf_config,\n"
+            "                    num_draft_tokens,\n"
+            "                    _xts_sample_anchor,\n"
+            "                )\n"
+            "                if _xts_dg_tokens is not None:\n"
+            "                    return _xts_dg_tokens\n"
+            "                if not _xts_sample_anchor:\n"
+            "                    if num_draft_tokens is None:\n"
+            "                        num_draft_tokens = get_spec().speculative_num_draft_tokens\n"
+            "                    return int(num_draft_tokens)\n"
+        ),
+    ),
+    # Patch 35: Decouple DSparkWorkerV2 proposer to native draft_gamma when verify_stride > block_size.
+    PatchEntry(
+        name="dspark_superblock_worker_init",
+        rel_path="srt/speculative/dspark_components/dspark_worker_v2.py",
+        marker="XTS_DSPARK_SUPERBLOCK_WORKER_INIT",
+        old=(
+            "            tp_sync=self._tp_sync,\n"
+            "            dp_moe_sync=self._draft_is_moe and get_parallel().enable_dp_attention,\n"
+            "        )\n"
+            "        self._verify_epilogue = None\n"
+        ),
+        new=(
+            "            tp_sync=self._tp_sync,\n"
+            "            dp_moe_sync=self._draft_is_moe and get_parallel().enable_dp_attention,\n"
+            "        )\n"
+            "        from sglang.srt.speculative.dspark_components.dspark_superblock import (  # XTS_DSPARK_SUPERBLOCK_WORKER_INIT\n"
+            "            maybe_decouple_dspark_worker,\n"
+            "        )\n"
+            "        maybe_decouple_dspark_worker(self)\n"
+            "        self._verify_epilogue = None\n"
+        ),
+    ),
+    # Patch 36: Build DsparkDraftSampler at native draft_gamma with private output buffer when decoupled.
+    PatchEntry(
+        name="dspark_superblock_draft_sampler",
+        rel_path="srt/speculative/dspark_components/dspark_worker_v2.py",
+        marker="XTS_DSPARK_SUPERBLOCK_DRAFT_SAMPLER",
+        old=(
+            "    def _maybe_build_draft_sampler(self, *, available_memory_gb: float):\n"
+            "        return maybe_build_draft_sampler(\n"
+            "            draft_model=self.draft_model,\n"
+            "            gamma=self.gamma,\n"
+            "            max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),\n"
+            "            device=self.device,\n"
+            "            tp_rank=self.model_runner.tp_rank,\n"
+            "            tp_sync=self._tp_sync,\n"
+            "            available_memory_gb=available_memory_gb,\n"
+            "            confidence_fn=(\n"
+            "                self._verify_planner.compute_confidence_tensor\n"
+            "                if self._verify_planner.carries_confidence\n"
+            "                else None\n"
+            "            ),\n"
+            "            out=(\n"
+            "                self._verify_epilogue.draft_tokens_buf\n"
+            "                if self._verify_epilogue is not None\n"
+            "                else None\n"
+            "            ),\n"
+            "        )\n"
+        ),
+        new=(
+            "    def _maybe_build_draft_sampler(self, *, available_memory_gb: float):\n"
+            "        _xts_dg = getattr(self, \"_xts_draft_gamma\", None)  # XTS_DSPARK_SUPERBLOCK_DRAFT_SAMPLER\n"
+            "        _xts_eff_gamma = int(_xts_dg) if _xts_dg is not None else self.gamma\n"
+            "        _xts_out = (\n"
+            "            None\n"
+            "            if _xts_dg is not None\n"
+            "            else (\n"
+            "                self._verify_epilogue.draft_tokens_buf\n"
+            "                if self._verify_epilogue is not None\n"
+            "                else None\n"
+            "            )\n"
+            "        )\n"
+            "        return maybe_build_draft_sampler(\n"
+            "            draft_model=self.draft_model,\n"
+            "            gamma=_xts_eff_gamma,\n"
+            "            max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),\n"
+            "            device=self.device,\n"
+            "            tp_rank=self.model_runner.tp_rank,\n"
+            "            tp_sync=self._tp_sync,\n"
+            "            available_memory_gb=available_memory_gb,\n"
+            "            confidence_fn=(\n"
+            "                self._verify_planner.compute_confidence_tensor\n"
+            "                if self._verify_planner.carries_confidence\n"
+            "                else None\n"
+            "            ),\n"
+            "            out=_xts_out,\n"
+            "        )\n"
+        ),
+    ),
+    # Patch 37: Upgrade Phase 2 Context Recall hook site to widen superblock proposals,
+    # sync TP=2 tier hints, sanitize multimodal vocab bounds, and run TVD=0 stochastic_sam_mix.
+    PatchEntry(
+        name="dspark_worker_v2_phase4_superblock_and_stochastic_recall",
+        rel_path="srt/speculative/dspark_components/dspark_worker_v2.py",
+        marker="XTS_DSPARK_PHASE4_SUPERBLOCK_RECALL",
+        old=(
+            "        from sglang.srt.speculative.dspark_components.dspark_recall import (  # XTS_DSPARK_CONTEXT_RECALL\n"
+            "            DsparkContextRecall as _XtsDsparkRecall,\n"
+            "            is_dspark_recall_enabled as _xts_recall_enabled,\n"
+            "        )\n"
+            "        if _xts_recall_enabled():\n"
+            "            if getattr(self, \"_xts_recall\", None) is None:\n"
+            "                self._xts_recall = _XtsDsparkRecall(\n"
+            "                    gamma=self.gamma,\n"
+            "                    device=draft_tokens.device,\n"
+            "                    tp_rank=self.model_runner.tp_rank,\n"
+            "                )\n"
+            "            confidence = self._xts_recall.apply_proposal_override(\n"
+            "                batch=batch,\n"
+            "                draft_block_ids=draft_block_ids,\n"
+            "                draft_tokens=draft_tokens,\n"
+            "                confidence=confidence,\n"
+            "                corrected_logits=draft_block.corrected_logits,\n"
+            "                verify_epilogue=self._verify_executor.verify_epilogue,\n"
+            "                bypass_draft=bool(locals().get(\"adaptive_dec\") is not None and adaptive_dec.bypass_draft),\n"
+            "            )\n"
+        ),
+        new=(
+            "        from sglang.srt.speculative.dspark_components.dspark_superblock import (  # XTS_DSPARK_PHASE4_SUPERBLOCK_RECALL XTS_DSPARK_CONTEXT_RECALL\n"
+            "            record_gpu_superblock_hit_async as _xts_rec_sb_hit,\n"
+            "            update_superblock_tier_hint as _xts_upd_sb_tier,\n"
+            "            widen_proposal as _xts_widen_prop,\n"
+            "        )\n"
+            "        proposal, confidence, _xts_neural_gamma = _xts_widen_prop(\n"
+            "            self, proposal, confidence, bs\n"
+            "        )\n"
+            "        draft_block_ids = proposal.draft_block_ids\n"
+            "        draft_block = proposal.draft_block\n"
+            "        draft_tokens = draft_block.draft_tokens\n"
+            "        _xts_upd_sb_tier(\n"
+            "            self,\n"
+            "            bs,\n"
+            "            tp_group=self.model_runner.tp_group,\n"
+            "            tp_rank=self.model_runner.tp_rank,\n"
+            "        )\n"
+            "        from sglang.srt.speculative.dspark_components.dspark_recall import (\n"
+            "            DsparkContextRecall as _XtsDsparkRecall,\n"
+            "            is_dspark_recall_enabled as _xts_recall_enabled,\n"
+            "        )\n"
+            "        if _xts_recall_enabled():\n"
+            "            if getattr(self, \"_xts_recall\", None) is None:\n"
+            "                self._xts_recall = _XtsDsparkRecall(\n"
+            "                    gamma=self.gamma,\n"
+            "                    device=draft_tokens.device,\n"
+            "                    max_token_id=getattr(\n"
+            "                        self.target_worker.model_runner.model_config,\n"
+            "                        \"vocab_size\",\n"
+            "                        None,\n"
+            "                    ),\n"
+            "                    tp_rank=self.model_runner.tp_rank,\n"
+            "                )\n"
+            "            confidence = self._xts_recall.apply_proposal_override(\n"
+            "                batch=batch,\n"
+            "                draft_block_ids=draft_block_ids,\n"
+            "                draft_tokens=draft_tokens,\n"
+            "                confidence=confidence,\n"
+            "                corrected_logits=draft_block.corrected_logits,\n"
+            "                verify_epilogue=self._verify_executor.verify_epilogue,\n"
+            "                bypass_draft=bool(locals().get(\"adaptive_dec\") is not None and adaptive_dec.bypass_draft),\n"
+            "                neural_gamma=_xts_neural_gamma,\n"
+            "                greedy_mask=getattr(draft_block, \"greedy_mask\", None),\n"
+            "                temperatures=getattr(draft_block, \"temperatures\", None),\n"
+            "            )\n"
+            "            if (\n"
+            "                _xts_neural_gamma is not None\n"
+            "                and bs == 1\n"
+            "                and self._xts_recall.last_override_mask is not None\n"
+            "            ):\n"
+            "                _xts_rec_sb_hit(\n"
+            "                    self._xts_recall.last_override_mask[0],\n"
+            "                    min_col=_xts_neural_gamma + 1,\n"
+            "                    tp_rank=self.model_runner.tp_rank,\n"
+            "                )\n"
+        ),
+    ),
+    # Patch 38a: Pass planner & superblock tier hints into adaptive compact truncation.
+    PatchEntry(
+        name="dspark_planner_phase4_superblock_dinkelbach_adaptive",
+        rel_path="srt/speculative/dspark_components/dspark_planner.py",
+        marker="XTS_DSPARK_PHASE4_DINKELBACH_ADAPTIVE",
+        old=(
+            "            from sglang.srt.speculative.dspark_components.dspark_adaptive import maybe_truncate_compact_layout  # XTS_DSPARK_CONFIDENCE_TRUNCATE_ADAPTIVE\n"
+            "            return maybe_truncate_compact_layout(\n"
+            "                self._uniform_layout_cache[key_a],\n"
+            "                confidence,\n"
+            "                verify_num_draft_tokens=self.verify_num_draft_tokens,\n"
+            "                tp_sync=getattr(self, \"_tp_sync\", None),\n"
+            "                bypass_draft=bool(adaptive_dec.bypass_draft),\n"
+            "                min_verify_len=int(getattr(self._schedule_cfg, \"min_verify_len\", 1)),\n"
+            "                tp_rank=self._tp_rank,\n"
+            "            )\n"
+        ),
+        new=(
+            "            from sglang.srt.speculative.dspark_components.dspark_adaptive import maybe_truncate_compact_layout  # XTS_DSPARK_PHASE4_DINKELBACH_ADAPTIVE XTS_DSPARK_CONFIDENCE_TRUNCATE_ADAPTIVE\n"
+            "            from sglang.srt.speculative.dspark_components.dspark_superblock import get_max_req_keep, get_tier_hint\n"
+            "            return maybe_truncate_compact_layout(\n"
+            "                self._uniform_layout_cache[key_a],\n"
+            "                confidence,\n"
+            "                verify_num_draft_tokens=self.verify_num_draft_tokens,\n"
+            "                tp_sync=getattr(self, \"_tp_sync\", None),\n"
+            "                bypass_draft=bool(adaptive_dec.bypass_draft),\n"
+            "                min_verify_len=int(getattr(self._schedule_cfg, \"min_verify_len\", 1)),\n"
+            "                tp_rank=self._tp_rank,\n"
+            "                planner=self,\n"
+            "                tier_hint=get_tier_hint(),\n"
+            "                max_req_keep=get_max_req_keep(),\n"
+            "            )\n"
+        ),
+    ),
+    # Patch 38b: Pass planner & superblock tier hints into native compact truncation.
+    PatchEntry(
+        name="dspark_planner_phase4_superblock_dinkelbach_native",
+        rel_path="srt/speculative/dspark_components/dspark_planner.py",
+        marker="XTS_DSPARK_PHASE4_DINKELBACH_NATIVE",
+        old=(
+            "            from sglang.srt.speculative.dspark_components.dspark_adaptive import maybe_truncate_compact_layout  # XTS_DSPARK_CONFIDENCE_TRUNCATE_NATIVE\n"
+            "            return maybe_truncate_compact_layout(\n"
+            "                RaggedVerifyLayout.from_verify_lens_device(\n"
+            "                    verify_lens=verify_lens, graph_num_tokens=graph_num_tokens\n"
+            "                ),\n"
+            "                confidence,\n"
+            "                verify_num_draft_tokens=self.verify_num_draft_tokens,\n"
+            "                tp_sync=getattr(self, \"_tp_sync\", None),\n"
+            "                bypass_draft=False,\n"
+            "                min_verify_len=int(getattr(self._schedule_cfg, \"min_verify_len\", 1)),\n"
+            "                tp_rank=getattr(self, \"_tp_rank\", 0),\n"
+            "            )\n"
+        ),
+        new=(
+            "            from sglang.srt.speculative.dspark_components.dspark_adaptive import maybe_truncate_compact_layout  # XTS_DSPARK_PHASE4_DINKELBACH_NATIVE XTS_DSPARK_CONFIDENCE_TRUNCATE_NATIVE\n"
+            "            from sglang.srt.speculative.dspark_components.dspark_superblock import get_max_req_keep, get_tier_hint\n"
+            "            return maybe_truncate_compact_layout(\n"
+            "                RaggedVerifyLayout.from_verify_lens_device(\n"
+            "                    verify_lens=verify_lens, graph_num_tokens=graph_num_tokens\n"
+            "                ),\n"
+            "                confidence,\n"
+            "                verify_num_draft_tokens=self.verify_num_draft_tokens,\n"
+            "                tp_sync=getattr(self, \"_tp_sync\", None),\n"
+            "                bypass_draft=False,\n"
+            "                min_verify_len=int(getattr(self._schedule_cfg, \"min_verify_len\", 1)),\n"
+            "                tp_rank=getattr(self, \"_tp_rank\", 0),\n"
+            "                planner=self,\n"
+            "                tier_hint=get_tier_hint(),\n"
+            "                max_req_keep=get_max_req_keep(),\n"
+            "            )\n"
+        ),
+    ),
+    # Patch 39: Prune unused wide ragged-verify capture tiers when superblock is decoupled.
+    PatchEntry(
+        name="cuda_graph_runner_phase4_superblock_tiers",
+        rel_path="srt/model_executor/runner/decode_cuda_graph_runner.py",
+        marker="XTS_DSPARK_PHASE4_SUPERBLOCK_TIERS",
+        old=(
+            "        if policy is not None:\n"
+            "            buckets.update(policy.extra_capture_token_tiers(max_tokens=max(buckets)))\n"
+            "        out = sorted(buckets)\n"
+        ),
+        new=(
+            "        _xts_extra = policy.extra_capture_token_tiers(max_tokens=max(buckets)) if policy is not None else []\n"
+            "        from sglang.srt.speculative.dspark_components.dspark_superblock import (  # XTS_DSPARK_PHASE4_SUPERBLOCK_TIERS\n"
+            "            filter_superblock_capture_buckets,\n"
+            "        )\n"
+            "        out = filter_superblock_capture_buckets(\n"
+            "            sorted(buckets),\n"
+            "            list(self.capture_bs),\n"
+            "            int(self.captured_req_width),\n"
+            "            extra_tiers=_xts_extra,\n"
+            "            draft_hf_config=getattr(self.model_runner.model_config, \"hf_config\", None),\n"
+            "        )\n"
+        ),
+    ),
 ]
 
 
