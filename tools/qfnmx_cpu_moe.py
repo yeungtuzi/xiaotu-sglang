@@ -193,24 +193,44 @@ def _scale_to_u8(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
 
 
 def _pinned_weight(layer, which: str) -> Optional[torch.Tensor]:
-    """Pin a layer's full packed weight once so DMA reads directly from pinned RAM."""
+    """Pin a layer's full packed weight once so DMA reads directly from pinned RAM.
+
+    Replaces the pageable Parameter/tensor (and any HotExpertPool CPU view) in-place
+    when within budget so we do not hold a duplicate ~270 GiB host copy.
+    """
     global _WEIGHT_PIN_BYTES
     limit = _pinned_weight_budget()
     if limit <= 0:
         return None
-    key = (_layer_key(layer), str(which))
+    lid = _layer_key(layer)
+    key = (lid, str(which))
     hit = _WEIGHT_PIN.get(key)
     if hit is not None:
         _WEIGHT_PIN.move_to_end(key)
         return hit
-    src = getattr(layer, "w13_weight" if which == "w13" else "w2_weight")
-    try:
-        pinned = src.pin_memory()
-    except Exception as exc:  # noqa: BLE001
-        print(f"[pin-weight] {which} failed: {type(exc).__name__}: {str(exc)[:80]}", flush=True)
-        return None
+    attr = "w13_weight" if which == "w13" else "w2_weight"
+    src = getattr(layer, attr)
+    nbytes = int(src.numel() * src.element_size())
+    if src.is_pinned():
+        pinned = src.detach()
+    else:
+        try:
+            pinned = src.detach().pin_memory()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[pin-weight] {which} failed: {type(exc).__name__}: {str(exc)[:80]}", flush=True)
+            return None
+        if _WEIGHT_PIN_BYTES + nbytes <= limit:
+            if isinstance(src, torch.nn.Parameter):
+                src.data = pinned
+            else:
+                setattr(layer, attr, pinned)
+            hp = _HOT_POOLS.get(lid)
+            if hp is not None:
+                hp_attr = "w13_cpu" if which == "w13" else "w2_cpu"
+                if hasattr(hp, hp_attr):
+                    setattr(hp, hp_attr, pinned.view(torch.uint8))
     _WEIGHT_PIN[key] = pinned
-    _WEIGHT_PIN_BYTES += int(pinned.numel() * pinned.element_size())
+    _WEIGHT_PIN_BYTES += nbytes
     while _WEIGHT_PIN_BYTES > limit and len(_WEIGHT_PIN) > 1:
         _, old = _WEIGHT_PIN.popitem(last=False)
         _WEIGHT_PIN_BYTES -= int(old.numel() * old.element_size())
