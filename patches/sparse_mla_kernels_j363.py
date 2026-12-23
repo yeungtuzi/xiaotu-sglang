@@ -1039,7 +1039,7 @@ def _accumulate_indexed_attention_chunk_kernel(
     tl.store(acc_ptr + acc_offset, running_acc, mask=dim_mask)
 
 
-_PREFILL_INDEXED_HEAD_BLOCK = 8
+_PREFILL_INDEXED_HEAD_BLOCK = 4
 
 
 def _mla_flag(idx: int, default: int = 0) -> int:

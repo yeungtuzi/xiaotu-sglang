@@ -685,6 +685,8 @@ class LayerHotPool:
         lut = st["lut_fp8_u8"]
 
         if self.packed_mode:
+            if old_e >= 0:
+                stream.synchronize()
             self.w13_packed[slot].copy_(self.w13_cpu[expert_id], non_blocking=True)
             self.w2_packed[slot].copy_(self.w2_cpu[expert_id], non_blocking=True)
             self.s13[slot].copy_(self.s13_cpu[expert_id], non_blocking=True)
@@ -783,15 +785,19 @@ class LayerHotPool:
                     self.used_slots += 1
 
             if self.window > 0 and self.used_slots == self.S and (self.step_count % self.window == 0):
-                self._maybe_swap()
+                self._maybe_swap(protected_slots=set(gpu_slots))
 
         self.step_count += 1
 
         return gpu_toks, gpu_slots, gpu_wts, hit_indices
 
-    def _maybe_swap(self) -> None:
+    def _maybe_swap(self, protected_slots: Optional[set] = None) -> None:
         counts = self.counts
-        cold_slots = sorted(range(self.S), key=lambda s: counts[self.expert_of_slot[s]])[: self.max_swap]
+        prot = protected_slots or ()
+        cold_slots = sorted(
+            (s for s in range(self.S) if s not in prot),
+            key=lambda s: counts[self.expert_of_slot[s]],
+        )[: self.max_swap]
         hot_cand = sorted(
             (e for e in range(self.E) if self.slot_of_expert[e] < 0 and counts[e] > 0),
             key=lambda e: -counts[e],

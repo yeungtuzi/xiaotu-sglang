@@ -105,12 +105,28 @@ def flash_mla_sparse_fwd_musa(
     _rows = kv_flat.shape[0]
     idx = torch.where((idx >= 0) & (idx < _rows), idx, torch.full_like(idx, -1))
 
+    idx_i32 = idx.to(torch.int32)
     max_score = torch.full((T, H), float("-inf"), dtype=torch.float32, device=q.device)
     denom = torch.zeros((T, H), dtype=torch.float32, device=q.device)
-    acc = torch.empty((T, H, D), dtype=torch.float32, device=q.device)
+    # Only skip zero-init when the 2-pass kernel unconditionally overwrites every element
+    # from register zeros; the multihead fallback loads acc (0.0 * NaN = NaN on recycled VRAM).
+    _will_overwrite_acc = (
+        D == 512
+        and H == 64
+        and T >= 256
+        and 32 <= int(idx_i32.shape[1]) <= 2048
+        and q.stride(2) == 1
+        and kv_flat.stride(1) == 1
+        and idx_i32.stride(1) == 1
+    )
+    acc = (
+        torch.empty((T, H, D), dtype=torch.float32, device=q.device)
+        if _will_overwrite_acc
+        else torch.zeros((T, H, D), dtype=torch.float32, device=q.device)
+    )
 
     accumulate_indexed_sparse_mla_attention_chunk(
-        q, kv_flat, idx.to(torch.int32), topk_length.to(torch.int32),
+        q, kv_flat, idx_i32, topk_length.to(torch.int32),
         float(sm_scale), max_score, denom, acc, 0,
     )
 
