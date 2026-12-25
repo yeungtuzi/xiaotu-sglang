@@ -667,7 +667,8 @@ class TieredDSV4RatioPool:
             ((int(hot_size) + self.hot_page_size - 1) // self.hot_page_size) * self.hot_page_size,
         )
         self.num_hot_pages = self.hot_size // self.hot_page_size
-        self.hot_page_bytes = self.hot_page_size * DSV4_PAYLOAD_BYTES
+        self.hot_payload_bytes = self.hot_page_size * DSV4_PAYLOAD_BYTES
+        self.hot_page_bytes = self.hot_payload_bytes
         self.device = torch.device(device)
         self.cpu_threads = int(cpu_threads)
         self.copy_ctas = int(copy_ctas)
@@ -690,14 +691,26 @@ class TieredDSV4RatioPool:
                     f"external_hot_kv length ({len(external_hot_kv)}) != num_layers ({self.num_layers})"
                 )
             aliased: List[torch.Tensor] = []
+            page_stride: Optional[int] = None
             for idx, buf in enumerate(external_hot_kv):
                 b = buf.view(torch.uint8)
-                if tuple(b.shape) != (self.num_hot_pages, self.hot_page_bytes):
+                if (
+                    b.ndim != 2
+                    or int(b.shape[0]) != self.num_hot_pages
+                    or int(b.shape[1]) < self.hot_payload_bytes
+                ):
                     raise ValueError(
-                        f"external_hot_kv[{idx}] shape {tuple(b.shape)} != "
-                        f"({self.num_hot_pages}, {self.hot_page_bytes})"
+                        f"external_hot_kv[{idx}] shape {tuple(b.shape)} incompatible with "
+                        f"({self.num_hot_pages}, >={self.hot_payload_bytes})"
+                    )
+                if page_stride is None:
+                    page_stride = int(b.shape[1])
+                elif int(b.shape[1]) != page_stride:
+                    raise ValueError(
+                        f"external_hot_kv[{idx}] page stride {int(b.shape[1])} != {page_stride}"
                     )
                 aliased.append(b)
+            self.hot_page_bytes = int(page_stride) if page_stride is not None else self.hot_payload_bytes
             self.hot_kv_u8 = aliased
             self._owns_hot_kv = False
         else:
@@ -893,7 +906,7 @@ class TieredDSV4RatioPool:
                     val_view = buf[:, : self.hot_page_size * DSV4_VALUE_BYTES].view(
                         self.num_hot_pages, self.hot_page_size, DSV4_VALUE_BYTES
                     )
-                    sc_view = buf[:, self.hot_page_size * DSV4_VALUE_BYTES :].view(
+                    sc_view = buf[:, self.hot_page_size * DSV4_VALUE_BYTES : self.hot_payload_bytes].view(
                         self.num_hot_pages, self.hot_page_size, DSV4_SCALE_BYTES
                     )
                     self.host_u8[local_layer, vloc, :DSV4_VALUE_BYTES] = val_view[pages, in_page].detach().cpu()
@@ -918,7 +931,7 @@ class TieredDSV4RatioPool:
         val_view = buf[:, : self.hot_page_size * DSV4_VALUE_BYTES].view(
             self.num_hot_pages, self.hot_page_size, DSV4_VALUE_BYTES
         )
-        sc_view = buf[:, self.hot_page_size * DSV4_VALUE_BYTES :].view(
+        sc_view = buf[:, self.hot_page_size * DSV4_VALUE_BYTES : self.hot_payload_bytes].view(
             self.num_hot_pages, self.hot_page_size, DSV4_SCALE_BYTES
         )
         val_view[pages, in_page] = value_576_u8[valid]
@@ -938,7 +951,7 @@ class TieredDSV4RatioPool:
         val_view = buf[:, : self.hot_page_size * DSV4_VALUE_BYTES].view(
             self.num_hot_pages, self.hot_page_size, DSV4_VALUE_BYTES
         )
-        sc_view = buf[:, self.hot_page_size * DSV4_VALUE_BYTES :].view(
+        sc_view = buf[:, self.hot_page_size * DSV4_VALUE_BYTES : self.hot_payload_bytes].view(
             self.num_hot_pages, self.hot_page_size, DSV4_SCALE_BYTES
         )
         val_view[pages, in_page] = val_part
@@ -1048,7 +1061,7 @@ class TieredDSV4RatioPool:
             val_view = buf[:, : self.hot_page_size * DSV4_VALUE_BYTES].view(
                 self.num_hot_pages, self.hot_page_size, DSV4_VALUE_BYTES
             )
-            sc_view = buf[:, self.hot_page_size * DSV4_VALUE_BYTES :].view(
+            sc_view = buf[:, self.hot_page_size * DSV4_VALUE_BYTES : self.hot_payload_bytes].view(
                 self.num_hot_pages, self.hot_page_size, DSV4_SCALE_BYTES
             )
             out_val[is_hot] = val_view[pages, in_page]

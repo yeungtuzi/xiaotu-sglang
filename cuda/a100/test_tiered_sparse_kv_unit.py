@@ -123,7 +123,7 @@ def test_dsv4_clock_dspark_verify_parity_and_no_self_evict():
     val_v = hot_kv_3d[:, : pool.hot_page_size * tsk.DSV4_VALUE_BYTES].view(
         pool.num_hot_pages, pool.hot_page_size, tsk.DSV4_VALUE_BYTES
     )
-    sc_v = hot_kv_3d[:, pool.hot_page_size * tsk.DSV4_VALUE_BYTES :].view(
+    sc_v = hot_kv_3d[:, pool.hot_page_size * tsk.DSV4_VALUE_BYTES : pool.hot_payload_bytes].view(
         pool.num_hot_pages, pool.hot_page_size, tsk.DSV4_SCALE_BYTES
     )
     col = torch.arange(128, dtype=torch.int32).view(1, 1, 128)
@@ -171,8 +171,11 @@ def test_dsv4_prefill_gather_mixed_hot_cold_bit_exact():
     assert (got_sc[~valid] == 0).all()
     assert pool.slot_tables[local_id].telemetry.prefill_cold_bytes > 0
 
-    # Also verify external GPU hot-buffer aliasing + write_fused (chunked across hot_size//2)
-    ext_hot = [torch.zeros((2, 256 * tsk.DSV4_PAYLOAD_BYTES), dtype=torch.uint8)]
+    # Also verify external GPU hot-buffer aliasing with KVLayout.V4 576B-padded pages
+    # (ratio=1 page_size=256 -> 149760 B, ratio=2 page_size=128 -> 74880 B) + write_fused
+    padded_p256 = ((256 * tsk.DSV4_PAYLOAD_BYTES + 575) // 576) * 576
+    assert padded_p256 == 149760
+    ext_hot = [torch.full((2, padded_p256), 0xEE, dtype=torch.uint8)]
     mgr_ext = tsk.TieredDSV4KVManager(
         sources_by_ratio={1: [20]},
         full_logical_size=1024,
@@ -184,6 +187,7 @@ def test_dsv4_prefill_gather_mixed_hot_cold_bit_exact():
     )
     pool_ext, lid_ext = mgr_ext.get_ratio_pool(20)
     assert pool_ext.hot_kv_u8[lid_ext].data_ptr() == ext_hot[0].data_ptr()
+    assert pool_ext.hot_page_bytes == padded_p256
     src_val = torch.randint(0, 256, (700, tsk.DSV4_VALUE_BYTES), dtype=torch.uint8)
     src_sc = torch.randint(0, 256, (700, tsk.DSV4_SCALE_BYTES), dtype=torch.uint8)
     wloc = torch.arange(1, 701, dtype=torch.int32)

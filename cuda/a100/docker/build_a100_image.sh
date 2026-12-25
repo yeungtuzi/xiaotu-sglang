@@ -93,6 +93,7 @@ if compgen -G "$HOST_BASE/sm80_qwen4_ext/sm80_qwen4_kernels_${QWEN4_HASH}."*.so 
 elif compgen -G "/home/user/lvllm/tmp/xts_tiered_kv_test/ext_qwen4/sm80_qwen4_kernels_${QWEN4_HASH}."*.so >/dev/null; then
   cp -a "/home/user/lvllm/tmp/xts_tiered_kv_test/ext_qwen4/sm80_qwen4_kernels_${QWEN4_HASH}."*.so "$XTS/sm80_qwen4_ext/"
 else
+  PYTHONPATH="$XTS/sglang/python" \
   CUDA_HOME="$HOST_BASE/cuda_home" PATH="$HOST_BASE/cuda_home/bin:$PATH" \
   XTS_SM80_QWEN4_BUILD_DIR="$XTS/sm80_qwen4_ext" \
   nice -n 10 "$HOST_CONDA/bin/python" -c "import sys; sys.path.insert(0, '$XTS/a100'); import sm80_qwen4_opt as q; print(q.load_sm80_qwen4_ext().__file__)"
@@ -103,6 +104,7 @@ if compgen -G "$HOST_BASE/sm80_tiered_kv_ext/sm80_tiered_kv_kernels_${TIERED_KV_
 elif compgen -G "/home/user/lvllm/tmp/xts_tiered_kv_test/ext_tiered/sm80_tiered_kv_kernels_${TIERED_KV_HASH}."*.so >/dev/null; then
   cp -a "/home/user/lvllm/tmp/xts_tiered_kv_test/ext_tiered/sm80_tiered_kv_kernels_${TIERED_KV_HASH}."*.so "$XTS/sm80_tiered_kv_ext/"
 else
+  PYTHONPATH="$XTS/sglang/python" \
   CUDA_HOME="$HOST_BASE/cuda_home" PATH="$HOST_BASE/cuda_home/bin:$PATH" \
   XTS_SM80_TIERED_KV_BUILD_DIR="$XTS/sm80_tiered_kv_ext" \
   nice -n 10 "$HOST_CONDA/bin/python" -c "import sys; sys.path.insert(0, '$XTS/a100'); import tiered_sparse_kv as t; print(t.load_sm80_tiered_kv_ext(required=True).__file__)"
@@ -113,6 +115,7 @@ if compgen -G "$HOST_BASE/sm80_tiered_kv_ext/cpu_tiered_kv_gather_${CPU_GATHER_H
 elif compgen -G "/home/user/lvllm/tmp/xts_tiered_kv_test/ext_tiered/cpu_tiered_kv_gather_${CPU_GATHER_HASH}."*.so >/dev/null; then
   cp -a "/home/user/lvllm/tmp/xts_tiered_kv_test/ext_tiered/cpu_tiered_kv_gather_${CPU_GATHER_HASH}."*.so "$XTS/sm80_tiered_kv_ext/"
 else
+  PYTHONPATH="$XTS/sglang/python" \
   CUDA_HOME="$HOST_BASE/cuda_home" PATH="$HOST_BASE/cuda_home/bin:$PATH" \
   XTS_SM80_TIERED_KV_BUILD_DIR="$XTS/sm80_tiered_kv_ext" \
   nice -n 10 "$HOST_CONDA/bin/python" -c "import sys; sys.path.insert(0, '$XTS/a100'); import tiered_sparse_kv as t; print(t.load_cpu_tiered_kv_ext(required=True).__file__)"
