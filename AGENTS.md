@@ -88,7 +88,7 @@
 AGENTS.md                本文件（根路由与共享纪律）
 README.md                项目简介与结果速览
 cuda/                    NVIDIA CUDA 后端（独立包骨架 pyproject.toml + AGENTS.md）
-  a100/                  A100 SM80 优化栈与 deploy_a100.py SSOT
+  a100/                  A100 SM80 优化栈、TieredSparseKV（tiered_sparse_kv.py / sm80_tiered_kv_kernels.cu / cpu_tiered_kv_gather.cpp）、docker/ 运行时与 deploy_a100.py SSOT
   sm120/                 RTX PRO 6000 SM120 整层混合卸载与 Colab 工具链
   thor/                  Jetson AGX Thor SM110 优化栈
   xiaotu_sglang_cuda/    未来 SGLang v1.0+ 插件迁移入口包
@@ -104,6 +104,7 @@ common/                  跨后端共享组件
   deploy/                gateway/ 与 sticky_router.py
 tests/                   全仓库单元测试（覆盖 cuda / musa / common）
 dev-docs/                报告（append-only）、协议引用、状态台账与 repro/ar_cpp/（供 MUSA 构建归档）
+  A100_TIERED_SPARSE_KV_DESIGN_AND_PLAN.md
   HARDWARE_TUNING_GUIDE.md
   A100_DEPLOY_AND_PERF_REPORT.md
   MUSA_PERF_PITFALLS.md

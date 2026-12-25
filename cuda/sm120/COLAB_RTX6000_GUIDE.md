@@ -38,7 +38,7 @@
 
 1. **打开 Colab 并上传 Notebook**
    - 浏览器打开 `https://colab.research.google.com`。
-   - 点菜单 **文件 → 上传笔记本**，选择本目录的 `sm120/colab_rtx6000_qwen38_nvfp4.ipynb`。
+   - 点菜单 **文件 → 上传笔记本**，选择本目录的 `cuda/sm120/colab_rtx6000_qwen38_nvfp4.ipynb`。
 2. **切换运行时到 RTX PRO 6000 + 高 RAM**
    - 点顶部菜单 **代码执行程序 → 更改运行时类型**：
      - 硬件加速器：**GPU**
