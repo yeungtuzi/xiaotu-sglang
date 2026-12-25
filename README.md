@@ -1,16 +1,29 @@
 # xiaotu-sglang
 
-面向摩尔线程 MTT S5000（`MP31`）与 **MTT M1000（`MP22`）** 的 SGLang 推理引擎分支，上游为 sglang-musa。引擎同时支持 CUDA 与 MUSA
-后端（MUSA 后端运行时自动检测 `MP31` / `MP22` 架构及统一内存特性）；权重既可全驻留 GPU，也可按层在 GPU 与 CPU 之间调度。混合推理与显存管理方法引自同作者项目
+面向摩尔线程 **MTT S5000（`MP31`） / MTT M1000（`MP22`）** 与 NVIDIA CUDA（**`SM80` A100 / `SM110` Jetson AGX Thor / `SM120` RTX PRO 6000**）的 SGLang 推理引擎分支，仓库已按**方案 B 单仓解耦 Monorepo** 拆分为 [`cuda/`](cuda/README.md)、[`musa/`](musa/README.md) 与 [`common/`](common/README.md)。MUSA 后端运行时自动检测 `MP31` / `MP22` 架构及统一内存特性；权重既可全驻留 GPU，也可按层在 GPU 与 CPU 之间调度，并支持 GPU 热 KV + DDR5 冷 KV 的分层稀疏 KV 卸载（`TieredSparseKV`）。混合推理与显存管理方法引自同作者项目
 [Xiaotu-LLM](https://github.com/yeungtuzi/Xiaotu-LLM)。
 
-> **新增平台与模型支持**：支持 **MTT M1000（`MP22`）** 平台（aarch64 统一内存架构），并在 **CUDA / MTT M1000 / MTT S5000（`MP31`）** 全线适配官方未修改版 **`Qwen4-35B-A3B-NVFP4`**（含原生 `libmusa_nvfp4_moe.so` 融合算子、128 分片 PLE Pinned/Mmap 零拷贝加载、QSA 稀疏注意力及 S5000/M1000 自动检测；M1000 详见 [`musa/m1000/M1000_COMPAT_REPORT.md`](musa/m1000/M1000_COMPAT_REPORT.md) 与 [`musa/m1000/launch_qwen4_nvfp4.sh`](musa/m1000/launch_qwen4_nvfp4.sh)；MTT S5000 单卡实测 Decode `bs=1` `41.6–42.0 tok/s`、`bs=8` `95.7 tok/s`、Prefill `~2.1k tok/s`，详见 [`dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md`](dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md)）。
-
-> **最近更新**：
-> - **单卡 NVIDIA A100 PCIe 40GB（`sm_80`）`Qwen4-35B-A3B-NVFP4` 优化提速**：NEXTN MTP（`steps=3, draft=4`）+ 私有 NVFP4 W4A16 Draft `lm_head` & MTP 专家 + 选择性 FP8-Marlin 大稠密投影/Target `lm_head` + 自研 Direct Paged QSA 稀疏注意力 Decode 内核（支持 **BF16 与原生 SM80 `fp8_e4m3`/`fp8_e5m2` KV**）：
->   - **16 并发 `256K` BF16 KV 态**：保持 `~256K`（`261,760`）BF16 KV Cache，实测 **Prefill 10.1k–12.6k tok/s**、**单流 Decode 179–241 tok/s**、**`bs=8` 并发聚合 Decode 981 tok/s**；
->   - **4 并发 `4×256K`（`1M`）FP8 KV 态**：启用原生 `fp8_e4m3` KV 池（`1,048,576` tokens，单请求最高 `256K`，超出 4 并发自动排队），实测 **17.2K 多块 Prefill 10.8k tok/s**、**单流 Decode 162–223 tok/s**、**`bs=4` 满并发聚合 `559 tok/s`**，详见 [`cuda/a100/SM80_QWEN4_OPTIMIZATION_REPORT.md`](cuda/a100/SM80_QWEN4_OPTIMIZATION_REPORT.md) 与 [`cuda/a100/launch_a100_gpu0_aux.sh`](cuda/a100/launch_a100_gpu0_aux.sh)。
-> - **NVIDIA Jetson AGX Thor（`sm_110`）`Qwen4-35B-A3B-NVFP4` 优化**：PLE 放 SSD（mmap 2 GiB RSS 上限）+ Rowwise FP8 稠密层/Target `lm_head` + NVFP4 W4A16 Draft `lm_head` + MXFP8 HC Mix + FlashInfer BF16 GDN（MTP NEXTN），实测 **Prefill ~3,700 tok/s**、**单流 Decode 70–100 tok/s**（`bs=2` 并发聚合 `98.2 tok/s`，系统保留 `~69–70 GiB` 可用内存），详见 [`cuda/thor/SM110_OPTIMIZATION_REPORT.md`](cuda/thor/SM110_OPTIMIZATION_REPORT.md) 与 [`cuda/thor/run_qwen4.sh`](cuda/thor/run_qwen4.sh)。
+> **最近更新（2026-12-06 — 2026-12-25）**：
+> - **A100 统一分层稀疏 KV 卸载 `TieredSparseKV` 上线（2026-12-25，`v1.7` 双模型生产验收）**：采用 Decode 阶段 CUDA-Graph-Native 2 阶段无竞态 CLOCK + 合并 UVA 换入、Prefill 阶段 `topk` 去重 + CPU 多线程 Gather + 单笔 DMA，在保留全部核心不变量前提下突破 40GB 显存容量上限（详见 [`dev-docs/A100_TIERED_SPARSE_KV_DESIGN_AND_PLAN.md`](dev-docs/A100_TIERED_SPARSE_KV_DESIGN_AND_PLAN.md)）：
+>   - **`DeepSeek-V4.1-Flash-1214`（`2× A100` TP=2, `:8700`）**：逻辑容量由 `847,104 / 512K` 扩至 **`4×1M`（`4,194,304` tokens，单条 `1M`）**；GPU 热 KV `128K` + Host Pinned `6.25 GiB/rank`（NUMA 0/4，初始化 `0.47s / 0.39s`），严格保留 `46.2` 槽/层（`1,849` 槽）MXFP4 热专家池、Tile-Ring（`tile_e=48, slots=2`）、`swa_prefix_tails=2` 与全部 18 档 CUDA Graph；热身后空闲显存 **`3,335 MiB`**（原 `7 / 509 MiB`），`2K / 7K / 14K / 21K` 全档位 4/4 Needle 精确命中；
+>   - **`Qwen4-35B-A3B-NVFP4`（`1× A100` GPU0, `:8701`）**：逻辑容量由 `4×256K` 扩至 **`8×1M`（`8,388,608` tokens，单条 `1M`，并发 `4 → 8`、Mamba `20 → 40` 槽）**；新增 `fp8_e4m3 + gs32 FP16 scale` QSA Indexer（`2.92 GiB`，较 BF16 省 `46.9%`，1M `logit_cos=0.999872` / `top64_in_512=100%`，并消除旧 TileLang data race）；GPU 热 KV `640K` + Host Pinned `88.00 GiB`（NUMA 2，初始化 `7.06s`），热身后空闲显存 **`1,554 MiB`**（~3× 现状），短文 **`106.8 tok/s`**，`19.8K` Needle 精确命中。
+> - **A100 `DS41F-1214` Phase 1–4 深度优化与可复现 CUDA Docker 运行时（2026-12-18 — 12-23）**：
+>   - **Phase 1–3（实机验收）**：切换默认模型至 `DeepSeek-V4.1-Flash-1214`（rank-2 输出侧编辑 + 默认 `drop-cache`），引入纯 GPU 置信度截断、W-TinyLFU 热池 + 纯 GPU Context Recall、AVX-512 向量化 SwiGLU + `XIAOTU_MOE_SPIN_IDLE_US=2000` + `XTUP v2` 注水规划（`c1_prose_t06`: `16.80 → 36.13 tok/s` `+115.1%`，`c4_t06`: `58.81 → 88.48 agg tok/s` 峰值 `93.57`，`c1_code_greedy` 热态 `63.60 tok/s`，`18K` Prefill `2,142.7 tok/s`）；
+>   - **Phase 4 无损（`TVD=0`）加速**：移植 `xtier v0.2.2–v0.2.5` 多模态 62-bit `pad_value` 哨兵清洗、BF16 回读 `stochastic_sam_mix`、零同步 Dinkelbach 更新率截断（opt-in）、解耦 Superblock（含 TP=2 `cpu_group` 防死锁广播）与 SM80 W4A16 NVFP4（4/6-MSE）私有草稿词表头（opt-in），详见 [`dev-docs/XTIER_V025_DS_SPEEDUP_ANALYSIS.md`](dev-docs/XTIER_V025_DS_SPEEDUP_ANALYSIS.md)；
+>   - **可复现 CUDA Docker 运行时**：新增 [`cuda/a100/docker/`](cuda/a100/docker/Dockerfile)（`Dockerfile`、`entrypoint.sh`、`build_a100_image.sh` 及零 GPU 校验套件 `verify_ds41f_cpu_only.py`），统一提供 `ds41f` / `qwen4` 入口并兼容 k3s/GPUStack 调度。
+> - **单仓解耦 Monorepo、跨平台通用补丁与双上游网关安全加固（2026-12-07 — 12-23）**：
+>   - 按方案 B 重组为 [`cuda/`](cuda/README.md)（含 PEP 621 包骨架 `cuda/pyproject.toml`）、[`musa/`](musa/README.md) 与 [`common/`](common/README.md)，双后端彻底解耦并保持远端部署路径兼容；
+>   - 跨平台默认开启 `enable_cache_report=True`、`sleep_on_idle=True` 与 `weight_loader_drop_cache_after_load=True`，新增 GPU 无关 `DS41F-1214` 防注入编码与 `Qwen4` thinking 参数清洗补丁；
+>   - 双上游前置网关（[`common/deploy/gateway/gateway.py`](common/deploy/gateway/gateway.py)）修复 `OPEN_PATHS` 未鉴权转发、新增路径穿越预检并收紧标准 OpenAI 推理白名单（15/15 离线原始 ASGI 安全回归通过）；
+>   - 新增 [`LICENSE`](LICENSE)（`MITNC-1.0`）。
+> - **MUSA（MTT S5000 / M1000）持续优化与稳定性修复（2026-12-06 — 12-23）**：
+>   - **`DS41F` 内存与竞态修复**：宿主权重 pin 时就地替换消除 **270 GiB** 重复 RAM；精简冗余调试/消融开关并自动装配 CPU 引擎；修复热池换槽并发竞态与 fallback MLA 累加器零初始化；
+>   - **MTT S5000 `Qwen4-35B-A3B-NVFP4`（GPU4）**：新增原生 `fp8_e4m3`/`fp8_e5m2` Triton Tensor-Core QSA + 自适应 `NEXTN` MTP，根治变长 padding `TARGET_VERIFY` IMA（`err 700`）——单流 Decode `41.6 → 63.2 tok/s`（`+51.2%`）、`bs=4` `+77.6%`、Prefill `+75.9%`（`3,698.1 tok/s`）、FP8 KV 池扩至 `3.62M–4.12M` tokens（详见 [`dev-docs/QWEN4_NVFP4_S5000_OPT_REPORT_2026-12-06.md`](dev-docs/QWEN4_NVFP4_S5000_OPT_REPORT_2026-12-06.md)）；
+>   - **MTT S5000 `[128,128]` FP8 Triton 调优与掩码修复**：补齐 10 份实测调优配置与 M 感知默认回退（[`dev-docs/MUSA_S5000_FP8_TRITON_TUNING_2026-12-10.md`](dev-docs/MUSA_S5000_FP8_TRITON_TUNING_2026-12-10.md)），修复 `TritonAttnBackend` `cuda_graph_custom_mask` 在 `bs == max_bs` 时的越界问题。
+> - **多卡 / 边缘 CUDA 平台（SM80 Qwen4 / SM110 Thor / SM120 RTX PRO 6000）**：
+>   - **单卡 A100 `Qwen4-35B-A3B-NVFP4`（`sm_80`）**：`256K` BF16 KV 态 Prefill `10.1k–12.6k`、单流 `179–241`、`bs=8` 聚合 `981 tok/s`；`4×256K` FP8 KV 态 `17.2K` Prefill `10.8k`、单流 `162–223`、`bs=4` 聚合 `559 tok/s`（详见 [`cuda/a100/SM80_QWEN4_OPTIMIZATION_REPORT.md`](cuda/a100/SM80_QWEN4_OPTIMIZATION_REPORT.md)，现已进一步升级至 `TieredSparseKV 8×1M`）；
+>   - **NVIDIA Jetson AGX Thor（`sm_110`）`Qwen4-35B-A3B-NVFP4`**：Prefill `~3,700 tok/s`、单流 Decode `70–100 tok/s`（`bs=2` 聚合 `98.2 tok/s`，系统留余 `~69–70 GiB`），详见 [`cuda/thor/SM110_OPTIMIZATION_REPORT.md`](cuda/thor/SM110_OPTIMIZATION_REPORT.md)；
+>   - **NVIDIA RTX PRO 6000（`sm_120`）`Qwen3.8-Flash-Next-NVFP4`**：新增整层混合卸载 MoE 栈与一键 Colab 工具链（[`cuda/sm120/COLAB_RTX6000_GUIDE.md`](cuda/sm120/COLAB_RTX6000_GUIDE.md)）；另新增 MTT M1000（`MP22`）适配（[`musa/m1000/M1000_COMPAT_REPORT.md`](musa/m1000/M1000_COMPAT_REPORT.md)）及 S5000 首版 Qwen4 报告（[`dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md`](dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md)）。
 
 项目以三类部署形态作为验证案例：**案例一** 为 MUSA 单机多卡（TP=2 / TP=4）、权重全驻留 GPU 的典型 GPU 推理；
 **案例二** 为 MUSA 单卡、权重分层的典型 GPU+CPU 混合推理；**案例三** 为 `2× NVIDIA A100 PCIe 40GB`
@@ -188,11 +201,38 @@ GPU 热专家池、NUMA 本地化 CPU MoE 与 DSPARK 3 层 GPU 常驻草稿，�
 
 > 正确性与运维验证：`GPU0` 单元测试 `Tests 1–4k` 全通过；在线精度套件（`health=200`、未鉴权 `/v1/models=401`、factual/math/code/stream/tool_call）全通过；`BS=8 → BS=1` 回切压测（`108.50 / 51.72 tok/s` E2E）草稿 KV 状态保持同步、输出连贯无乱码。
 
-### 3.2 相关文档
+### 3.2 `DS41F-1214` Phase 1–5 演进与 `TieredSparseKV` 实机验收（2026-12-18 — 12-25）
 
-- [`dev-docs/A100_DEPLOY_AND_PERF_REPORT.md`](dev-docs/A100_DEPLOY_AND_PERF_REPORT.md)（A100 SM80 CUDA 部署、优化拆解、完整对账表与运维手册）；
+**Phase 1–3 在线基准（`DeepSeek-V4.1-Flash-1214`，`:8700`，46 槽注水热池 + `XTUP v2` + AVX-512 SwiGLU + `SPIN_IDLE_US=2000`）**
+
+| 基准项 | 优化前基线 | Phase 1 | Phase 2.2 | **Phase 3 实机** |
+|---|---:|---:|---:|---:|
+| `c1_code_greedy`（冷 / 热） | `58.63` | `62.32` | `59.19 / 62.75` | **`59.09 / 63.60 tok/s`** |
+| `c1_prose_greedy`（冷 / 热） | `29.33` | `40.25` | `36.21 / 41.01` | **`37.03 / 39.92 tok/s`** |
+| `c1_prose_t06`（`T=0.6`） | `16.80` | `31.87` | `35.06` | **`36.13 tok/s`**（`+115.1%`） |
+| `c2_t06` / `c4_t06` | `37.22 / 58.81` | `53.51 / 77.74` | `52.73 / 83.63` | **`53.10 / 88.48 agg tok/s`**（峰值 `93.57`） |
+| `prefill_16k`（`18,379` tok） | — | — | `8.60s (2,138.1 tok/s)` | **`8.58s (2,142.7 tok/s)`**（余 `843 MiB`） |
+
+**Phase 4（`TVD=0` 无损加速）**：合入 `xtier v0.2.2–v0.2.5` 多模态 62-bit 哨兵清洗、BF16 回读 `stochastic_sam_mix`、Dinkelbach 更新率截断（opt-in）、解耦 Superblock（`TP=2` `cpu_group` 广播）及 SM80 NVFP4（4/6-MSE）私有草稿词表头（opt-in）。
+
+**Phase 5 `TieredSparseKV`（`v1.7` 生产分阶段上线前后对比，2026-12-25）**
+
+| 指标 | DS41F-1214 上线前 | **DS41F-1214 上线后 (`tiered4`)** | Qwen4 上线前 | **Qwen4 上线后 (`tiered2`)** |
+|---|---:|---:|---:|---:|
+| 逻辑总容量 / 单条上限 | `847,104` / `512K` | **`4,194,304` (`4×1M`) / `1M`** | `1,048,576` (`4×256K`) / `256K` | **`8,388,608` (`8×1M`) / `1M`** |
+| 并发 / Mamba 槽 | `16` / — | **`16`**（不变） | `4` / `20` | **`8` / `40`** |
+| Host Pinned KV 初始化 | 无 | **`6.25 GiB/rank` (`0.47s / 0.39s`)** | 无 | **`88.00 GiB` (`6.37s + 0.69s`)** |
+| 热身后 GPU 空闲显存 | 实时 `7 / 509 MiB` | **`3,335 MiB / 3,335 MiB`** | `524 MiB` | **`1,554 MiB`**（100% 负载 `672 MiB`） |
+| 长 Prefill 后空闲显存 | `~843 MiB`（18K） | **`291 MiB`**（20.9K，1M 图 `+1.24 GB`） | — | **`680 MiB`**（19.8K，含 Triton JIT） |
+| 冒烟 / Needle 命中 | 2K 命中 | **短文 `21.1 tok/s`，2K/7K/14K/21K 4/4 命中** | — | **短文 `106.8 tok/s`，19.8K 精确命中** |
+
+### 3.3 相关文档
+
+- [`dev-docs/A100_TIERED_SPARSE_KV_DESIGN_AND_PLAN.md`](dev-docs/A100_TIERED_SPARSE_KV_DESIGN_AND_PLAN.md)（`TieredSparseKV` 设计、显存账本与 `v1.7` 双模型上线验收活文档）；
+- [`dev-docs/XTIER_V025_DS_SPEEDUP_ANALYSIS.md`](dev-docs/XTIER_V025_DS_SPEEDUP_ANALYSIS.md)（`xtier v0.2.2–v0.2.5` 无损加速评估与融合记录）；
+- [`dev-docs/A100_DEPLOY_AND_PERF_REPORT.md`](dev-docs/A100_DEPLOY_AND_PERF_REPORT.md)（A100 SM80 CUDA 部署、Phase 1–3 优化拆解与运维手册）；
 - [`dev-docs/HARDWARE_TUNING_GUIDE.md`](dev-docs/HARDWARE_TUNING_GUIDE.md)（**硬件特化参数全表与换机/换权重重标定手册**——`THREADS` / `SPIN_IDLE_US` / `NUMA H2D` / `SHARD_HUGEPAGE` / 显存预算 / `XTUP v2` / `TP` 拓扑）；
-- [`cuda/a100/launch_a100_ds41f.sh`](cuda/a100/launch_a100_ds41f.sh)、[`cuda/a100/deploy_a100.py`](cuda/a100/deploy_a100.py)（A100 一键补丁同步与生产启动脚本；`2026-12-18 DS41F-1214` 已升级 Phase 1–3 优化：`c1_prose_t06=36.13`、`c4_t06=88.48 tok/s`、46 槽注水热池、XTUP v2、`XIAOTU_MOE_SPIN_IDLE_US=2000`）。
+- [`cuda/a100/launch_a100_ds41f.sh`](cuda/a100/launch_a100_ds41f.sh)、[`cuda/a100/deploy_a100.py`](cuda/a100/deploy_a100.py)、[`cuda/a100/docker/Dockerfile`](cuda/a100/docker/Dockerfile)（A100 补丁同步、启动脚本与可复现 CUDA Docker 运行时）。
 
 ---
 
@@ -235,8 +275,9 @@ GPU 热专家池、NUMA 本地化 CPU MoE 与 DSPARK 3 层 GPU 常驻草稿，�
 |---|---|
 | [`INSTALL.md`](INSTALL.md) | 安装与复现指南（`sglang-musa` 基线叠加、MP31 `.mu` 编译与 `xiaotu-moe` 构建接入） |
 | [`cuda/`](cuda/README.md) | NVIDIA CUDA 后端总目录（含独立 `pyproject.toml` 与 [`cuda/AGENTS.md`](cuda/AGENTS.md)） |
-| `cuda/a100/` | CUDA SM80（A100）独立优化栈：4-bit MXFP4 CUDA 算子、`O_DIRECT` 加载、自适应 DSPARK 补丁与 `deploy_a100.py` |
-| `cuda/sm120/` | CUDA SM120（RTX PRO 6000）整层混合卸载与 Colab 脚本 |
+| `cuda/a100/` | CUDA SM80（A100）独立优化栈：4-bit MXFP4 CUDA 算子、`O_DIRECT` 加载、Phase 1–4 自适应 DSPARK / `TVD=0` 加速、`TieredSparseKV` 分层卸载与 `deploy_a100.py` |
+| `cuda/a100/docker/` | 可复现 CUDA 运行时镜像构建脚本、`entrypoint.sh`（`ds41f`/`qwen4`）与零 GPU DS4.1 校验套件 |
+| `cuda/sm120/` | CUDA SM120（RTX PRO 6000）整层混合卸载与 Colab 工具链（[`COLAB_RTX6000_GUIDE.md`](cuda/sm120/COLAB_RTX6000_GUIDE.md)） |
 | `cuda/thor/` | NVIDIA Jetson AGX Thor（`sm_110`）`Qwen4-35B-A3B-NVFP4` 优化栈与报告（[`SM110_OPTIMIZATION_REPORT.md`](cuda/thor/SM110_OPTIMIZATION_REPORT.md)） |
 | [`musa/`](musa/README.md) | 摩尔线程 MUSA 后端总目录（含 [`musa/AGENTS.md`](musa/AGENTS.md)） |
 | `musa/src/` | `sglang-musa` 引擎源码 overlay |
@@ -245,8 +286,12 @@ GPU 热专家池、NUMA 本地化 CPU MoE 与 DSPARK 3 层 GPU 常驻草稿，�
 | `musa/probe/` | 独立探针：精度、带宽、图捕获、kernel 原型 |
 | `musa/tools/` | MUSA 构建（`build_musa_so.sh`）、启动、基准脚本（`launch52.sh`、`run52.sh`、`bench_bs.py`、`ruler.py` 等） |
 | [`common/`](common/README.md) | 跨后端共享：4 个 GPU 无关 SGLang 补丁器（`common/patches/`）及双上游网关/粘性路由（`common/deploy/`） |
-| `tests/` | 覆盖 `cuda/`、`musa/`、`common/` 的离线单元测试套件 |
-| [`dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md`](dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md) | 官方版 `Qwen4-35B-A3B-NVFP4` 在 MTT S5000 GPU 4（`MP31`）适配、补丁脚本（[`musa/tools/patch_sglang_qwen4_s5000.py`](musa/tools/patch_sglang_qwen4_s5000.py)）、启动与实测报告（[`musa/tools/run52_qwen4_nvfp4_gpu4.sh`](musa/tools/run52_qwen4_nvfp4_gpu4.sh)） |
+| `tests/` | 覆盖 `cuda/`、`musa/`、`common/` 的离线单元测试与网关安全回归套件 |
+| [`dev-docs/A100_TIERED_SPARSE_KV_DESIGN_AND_PLAN.md`](dev-docs/A100_TIERED_SPARSE_KV_DESIGN_AND_PLAN.md) | A100 统一 `TieredSparseKV` 分层稀疏 KV 卸载设计与 `v1.7` 生产上线验收活文档 |
+| [`dev-docs/XTIER_V025_DS_SPEEDUP_ANALYSIS.md`](dev-docs/XTIER_V025_DS_SPEEDUP_ANALYSIS.md) | `xtier v0.2.2–v0.2.5` 对 DS4.1-1214 无损加速评估与融合记录 |
+| [`dev-docs/QWEN4_NVFP4_S5000_OPT_REPORT_2026-12-06.md`](dev-docs/QWEN4_NVFP4_S5000_OPT_REPORT_2026-12-06.md) | MTT S5000 GPU4 `Qwen4-35B-A3B-NVFP4` 原生 FP8 QSA + 自适应 NEXTN MTP 优化实测报告 |
+| [`dev-docs/MUSA_S5000_FP8_TRITON_TUNING_2026-12-10.md`](dev-docs/MUSA_S5000_FP8_TRITON_TUNING_2026-12-10.md) | MTT S5000 `[128,128]` W8A8 FP8 Triton 调优配置与 M 感知默认回退报告 |
+| [`dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md`](dev-docs/QWEN4_NVFP4_S5000_REPORT_2026-12-04.md) | 官方版 `Qwen4-35B-A3B-NVFP4` 在 MTT S5000 GPU 4（`MP31`）首版适配、补丁脚本（[`musa/tools/patch_sglang_qwen4_s5000.py`](musa/tools/patch_sglang_qwen4_s5000.py)）与启动脚本（[`musa/tools/run52_qwen4_nvfp4_gpu4.sh`](musa/tools/run52_qwen4_nvfp4_gpu4.sh)） |
 | [`dev-docs/A100_DEPLOY_AND_PERF_REPORT.md`](dev-docs/A100_DEPLOY_AND_PERF_REPORT.md) | 案例三（2× A100 PCIe 40GB）完整部署与性能报告 |
 | [`dev-docs/HARDWARE_TUNING_GUIDE.md`](dev-docs/HARDWARE_TUNING_GUIDE.md) | 硬件特化调优参数全表与换机/换权重重标定手册（线程/自旋/NUMA/显存/拓扑） |
 | [`AGENTS.md`](AGENTS.md) | 根级项目约定与方法纪律（按后端分流到 `cuda/AGENTS.md` 与 `musa/AGENTS.md`） |
@@ -254,3 +299,10 @@ GPU 热专家池、NUMA 本地化 CPU MoE 与 DSPARK 3 层 GPU 常驻草稿，�
 | [`dev-docs/HISTORY.md`](dev-docs/HISTORY.md) | 历史基线、MUSA 5.2 升级过程、已推翻结论 |
 | [`dev-docs/MUSA_PERF_PITFALLS.md`](dev-docs/MUSA_PERF_PITFALLS.md) | MUSA / torch_musa / Triton-MUSA 实测问题清单 |
 | [`dev-docs/repro/`](dev-docs/repro/) | 可复现实验脚本（含供 MUSA 容器构建归档的 `ar_cpp/*.mu`） |
+| [`LICENSE`](LICENSE) | `MITNC-1.0`（MIT + No Claude）许可证 |
+
+---
+
+## 7 许可证
+
+本项目采用 [`LICENSE`](LICENSE) 中定义的 **MITNC-1.0**（MIT + No Claude）许可证（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）。
