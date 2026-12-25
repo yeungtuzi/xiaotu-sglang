@@ -788,8 +788,9 @@ class TieredDSV4RatioPool:
             ext = load_sm80_tiered_kv_ext(required=False)
             hot_ids = torch.empty((n,), dtype=torch.int32, device=self.device)
             if ext is not None and (not is_prefill or capturing):
+                alloc_loc = torch.where(loc_i32 > 0, loc_i32, torch.full_like(loc_i32, -1))
                 ext.alloc_write_slots(
-                    loc_i32, hot_ids,
+                    alloc_loc, hot_ids,
                     table.logical_to_hot, table.hot_to_logical,
                     table.hot_epoch, table.clock_state,
                     0, table.min_evictable_hot,
@@ -798,7 +799,7 @@ class TieredDSV4RatioPool:
                 ext.write_through_dsv4_uva(
                     self.hot_kv_u8[local_layer],
                     self.host_u8[local_layer],
-                    loc_i32, hot_ids,
+                    alloc_loc, hot_ids,
                     DSV4_HOST_STRIDE, self.hot_page_size,
                 )
                 return hot_ids
@@ -807,7 +808,7 @@ class TieredDSV4RatioPool:
         loc_cpu = loc_i32.cpu()
         val_cpu = value_576_u8.detach().cpu().contiguous()
         sc_cpu = scale_8_u8.detach().cpu().contiguous()
-        valid_mask = (loc_cpu >= 0) & (loc_cpu < self.logical_size)
+        valid_mask = (loc_cpu > 0) & (loc_cpu < self.logical_size)
         if valid_mask.any():
             vloc = loc_cpu[valid_mask].long()
             self.host_u8[local_layer, vloc, :DSV4_VALUE_BYTES] = val_cpu[valid_mask]
@@ -876,27 +877,31 @@ class TieredDSV4RatioPool:
             sub_k = cache_k[s:e]
             sub_f = freqs_cis[s:e] if slice_freqs else freqs_cis
             if self.device.type == "cuda" and ext is not None:
+                alloc_loc = torch.where(sub_loc > 0, sub_loc, torch.full_like(sub_loc, -1))
                 hot_ids = torch.empty((e - s,), dtype=torch.int32, device=self.device)
                 ext.alloc_write_slots(
-                    sub_loc, hot_ids,
+                    alloc_loc, hot_ids,
                     table.logical_to_hot, table.hot_to_logical,
                     table.hot_epoch, table.clock_state,
                     0, table.min_evictable_hot,
                 )
-                fused_store_fn(hot_ids, sub_k, sub_f)
+                store_ids = torch.where(hot_ids > 0, hot_ids, torch.zeros_like(hot_ids))
+                fused_store_fn(store_ids, sub_k, sub_f)
                 ext.write_through_dsv4_uva(
                     self.hot_kv_u8[local_layer],
                     self.host_u8[local_layer],
-                    sub_loc, hot_ids,
+                    alloc_loc, hot_ids,
                     DSV4_HOST_STRIDE, self.hot_page_size,
                 )
                 out_all[s:e] = hot_ids
             else:
                 sub_loc_cpu = sub_loc.detach().cpu()
-                hot_ids = table.alloc_write_slots_cpu_ref(sub_loc_cpu)
-                fused_store_fn(hot_ids, sub_k, sub_f)
+                alloc_loc_cpu = torch.where(sub_loc_cpu > 0, sub_loc_cpu, torch.full_like(sub_loc_cpu, -1))
+                hot_ids = table.alloc_write_slots_cpu_ref(alloc_loc_cpu)
+                store_ids = torch.where(hot_ids > 0, hot_ids, torch.zeros_like(hot_ids))
+                fused_store_fn(store_ids, sub_k, sub_f)
                 # Mirror newly written hot slots back into authoritative host buffer.
-                valid = (sub_loc_cpu >= 0) & (sub_loc_cpu < self.logical_size) & (hot_ids >= 0)
+                valid = (sub_loc_cpu > 0) & (sub_loc_cpu < self.logical_size) & (hot_ids > 0)
                 if valid.any():
                     vloc = sub_loc_cpu[valid].long()
                     vh = hot_ids[valid].long()
@@ -978,7 +983,7 @@ class TieredDSV4RatioPool:
         if topk_lengths is not None:
             tl_1d = topk_lengths.reshape(-1).to(device=idx_2d.device, dtype=torch.int32)
             col = torch.arange(K, device=idx_2d.device, dtype=torch.int32).unsqueeze(0)
-            idx_2d = torch.where(col < tl_1d.unsqueeze(1), idx_2d, torch.full_like(idx_2d, -1))
+            idx_2d = idx_2d.masked_fill(col >= tl_1d.unsqueeze(1), -1)
         idx_2d = idx_2d.contiguous()
         table = self.slot_tables[local_layer]
 
@@ -1110,6 +1115,7 @@ class TieredDSV4KVManager:
         copy_ctas: int = 4,
         external_hot_kv_by_ratio: Optional[Dict[int, Sequence[torch.Tensor]]] = None,
         hot_size_by_ratio: Optional[Dict[int, int]] = None,
+        layer_to_ratio_local: Optional[Dict[int, Tuple[int, int]]] = None,
     ) -> None:
         _t0 = time.monotonic()
         self.full_logical_size = int(full_logical_size)
@@ -1144,14 +1150,20 @@ class TieredDSV4KVManager:
             for local_id, layer_id in enumerate(layers):
                 self.layer_to_ratio_local[int(layer_id)] = (ratio, local_id)
 
+        if layer_to_ratio_local:
+            for lid, (r, local_id) in layer_to_ratio_local.items():
+                if int(r) in self.pools_by_ratio:
+                    self.layer_to_ratio_local[int(lid)] = (int(r), int(local_id))
+
         logger.info(
             "Initialized TieredDSV4KVManager: logical_full=%d gpu_hot_full=%d "
-            "host_ram=%.2f GiB gpu_hot=%.2f MiB ratios=%s numa=%d elapsed=%.2fs",
+            "host_ram=%.2f GiB gpu_hot=%.2f MiB ratios=%s mapped_layers=%d numa=%d elapsed=%.2fs",
             self.full_logical_size,
             self.gpu_hot_full_tokens,
             self.total_host_bytes() / (1024**3),
             self.total_gpu_hot_bytes() / (1024**2),
             sorted(self.pools_by_ratio.keys()),
+            len(self.layer_to_ratio_local),
             _infer_numa_for_device(self.device),
             time.monotonic() - _t0,
         )

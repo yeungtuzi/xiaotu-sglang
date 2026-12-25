@@ -184,18 +184,30 @@ def test_dsv4_prefill_gather_mixed_hot_cold_bit_exact():
         device="cpu",
         cpu_threads=4,
         external_hot_kv_by_ratio={1: ext_hot},
+        layer_to_ratio_local={20: (1, 0), 21: (1, 0), 39: (1, 0)},
     )
     pool_ext, lid_ext = mgr_ext.get_ratio_pool(20)
+    assert mgr_ext.handles_layer(21) and mgr_ext.handles_layer(39)
+    assert mgr_ext.get_ratio_pool(21) == (pool_ext, 0)
+    assert mgr_ext.get_ratio_pool(39) == (pool_ext, 0)
     assert pool_ext.hot_kv_u8[lid_ext].data_ptr() == ext_hot[0].data_ptr()
     assert pool_ext.hot_page_bytes == padded_p256
     src_val = torch.randint(0, 256, (700, tsk.DSV4_VALUE_BYTES), dtype=torch.uint8)
     src_sc = torch.randint(0, 256, (700, tsk.DSV4_SCALE_BYTES), dtype=torch.uint8)
     wloc = torch.arange(1, 701, dtype=torch.int32)
+    # Include dummy 0 and -1 sentinels to ensure slot 0 is never allocated as a real hot slot.
+    wloc_with_dummy = torch.cat([torch.tensor([0, -1], dtype=torch.int32), wloc])
+    k_with_dummy = torch.cat([
+        torch.zeros((2, tsk.DSV4_PAYLOAD_BYTES), dtype=torch.uint8),
+        torch.cat([src_val, src_sc], dim=-1),
+    ], dim=0)
 
     def _fused_store(hot_ids, sub_k, _sub_f):
+        assert (hot_ids >= 0).all(), "fused_store_fn must never receive negative hot_ids"
         pool_ext._scatter_gpu_v4_paged(lid_ext, hot_ids, sub_k[:, :tsk.DSV4_VALUE_BYTES], sub_k[:, tsk.DSV4_VALUE_BYTES:])
 
-    pool_ext.write_fused(lid_ext, wloc, torch.cat([src_val, src_sc], dim=-1), _fused_store, is_prefill=True)
+    pool_ext.write_fused(lid_ext, wloc_with_dummy, k_with_dummy, _fused_store, is_prefill=True)
+    assert int(pool_ext.slot_tables[lid_ext].logical_to_hot[0].item()) == -1
     gv, gs = pool_ext.gather_prefill_raw_v4(lid_ext, wloc)
     assert torch.equal(gv, src_val) and torch.equal(gs, src_sc)
 
