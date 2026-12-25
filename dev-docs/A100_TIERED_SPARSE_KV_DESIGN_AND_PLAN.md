@@ -1,6 +1,6 @@
 # A100 分层稀疏 KV 卸载（GPU 热 KV + DDR5 冷 KV）详细设计与工作计划
 
-> **文档状态**：活文档（Living Document · v1.4 Step 3 完成，准备构建候选镜像，2026-12-25）。  
+> **文档状态**：活文档（Living Document · v1.5 审计修复与复验完成，待构建最终候选镜像，2026-12-25）。  
 > **维护纪律**：推进过程中若任何架构细节、接口签名、补丁锚点、内存数字或验证结果发生变化，必须**先同步修订本文档及文末 Change Log**，再继续实现。  
 > **生产红线**：全程开发、编译、单测、镜像构建均在 `CUDA_VISIBLE_DEVICES=""`（Docker 校验使用 `--gpus none`）与受限 CPU 线程下离线完成；**严禁触碰线上 GPU0/1/2 及运行中的 `tokenz-inst-*` 容器**；候选镜像先使用独立日期标签 `xiaotu/sglang-a100:cuda-cu130-20261225-tiered`，**经人工明确确认后**才可切标 `cuda-latest` 并按 `tokenz` 规则替换生产容器。
 
@@ -167,7 +167,7 @@ flowchart TB
 - [x] **Step 1**：实现 `cpu_tiered_kv_gather.cpp`、`sm80_tiered_kv_kernels.cu`、`tiered_sparse_kv.py` 及 `sm80_qwen4_kernels.cu` direct-slots 扩展（含外部 GPU 热缓冲区复用与 DS41F `write_fused`）。
 - [x] **Step 2**：在 A100 节点（`CUDA_VISIBLE_DEVICES=""`）离线编译全部 `.so`（核查 `ldd` 无缺失库），运行 `test_tiered_sparse_kv_unit.py` **7/7 PASSED**（`2.75s`）：
   - `cpu_tiered_kv_gather_dd3ea6d094d1.cpython-312-x86_64-linux-gnu.so`
-  - `sm80_tiered_kv_kernels_7ce085dfc8d7.cpython-312-x86_64-linux-gnu.so`
+  - `sm80_tiered_kv_kernels_c27af59251ff.cpython-312-x86_64-linux-gnu.so`
   - `sm80_qwen4_kernels_6d3210cbc9fb.cpython-312-x86_64-linux-gnu.so`
   - QSA FP8+gs32 FP16s Indexer @1M：`logit_cos=0.999872` / `top512_recall=96.44%` / `top64_in_512=100.00%` / `needle_overlap=133/134 (99.25%)`（Option A 已批准）。
   - DS41F `4×1M` reserve = `5.81 GiB`（< 旧 `6.31 GiB`，可稳住 `47.4` 槽并上限封顶 `46.2` 槽/层）；Qwen4 `8×1M` used = `36.79 GiB` / headroom = `3.21 GiB` / host = `88.0 GiB`；`16×1M` 参数化档 headroom = `2.41 GiB`。
@@ -186,3 +186,4 @@ flowchart TB
 | v1.2 | 2026-12-25 | Step 2 首次单测反馈修订：① `cpu_tiered_kv_gather.cpp` `from_blob` strides `{}`→`{1}` 已过单测；② `write_pack/write_kv` CPU Prefill 分支对齐 CUDA 分支仅将尾部 `hot_size//2` 写入热池，修复单次大 Prefill 写入耗尽 epoch；③ 1M 规模重尾通道压测下 per-vector(128) FP16 scale 实测 `logit_cos=0.999870 / top512_recall=96.34%`，升级为 **group_size=32（4×FP16 scale = 136 B/槽，`2.92 GiB`）** 提升召回率至 ≥98%；④ 修正 `compute_dsv4_tiered_kv_reserve_bytes` 口径与原 `cuda_hybrid_moe.py`（不含重复 `fixed_reserve=0.55`）对齐，真实分层 `kv_reserve = 5.81 GiB`（较旧 `6.31 GiB` 净省 `0.50 GiB`）。 | §2.3, §4.1, `tiered_sparse_kv.py`, `sm80_tiered_kv_kernels.cu` |
 | v1.3 | 2026-12-25 | Step 2 闭环通过（7/7 PASSED）：① 修复 `sm80_tiered_alloc_write_slots_kernel`（及 CPU ref）入口自增 epoch，避免首次 Prefill `ep==0` 无法驱逐；write-through CTA 数改为 `clamp((n+127)/128, 1, 16)`，新哈希 `7ce085dfc8d7`；② 为 `TieredDSV4RatioPool` / `TieredDSV4KVManager` / `TieredQSAKVManager` 增加外部 GPU 热缓冲区零拷贝复用接口及 DS41F `write_fused`；③ 批准 Option A（QSA FP8+gs32 门禁：`cos≥0.9995, top512≥96%, top64_in_512≥99.5%, needle≥98%`）；④ 修正文档 §2.3/§4.1 对 `136 B / 2.92 GiB / 3.21 GiB headroom` 的数值一致性。 | §2.3, §4.1, §6, `sm80_tiered_kv_kernels.cu`, `tiered_sparse_kv.py`, `test_tiered_sparse_kv_unit.py` |
 | v1.4 | 2026-12-25 | Step 3 完成：① 排查发现 DS41F Decode 压缩路径（`deepseek_v4_backend.py:2890`）直接调用 `c1/c2_decode_norm_rope_store` 绕过 `set_extra_key_buffer_fused`，已通过 `hot_c2 * 2 + (raw_out_loc & 1)` 无损拦截；② 发现 `DeepSeekV4SingleKVPool`/`MHATokenToKVPool` dummy 页机制，补加 `hot_size_by_ratio` 与实际形状对齐；③ 在干净 `98fce73d` 上验证 **119/119 `[skip]`** 与 11 文件 `py_compile` 全过；④ 更新打包、启动、校验脚本及 `build_a100_image.sh` `TAG_LATEST=0` 安全模式。 | §5.2, §6, `patch_sglang_a100.py`, `tiered_sparse_kv.py`, `docker/*`, `launch_*.sh` |
+| v1.5 | 2026-12-25 | 规划复核审计修复 3 项 GPU/CUDA Graph 隐患：① `dsv4_backend_tiered_kv_decode` 移至 `match_num_queries` 之后，支持 2D/3D `extra_indices` 并按 `extra_topk_lengths` 零同步屏蔽脏尾部，移除跨 Graph 共享 `_decode_out_bufs`；② QSA 4-token 块冷块写入前整块预热（`alloc_write_slots` 记录冷块 + GPU `copy_qsa_uva` / CPU 整块镜像），消除部分写入脏数据；③ 新增无同步融合核 `sm80_tiered_scatter_and_wt_qsa_kernel` / `write_kv_qsa_decode_uva` 彻底移除 QSA Decode `valid.any()` 主机同步；`sm80_tiered_kv_kernels.cu` 新哈希 `c27af59251ff`。 | §4.1, §6, `sm80_tiered_kv_kernels.cu`, `tiered_sparse_kv.py`, `patch_sglang_a100.py`, `test_tiered_sparse_kv_unit.py` |

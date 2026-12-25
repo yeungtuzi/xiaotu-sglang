@@ -3129,28 +3129,20 @@ PATCHES: list[PatchEntry] = [
         rel_path="srt/layers/attention/deepseek_v4_backend.py",
         marker="XTS_TIERED_KV_DSV4_DECODE_SWAP",
         old=(
-            "            if extra_k_cache is not None:\n"
-            "                extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)\n"
-            "                extra_total_dim = token_to_kv_pool.get_extra_key_bytes_per_token(\n"
-            "                    layer_id\n"
-            "                )\n"
-            "                extra_k_cache = extra_k_cache[\n"
+            "            extra_indices = match_num_queries(extra_indices, value=-1)\n"
+            "            extra_topk_lengths = match_num_queries(extra_topk_lengths, value=1)\n"
         ),
         new=(
-            "            if extra_k_cache is not None:\n"
-            "                extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)\n"
-            "                extra_total_dim = token_to_kv_pool.get_extra_key_bytes_per_token(\n"
-            "                    layer_id\n"
+            "            extra_indices = match_num_queries(extra_indices, value=-1)\n"
+            "            extra_topk_lengths = match_num_queries(extra_topk_lengths, value=1)\n"
+            "            # XTS_TIERED_KV_DSV4_DECODE_SWAP: CUDA-Graph-native 2D/3D CLOCK + UVA swap-in.\n"
+            "            _t_mgr = getattr(token_to_kv_pool, \"_xts_tiered_dsv4_mgr\", None)\n"
+            "            if _t_mgr is not None and _t_mgr.handles_layer(layer_id) and extra_indices is not None:\n"
+            "                _t_pool, _t_lid = _t_mgr.get_ratio_pool(layer_id)\n"
+            "                _, _t_hot_idx = _t_pool.resolve_and_swap_decode(\n"
+            "                    _t_lid, extra_indices, topk_lengths=extra_topk_lengths\n"
             "                )\n"
-            "                # XTS_TIERED_KV_DSV4_DECODE_SWAP: CUDA-Graph-native CLOCK + UVA swap-in.\n"
-            "                _t_mgr = getattr(token_to_kv_pool, \"_xts_tiered_dsv4_mgr\", None)\n"
-            "                if _t_mgr is not None and _t_mgr.handles_layer(layer_id) and extra_indices is not None:\n"
-            "                    _t_pool, _t_lid = _t_mgr.get_ratio_pool(layer_id)\n"
-            "                    extra_k_cache, _t_hot_idx = _t_pool.resolve_and_swap_decode(\n"
-            "                        _t_lid, extra_indices\n"
-            "                    )\n"
-            "                    extra_indices = _t_hot_idx.to(extra_indices.dtype)\n"
-            "                extra_k_cache = extra_k_cache[\n"
+            "                extra_indices = _t_hot_idx.to(extra_indices.dtype)\n"
         ),
     ),
     PatchEntry(
@@ -3444,7 +3436,7 @@ PATCHES: list[PatchEntry] = [
             "            loc,\n"
             "            cache_k,\n"
             "            cache_v,\n"
-            "            is_prefill=(loc.numel() > 64),\n"
+            "            is_prefill=(not torch.cuda.is_current_stream_capturing() and loc.numel() > 128),\n"
             "        )\n"
             "\n"
             "    def set_qsa_compressed_k_buffer(\n"
@@ -3716,7 +3708,7 @@ PATCHES: list[PatchEntry] = [
             "                    _s1 = min(_qe, _s0 + _sub_q_step)\n"
             "                    _k_pk, _v_pk, _rebased = _t_mgr.gather_dedup_kv_for_prefill(\n"
             "                        _t_lid, req_to_token, int(req_indices[_i]), int(_sl_len),\n"
-            "                        topk_indices[_s0:_s1], q.dtype, k_buffer.dtype,\n"
+            "                        topk_indices[_s0:_s1], q.dtype, pool.dtype,\n"
             "                    )\n"
             "                    _n_pk = int(_k_pk.shape[0])\n"
             "                    if _n_pk == 0:\n"

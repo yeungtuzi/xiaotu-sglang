@@ -768,10 +768,11 @@ class TieredDSV4RatioPool:
         table = self.slot_tables[local_layer]
         loc_i32 = logical_loc.to(dtype=torch.int32).contiguous()
 
+        capturing = (self.device.type == "cuda") and torch.cuda.is_current_stream_capturing()
         if self.device.type == "cuda":
             ext = load_sm80_tiered_kv_ext(required=False)
             hot_ids = torch.empty((n,), dtype=torch.int32, device=self.device)
-            if ext is not None and not is_prefill:
+            if ext is not None and (not is_prefill or capturing):
                 ext.alloc_write_slots(
                     loc_i32, hot_ids,
                     table.logical_to_hot, table.hot_to_logical,
@@ -946,22 +947,28 @@ class TieredDSV4RatioPool:
         local_layer: int,
         logical_indices: torch.Tensor,
         *,
+        topk_lengths: Optional[torch.Tensor] = None,
         num_real_rows: Optional[torch.Tensor | int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Resolve logical token indices -> GPU hot pool slots & UVA-swap misses.
 
-        Returns (hot_kv_u8 [num_hot_pages, hot_page_bytes], hot_indices [R, K] int32).
+        Accepts 2D [R, K] or 3D [B, S_q, K] indices and optional per-row topk_lengths
+        (masked to -1 with zero host sync so CUDA Graph capture/replay stays safe).
+        Returns (hot_kv_u8 [num_hot_pages, hot_page_bytes], hot_indices [*orig_shape] int32).
         """
-        R, K = int(logical_indices.shape[0]), int(logical_indices.shape[1])
+        orig_shape = logical_indices.shape
+        K = int(orig_shape[-1])
+        idx_2d = logical_indices.reshape(-1, K).to(torch.int32)
+        R = int(idx_2d.shape[0])
+        if topk_lengths is not None:
+            tl_1d = topk_lengths.reshape(-1).to(device=idx_2d.device, dtype=torch.int32)
+            col = torch.arange(K, device=idx_2d.device, dtype=torch.int32).unsqueeze(0)
+            idx_2d = torch.where(col < tl_1d.unsqueeze(1), idx_2d, torch.full_like(idx_2d, -1))
+        idx_2d = idx_2d.contiguous()
         table = self.slot_tables[local_layer]
 
         if self.device.type == "cuda":
-            out = self._decode_out_bufs[local_layer]
-            if out is None or out.shape[0] < R or out.shape[1] != K:
-                cap_r = max(R, 128)
-                out = torch.full((cap_r, K), -1, dtype=torch.int32, device=self.device)
-                self._decode_out_bufs[local_layer] = out
-            out_view = out[:R]
+            out_2d = torch.empty((R, K), dtype=torch.int32, device=self.device)
             real_t = (
                 num_real_rows
                 if isinstance(num_real_rows, torch.Tensor)
@@ -969,8 +976,8 @@ class TieredDSV4RatioPool:
             )
             ext = load_sm80_tiered_kv_ext(required=True)
             ext.resolve_and_swap_dsv4(
-                logical_indices.to(torch.int32).contiguous(),
-                out_view,
+                idx_2d,
+                out_2d,
                 real_t,
                 self.host_u8[local_layer],
                 self.hot_kv_u8[local_layer],
@@ -988,17 +995,17 @@ class TieredDSV4RatioPool:
                 table.min_evictable_hot,
             )
             table.telemetry.decode_uva_calls += 1
-            return self.hot_kv_u8[local_layer], out_view
+            return self.hot_kv_u8[local_layer], out_2d.reshape(orig_shape)
 
         # CPU reference path
         real_int = int(num_real_rows.item()) if isinstance(num_real_rows, torch.Tensor) else num_real_rows
-        out, miss_src, miss_dst, m_cnt, _ = table.resolve_batch_cpu_ref(
-            logical_indices.to(torch.int32),
+        out_2d, miss_src, miss_dst, m_cnt, _ = table.resolve_batch_cpu_ref(
+            idx_2d,
             num_real_rows=real_int,
         )
         if m_cnt > 0:
             self._copy_dsv4_cpu_ref(local_layer, miss_src, miss_dst)
-        return self.hot_kv_u8[local_layer], out
+        return self.hot_kv_u8[local_layer], out_2d.reshape(orig_shape)
 
     def gather_prefill_raw_v4(
         self,
@@ -1335,39 +1342,42 @@ class TieredQSAKVManager:
         if n == 0:
             return torch.empty((0,), dtype=torch.int32, device=logical_loc.device)
 
-        k_u8 = k.view(torch.uint8).reshape(n, self.num_kv_heads, self.head_dim * self.elem_bytes)
-        v_u8 = v.view(torch.uint8).reshape(n, self.num_kv_heads, self.head_dim * self.elem_bytes)
+        k_u8 = k.view(torch.uint8).reshape(n, self.num_kv_heads, self.head_dim * self.elem_bytes).contiguous()
+        v_u8 = v.view(torch.uint8).reshape(n, self.num_kv_heads, self.head_dim * self.elem_bytes).contiguous()
         loc_i32 = logical_loc.to(dtype=torch.int32).contiguous()
         table = self.slot_tables[local_layer]
 
-        if self.device.type == "cuda" and not is_prefill:
-            ext = load_sm80_tiered_kv_ext(required=False)
-            if ext is not None:
-                hot_tok = torch.empty((n,), dtype=torch.int32, device=self.device)
-                ext.alloc_write_slots(
-                    loc_i32, hot_tok,
-                    table.logical_to_hot, table.hot_to_logical,
-                    table.hot_epoch, table.clock_state,
-                    QSA_BLOCK_SHIFT, table.min_evictable_hot,
-                )
-                valid = hot_tok >= 0
-                if valid.any():
-                    h_idx = hot_tok[valid].long()
-                    self.hot_k_u8[local_layer][h_idx] = k_u8[valid]
-                    self.hot_v_u8[local_layer][h_idx] = v_u8[valid]
-                ext.write_through_qsa_uva(
-                    self.hot_k_u8[local_layer],
-                    self.hot_v_u8[local_layer],
-                    self.host_k_u8[local_layer],
-                    self.host_v_u8[local_layer],
-                    loc_i32, hot_tok,
-                    self.token_bytes,
-                )
-                return hot_tok
+        capturing = (self.device.type == "cuda") and torch.cuda.is_current_stream_capturing()
+        use_gpu_decode = (self.device.type == "cuda") and (not is_prefill or capturing)
+        if use_gpu_decode:
+            ext = load_sm80_tiered_kv_ext(required=True)
+            hot_tok = torch.empty((n,), dtype=torch.int32, device=self.device)
+            ext.write_kv_qsa_decode_uva(
+                k_u8,
+                v_u8,
+                self.hot_k_u8[local_layer],
+                self.hot_v_u8[local_layer],
+                self.host_k_u8[local_layer],
+                self.host_v_u8[local_layer],
+                loc_i32,
+                hot_tok,
+                table.logical_to_hot,
+                table.hot_to_logical,
+                table.hot_epoch,
+                table.clock_state,
+                table.miss_src_logical,
+                table.miss_dst_hot,
+                table.miss_count,
+                self.token_bytes,
+                self.block_bytes,
+                self.copy_ctas,
+                table.min_evictable_hot,
+            )
+            return hot_tok
 
-        # Authoritative host write (CPU reference or chunked prefill)
+        # Authoritative host write (CPU reference or eager chunked prefill)
         loc_cpu = loc_i32.detach().cpu()
-        valid_mask = (loc_cpu >= 0) & (loc_cpu < self.logical_tokens)
+        valid_mask = (loc_cpu > 0) & (loc_cpu < self.logical_tokens)
         if valid_mask.any():
             vloc = loc_cpu[valid_mask].long()
             blks = vloc >> QSA_BLOCK_SHIFT
@@ -1375,37 +1385,64 @@ class TieredQSAKVManager:
             self.host_k_u8[local_layer][blks, offs] = k_u8.detach().cpu()[valid_mask]
             self.host_v_u8[local_layer][blks, offs] = v_u8.detach().cpu()[valid_mask]
 
-        if self.device.type == "cpu":
-            keep = min(n, self.gpu_hot_tokens // 2) if is_prefill else n
-            if keep > 0:
-                tail_loc = loc_cpu[-keep:]
-                hot_tok = table.alloc_write_slots_cpu_ref(tail_loc)
-                valid = hot_tok >= 0
-                if valid.any():
-                    h_idx = hot_tok[valid].long()
-                    self.hot_k_u8[local_layer][h_idx] = k_u8[-keep:][valid]
-                    self.hot_v_u8[local_layer][h_idx] = v_u8[-keep:][valid]
-                return hot_tok
+        # Mirror WHOLE 4-token blocks from authoritative host pool into GPU hot pool
+        # so partial writes into evicted cold blocks never expose stale victim data.
+        keep = min(n, self.gpu_hot_tokens // 2) if is_prefill else n
+        if keep <= 0:
             return torch.full((n,), -1, dtype=torch.int32, device=self.device)
+        tail_loc = loc_cpu[-keep:]
+        valid_tail = (tail_loc > 0) & (tail_loc < self.logical_tokens)
+        if not valid_tail.any():
+            return torch.full((n,), -1, dtype=torch.int32, device=self.device)
+        tail_blks = torch.unique(tail_loc[valid_tail] >> QSA_BLOCK_SHIFT)
+        tail_blks = tail_blks[(tail_blks > 0) & (tail_blks < self.logical_blocks)]
+        if tail_blks.numel() == 0:
+            return torch.full((n,), -1, dtype=torch.int32, device=self.device)
+        rep_toks = (tail_blks << QSA_BLOCK_SHIFT).to(torch.int32)
 
-        keep = min(n, self.gpu_hot_tokens // 2)
-        if keep > 0:
-            tail_loc = loc_i32[-keep:]
-            tail_hot = torch.empty((keep,), dtype=torch.int32, device=self.device)
-            ext = load_sm80_tiered_kv_ext(required=False)
-            if ext is not None:
-                ext.alloc_write_slots(
-                    tail_loc, tail_hot,
-                    table.logical_to_hot, table.hot_to_logical,
-                    table.hot_epoch, table.clock_state,
-                    QSA_BLOCK_SHIFT, table.min_evictable_hot,
-                )
-                valid = tail_hot >= 0
-                if valid.any():
-                    h_idx = tail_hot[valid].long()
-                    self.hot_k_u8[local_layer][h_idx] = k_u8[-keep:][valid]
-                    self.hot_v_u8[local_layer][h_idx] = v_u8[-keep:][valid]
-                return tail_hot
+        if self.device.type == "cpu":
+            hot_rep = table.alloc_write_slots_cpu_ref(rep_toks)
+            valid_rep = hot_rep >= 0
+            if valid_rep.any():
+                h_blks = (hot_rep[valid_rep] >> QSA_BLOCK_SHIFT).long()
+                l_blks = tail_blks[valid_rep].long()
+                hk_blk = self.hot_k_u8[local_layer].view(self.hot_blocks, QSA_BLOCK_TOKENS, self.num_kv_heads, -1)
+                hv_blk = self.hot_v_u8[local_layer].view(self.hot_blocks, QSA_BLOCK_TOKENS, self.num_kv_heads, -1)
+                hk_blk[h_blks] = self.host_k_u8[local_layer][l_blks]
+                hv_blk[h_blks] = self.host_v_u8[local_layer][l_blks]
+            # Return per-token hot slots for tail_loc
+            hot_tok = torch.full((keep,), -1, dtype=torch.int32, device=self.device)
+            vt_idx = torch.nonzero(valid_tail, as_tuple=False).squeeze(-1)
+            vt_tok = tail_loc[vt_idx].long()
+            vt_hb = table.logical_to_hot[vt_tok >> QSA_BLOCK_SHIFT]
+            hot_tok[vt_idx] = torch.where(
+                vt_hb >= 0,
+                (vt_hb << QSA_BLOCK_SHIFT) | (vt_tok & (QSA_BLOCK_TOKENS - 1)).to(torch.int32),
+                torch.full_like(vt_hb, -1),
+            )
+            return hot_tok
+
+        # Eager CUDA prefill: allocate hot blocks for tail_blks and bulk-copy whole blocks.
+        ext = load_sm80_tiered_kv_ext(required=False)
+        if ext is not None:
+            rep_dev = rep_toks.to(self.device)
+            hot_rep_dev = torch.empty_like(rep_dev)
+            ext.alloc_write_slots(
+                rep_dev, hot_rep_dev,
+                table.logical_to_hot, table.hot_to_logical,
+                table.hot_epoch, table.clock_state,
+                QSA_BLOCK_SHIFT, table.min_evictable_hot,
+            )
+            hot_rep_cpu = hot_rep_dev.detach().cpu()
+            valid_rep = hot_rep_cpu >= 0
+            if valid_rep.any():
+                h_blks = (hot_rep_cpu[valid_rep] >> QSA_BLOCK_SHIFT).long().to(self.device)
+                l_blks = tail_blks[valid_rep].long()
+                hk_blk = self.hot_k_u8[local_layer].view(self.hot_blocks, QSA_BLOCK_TOKENS, self.num_kv_heads, -1)
+                hv_blk = self.hot_v_u8[local_layer].view(self.hot_blocks, QSA_BLOCK_TOKENS, self.num_kv_heads, -1)
+                hk_blk[h_blks] = self.host_k_u8[local_layer][l_blks].to(self.device, non_blocking=True)
+                hv_blk[h_blks] = self.host_v_u8[local_layer][l_blks].to(self.device, non_blocking=True)
+            return hot_rep_dev
         return torch.full((n,), -1, dtype=torch.int32, device=self.device)
 
     def resolve_and_swap_decode(
@@ -1423,12 +1460,7 @@ class TieredQSAKVManager:
         table = self.slot_tables[local_layer]
 
         if self.device.type == "cuda":
-            out = self._decode_out_bufs[local_layer]
-            if out is None or out.shape[0] < R or out.shape[1] != K:
-                cap_r = max(R, 64)
-                out = torch.full((cap_r, K), -1, dtype=torch.int32, device=self.device)
-                self._decode_out_bufs[local_layer] = out
-            out_view = out[:R]
+            out_view = torch.empty((R, K), dtype=torch.int32, device=self.device)
             sl_t = seq_lens if seq_lens is not None else torch.empty((0,), dtype=torch.int32, device=self.device)
             real_t = (
                 num_real_rows

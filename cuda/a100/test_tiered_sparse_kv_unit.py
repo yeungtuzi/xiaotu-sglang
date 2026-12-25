@@ -109,6 +109,32 @@ def test_dsv4_clock_dspark_verify_parity_and_no_self_evict():
     pool.invalidate_logical_slots(freed)
     assert (pool.slot_tables[local_id].logical_to_hot[freed.long()] == -1).all()
 
+    # 3D [B=16, S_q=5, K=128] + topk_lengths masking garbage tail indices (9999999)
+    # Share base indices across the 5 verify tokens per request (<= 16x128=2048 unique < hot_slots=2560).
+    base_3d = torch.randint(1, logical_slots, (16, 128), dtype=torch.int32)
+    idx_3d = torch.full((16, 5, 128), 9999999, dtype=torch.int32)
+    tk_len = torch.randint(16, 128, (16, 5), dtype=torch.int32)
+    for b in range(16):
+        for s in range(5):
+            klen = int(tk_len[b, s].item())
+            idx_3d[b, s, :klen] = base_3d[b, :klen]
+    hot_kv_3d, out_3d = pool.resolve_and_swap_decode(local_id, idx_3d, topk_lengths=tk_len)
+    assert out_3d.shape == (16, 5, 128)
+    val_v = hot_kv_3d[:, : pool.hot_page_size * tsk.DSV4_VALUE_BYTES].view(
+        pool.num_hot_pages, pool.hot_page_size, tsk.DSV4_VALUE_BYTES
+    )
+    sc_v = hot_kv_3d[:, pool.hot_page_size * tsk.DSV4_VALUE_BYTES :].view(
+        pool.num_hot_pages, pool.hot_page_size, tsk.DSV4_SCALE_BYTES
+    )
+    col = torch.arange(128, dtype=torch.int32).view(1, 1, 128)
+    act_mask = col < tk_len.unsqueeze(-1)
+    assert (out_3d[~act_mask] == -1).all(), "tail beyond topk_lengths must be masked to -1"
+    a_log = idx_3d[act_mask].long()
+    a_hot = out_3d[act_mask].long()
+    assert (a_hot >= 1).all()
+    assert torch.equal(val_v[a_hot // pool.hot_page_size, a_hot % pool.hot_page_size], ref_val[a_log])
+    assert torch.equal(sc_v[a_hot // pool.hot_page_size, a_hot % pool.hot_page_size], ref_sc[a_log])
+
 
 # ---------------------------------------------------------------------------
 # Test 2: DS41F Prefill Cold Gather Parity (mix of hot + evicted cold tokens)
@@ -233,6 +259,31 @@ def test_qsa_4tok_block_clock_and_nextn_verify_parity():
     # Repeat same batch -> 0 misses!
     mgr.resolve_and_swap_decode(0, req_to_token, req_idx, topk_pos, sl, num_real_rows=28)
     assert int(mgr.slot_tables[0].miss_count[0].item()) == 0
+
+    # Partial-block eviction + subsequent token write consistency check (no stale victim bytes!)
+    blk_id = 500
+    tok0 = torch.tensor([blk_id * 4 + 0], dtype=torch.int32)
+    tok1 = torch.tensor([blk_id * 4 + 1], dtype=torch.int32)
+    k0 = torch.randint(1, 255, (1, 2, 256), dtype=torch.uint8)
+    v0 = torch.randint(1, 255, (1, 2, 256), dtype=torch.uint8)
+    k1 = torch.randint(1, 255, (1, 2, 256), dtype=torch.uint8)
+    v1 = torch.randint(1, 255, (1, 2, 256), dtype=torch.uint8)
+    mgr.write_kv(0, tok0, k0, v0, is_prefill=False)
+    # Force-evict block 500 from hot pool and poison the victim hot slot with 0xAB
+    old_h = int(mgr.slot_tables[0].logical_to_hot[blk_id].item())
+    mgr.invalidate_logical_tokens(tok0)
+    if old_h >= 1:
+        mgr.hot_k_u8[0].view(mgr.hot_blocks, 4, 2, 256)[old_h].fill_(0xAB)
+        mgr.hot_v_u8[0].view(mgr.hot_blocks, 4, 2, 256)[old_h].fill_(0xCD)
+    # Write offset 1 of the now-cold block -> whole 4-token block MUST hydrate offset 0 first!
+    hot_t1 = mgr.write_kv(0, tok1, k1, v1, is_prefill=False)
+    hb_new = int(hot_t1[0].item()) >> 2
+    hk_blk = mgr.hot_k_u8[0].view(mgr.hot_blocks, 4, 2, 256)
+    hv_blk = mgr.hot_v_u8[0].view(mgr.hot_blocks, 4, 2, 256)
+    assert torch.equal(hk_blk[hb_new, 0], k0[0]), "Partial-block write corrupted offset 0 K!"
+    assert torch.equal(hv_blk[hb_new, 0], v0[0]), "Partial-block write corrupted offset 0 V!"
+    assert torch.equal(hk_blk[hb_new, 1], k1[0]), "Partial-block write missed offset 1 K!"
+    assert torch.equal(hv_blk[hb_new, 1], v1[0]), "Partial-block write missed offset 1 V!"
 
     # Verify external hot K/V aliasing (zero duplicate buffer allocation)
     ext_k = [torch.zeros((256, 2, 256), dtype=torch.float8_e4m3fn)]

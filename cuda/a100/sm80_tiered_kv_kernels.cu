@@ -426,6 +426,10 @@ __global__ void sm80_tiered_alloc_write_slots_kernel(
     int32_t* __restrict__ hot_to_logical,
     int32_t* __restrict__ hot_epoch,
     int32_t* __restrict__ clock_state,
+    int32_t* __restrict__ cold_src_units,        // optional [max_cold]
+    int32_t* __restrict__ cold_dst_hot,          // optional [max_cold]
+    int32_t* __restrict__ cold_count,            // optional [1]
+    int max_cold,
     int num_writes,
     int logical_units,
     int hot_units,
@@ -437,6 +441,7 @@ __global__ void sm80_tiered_alloc_write_slots_kernel(
         if (ep_next <= 0 || ep_next >= 0x7FFF0000) ep_next = 1;
         clock_state[1] = ep_next;
         s_ep = ep_next;
+        if (cold_count != nullptr) cold_count[0] = 0;
     }
     __syncthreads();
     const int32_t ep = s_ep;
@@ -486,6 +491,13 @@ __global__ void sm80_tiered_alloc_write_slots_kernel(
                         atomicCAS(&logical_to_hot[old_unit], victim, kSlotCold);
                     }
                     hot_to_logical[victim] = unit;
+                    if (cold_count != nullptr && cold_src_units != nullptr && cold_dst_hot != nullptr) {
+                        int32_t cpos = atomicAdd(cold_count, 1);
+                        if (cpos < max_cold) {
+                            cold_src_units[cpos] = unit;
+                            cold_dst_hot[cpos] = victim;
+                        }
+                    }
                     __threadfence();
                     atomicExch(&logical_to_hot[unit], victim);
                 } else {
@@ -548,6 +560,37 @@ __global__ void sm80_tiered_write_through_dsv4_uva_kernel(
             asm volatile("ld.global.ca.b64 %0,[%1];" : "=l"(sc) : "l"(reinterpret_cast<const uint64_t*>(src_scale)) : "memory");
             asm volatile("st.global.wt.b64 [%0],%1;" :: "l"(reinterpret_cast<uint64_t*>(dst + 576)), "l"(sc) : "memory");
         }
+    }
+}
+
+__global__ void sm80_tiered_scatter_and_wt_qsa_kernel(
+    const uint8_t* __restrict__ src_k_u8,
+    const uint8_t* __restrict__ src_v_u8,
+    uint8_t* __restrict__ hot_k_u8,
+    uint8_t* __restrict__ hot_v_u8,
+    uint8_t* __restrict__ host_k_u8,
+    uint8_t* __restrict__ host_v_u8,
+    const int32_t* __restrict__ write_logical_tokens,
+    const int32_t* __restrict__ write_hot_tokens,
+    int num_writes,
+    int token_bytes
+) {
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int num_warps = (gridDim.x * blockDim.x) >> 5;
+    const int lane = threadIdx.x & 31;
+
+    for (int i = warp_id; i < num_writes; i += num_warps) {
+        const int32_t ltok = write_logical_tokens[i];
+        const int32_t htok = write_hot_tokens[i];
+        if (ltok <= 0 || htok <= 0) continue;
+
+        const int64_t soff = static_cast<int64_t>(i) * token_bytes;
+        const int64_t hoff = static_cast<int64_t>(htok) * token_bytes;
+        const int64_t loff = static_cast<int64_t>(ltok) * token_bytes;
+        copy_16b_aligned_warp(lane, src_k_u8 + soff, hot_k_u8 + hoff, token_bytes);
+        copy_16b_aligned_warp(lane, src_v_u8 + soff, hot_v_u8 + hoff, token_bytes);
+        copy_16b_aligned_write_through_warp(lane, src_k_u8 + soff, host_k_u8 + loff, token_bytes);
+        copy_16b_aligned_write_through_warp(lane, src_v_u8 + soff, host_v_u8 + loff, token_bytes);
     }
 }
 
@@ -992,6 +1035,7 @@ void launch_alloc_write_slots(
             hot_to_logical.data_ptr<int32_t>(),
             hot_epoch.data_ptr<int32_t>(),
             clock_state.data_ptr<int32_t>(),
+            nullptr, nullptr, nullptr, 0,
             n,
             static_cast<int>(logical_to_hot.size(0)),
             static_cast<int>(hot_to_logical.size(0)),
@@ -1005,12 +1049,99 @@ void launch_alloc_write_slots(
             hot_to_logical.data_ptr<int32_t>(),
             hot_epoch.data_ptr<int32_t>(),
             clock_state.data_ptr<int32_t>(),
+            nullptr, nullptr, nullptr, 0,
             n,
             static_cast<int>(logical_to_hot.size(0)),
             static_cast<int>(hot_to_logical.size(0)),
             static_cast<int>(min_evictable_hot)
         );
     }
+}
+
+void launch_write_kv_qsa_decode_uva(
+    torch::Tensor src_k_u8,
+    torch::Tensor src_v_u8,
+    torch::Tensor hot_k_u8,
+    torch::Tensor hot_v_u8,
+    torch::Tensor host_k_u8,
+    torch::Tensor host_v_u8,
+    torch::Tensor write_logical_tokens,
+    torch::Tensor out_hot_tokens,
+    torch::Tensor logical_to_hot,
+    torch::Tensor hot_to_logical,
+    torch::Tensor hot_epoch,
+    torch::Tensor clock_state,
+    torch::Tensor miss_src_blocks,
+    torch::Tensor miss_dst_blocks,
+    torch::Tensor miss_count,
+    int64_t token_bytes,
+    int64_t block_bytes,
+    int64_t copy_ctas,
+    int64_t min_evictable_hot
+) {
+    const int n = static_cast<int>(write_logical_tokens.numel());
+    if (n == 0) return;
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(hot_k_u8.device().index()).stream();
+
+    // 1. Allocate/pin hot 4-token blocks and record any cold blocks needing hydration.
+    sm80_tiered_alloc_write_slots_kernel<2, 256><<<1, 256, 0, stream>>>(
+        write_logical_tokens.data_ptr<int32_t>(),
+        out_hot_tokens.data_ptr<int32_t>(),
+        logical_to_hot.data_ptr<int32_t>(),
+        hot_to_logical.data_ptr<int32_t>(),
+        hot_epoch.data_ptr<int32_t>(),
+        clock_state.data_ptr<int32_t>(),
+        miss_src_blocks.data_ptr<int32_t>(),
+        miss_dst_blocks.data_ptr<int32_t>(),
+        miss_count.data_ptr<int32_t>(),
+        static_cast<int>(miss_src_blocks.size(0)),
+        n,
+        static_cast<int>(logical_to_hot.size(0)),
+        static_cast<int>(hot_to_logical.size(0)),
+        static_cast<int>(min_evictable_hot)
+    );
+
+    void* hk_ptr = nullptr;
+    void* hv_ptr = nullptr;
+    if (cudaHostGetDevicePointer(&hk_ptr, host_k_u8.data_ptr(), 0) != cudaSuccess) {
+        hk_ptr = host_k_u8.data_ptr();
+        cudaGetLastError();
+    }
+    if (cudaHostGetDevicePointer(&hv_ptr, host_v_u8.data_ptr(), 0) != cudaSuccess) {
+        hv_ptr = host_v_u8.data_ptr();
+        cudaGetLastError();
+    }
+
+    // 2. Hydrate any newly claimed cold 4-token blocks from host BEFORE scattering new token writes.
+    const int ctas = (copy_ctas > 0 && copy_ctas <= 32) ? static_cast<int>(copy_ctas) : 4;
+    sm80_tiered_copy_qsa_uva_kernel<<<ctas, 256, 0, stream>>>(
+        static_cast<const uint8_t*>(hk_ptr),
+        static_cast<const uint8_t*>(hv_ptr),
+        hot_k_u8.data_ptr<uint8_t>(),
+        hot_v_u8.data_ptr<uint8_t>(),
+        miss_src_blocks.data_ptr<int32_t>(),
+        miss_dst_blocks.data_ptr<int32_t>(),
+        miss_count.data_ptr<int32_t>(),
+        static_cast<int>(miss_src_blocks.size(0)),
+        static_cast<int>(block_bytes)
+    );
+
+    // 3. Scatter new token KV into hot pool AND write-through to host with ZERO host sync.
+    int wt_ctas = (n + 127) / 128;
+    if (wt_ctas < 1) wt_ctas = 1;
+    if (wt_ctas > 16) wt_ctas = 16;
+    sm80_tiered_scatter_and_wt_qsa_kernel<<<wt_ctas, 256, 0, stream>>>(
+        src_k_u8.data_ptr<uint8_t>(),
+        src_v_u8.data_ptr<uint8_t>(),
+        hot_k_u8.data_ptr<uint8_t>(),
+        hot_v_u8.data_ptr<uint8_t>(),
+        static_cast<uint8_t*>(hk_ptr),
+        static_cast<uint8_t*>(hv_ptr),
+        write_logical_tokens.data_ptr<int32_t>(),
+        out_hot_tokens.data_ptr<int32_t>(),
+        n,
+        static_cast<int>(token_bytes)
+    );
 }
 
 void launch_write_through_dsv4_uva(
@@ -1193,6 +1324,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Decode UVA write-through for DS41F tokens.");
     m.def("write_through_qsa_uva", &launch_write_through_qsa_uva,
           "Decode UVA write-through for QSA tokens.");
+    m.def("write_kv_qsa_decode_uva", &launch_write_kv_qsa_decode_uva,
+          "CUDA-Graph-safe QSA decode alloc + cold-block hydrate + scatter + UVA write-through.");
     m.def("invalidate_units", &launch_invalidate_units,
           "Invalidate freed logical units from GPU hot slot table.");
     m.def("qsa_quant_compressed_k_fp8", &launch_qsa_quant_compressed_k_fp8,
