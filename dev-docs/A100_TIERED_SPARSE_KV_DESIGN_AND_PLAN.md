@@ -1,6 +1,6 @@
 # A100 分层稀疏 KV 卸载（GPU 热 KV + DDR5 冷 KV）详细设计与工作计划
 
-> **文档状态**：活文档（Living Document · v1.6 离线构建与零 GPU 容器验收完成，待 Step 5 人工确认切换，2026-12-25）。  
+> **文档状态**：活文档（Living Document · **v1.7 生产分阶段上线与双模型冒烟验收完成**，2026-12-25）。  
 > **维护纪律**：推进过程中若任何架构细节、接口签名、补丁锚点、内存数字或验证结果发生变化，必须**先同步修订本文档及文末 Change Log**，再继续实现。  
 > **生产红线**：全程开发、编译、单测、镜像构建均在 `CUDA_VISIBLE_DEVICES=""`（Docker 校验使用 `--gpus none`）与受限 CPU 线程下离线完成；**严禁触碰线上 GPU0/1/2 及运行中的 `tokenz-inst-*` 容器**；候选镜像先使用独立日期标签 `xiaotu/sglang-a100:cuda-cu130-20261225-tiered`，**经人工明确确认后**才可切标 `cuda-latest` 并按 `tokenz` 规则替换生产容器。
 
@@ -173,7 +173,28 @@ flowchart TB
   - DS41F `4×1M` reserve = `5.81 GiB`（< 旧 `6.31 GiB`，可稳住 `47.4` 槽并上限封顶 `46.2` 槽/层）；Qwen4 `8×1M` used = `36.79 GiB` / headroom = `3.21 GiB` / host = `88.0 GiB`；`16×1M` 参数化档 headroom = `2.41 GiB`。
 - [x] **Step 3**：完成干净 SGLang `98fce73d` 锚点核查并新增 Phase 5 全部幂等 `PatchEntry`（含 `c1/c2_decode_norm_rope_store` 隐藏写入路径拦截、`DeepSeekV4SingleKVPool`/`MHATokenToKVPool` dummy 页对齐、`SparsePrefillWorkspace.maybe_trim`）；在临时干净树上通过 `--check` **119/119 `[skip]`** 及 11 个改动文件 `py_compile`；同步更新 `Dockerfile`、`build_a100_image.sh`（支持 `TAG_LATEST=0` 与新 `.so` 离线编译/拷贝）、`entrypoint.sh`、`launch_a100_ds41f.sh`、`launch_a100_gpu0_aux.sh`、`verify_ds41f_cpu_only.py` 与 `tokenz/configs/engines.yaml`。
 - [x] **Step 4**：同步更新本文档 → 在 `xiaotu-sglang` 干净提交 `dc3de5b`、`2818b77`（`DIRTY=0`）→ 离线构建候选镜像 **`xiaotu/sglang-a100:cuda-cu130-20261225-tiered`**（ID `2d89530a0ebf`, Digest `sha256:2d89530a0ebf2e8f4d85d3b6ad997103e5b2bec6a984a7d0a68a0936ac2bb04a`, `20.2GB`, `TAG_LATEST=0`，原 `cuda-latest` 仍为 `6dd3c1dda8c9`）→ 零 GPU 容器（`/dev/nvidia*=[]` + 只读 `libcuda.so.1` stub 供 `ldd` 检查）跑通 `verify_ds41f_cpu_only.py`：**`ALL_ZERO_GPU_DS41F_CHECKS_PASSED`**（`119/119 [skip]`、8/8 `.so ldd OK`、`ds41f`/`qwen4 --dry-run-args` OK、真实 DS41F 专家前向 `cos=0.999999`、容器内 `pytest 7 passed in 4.19s`），远端临时目录已清理。
-- [ ] **Step 5（人工确认门禁）**：向用户展示完整变更清单、镜像 digest、测试结果、线上 `pools.yaml` diff、回滚旧镜像标签，**获人工明确确认后**再切标 `cuda-latest` 并按 `tokenz` 规则重建替换 `tokenz-inst-epyc-a100-heavy-pd-01-r0` 与 `tokenz-inst-epyc-a100-light-pd-01-r0`。
+- [x] **Step 5（生产分阶段切流与实时验收，已获人工确认 `q确认`）**：
+  - **Stage 1（基础设施与回滚准备）**：修复 `tokenz/backend/app/agent/docker_client.py:279-284` 使非 RDMA 容器也获得 `memlock=-1`（`pytest 16/16 PASSED`，提交 `bb0d872`）；保留回滚镜像 `tokenz/ops:rollback-20261225`（`0c453b6cccfc`）、Postgres 备份 `/home/user/lvllm/tmp/tokenz_pg_backup_20261225.sql`（`281K`）、`pools.yaml.bak.20261225` 与旧引擎镜像 `xiaotu/sglang-a100:cuda-cu130-20261223`（`6dd3c1dda8c9`）；重建并部署 `tokenz/ops:latest`（`960eaee62a9e`，`tokenz-ops healthy`）。
+  - **Stage 2（GPU0 Qwen4 `8×1M` 金丝雀）**：运行于 `xiaotu/sglang-a100:cuda-cu130-20261225-tiered2`（`c940e301127c`）；`memlock=unlimited`；`TieredQSAKVManager` **Target 10L `80.00 GiB` = `6.37s`、MTP 1L `8.00 GiB` = `0.69s`（合计 `7.06s`，`numa=2`）**，`kv_cache_allocation=7.99s`，CUDA Graph `bs=[1..8]` 全部捕获成功（`target_verify=11.41s, draft_decode=3.23s, draft_extend=2.18s`），零 TileLang data-race 告警；热身后空闲显存 **`1554 MiB`**（vs 旧 `524 MiB`，**~3×**），短文本 **`106.8 tok/s`**，**19,797-token needle 精确命中 `NEBULA-7429-ORCHID`**（`24.58s`，含首次 Triton prefill kernel 加载），推理后 GPU0 空闲 **`680 MiB`**，上线后 100% 负载稳定承载真实流量。
+  - **Stage 3（GPU1+2 DS41F `4×1M` 上线）**：运行于 `xiaotu/sglang-a100:cuda-cu130-20261225-tiered4`（`0dfe05fc189d`，亦为当前 `cuda-latest`）；`memlock=unlimited`；全部不变量兑现：**Tile-Ring `tile_e=48 slots=2 (860.6 MiB)`、热专家池 `1849` 槽（`46.2/层`, `16.187 GiB`）、`swa_tokens=36096 prefix_tails=2`、18 档 Target Verify（`16.65s, 3.36 GB`）+ Draft Verify（`1.97s, 0.07 GB`）**；`TieredDSV4KVManager` **`mapped_layers=38`**, `logical_full=4194560`, `gpu_hot_full=131072`, `host_ram=6.25 GiB/rank`, `gpu_hot=183.38 MiB`, `TP0=0.47s (numa=0)`, `TP1=0.39s (numa=4)`, `kv_cache_allocation=1.15s`, `tokenizer_e2e=320.97s`；空闲显存 GPU1/2 = **`3335 MiB`**（vs 旧 `7 MiB / 509 MiB`）；冒烟实测：短文本 `2.71s (21.1 tok/s)`，**`2K/7K/14K/21K`（`1,798 / 7,018 / 13,978 / 20,938 tokens`）全档位 4/4 精确命中 `SOLARIS-9184-QUARTZ`**；`tokenz-router :6868/health` = `OK (200)`，双实例均为 `READY`。
+  - **后续可选优化观察**：DS41F `--context-length` 升至 `1M` 后，18 档 Target Verify CUDA Graph 占用由 `2.12 GB` 增至 `3.36 GB`（`+1.24 GB`），导致 20.9K Prefill 峰值期间触发 PyTorch `expandable_segments` 20 MB 映射重试告警（零崩溃/零 OOM，完成后回落至 **`291 MiB` 空闲**）。若后续需提升超高并发 20K+ Prefill 余量，可进一步排查 `1M` Graph 捕获工作区复用或 `SparsePrefillWorkspace` 上限。
+
+### 6.1 生产实测前后对比总表
+
+| 指标 | DS41F-1214 上线前 (`6dd3c1dda8c9`) | DS41F-1214 上线后 (`tiered4` `0dfe05fc189d`) | Qwen4 上线前 (`6dd3c1dda8c9`) | Qwen4 上线后 (`tiered2` `c940e301127c`) |
+| --- | --- | --- | --- | --- |
+| 逻辑总容量 / 单条上限 | `847,104` / `512K` | **`4,194,304` (`4×1M`) / `1M`** | `1,048,576` (`4×256K`) / `256K` | **`8,388,608` (`8×1M`) / `1M`** |
+| 并发 / Mamba 槽 | `16` / — | **`16`**（不变） | `4` / `20` | **`8` / `40`** |
+| Host Pinned KV 初始化 | 无 | **`6.25 GiB/rank` (`0.47s / 0.39s`)** | 无 | **`88.00 GiB` (`6.37s + 0.69s`)** |
+| GPU 空闲显存（热身后） | `~4.45 GiB`（实时 `7 / 509 MiB`） | **`3335 MiB` / `3335 MiB`** | `524 MiB`（启动后 `2.05 GiB`） | **`1554 MiB`**（100% 负载 `672 MiB`） |
+| 长 Prefill 后空闲显存 | `~843 MiB` 红线（18K） | **`291 MiB`**（20.9K，含 1M 图 `+1.24 GB`） | — | **`680 MiB`**（19.8K，含 Triton JIT） |
+| 冒烟 / Needle 正确性 | 2K 基线命中 `SOLARIS-9184-QUARTZ` | **短文 `21.1 tok/s`，2K/7K/14K/21K 4/4 命中** | — | **短文 `106.8 tok/s`，19.8K 精确命中** |
+| 核心不变量 | 46.2 槽 / Tile-Ring / 18 图 / `tails=2` | **全部保留（`1849` 槽）** | — | `bs=[1..8]` Graph 全过、零 data race |
+
+### 6.2 回滚命令速查
+
+- **DS41F 单模型回滚**：从 `/home/user/lvllm/tmp/tokenz_pg_backup_20261225.sql` 恢复 `mdl_005233ac21` 的 `default_args_json`/`default_env_json`，将其 `default_image_cuda` 设为 `xiaotu/sglang-a100:cuda-cu130-20261223`，调用 `POST /api/v1/admin/instances/inst_epyc-a100-heavy-pd_01/kill`（不影响 GPU0 Qwen4）。
+- **全量回滚**：`docker tag xiaotu/sglang-a100:cuda-cu130-20261223 xiaotu/sglang-a100:cuda-latest`，恢复 Postgres `model_catalog` 与 `/home/user/tokenz-deploy/a100-configs/pools.yaml.bak.20261225`，按需回退 `tokenz/ops:rollback-20261225`。
 
 ---
 
@@ -188,3 +209,4 @@ flowchart TB
 | v1.4 | 2026-12-25 | Step 3 完成：① 排查发现 DS41F Decode 压缩路径（`deepseek_v4_backend.py:2890`）直接调用 `c1/c2_decode_norm_rope_store` 绕过 `set_extra_key_buffer_fused`，已通过 `hot_c2 * 2 + (raw_out_loc & 1)` 无损拦截；② 发现 `DeepSeekV4SingleKVPool`/`MHATokenToKVPool` dummy 页机制，补加 `hot_size_by_ratio` 与实际形状对齐；③ 在干净 `98fce73d` 上验证 **119/119 `[skip]`** 与 11 文件 `py_compile` 全过；④ 更新打包、启动、校验脚本及 `build_a100_image.sh` `TAG_LATEST=0` 安全模式。 | §5.2, §6, `patch_sglang_a100.py`, `tiered_sparse_kv.py`, `docker/*`, `launch_*.sh` |
 | v1.5 | 2026-12-25 | 规划复核审计修复 3 项 GPU/CUDA Graph 隐患：① `dsv4_backend_tiered_kv_decode` 移至 `match_num_queries` 之后，支持 2D/3D `extra_indices` 并按 `extra_topk_lengths` 零同步屏蔽脏尾部，移除跨 Graph 共享 `_decode_out_bufs`；② QSA 4-token 块冷块写入前整块预热（`alloc_write_slots` 记录冷块 + GPU `copy_qsa_uva` / CPU 整块镜像），消除部分写入脏数据；③ 新增无同步融合核 `sm80_tiered_scatter_and_wt_qsa_kernel` / `write_kv_qsa_decode_uva` 彻底移除 QSA Decode `valid.any()` 主机同步；`sm80_tiered_kv_kernels.cu` 新哈希 `c27af59251ff`。 | §4.1, §6, `sm80_tiered_kv_kernels.cu`, `tiered_sparse_kv.py`, `patch_sglang_a100.py`, `test_tiered_sparse_kv_unit.py` |
 | v1.6 | 2026-12-25 | Step 4 完成：提交 `dc3de5b`、`2818b77` 并离线构建候选镜像 `xiaotu/sglang-a100:cuda-cu130-20261225-tiered`（`2d89530a0ebf` / `20.2GB`），零 GPU 容器验收输出 `ALL_ZERO_GPU_DS41F_CHECKS_PASSED`（含容器内 `pytest 7/7 PASSED`）；`cuda-latest` 保持 `6dd3c1dda8c9` 未动。记录切换前置阻塞项：线上 `tokenz-inst-*` 当前 `Ulimits=null`（64 KiB），且本地 `tokenz/backend/app/agent/docker_client.py:279-281` 仅在 `if spec.rdma_enabled:` 时设置 `memlock=-1`（另 `tokenz-agent` 运行旧镜像 `867d13f1c0c6`），切流前须同步让 A100 推理容器拿到 `memlock=-1`（否则 `cudaHostRegister` 无法锁定 88 GiB / 6.25 GiB DDR5 池）。 | §6, §7 |
+| v1.7 | 2026-12-25 | **Step 5 生产分阶段上线与验收完成**（含 3 项金丝雀问题闭环修复）：① `7404ace`（`tiered2` `c940e301127c`）：宿主机 THP `defrag=[madvise]` 下 `MADV_HUGEPAGE` 引发 Node 2 同步内存规整卡顿（预估 ~18 min），改为 `XTS_TIERED_KV_THP=1` 可选、默认 `MPOL_PREFERRED`、`prefault_threads>=16`、真实 GPU 下 `cudaHostRegister` 失败显式抛错，Qwen4 `88 GiB` 初始化骤降至 **`7.06s`**；② `53f306c`（`tiered3` `9f8d78ddf30f`）：修复 DS41F `KVLayout.V4` 576B 对齐填充页（`74880` / `149760`）aliasing 与 4 处 `sc_view` 截断、Prefill 固定 `extra_page_size` 打包消除 Triton 变长重编译，补齐 `build_a100_image.sh` 回退编译 `PYTHONPATH`；③ `4f064e6`（`tiered4` `0dfe05fc189d`，现 `cuda-latest`）：`TieredDSV4KVManager` 补全全部 34 个低倍率消费者层映射（`mapped_layers=38`）、将 Decode 换入移至 `_forward_prefill_sparse` 之后消除 Prefill 误触发换入、在 `write_fused`/`write_pack` 屏蔽 `loc<=0` dummy 哨兵（`masked_fill` 省临时张量）。双模型均已 `READY` 且全档位 needle 100% 精确命中；`tokenz` 侧提交 `bb0d872` / `tokenz/ops:latest` `960eaee62a9e`；记录 DS41F 1M Graph `+1.24 GB` 引发的 20.9K 峰值 `expandable_segments` 观察项。 | §6, §7 |
