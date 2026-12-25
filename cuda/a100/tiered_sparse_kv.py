@@ -27,6 +27,7 @@ import math
 import os
 import subprocess
 import sysconfig
+import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -656,6 +657,7 @@ class TieredDSV4RatioPool:
         external_hot_kv: Optional[Sequence[torch.Tensor]] = None,
     ) -> None:
         self.ratio = int(ratio)
+        _t0 = time.monotonic()
         self.num_layers = int(num_layers)
         self.logical_size = int(logical_size)
         self.hot_page_size = int(hot_page_size)
@@ -1096,6 +1098,7 @@ class TieredDSV4KVManager:
         external_hot_kv_by_ratio: Optional[Dict[int, Sequence[torch.Tensor]]] = None,
         hot_size_by_ratio: Optional[Dict[int, int]] = None,
     ) -> None:
+        _t0 = time.monotonic()
         self.full_logical_size = int(full_logical_size)
         self.gpu_hot_full_tokens = int(gpu_hot_full_tokens)
         self.page_size = int(page_size)
@@ -1130,12 +1133,14 @@ class TieredDSV4KVManager:
 
         logger.info(
             "Initialized TieredDSV4KVManager: logical_full=%d gpu_hot_full=%d "
-            "host_ram=%.2f GiB gpu_hot=%.2f MiB ratios=%s",
+            "host_ram=%.2f GiB gpu_hot=%.2f MiB ratios=%s numa=%d elapsed=%.2fs",
             self.full_logical_size,
             self.gpu_hot_full_tokens,
             self.total_host_bytes() / (1024**3),
             self.total_gpu_hot_bytes() / (1024**2),
             sorted(self.pools_by_ratio.keys()),
+            _infer_numa_for_device(self.device),
+            time.monotonic() - _t0,
         )
 
     def total_host_bytes(self) -> int:
@@ -1188,6 +1193,7 @@ class TieredQSAKVManager:
         external_hot_k: Optional[Sequence[torch.Tensor]] = None,
         external_hot_v: Optional[Sequence[torch.Tensor]] = None,
     ) -> None:
+        _t0 = time.monotonic()
         self.num_layers = int(num_layers)
         self.num_kv_heads = int(num_kv_heads)
         self.head_dim = int(head_dim)
@@ -1290,10 +1296,10 @@ class TieredQSAKVManager:
 
         logger.info(
             "Initialized TieredQSAKVManager: layers=%d logical=%d gpu_hot=%d "
-            "host_ram=%.2f GiB gpu_hot=%.2f GiB block_bytes=%d",
+            "host_ram=%.2f GiB gpu_hot=%.2f GiB block_bytes=%d numa=%d elapsed=%.2fs",
             self.num_layers, self.logical_tokens, self.gpu_hot_tokens,
             self.total_host_bytes() / (1024**3), self.total_gpu_hot_bytes() / (1024**3),
-            self.block_bytes,
+            self.block_bytes, self.numa_node, time.monotonic() - _t0,
         )
 
     def total_host_bytes(self) -> int:

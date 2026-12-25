@@ -7,6 +7,7 @@
 
 #include <torch/extension.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -101,16 +102,21 @@ torch::Tensor alloc_numa_pinned_bytes(
 #if XTS_HAS_SYS_MBIND
     if (numa_node >= 0 && numa_node < 64) {
         unsigned long nodemask = (1UL << static_cast<unsigned long>(numa_node));
-        // Try MPOL_BIND first; if kernel disallows strict bind, fall back to MPOL_PREFERRED.
-        long rc = syscall(
-            SYS_mbind,
-            ptr,
-            alloc_len,
-            XTS_MPOL_BIND,
-            &nodemask,
-            static_cast<unsigned long>(64),
-            XTS_MPOL_MF_MOVE
-        );
+        // Default to MPOL_PREFERRED so large pools (e.g. 16x1M) spill cleanly instead of OOMing
+        // a single NUMA node. Strict MPOL_BIND is opt-in via XTS_TIERED_KV_NUMA_STRICT=1.
+        const char* strict_env = std::getenv("XTS_TIERED_KV_NUMA_STRICT");
+        long rc = -1;
+        if (strict_env && std::strcmp(strict_env, "1") == 0) {
+            rc = syscall(
+                SYS_mbind,
+                ptr,
+                alloc_len,
+                XTS_MPOL_BIND,
+                &nodemask,
+                static_cast<unsigned long>(64),
+                XTS_MPOL_MF_MOVE
+            );
+        }
         if (rc != 0) {
             syscall(
                 SYS_mbind,
@@ -127,14 +133,24 @@ torch::Tensor alloc_numa_pinned_bytes(
     (void)numa_node;
 #endif
 
-    // Advise transparent hugepages where possible to reduce TLB pressure on 88 GiB pools.
-    madvise(ptr, alloc_len, MADV_HUGEPAGE);
+    // Only opt into MADV_HUGEPAGE when explicitly requested; on hosts with
+    // transparent_hugepage/defrag=[madvise], unconditional MADV_HUGEPAGE triggers
+    // synchronous direct compaction stalls on fragmented FilePages.
+    const char* thp_env = std::getenv("XTS_TIERED_KV_THP");
+    if (thp_env && std::strcmp(thp_env, "1") == 0) {
+        madvise(ptr, alloc_len, MADV_HUGEPAGE);
+    }
 
     // Parallel first-touch prefault (respects NUMA mbind policy).
-    const int threads = resolve_threads(static_cast<int>(num_threads));
+    int prefault_threads = std::max(resolve_threads(static_cast<int>(num_threads)), 16);
+    const char* alloc_t_env = std::getenv("XTS_TIERED_KV_ALLOC_THREADS");
+    if (alloc_t_env && alloc_t_env[0] != '\0') {
+        int val = std::atoi(alloc_t_env);
+        if (val > 0) prefault_threads = val;
+    }
     const size_t total_pages = alloc_len / page_sz;
     uint8_t* bytes = static_cast<uint8_t*>(ptr);
-#pragma omp parallel for num_threads(threads) schedule(static) if (total_pages >= 256)
+#pragma omp parallel for num_threads(prefault_threads) schedule(static) if (total_pages >= 256)
     for (int64_t p = 0; p < static_cast<int64_t>(total_pages); ++p) {
         bytes[static_cast<size_t>(p) * page_sz] = 0;
     }
@@ -147,23 +163,35 @@ torch::Tensor alloc_numa_pinned_bytes(
 #if XTS_HAS_CUDA_RT
     if (register_cuda) {
         // cudaHostRegisterMapped enables UVA zero-copy GPU reads & async DMA.
-        // In CUDA_VISIBLE_DEVICES="" / CPU-only environments, cudaHostRegister returns
-        // an error (no CUDA-capable device) and we cleanly leave cuda_registered=false.
-        cudaError_t err = cudaHostRegister(
-            ptr,
-            alloc_len,
-            cudaHostRegisterMapped | cudaHostRegisterPortable
-        );
-        if (err == cudaSuccess) {
-            rec->cuda_registered = true;
-        } else {
-            // Retry without Portable in case driver restricts it.
+        // In zero-GPU environments (dev_cnt == 0) cleanly skip registration;
+        // when CUDA devices exist, fail loudly instead of silently returning unregistered host memory.
+        int dev_cnt = 0;
+        cudaError_t dev_err = cudaGetDeviceCount(&dev_cnt);
+        if (dev_err != cudaSuccess) {
             cudaGetLastError();
-            err = cudaHostRegister(ptr, alloc_len, cudaHostRegisterMapped);
+            dev_cnt = 0;
+        }
+        if (dev_cnt > 0) {
+            cudaError_t err = cudaHostRegister(
+                ptr,
+                alloc_len,
+                cudaHostRegisterMapped | cudaHostRegisterPortable
+            );
             if (err == cudaSuccess) {
                 rec->cuda_registered = true;
             } else {
                 cudaGetLastError();
+                err = cudaHostRegister(ptr, alloc_len, cudaHostRegisterMapped);
+                if (err == cudaSuccess) {
+                    rec->cuda_registered = true;
+                } else {
+                    cudaGetLastError();
+                    release_numa_alloc(rec);
+                    throw std::runtime_error(
+                        std::string("alloc_numa_pinned_bytes: cudaHostRegister failed for ") +
+                        std::to_string(alloc_len) + " bytes: " + cudaGetErrorString(err)
+                    );
+                }
             }
         }
     }
