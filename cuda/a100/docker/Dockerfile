@@ -3,7 +3,7 @@ FROM ubuntu:22.04
 ARG DEBIAN_FRONTEND=noninteractive
 
 LABEL org.opencontainers.image.title="xiaotu-sglang A100 CUDA Runtime" \
-      org.opencontainers.image.description="xiaotu-sglang CUDA line (SM80 A100, Phase 1-4 DS4.1 lossless speedups + Qwen4 SM80) on Python 3.12 / Torch 2.13+cu130 / CUDA 13.0" \
+      org.opencontainers.image.description="xiaotu-sglang CUDA line (SM80 A100, Phase 1-5 DS4.1 lossless + TieredSparseKV 4x1M & Qwen4 8x1M) on Python 3.12 / Torch 2.13+cu130 / CUDA 13.0" \
       org.opencontainers.image.version="torch-2.13.0-cu130-cuda-13.0.88" \
       xiaotu.line="cuda-a100" \
       xiaotu.sglang.base="98fce73d"
@@ -66,6 +66,7 @@ ENV HOME=/home/user \
     XTS_REMOTE_BASE=/home/user/lvllm/xiaotu-sglang \
     XTS_SM80_MXFP4_BUILD_DIR=/home/user/lvllm/xiaotu-sglang/sm80_mxfp4_ext \
     XTS_SM80_QWEN4_BUILD_DIR=/home/user/lvllm/xiaotu-sglang/sm80_qwen4_ext \
+    XTS_SM80_TIERED_KV_BUILD_DIR=/home/user/lvllm/xiaotu-sglang/sm80_tiered_kv_ext \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     NO_PROXY=127.0.0.1,localhost \

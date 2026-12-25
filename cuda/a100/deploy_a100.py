@@ -73,6 +73,9 @@ SGLANG_FILE_MAP = {
     "sm80_qwen4_kernels.cu": "srt/layers/sm80_qwen4_kernels.cu",
     "sm80_qwen4_opt.py": "srt/layers/sm80_qwen4_opt.py",
     "sm80_sparse_mla.py": "kernels/ops/attention/sm80_sparse_mla.py",
+    "tiered_sparse_kv.py": "kernels/ops/attention/tiered_sparse_kv.py",
+    "sm80_tiered_kv_kernels.cu": "kernels/ops/attention/sm80_tiered_kv_kernels.cu",
+    "cpu_tiered_kv_gather.cpp": "kernels/ops/attention/cpu_tiered_kv_gather.cpp",
 }
 
 SKIP_NAMES = {"__pycache__", ".DS_Store"}

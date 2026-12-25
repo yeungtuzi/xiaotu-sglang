@@ -2721,6 +2721,1079 @@ PATCHES: list[PatchEntry] = [
             "        )\n"
         ),
     ),
+    # ------------------------------------------------------------------
+    # Phase 5 (2026-12-25): Unified A100 TieredSparseKV (GPU-Hot + DDR5-Cold)
+    #   - DS41F-1214: 4x1M logical (4,194,304) with 128K GPU hot KV + 6.25 GiB/rank host
+    #   - Qwen4-35B-A3B: 8x1M logical (8,388,608) with FP8+gs32 FP16s Indexer + 640K hot KV
+    # All changes strictly gated on XTS_TIERED_KV=1 / XTS_QSA_INDEXER_KV_DTYPE /
+    # XTS_DSV4_PREFILL_TRIM_WORKSPACE.
+    # ------------------------------------------------------------------
+    PatchEntry(
+        name="pool_configurator_dsv4_tiered_kv",
+        rel_path="srt/model_executor/pool_configurator.py",
+        marker="XTS_TIERED_KV_DSV4_POOL_CFG",
+        old=(
+            "        if ratio in (1, 2):\n"
+            "            return (self.kv_bytes + self.low_ratio_index_bytes) / ratio\n"
+        ),
+        new=(
+            "        if ratio in (1, 2):\n"
+            "            # XTS_TIERED_KV_DSV4_POOL_CFG: only FP4 indexer scales with logical tokens.\n"
+            "            from sglang.kernels.ops.attention.tiered_sparse_kv import is_tiered_kv_enabled\n"
+            "            if is_tiered_kv_enabled():\n"
+            "                return self.low_ratio_index_bytes / ratio\n"
+            "            return (self.kv_bytes + self.low_ratio_index_bytes) / ratio\n"
+        ),
+    ),
+    PatchEntry(
+        name="pool_configurator_dsv4_tiered_fixed_bytes",
+        rel_path="srt/model_executor/pool_configurator.py",
+        marker="XTS_TIERED_KV_DSV4_FIXED_BYTES",
+        old=(
+            "        swa_fixed_bytes = self._get_swa_fixed_bytes()\n"
+            "        fixed_bytes = (\n"
+            "            c128_state_fixed_bytes\n"
+            "            + c2_state_fixed_bytes\n"
+            "            + swa_fixed_bytes\n"
+            "            + swa_ring_fixed_bytes\n"
+            "            + c4_state_fixed_bytes\n"
+            "        )\n"
+        ),
+        new=(
+            "        swa_fixed_bytes = self._get_swa_fixed_bytes()\n"
+            "        fixed_bytes = (\n"
+            "            c128_state_fixed_bytes\n"
+            "            + c2_state_fixed_bytes\n"
+            "            + swa_fixed_bytes\n"
+            "            + swa_ring_fixed_bytes\n"
+            "            + c4_state_fixed_bytes\n"
+            "        )\n"
+            "        # XTS_TIERED_KV_DSV4_FIXED_BYTES: add fixed GPU hot KV + prefill staging.\n"
+            "        from sglang.kernels.ops.attention.tiered_sparse_kv import (\n"
+            "            get_tiered_kv_gpu_hot_tokens,\n"
+            "            is_tiered_kv_enabled,\n"
+            "        )\n"
+            "        if is_tiered_kv_enabled():\n"
+            "            _xts_hot_full = get_tiered_kv_gpu_hot_tokens(131072)\n"
+            "            _xts_hot_fixed = 64 * 1024 * 1024\n"
+            "            for _r, _layers in self.stage_owner_layers.items():\n"
+            "                if _r in (1, 2) and _layers:\n"
+            "                    _r_hot = max(page_size * 2, _xts_hot_full // _r)\n"
+            "                    _xts_hot_fixed += int(_r_hot * self._get_paged_kv_bytes_per_token(_r) * len(_layers))\n"
+            "            fixed_bytes += _xts_hot_fixed\n"
+        ),
+    ),
+    PatchEntry(
+        name="pool_configurator_qsa_tiered_kv",
+        rel_path="srt/model_executor/pool_configurator.py",
+        marker="XTS_TIERED_KV_QSA_POOL_CFG",
+        old=(
+            "    def calculate_pool_sizes(\n"
+            "        self, available_bytes: int, page_size: int\n"
+            "    ) -> MemoryPoolConfig:\n"
+            "        available_bytes = max(available_bytes, 0)\n"
+            "        max_total_num_tokens = (\n"
+            "            available_bytes // self._cell_size\n"
+            "            if self._cell_size\n"
+            "            else self._zero_kv_max_tokens\n"
+            "        )\n"
+            "        max_total_num_tokens = max_total_num_tokens // page_size * page_size\n"
+            "        return MemoryPoolConfig(max_total_num_tokens=max_total_num_tokens)\n"
+        ),
+        new=(
+            "    def calculate_pool_sizes(\n"
+            "        self, available_bytes: int, page_size: int\n"
+            "    ) -> MemoryPoolConfig:\n"
+            "        # XTS_TIERED_KV_QSA_POOL_CFG: decouple logical QSA token capacity from GPU VRAM.\n"
+            "        from sglang.kernels.ops.attention.tiered_sparse_kv import (\n"
+            "            get_tiered_kv_logical_tokens,\n"
+            "            is_tiered_kv_enabled,\n"
+            "        )\n"
+            "        if is_tiered_kv_enabled() and getattr(self, \"_xts_is_qsa\", False):\n"
+            "            _xts_logical = get_tiered_kv_logical_tokens(8 * 1024 * 1024)\n"
+            "            _xts_logical = (_xts_logical // page_size) * page_size\n"
+            "            return MemoryPoolConfig(max_total_num_tokens=_xts_logical)\n"
+            "        available_bytes = max(available_bytes, 0)\n"
+            "        max_total_num_tokens = (\n"
+            "            available_bytes // self._cell_size\n"
+            "            if self._cell_size\n"
+            "            else self._zero_kv_max_tokens\n"
+            "        )\n"
+            "        max_total_num_tokens = max_total_num_tokens // page_size * page_size\n"
+            "        return MemoryPoolConfig(max_total_num_tokens=max_total_num_tokens)\n"
+        ),
+    ),
+    PatchEntry(
+        name="pool_configurator_qsa_flag",
+        rel_path="srt/model_executor/pool_configurator.py",
+        marker="XTS_TIERED_KV_QSA_FLAG",
+        old=(
+            "        self._cell_size = self._compute_cell_size(kvc, num_layers)\n"
+        ),
+        new=(
+            "        # XTS_TIERED_KV_QSA_FLAG\n"
+            "        from sglang.srt.layers.attention.qsa.config import parse_qsa_profile as _xts_parse_qsa\n"
+            "        self._xts_is_qsa = _xts_parse_qsa(kvc.model_config.hf_config) is not None\n"
+            "        self._cell_size = self._compute_cell_size(kvc, num_layers)\n"
+        ),
+    ),
+    PatchEntry(
+        name="dsv4_memory_pool_tiered_kv_init",
+        rel_path="srt/mem_cache/deepseek_v4_memory_pool.py",
+        marker="XTS_TIERED_KV_DSV4_INIT",
+        old=(
+            "            for ratio, sources in low_ratio_sources.items():\n"
+            "                self.kv_pools[ratio] = self._make_kv_pool(\n"
+            "                    size=self.full_size // ratio,\n"
+            "                    page_size=page_size // ratio,\n"
+            "                    dtype=dtype,\n"
+            "                    layer_num=len(sources),\n"
+            "                    device=device,\n"
+            "                    enable_memory_saver=enable_memory_saver,\n"
+            "                    global_page_size=page_size,\n"
+            "                    cls=kv_pool_cls,\n"
+            "                    kv_layout=self.compressed_kv_layout(ratio),\n"
+            "                )\n"
+        ),
+        new=(
+            "            # XTS_TIERED_KV_DSV4_INIT: allocate compact GPU hot KV for ratio 1/2.\n"
+            "            from sglang.kernels.ops.attention.tiered_sparse_kv import (\n"
+            "                get_tiered_kv_gpu_hot_tokens,\n"
+            "                is_tiered_kv_enabled,\n"
+            "            )\n"
+            "            _xts_tiered_on = is_tiered_kv_enabled()\n"
+            "            for ratio, sources in low_ratio_sources.items():\n"
+            "                _r_ps = page_size // ratio\n"
+            "                if _xts_tiered_on:\n"
+            "                    _r_sz = max(page_size * 2, get_tiered_kv_gpu_hot_tokens(131072) // ratio)\n"
+            "                    _r_sz = ((_r_sz + _r_ps - 1) // _r_ps) * _r_ps\n"
+            "                else:\n"
+            "                    _r_sz = self.full_size // ratio\n"
+            "                self.kv_pools[ratio] = self._make_kv_pool(\n"
+            "                    size=_r_sz,\n"
+            "                    page_size=_r_ps,\n"
+            "                    dtype=dtype,\n"
+            "                    layer_num=len(sources),\n"
+            "                    device=device,\n"
+            "                    enable_memory_saver=enable_memory_saver,\n"
+            "                    global_page_size=page_size,\n"
+            "                    cls=kv_pool_cls,\n"
+            "                    kv_layout=self.compressed_kv_layout(ratio),\n"
+            "                )\n"
+        ),
+    ),
+    PatchEntry(
+        name="dsv4_memory_pool_tiered_kv_mgr",
+        rel_path="srt/mem_cache/deepseek_v4_memory_pool.py",
+        marker="XTS_TIERED_KV_DSV4_MGR",
+        old=(
+            "        # HiCache and hardware backends still read these per-ratio attributes.\n"
+            "        self.c4_kv_pool = self.kv_pools.get(4)\n"
+        ),
+        new=(
+            "        # XTS_TIERED_KV_DSV4_MGR: attach host-pinned DDR5 pool aliasing GPU hot buffers.\n"
+            "        self._xts_tiered_dsv4_mgr = None\n"
+            "        if low_ratio_sources:\n"
+            "            from sglang.kernels.ops.attention.tiered_sparse_kv import (\n"
+            "                TieredDSV4KVManager,\n"
+            "                get_tiered_kv_copy_ctas,\n"
+            "                get_tiered_kv_cpu_threads,\n"
+            "                get_tiered_kv_gpu_hot_tokens,\n"
+            "                is_tiered_kv_enabled,\n"
+            "            )\n"
+            "            if is_tiered_kv_enabled():\n"
+            "                self._xts_tiered_dsv4_mgr = TieredDSV4KVManager(\n"
+            "                    sources_by_ratio=low_ratio_sources,\n"
+            "                    full_logical_size=self.full_size + page_size,\n"
+            "                    gpu_hot_full_tokens=get_tiered_kv_gpu_hot_tokens(131072),\n"
+            "                    page_size=page_size,\n"
+            "                    device=device,\n"
+            "                    register_cuda=True,\n"
+            "                    cpu_threads=get_tiered_kv_cpu_threads(16),\n"
+            "                    copy_ctas=get_tiered_kv_copy_ctas(4),\n"
+            "                    external_hot_kv_by_ratio={\n"
+            "                        r: self.kv_pools[r].kv_buffer for r in low_ratio_sources\n"
+            "                    },\n"
+            "                    hot_size_by_ratio={\n"
+            "                        r: int(self.kv_pools[r].kv_buffer[0].shape[0]) * (page_size // r)\n"
+            "                        for r in low_ratio_sources\n"
+            "                    },\n"
+            "                )\n"
+            "        # HiCache and hardware backends still read these per-ratio attributes.\n"
+            "        self.c4_kv_pool = self.kv_pools.get(4)\n"
+        ),
+    ),
+    PatchEntry(
+        name="dsv4_memory_pool_tiered_set_extra",
+        rel_path="srt/mem_cache/deepseek_v4_memory_pool.py",
+        marker="XTS_TIERED_KV_DSV4_SET_EXTRA",
+        old=(
+            "    def set_extra_key_buffer(\n"
+            "        self,\n"
+            "        layer_id: int,\n"
+            "        loc: torch.Tensor,\n"
+            "        cache_nope_fp8_rope_bf16_pack: NopeFp8RopeBf16Pack,\n"
+            "    ) -> None:\n"
+            "        _, compress_layer_id, compress_kv_pool = self.layer_mapping[layer_id]\n"
+            "        assert compress_kv_pool is not None\n"
+            "        compress_kv_pool.set_key_buffer(\n"
+            "            compress_layer_id, loc, cache_nope_fp8_rope_bf16_pack\n"
+            "        )\n"
+        ),
+        new=(
+            "    def set_extra_key_buffer(\n"
+            "        self,\n"
+            "        layer_id: int,\n"
+            "        loc: torch.Tensor,\n"
+            "        cache_nope_fp8_rope_bf16_pack: NopeFp8RopeBf16Pack,\n"
+            "    ) -> None:\n"
+            "        # XTS_TIERED_KV_DSV4_SET_EXTRA\n"
+            "        _t_mgr = getattr(self, \"_xts_tiered_dsv4_mgr\", None)\n"
+            "        if _t_mgr is not None and _t_mgr.handles_layer(layer_id):\n"
+            "            import torch.nn.functional as _xts_F\n"
+            "            _t_pool, _t_lid = _t_mgr.get_ratio_pool(layer_id)\n"
+            "            _val = torch.cat(\n"
+            "                [\n"
+            "                    cache_nope_fp8_rope_bf16_pack.k_nope_fp8.view(torch.uint8),\n"
+            "                    cache_nope_fp8_rope_bf16_pack.k_rope_bf16.view(torch.uint8),\n"
+            "                ],\n"
+            "                dim=-1,\n"
+            "            )\n"
+            "            _sc = cache_nope_fp8_rope_bf16_pack.scale_k_nope_ue8m0.view(torch.uint8)\n"
+            "            if _sc.shape[-1] == 7:\n"
+            "                _sc = _xts_F.pad(_sc, (0, 1))\n"
+            "            _t_pool.write_pack(_t_lid, loc, _val, _sc, is_prefill=(loc.numel() > 64))\n"
+            "            return\n"
+            "        _, compress_layer_id, compress_kv_pool = self.layer_mapping[layer_id]\n"
+            "        assert compress_kv_pool is not None\n"
+            "        compress_kv_pool.set_key_buffer(\n"
+            "            compress_layer_id, loc, cache_nope_fp8_rope_bf16_pack\n"
+            "        )\n"
+        ),
+    ),
+    PatchEntry(
+        name="dsv4_memory_pool_tiered_set_extra_fused",
+        rel_path="srt/mem_cache/deepseek_v4_memory_pool.py",
+        marker="XTS_TIERED_KV_DSV4_SET_EXTRA_FUSED",
+        old=(
+            "        return compress_kv_pool.set_key_buffer_fused(\n"
+            "            compress_layer_id, loc, cache_k, freqs_cis\n"
+            "        )\n"
+        ),
+        new=(
+            "        # XTS_TIERED_KV_DSV4_SET_EXTRA_FUSED\n"
+            "        _t_mgr = getattr(self, \"_xts_tiered_dsv4_mgr\", None)\n"
+            "        if _t_mgr is not None and _t_mgr.handles_layer(layer_id):\n"
+            "            _t_pool, _t_lid = _t_mgr.get_ratio_pool(layer_id)\n"
+            "            def _xts_store_fn(_hot_ids, _sub_k, _sub_f):\n"
+            "                compress_kv_pool.set_key_buffer_fused(\n"
+            "                    compress_layer_id, _hot_ids, _sub_k, _sub_f\n"
+            "                )\n"
+            "            return _t_pool.write_fused(\n"
+            "                _t_lid, loc, cache_k, _xts_store_fn, freqs_cis=freqs_cis,\n"
+            "                is_prefill=(loc.numel() > 64),\n"
+            "            )\n"
+            "        return compress_kv_pool.set_key_buffer_fused(\n"
+            "            compress_layer_id, loc, cache_k, freqs_cis\n"
+            "        )\n"
+        ),
+    ),
+    PatchEntry(
+        name="dsv4_backend_tiered_decode_compress",
+        rel_path="srt/layers/attention/deepseek_v4_backend.py",
+        marker="XTS_TIERED_KV_DSV4_DECODE_COMPRESS",
+        old=(
+            "        if layer.compress_ratio == 1:\n"
+            "            # At ratio 1, c1_out_loc equals the int64 raw_out_loc supplied by the scheduler.\n"
+            "            latent = c1_decode_norm_rope_store(\n"
+            "                compressor.wkv(x),\n"
+            "                compressor.norm.weight.data,\n"
+            "                pos,\n"
+            "                core.raw_out_loc,\n"
+            "                compressor.norm.eps,\n"
+            "                freqs_cis,\n"
+            "                kv_cache,\n"
+            "                page_size=page_size,\n"
+            "                layout=kv_layout,\n"
+            "            )\n"
+            "            out_loc = core.c1_out_loc\n"
+            "        else:\n"
+            "            # CompressStatePool stores each request's pending pairs in a position ring.\n"
+            "            # KVAndScore rows use | kv | score |, addressed as req * ring_size + pos % ring_size.\n"
+            "            state = pool.get_attention_compress_states(layer_id)\n"
+            "            latent = c2_decode_norm_rope_store(\n"
+            "                compressor.project_fused(x),\n"
+            "                state.kv_score_buffer.kv_score,\n"
+            "                compressor.norm.weight.data,\n"
+            "                pos,\n"
+            "                req,\n"
+            "                core.raw_out_loc,\n"
+            "                compressor.norm.eps,\n"
+            "                freqs_cis,\n"
+            "                kv_cache,\n"
+            "                page_size=page_size,\n"
+            "                ring_size=state.ring_size,\n"
+            "                draft_len=draft_len,\n"
+            "                layout=kv_layout,\n"
+            "            )\n"
+            "            out_loc = core.c2_out_loc\n"
+        ),
+        new=(
+            "        # XTS_TIERED_KV_DSV4_DECODE_COMPRESS: route decode fused writes via hot pool + UVA wt.\n"
+            "        _t_mgr = getattr(pool, \"_xts_tiered_dsv4_mgr\", None)\n"
+            "        _t_active = _t_mgr is not None and _t_mgr.handles_layer(layer_id)\n"
+            "        if layer.compress_ratio == 1:\n"
+            "            _c1_loc = core.raw_out_loc\n"
+            "            _t_alloc_in = _t_hot = _t_pool = _t_lid = _t_ext = None\n"
+            "            if _t_active:\n"
+            "                from sglang.kernels.ops.attention.tiered_sparse_kv import load_sm80_tiered_kv_ext\n"
+            "                _t_pool, _t_lid = _t_mgr.get_ratio_pool(layer_id)\n"
+            "                _t_tbl = _t_pool.slot_tables[_t_lid]\n"
+            "                _t_ext = load_sm80_tiered_kv_ext(required=True)\n"
+            "                _raw_i32 = core.raw_out_loc.to(torch.int32)\n"
+            "                _t_alloc_in = torch.where(_raw_i32 > 0, _raw_i32, torch.full_like(_raw_i32, -1))\n"
+            "                _t_hot = torch.empty_like(_t_alloc_in)\n"
+            "                _t_ext.alloc_write_slots(\n"
+            "                    _t_alloc_in, _t_hot, _t_tbl.logical_to_hot, _t_tbl.hot_to_logical,\n"
+            "                    _t_tbl.hot_epoch, _t_tbl.clock_state, 0, _t_tbl.min_evictable_hot,\n"
+            "                )\n"
+            "                _c1_loc = torch.where(_raw_i32 > 0, _t_hot, torch.zeros_like(_t_hot)).to(core.raw_out_loc.dtype)\n"
+            "            # At ratio 1, c1_out_loc equals the int64 raw_out_loc supplied by the scheduler.\n"
+            "            latent = c1_decode_norm_rope_store(\n"
+            "                compressor.wkv(x),\n"
+            "                compressor.norm.weight.data,\n"
+            "                pos,\n"
+            "                _c1_loc,\n"
+            "                compressor.norm.eps,\n"
+            "                freqs_cis,\n"
+            "                kv_cache,\n"
+            "                page_size=page_size,\n"
+            "                layout=kv_layout,\n"
+            "            )\n"
+            "            if _t_active:\n"
+            "                from sglang.kernels.ops.attention.tiered_sparse_kv import DSV4_HOST_STRIDE\n"
+            "                _t_ext.write_through_dsv4_uva(\n"
+            "                    _t_pool.hot_kv_u8[_t_lid], _t_pool.host_u8[_t_lid],\n"
+            "                    _t_alloc_in, _t_hot, DSV4_HOST_STRIDE, _t_pool.hot_page_size,\n"
+            "                )\n"
+            "            out_loc = core.c1_out_loc\n"
+            "        else:\n"
+            "            _c2_raw_loc = core.raw_out_loc\n"
+            "            _t_alloc_in = _t_hot = _t_pool = _t_lid = _t_ext = None\n"
+            "            if _t_active:\n"
+            "                from sglang.kernels.ops.attention.tiered_sparse_kv import load_sm80_tiered_kv_ext\n"
+            "                _t_pool, _t_lid = _t_mgr.get_ratio_pool(layer_id)\n"
+            "                _t_tbl = _t_pool.slot_tables[_t_lid]\n"
+            "                _t_ext = load_sm80_tiered_kv_ext(required=True)\n"
+            "                _c2_i32 = core.c2_out_loc.to(torch.int32)\n"
+            "                _t_alloc_in = torch.where(_c2_i32 > 0, _c2_i32, torch.full_like(_c2_i32, -1))\n"
+            "                _t_hot = torch.empty_like(_t_alloc_in)\n"
+            "                _t_ext.alloc_write_slots(\n"
+            "                    _t_alloc_in, _t_hot, _t_tbl.logical_to_hot, _t_tbl.hot_to_logical,\n"
+            "                    _t_tbl.hot_epoch, _t_tbl.clock_state, 0, _t_tbl.min_evictable_hot,\n"
+            "                )\n"
+            "                _c2_raw_loc = torch.where(\n"
+            "                    _c2_i32 > 0,\n"
+            "                    _t_hot.to(core.raw_out_loc.dtype) * 2 + (core.raw_out_loc & 1),\n"
+            "                    core.raw_out_loc,\n"
+            "                )\n"
+            "            # CompressStatePool stores each request's pending pairs in a position ring.\n"
+            "            # KVAndScore rows use | kv | score |, addressed as req * ring_size + pos % ring_size.\n"
+            "            state = pool.get_attention_compress_states(layer_id)\n"
+            "            latent = c2_decode_norm_rope_store(\n"
+            "                compressor.project_fused(x),\n"
+            "                state.kv_score_buffer.kv_score,\n"
+            "                compressor.norm.weight.data,\n"
+            "                pos,\n"
+            "                req,\n"
+            "                _c2_raw_loc,\n"
+            "                compressor.norm.eps,\n"
+            "                freqs_cis,\n"
+            "                kv_cache,\n"
+            "                page_size=page_size,\n"
+            "                ring_size=state.ring_size,\n"
+            "                draft_len=draft_len,\n"
+            "                layout=kv_layout,\n"
+            "            )\n"
+            "            if _t_active:\n"
+            "                from sglang.kernels.ops.attention.tiered_sparse_kv import DSV4_HOST_STRIDE\n"
+            "                _t_ext.write_through_dsv4_uva(\n"
+            "                    _t_pool.hot_kv_u8[_t_lid], _t_pool.host_u8[_t_lid],\n"
+            "                    _t_alloc_in, _t_hot, DSV4_HOST_STRIDE, _t_pool.hot_page_size,\n"
+            "                )\n"
+            "            out_loc = core.c2_out_loc\n"
+        ),
+    ),
+    PatchEntry(
+        name="dsv4_backend_tiered_kv_decode",
+        rel_path="srt/layers/attention/deepseek_v4_backend.py",
+        marker="XTS_TIERED_KV_DSV4_DECODE_SWAP",
+        old=(
+            "            if extra_k_cache is not None:\n"
+            "                extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)\n"
+            "                extra_total_dim = token_to_kv_pool.get_extra_key_bytes_per_token(\n"
+            "                    layer_id\n"
+            "                )\n"
+            "                extra_k_cache = extra_k_cache[\n"
+        ),
+        new=(
+            "            if extra_k_cache is not None:\n"
+            "                extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)\n"
+            "                extra_total_dim = token_to_kv_pool.get_extra_key_bytes_per_token(\n"
+            "                    layer_id\n"
+            "                )\n"
+            "                # XTS_TIERED_KV_DSV4_DECODE_SWAP: CUDA-Graph-native CLOCK + UVA swap-in.\n"
+            "                _t_mgr = getattr(token_to_kv_pool, \"_xts_tiered_dsv4_mgr\", None)\n"
+            "                if _t_mgr is not None and _t_mgr.handles_layer(layer_id) and extra_indices is not None:\n"
+            "                    _t_pool, _t_lid = _t_mgr.get_ratio_pool(layer_id)\n"
+            "                    extra_k_cache, _t_hot_idx = _t_pool.resolve_and_swap_decode(\n"
+            "                        _t_lid, extra_indices\n"
+            "                    )\n"
+            "                    extra_indices = _t_hot_idx.to(extra_indices.dtype)\n"
+            "                extra_k_cache = extra_k_cache[\n"
+        ),
+    ),
+    PatchEntry(
+        name="dsv4_backend_tiered_kv_prefill",
+        rel_path="srt/layers/attention/deepseek_v4_backend.py",
+        marker="XTS_TIERED_KV_DSV4_PREFILL_GATHER",
+        old=(
+            "        if compressed_slice is not None:\n"
+            "            dequantize_k_cache_paged(\n"
+            "                extra_k_cache,\n"
+            "                flat_token_ids,\n"
+            "                page_size=extra_page_size,\n"
+            "                out=compressed_slice,\n"
+            "                layout=token_to_kv_pool.get_extra_key_layout(layer_id),\n"
+            "            )\n"
+        ),
+        new=(
+            "        if compressed_slice is not None:\n"
+            "            # XTS_TIERED_KV_DSV4_PREFILL_GATHER: CPU OpenMP gather cold tokens + single DMA.\n"
+            "            _t_mgr = getattr(token_to_kv_pool, \"_xts_tiered_dsv4_mgr\", None)\n"
+            "            if _t_mgr is not None and _t_mgr.handles_layer(layer_id):\n"
+            "                _t_pool, _t_lid = _t_mgr.get_ratio_pool(layer_id)\n"
+            "                _n_comp = int(flat_token_ids.shape[0])\n"
+            "                if _n_comp > 0:\n"
+            "                    _v_u8, _s_u8 = _t_pool.gather_prefill_raw_v4(_t_lid, flat_token_ids)\n"
+            "                    _virt_buf = torch.cat([_v_u8.reshape(-1), _s_u8.reshape(-1)]).view(1, -1)\n"
+            "                    _virt_ids = torch.arange(_n_comp, dtype=torch.int32, device=_v_u8.device)\n"
+            "                    dequantize_k_cache_paged(\n"
+            "                        _virt_buf,\n"
+            "                        _virt_ids,\n"
+            "                        page_size=_n_comp,\n"
+            "                        out=compressed_slice,\n"
+            "                        layout=token_to_kv_pool.get_extra_key_layout(layer_id),\n"
+            "                    )\n"
+            "            else:\n"
+            "                dequantize_k_cache_paged(\n"
+            "                    extra_k_cache,\n"
+            "                    flat_token_ids,\n"
+            "                    page_size=extra_page_size,\n"
+            "                    out=compressed_slice,\n"
+            "                    layout=token_to_kv_pool.get_extra_key_layout(layer_id),\n"
+            "                )\n"
+        ),
+    ),
+    PatchEntry(
+        name="dsv4_backend_prefill_trim_workspace",
+        rel_path="srt/layers/attention/deepseek_v4_backend.py",
+        marker="XTS_DSV4_PREFILL_TRIM_WORKSPACE_CALL",
+        old=(
+            "        o, _, _ = flash_mla_sparse_fwd(\n"
+            "            q=q_flat,\n"
+            "            kv=kv,\n"
+            "            indices=combined_indices.unsqueeze(1),\n"
+            "            sm_scale=self.softmax_scale,\n"
+            "            d_v=self.head_dim_v,\n"
+            "            attn_sink=attn_sink,\n"
+            "            topk_length=combined_lens,\n"
+            "        )\n"
+            "        return o\n"
+        ),
+        new=(
+            "        o, _, _ = flash_mla_sparse_fwd(\n"
+            "            q=q_flat,\n"
+            "            kv=kv,\n"
+            "            indices=combined_indices.unsqueeze(1),\n"
+            "            sm_scale=self.softmax_scale,\n"
+            "            d_v=self.head_dim_v,\n"
+            "            attn_sink=attn_sink,\n"
+            "            topk_length=combined_lens,\n"
+            "        )\n"
+            "        # XTS_DSV4_PREFILL_TRIM_WORKSPACE_CALL\n"
+            "        import os as _xts_os\n"
+            "        if _xts_os.environ.get(\"XTS_DSV4_PREFILL_TRIM_WORKSPACE\", \"0\") == \"1\":\n"
+            "            self.sparse_prefill_workspace.maybe_trim(\n"
+            "                keep_tokens=int(_xts_os.environ.get(\"XTS_DSV4_PREFILL_TRIM_KEEP\", \"16384\"))\n"
+            "            )\n"
+            "        return o\n"
+        ),
+    ),
+    PatchEntry(
+        name="dsv4_sparse_prefill_trim_method",
+        rel_path="srt/layers/attention/dsv4/sparse_prefill_utils.py",
+        marker="XTS_DSV4_PREFILL_TRIM_METHOD",
+        old=(
+            "        return self._buffer[:num_tokens]\n"
+            "\n"
+            "\n"
+            "def combined_topk_width(topk: int, window_size: int) -> int:\n"
+        ),
+        new=(
+            "        return self._buffer[:num_tokens]\n"
+            "\n"
+            "    def maybe_trim(self, keep_tokens: int = 16384) -> None:\n"
+            "        # XTS_DSV4_PREFILL_TRIM_METHOD: release oversized prefill scratch back to allocator.\n"
+            "        if self._buffer is not None and int(self._buffer.shape[0]) > int(keep_tokens):\n"
+            "            self._buffer = None\n"
+            "\n"
+            "\n"
+            "def combined_topk_width(topk: int, window_size: int) -> int:\n"
+        ),
+    ),
+    PatchEntry(
+        name="qsa_kv_pool_fp8_bytes_per_token",
+        rel_path="srt/mem_cache/qsa_kv_pool.py",
+        marker="XTS_QSA_FP8_BYTES_PER_TOKEN",
+        old=(
+            "        index_k_bytes = _index_k_bytes(\n"
+            "            kv_heads=kv_heads, head_dim=head_dim, dtype=cls.index_state_dtype\n"
+            "        )\n"
+            "        return index_k_bytes // compress_ratio * num_layers\n"
+        ),
+        new=(
+            "        # XTS_QSA_FP8_BYTES_PER_TOKEN\n"
+            "        from sglang.kernels.ops.attention.tiered_sparse_kv import (\n"
+            "            QSA_INDEXER_GROUP_SIZE,\n"
+            "            get_qsa_indexer_kv_dtype,\n"
+            "        )\n"
+            "        if get_qsa_indexer_kv_dtype() == \"fp8_e4m3\":\n"
+            "            index_k_bytes = kv_heads * (head_dim + (head_dim // QSA_INDEXER_GROUP_SIZE) * 2)\n"
+            "        else:\n"
+            "            index_k_bytes = _index_k_bytes(\n"
+            "                kv_heads=kv_heads, head_dim=head_dim, dtype=cls.index_state_dtype\n"
+            "            )\n"
+            "        return index_k_bytes // compress_ratio * num_layers\n"
+        ),
+    ),
+    PatchEntry(
+        name="qsa_kv_pool_tiered_init_and_fp8_indexer",
+        rel_path="srt/mem_cache/qsa_kv_pool.py",
+        marker="XTS_TIERED_KV_QSA_INIT",
+        old=(
+            "        self.qsa_key_state_buffer_pool = []\n"
+            "        self.qsa_compressed_k_buffer_pool = []\n"
+            "        self.qsa_rope_position_buffer = torch.empty(0)\n"
+            "        super().__init__(\n"
+            "            size=size,\n"
+        ),
+        new=(
+            "        # XTS_TIERED_KV_QSA_INIT: allocate only GPU hot KV in full_kv_pool.\n"
+            "        from sglang.kernels.ops.attention.tiered_sparse_kv import (\n"
+            "            get_qsa_indexer_kv_dtype,\n"
+            "            get_tiered_kv_gpu_hot_tokens,\n"
+            "            is_tiered_kv_enabled,\n"
+            "        )\n"
+            "        self._xts_tiered_qsa_mgr = None\n"
+            "        self.qsa_compressed_scale_flat = None\n"
+            "        self.qsa_compressed_k_scale_buffer_pool = None\n"
+            "        self._xts_qsa_indexer_fp8 = get_qsa_indexer_kv_dtype() == \"fp8_e4m3\"\n"
+            "        _xts_logical_size = int(size)\n"
+            "        _xts_hot_size = _xts_logical_size\n"
+            "        if is_tiered_kv_enabled():\n"
+            "            _xts_hot_size = min(_xts_logical_size, get_tiered_kv_gpu_hot_tokens(655360))\n"
+            "            _xts_hot_size = max(page_size * 2, (_xts_hot_size // page_size) * page_size)\n"
+            "        self.qsa_key_state_buffer_pool = []\n"
+            "        self.qsa_compressed_k_buffer_pool = []\n"
+            "        self.qsa_rope_position_buffer = torch.empty(0)\n"
+            "        super().__init__(\n"
+            "            size=_xts_hot_size,\n"
+        ),
+    ),
+    PatchEntry(
+        name="qsa_kv_pool_restore_logical_and_attach_mgr",
+        rel_path="srt/mem_cache/qsa_kv_pool.py",
+        marker="XTS_TIERED_KV_QSA_MGR",
+        old=(
+            "            self.qsa_compressed_flat = torch.zeros(\n"
+            "                (\n"
+            "                    len(full_attention_layer_ids),\n"
+            "                    self.qsa_compressed_capacity\n"
+            "                    * self.qsa_index_kv_heads\n"
+            "                    * self.qsa_index_head_dim,\n"
+            "                ),\n"
+            "                dtype=self.index_state_dtype,\n"
+            "                device=device,\n"
+            "            )\n"
+            "        self.qsa_compressed_k_buffer_pool = [\n"
+            "            self.qsa_compressed_flat[layer_offset].view(\n"
+            "                self.qsa_compressed_capacity,\n"
+            "                self.qsa_index_kv_heads,\n"
+            "                self.qsa_index_head_dim,\n"
+            "            )\n"
+            "            for layer_offset in range(len(full_attention_layer_ids))\n"
+            "        ]\n"
+        ),
+        new=(
+            "            # XTS_TIERED_KV_QSA_MGR: FP8+gs32 FP16s compressed K + DDR5 cold KV manager.\n"
+            "            from sglang.kernels.ops.attention.tiered_sparse_kv import (\n"
+            "                QSA_INDEXER_GROUP_SIZE,\n"
+            "                TieredQSAKVManager,\n"
+            "                get_tiered_kv_copy_ctas,\n"
+            "                get_tiered_kv_cpu_threads,\n"
+            "                is_tiered_kv_enabled,\n"
+            "            )\n"
+            "            _xts_comp_dtype = torch.uint8 if self._xts_qsa_indexer_fp8 else self.index_state_dtype\n"
+            "            self.qsa_compressed_flat = torch.zeros(\n"
+            "                (\n"
+            "                    len(full_attention_layer_ids),\n"
+            "                    self.qsa_compressed_capacity\n"
+            "                    * self.qsa_index_kv_heads\n"
+            "                    * self.qsa_index_head_dim,\n"
+            "                ),\n"
+            "                dtype=_xts_comp_dtype,\n"
+            "                device=device,\n"
+            "            )\n"
+            "            if self._xts_qsa_indexer_fp8:\n"
+            "                _xts_ng = self.qsa_index_head_dim // QSA_INDEXER_GROUP_SIZE\n"
+            "                self.qsa_compressed_scale_flat = torch.zeros(\n"
+            "                    (\n"
+            "                        len(full_attention_layer_ids),\n"
+            "                        self.qsa_compressed_capacity,\n"
+            "                        self.qsa_index_kv_heads,\n"
+            "                        _xts_ng,\n"
+            "                    ),\n"
+            "                    dtype=torch.float16,\n"
+            "                    device=device,\n"
+            "                )\n"
+            "        self.qsa_compressed_k_buffer_pool = [\n"
+            "            self.qsa_compressed_flat[layer_offset].view(\n"
+            "                self.qsa_compressed_capacity,\n"
+            "                self.qsa_index_kv_heads,\n"
+            "                self.qsa_index_head_dim,\n"
+            "            )\n"
+            "            for layer_offset in range(len(full_attention_layer_ids))\n"
+            "        ]\n"
+            "        if self.qsa_compressed_scale_flat is not None:\n"
+            "            self.qsa_compressed_k_scale_buffer_pool = [\n"
+            "                self.qsa_compressed_scale_flat[layer_offset]\n"
+            "                for layer_offset in range(len(full_attention_layer_ids))\n"
+            "            ]\n"
+            "        self.size = _xts_logical_size\n"
+            "        if is_tiered_kv_enabled():\n"
+            "            _xts_actual_hot = int(self.full_kv_pool.k_buffer[0].shape[0])\n"
+            "            self._xts_tiered_qsa_mgr = TieredQSAKVManager(\n"
+            "                num_layers=len(full_attention_layer_ids),\n"
+            "                logical_tokens=state_size,\n"
+            "                gpu_hot_tokens=_xts_actual_hot,\n"
+            "                num_kv_heads=head_num,\n"
+            "                head_dim=head_dim,\n"
+            "                elem_bytes=self.full_kv_pool.k_buffer[0].element_size(),\n"
+            "                device=device,\n"
+            "                register_cuda=True,\n"
+            "                cpu_threads=get_tiered_kv_cpu_threads(4),\n"
+            "                copy_ctas=get_tiered_kv_copy_ctas(4),\n"
+            "                external_hot_k=self.full_kv_pool.k_buffer,\n"
+            "                external_hot_v=self.full_kv_pool.v_buffer,\n"
+            "            )\n"
+        ),
+    ),
+    PatchEntry(
+        name="qsa_kv_pool_fp8_methods_and_set_kv",
+        rel_path="srt/mem_cache/qsa_kv_pool.py",
+        marker="XTS_QSA_FP8_SCALE_METHODS",
+        old=(
+            "    def set_qsa_compressed_k_buffer(\n"
+            "        self, layer_id: int, loc: torch.Tensor, compressed_k: torch.Tensor\n"
+            "    ) -> None:\n"
+            "        buffer = self.get_qsa_compressed_k_buffer(layer_id)\n"
+            "        buffer[loc.long()] = compressed_k.to(buffer.dtype)\n"
+        ),
+        new=(
+            "    def get_qsa_compressed_k_scale_buffer(self, layer_id: int) -> Optional[torch.Tensor]:\n"
+            "        # XTS_QSA_FP8_SCALE_METHODS\n"
+            "        if self.qsa_compressed_k_scale_buffer_pool is None:\n"
+            "            return None\n"
+            "        return self.qsa_compressed_k_scale_buffer_pool[\n"
+            "            self._transfer_full_attention_id(layer_id)\n"
+            "        ]\n"
+            "\n"
+            "    def set_kv_buffer(\n"
+            "        self,\n"
+            "        layer,\n"
+            "        loc: torch.Tensor,\n"
+            "        cache_k: torch.Tensor,\n"
+            "        cache_v: torch.Tensor,\n"
+            "        k_scale: Optional[float] = None,\n"
+            "        v_scale: Optional[float] = None,\n"
+            "    ) -> None:\n"
+            "        _t_mgr = getattr(self, \"_xts_tiered_qsa_mgr\", None)\n"
+            "        if _t_mgr is None:\n"
+            "            return super().set_kv_buffer(layer, loc, cache_k, cache_v, k_scale, v_scale)\n"
+            "        if k_scale is not None:\n"
+            "            cache_k = cache_k / k_scale\n"
+            "        if v_scale is not None:\n"
+            "            cache_v = cache_v / v_scale\n"
+            "        if cache_k.dtype != self.dtype:\n"
+            "            cache_k = cache_k.to(self.dtype)\n"
+            "        if cache_v.dtype != self.dtype:\n"
+            "            cache_v = cache_v.to(self.dtype)\n"
+            "        _t_mgr.write_kv(\n"
+            "            self._transfer_full_attention_id(layer.layer_id),\n"
+            "            loc,\n"
+            "            cache_k,\n"
+            "            cache_v,\n"
+            "            is_prefill=(loc.numel() > 64),\n"
+            "        )\n"
+            "\n"
+            "    def set_qsa_compressed_k_buffer(\n"
+            "        self, layer_id: int, loc: torch.Tensor, compressed_k: torch.Tensor\n"
+            "    ) -> None:\n"
+            "        buffer = self.get_qsa_compressed_k_buffer(layer_id)\n"
+            "        scale_buf = self.get_qsa_compressed_k_scale_buffer(layer_id)\n"
+            "        if scale_buf is not None:\n"
+            "            from sglang.kernels.ops.attention.tiered_sparse_kv import qsa_indexer_write_fp8\n"
+            "            qsa_indexer_write_fp8(buffer, scale_buf, loc, compressed_k)\n"
+            "            return\n"
+            "        buffer[loc.long()] = compressed_k.to(buffer.dtype)\n"
+        ),
+    ),
+    PatchEntry(
+        name="qsa_kv_pool_size_bytes_scale",
+        rel_path="srt/mem_cache/qsa_kv_pool.py",
+        marker="XTS_QSA_SIZE_BYTES_SCALE",
+        old=(
+            "            + self.qsa_rope_position_buffer.numel() * 8\n"
+            "        )\n"
+        ),
+        new=(
+            "            # XTS_QSA_SIZE_BYTES_SCALE\n"
+            "            + (\n"
+            "                self.qsa_compressed_scale_flat.numel() * self.qsa_compressed_scale_flat.element_size()\n"
+            "                if getattr(self, \"qsa_compressed_scale_flat\", None) is not None\n"
+            "                else 0\n"
+            "            )\n"
+            "            + self.qsa_rope_position_buffer.numel() * 8\n"
+            "        )\n"
+        ),
+    ),
+    PatchEntry(
+        name="qsa_indexer_disable_fused_when_fp8",
+        rel_path="srt/layers/attention/qsa/qsa_indexer.py",
+        marker="XTS_QSA_INDEXER_DISABLE_FUSED_FP8",
+        old=(
+            "    def _use_fused_compress(self, pool) -> bool:\n"
+            "        return getattr(\n"
+            "            pool, \"qsa_rope_position_buffer\", None\n"
+            "        ) is not None and self._use_fused_prep(\n"
+            "            pool.get_qsa_key_state_buffer(self.layer_id)\n"
+            "        )\n"
+        ),
+        new=(
+            "    def _use_fused_compress(self, pool) -> bool:\n"
+            "        # XTS_QSA_INDEXER_DISABLE_FUSED_FP8\n"
+            "        if pool.get_qsa_compressed_k_buffer(self.layer_id).dtype == torch.uint8:\n"
+            "            return False\n"
+            "        return getattr(\n"
+            "            pool, \"qsa_rope_position_buffer\", None\n"
+            "        ) is not None and self._use_fused_prep(\n"
+            "            pool.get_qsa_key_state_buffer(self.layer_id)\n"
+            "        )\n"
+        ),
+    ),
+    PatchEntry(
+        name="qsa_indexer_decode_fp8_mqa",
+        rel_path="srt/layers/attention/qsa/qsa_indexer.py",
+        marker="XTS_QSA_INDEXER_DECODE_FP8_MQA",
+        old=(
+            "    def select_decode_tokens(\n"
+            "        self,\n"
+            "        q: torch.Tensor,\n"
+            "        compressed_cache: torch.Tensor,\n"
+            "        compressed_page_table: torch.Tensor,\n"
+            "        compressed_lengths: torch.Tensor,\n"
+            "        max_model_len: int,\n"
+            "        query_positions: torch.Tensor,\n"
+            "        sequence_lengths: torch.Tensor,\n"
+            "    ) -> torch.Tensor:\n"
+            "        logits = qsa_mqa_decode(\n"
+            "            q,\n"
+            "            compressed_cache,\n"
+            "            compressed_page_table,\n"
+            "            compressed_lengths,\n"
+            "            max_model_len,\n"
+            "        )\n"
+        ),
+        new=(
+            "    def select_decode_tokens(\n"
+            "        self,\n"
+            "        q: torch.Tensor,\n"
+            "        compressed_cache: torch.Tensor,\n"
+            "        compressed_page_table: torch.Tensor,\n"
+            "        compressed_lengths: torch.Tensor,\n"
+            "        max_model_len: int,\n"
+            "        query_positions: torch.Tensor,\n"
+            "        sequence_lengths: torch.Tensor,\n"
+            "        compressed_scale_cache: Optional[torch.Tensor] = None,\n"
+            "    ) -> torch.Tensor:\n"
+            "        # XTS_QSA_INDEXER_DECODE_FP8_MQA: SM80 race-free FP8+gs32 FP16s decode scoring.\n"
+            "        if compressed_scale_cache is not None:\n"
+            "            from sglang.kernels.ops.attention.tiered_sparse_kv import qsa_mqa_decode_fp8\n"
+            "            logits = qsa_mqa_decode_fp8(\n"
+            "                q,\n"
+            "                compressed_cache,\n"
+            "                compressed_scale_cache,\n"
+            "                compressed_page_table,\n"
+            "                compressed_lengths,\n"
+            "                max_model_len,\n"
+            "            )\n"
+            "        else:\n"
+            "            logits = qsa_mqa_decode(\n"
+            "                q,\n"
+            "                compressed_cache,\n"
+            "                compressed_page_table,\n"
+            "                compressed_lengths,\n"
+            "                max_model_len,\n"
+            "            )\n"
+        ),
+    ),
+    PatchEntry(
+        name="qsa_indexer_forward_pass_scale_cache",
+        rel_path="srt/layers/attention/qsa/qsa_indexer.py",
+        marker="XTS_QSA_INDEXER_PASS_SCALE_CACHE",
+        old=(
+            "            return self.select_decode_tokens(\n"
+            "                q,\n"
+            "                compressed_cache,\n"
+            "                page_table,\n"
+            "                compressed_lengths,\n"
+            "                max_model_len,\n"
+            "                logical_positions,\n"
+            "                indexer_metadata.get_seqlens_int32(),\n"
+            "            )\n"
+        ),
+        new=(
+            "            # XTS_QSA_INDEXER_PASS_SCALE_CACHE\n"
+            "            _xts_sc_cache = None\n"
+            "            if compressed_cache.dtype == torch.uint8:\n"
+            "                _xts_pool = indexer_metadata.token_to_kv_pool\n"
+            "                _xts_sc_buf = _xts_pool.get_qsa_compressed_k_scale_buffer(self.layer_id)\n"
+            "                if _xts_sc_buf is not None:\n"
+            "                    _xts_sc_cache = _xts_sc_buf.reshape(\n"
+            "                        -1,\n"
+            "                        _xts_pool.qsa_compressed_page_size,\n"
+            "                        _xts_pool.qsa_index_kv_heads,\n"
+            "                        _xts_sc_buf.shape[-1],\n"
+            "                    )\n"
+            "            return self.select_decode_tokens(\n"
+            "                q,\n"
+            "                compressed_cache,\n"
+            "                page_table,\n"
+            "                compressed_lengths,\n"
+            "                max_model_len,\n"
+            "                logical_positions,\n"
+            "                indexer_metadata.get_seqlens_int32(),\n"
+            "                compressed_scale_cache=_xts_sc_cache,\n"
+            "            )\n"
+        ),
+    ),
+    PatchEntry(
+        name="qsa_metadata_prefill_fp8_dequant",
+        rel_path="srt/layers/attention/qsa/metadata.py",
+        marker="XTS_QSA_META_PREFILL_FP8_DEQUANT",
+        old=(
+            "            parts.append(compressed_buffer.index_select(0, compressed_locs))\n"
+            "        compressed_keys = (\n"
+            "            torch.cat(parts, dim=0)\n"
+            "            if parts\n"
+            "            else compressed_buffer.new_empty(\n"
+            "                (0, pool.qsa_index_kv_heads, pool.qsa_index_head_dim)\n"
+            "            )\n"
+            "        )\n"
+        ),
+        new=(
+            "            # XTS_QSA_META_PREFILL_FP8_DEQUANT\n"
+            "            if compressed_buffer.dtype == torch.uint8:\n"
+            "                from sglang.kernels.ops.attention.tiered_sparse_kv import qsa_indexer_dequant_fp8\n"
+            "                _xts_sc_buf = pool.get_qsa_compressed_k_scale_buffer(layer_id)\n"
+            "                parts.append(\n"
+            "                    qsa_indexer_dequant_fp8(\n"
+            "                        compressed_buffer, _xts_sc_buf, compressed_locs, torch.bfloat16\n"
+            "                    )\n"
+            "                )\n"
+            "            else:\n"
+            "                parts.append(compressed_buffer.index_select(0, compressed_locs))\n"
+            "        _xts_out_dtype = torch.bfloat16 if compressed_buffer.dtype == torch.uint8 else compressed_buffer.dtype\n"
+            "        compressed_keys = (\n"
+            "            torch.cat(parts, dim=0)\n"
+            "            if parts\n"
+            "            else compressed_buffer.new_empty(\n"
+            "                (0, pool.qsa_index_kv_heads, pool.qsa_index_head_dim),\n"
+            "                dtype=_xts_out_dtype,\n"
+            "            )\n"
+            "        )\n"
+        ),
+    ),
+    PatchEntry(
+        name="qsa_backend_tiered_decode",
+        rel_path="srt/layers/attention/qwen_sparse_attn_backend.py",
+        marker="XTS_TIERED_KV_QSA_DECODE",
+        old=(
+            "            return sm80_qsa_paged_sparse_decode(\n"
+            "                q,\n"
+            "                k_buffer,\n"
+            "                v_buffer,\n"
+            "                self.req_to_token_pool.req_to_token,\n"
+            "                req_indices,\n"
+            "                topk_indices,\n"
+            "                metadata.sequence_lengths,\n"
+            "                layer.scaling,\n"
+            "            )\n"
+        ),
+        new=(
+            "            # XTS_TIERED_KV_QSA_DECODE: 4-tok block CLOCK + UVA swap-in + direct slots.\n"
+            "            _t_mgr = getattr(self.token_to_kv_pool, \"_xts_tiered_qsa_mgr\", None)\n"
+            "            if _t_mgr is not None:\n"
+            "                _t_lid = self.token_to_kv_pool._transfer_full_attention_id(layer.layer_id)\n"
+            "                _hot_k, _hot_v, _hot_slots = _t_mgr.resolve_and_swap_decode(\n"
+            "                    _t_lid,\n"
+            "                    self.req_to_token_pool.req_to_token,\n"
+            "                    req_indices,\n"
+            "                    topk_indices,\n"
+            "                    metadata.sequence_lengths,\n"
+            "                )\n"
+            "                return sm80_qsa_paged_sparse_decode(\n"
+            "                    q,\n"
+            "                    _hot_k,\n"
+            "                    _hot_v,\n"
+            "                    self.req_to_token_pool.req_to_token,\n"
+            "                    req_indices,\n"
+            "                    _hot_slots,\n"
+            "                    metadata.sequence_lengths,\n"
+            "                    layer.scaling,\n"
+            "                    direct_slots=True,\n"
+            "                )\n"
+            "            return sm80_qsa_paged_sparse_decode(\n"
+            "                q,\n"
+            "                k_buffer,\n"
+            "                v_buffer,\n"
+            "                self.req_to_token_pool.req_to_token,\n"
+            "                req_indices,\n"
+            "                topk_indices,\n"
+            "                metadata.sequence_lengths,\n"
+            "                layer.scaling,\n"
+            "            )\n"
+        ),
+    ),
+    PatchEntry(
+        name="qsa_backend_tiered_prefill_dedup",
+        rel_path="srt/layers/attention/qwen_sparse_attn_backend.py",
+        marker="XTS_TIERED_KV_QSA_PREFILL_DEDUP",
+        old=(
+            "        req_to_token = self.req_to_token_pool.req_to_token\n"
+            "        req_indices = forward_batch.req_pool_indices.tolist()\n"
+            "        k_parts = [\n"
+        ),
+        new=(
+            "        req_to_token = self.req_to_token_pool.req_to_token\n"
+            "        req_indices = forward_batch.req_pool_indices.tolist()\n"
+            "        # XTS_TIERED_KV_QSA_PREFILL_DEDUP: replace full-seq gather with topk-dedup sub-chunks.\n"
+            "        _t_mgr = getattr(pool, \"_xts_tiered_qsa_mgr\", None)\n"
+            "        if _t_mgr is not None:\n"
+            "            from sglang.kernels.ops.attention.tiered_sparse_kv import (\n"
+            "                get_qsa_prefill_max_unique_tokens,\n"
+            "            )\n"
+            "            _t_lid = pool._transfer_full_attention_id(layer.layer_id)\n"
+            "            _cu_q_list = cu_seqlens_q.tolist()\n"
+            "            _max_uniq = get_qsa_prefill_max_unique_tokens(32768)\n"
+            "            _topk_w = max(1, int(topk_indices.shape[1]))\n"
+            "            _sub_q_step = max(1, _max_uniq // _topk_w)\n"
+            "            _out_parts = []\n"
+            "            for _i, _sl_len in enumerate(sequence_lens):\n"
+            "                _qs, _qe = int(_cu_q_list[_i]), int(_cu_q_list[_i + 1])\n"
+            "                for _s0 in range(_qs, _qe, _sub_q_step):\n"
+            "                    _s1 = min(_qe, _s0 + _sub_q_step)\n"
+            "                    _k_pk, _v_pk, _rebased = _t_mgr.gather_dedup_kv_for_prefill(\n"
+            "                        _t_lid, req_to_token, int(req_indices[_i]), int(_sl_len),\n"
+            "                        topk_indices[_s0:_s1], q.dtype, k_buffer.dtype,\n"
+            "                    )\n"
+            "                    _n_pk = int(_k_pk.shape[0])\n"
+            "                    if _n_pk == 0:\n"
+            "                        _out_parts.append(q[_s0:_s1].new_zeros((_s1 - _s0, q.shape[1], q.shape[2])))\n"
+            "                    else:\n"
+            "                        _sub_cu_q = torch.tensor([0, _s1 - _s0], dtype=torch.int32, device=q.device)\n"
+            "                        _sub_sl = torch.tensor([_n_pk], dtype=torch.int32, device=q.device)\n"
+            "                        _sub_cu_k = torch.tensor([0, _n_pk], dtype=torch.int32, device=q.device)\n"
+            "                        _out_parts.append(\n"
+            "                            sparse_gqa_fwd_interface_triton_ck(\n"
+            "                                q[_s0:_s1].contiguous(), _k_pk, _v_pk, _rebased,\n"
+            "                                _sub_cu_q, _sub_cu_k, _sub_sl, layer.scaling,\n"
+            "                            )\n"
+            "                        )\n"
+            "            _out_cat = torch.cat(_out_parts, dim=0) if _out_parts else q.new_empty((0, q.shape[1], q.shape[2]))\n"
+            "            return self._pad_extend_output(_out_cat, num_output_rows)\n"
+            "        k_parts = [\n"
+        ),
+    ),
+    PatchEntry(
+        name="allocator_paged_tiered_invalidate",
+        rel_path="srt/mem_cache/allocator/paged.py",
+        marker="XTS_TIERED_KV_PAGED_INVALIDATE",
+        old=(
+            "        if self.free_group is None:\n"
+            "            self._release_page_ids(torch.unique(free_index // self.page_size))\n"
+        ),
+        new=(
+            "        if self.free_group is None:\n"
+            "            # XTS_TIERED_KV_PAGED_INVALIDATE\n"
+            "            _xts_inv = getattr(self, \"_xts_tiered_invalidate_fn\", None)\n"
+            "            if _xts_inv is not None:\n"
+            "                _xts_inv(free_index)\n"
+            "            self._release_page_ids(torch.unique(free_index // self.page_size))\n"
+        ),
+    ),
+    PatchEntry(
+        name="allocator_unified_swa_tiered_invalidate",
+        rel_path="srt/mem_cache/allocator/unified_hybrid_swa.py",
+        marker="XTS_TIERED_KV_USWA_INVALIDATE",
+        old=(
+            "            v = free_index.detach().to(torch.int64)\n"
+            "            v_pages = v // self.page_size\n"
+        ),
+        new=(
+            "            # XTS_TIERED_KV_USWA_INVALIDATE\n"
+            "            _xts_inv = getattr(self, \"_xts_tiered_invalidate_fn\", None)\n"
+            "            if _xts_inv is not None:\n"
+            "                _xts_inv(free_index)\n"
+            "            v = free_index.detach().to(torch.int64)\n"
+            "            v_pages = v // self.page_size\n"
+        ),
+    ),
+    PatchEntry(
+        name="kv_cache_configurator_bind_tiered_invalidate",
+        rel_path="srt/mem_cache/kv_cache_configurator.py",
+        marker="XTS_TIERED_KV_ALLOCATOR_BIND",
+        old=(
+            "                    token_to_kv_pool.register_mapping(\n"
+            "                        swa_allocator.full_to_swa_index_mapping\n"
+            "                    )\n"
+            "        return token_to_kv_pool_allocator\n"
+        ),
+        new=(
+            "                    token_to_kv_pool.register_mapping(\n"
+            "                        swa_allocator.full_to_swa_index_mapping\n"
+            "                    )\n"
+            "        # XTS_TIERED_KV_ALLOCATOR_BIND\n"
+            "        _xts_t_dsv4 = getattr(token_to_kv_pool, \"_xts_tiered_dsv4_mgr\", None)\n"
+            "        _xts_t_qsa = getattr(token_to_kv_pool, \"_xts_tiered_qsa_mgr\", None)\n"
+            "        if _xts_t_dsv4 is not None:\n"
+            "            token_to_kv_pool_allocator._xts_tiered_invalidate_fn = _xts_t_dsv4.invalidate_full_logical_slots\n"
+            "        elif _xts_t_qsa is not None:\n"
+            "            token_to_kv_pool_allocator._xts_tiered_invalidate_fn = _xts_t_qsa.invalidate_logical_tokens\n"
+            "        return token_to_kv_pool_allocator\n"
+        ),
+    ),
 ]
 
 

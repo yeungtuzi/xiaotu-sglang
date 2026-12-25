@@ -891,6 +891,7 @@ def sm80_qsa_paged_sparse_decode(
     sm_scale: float,
     num_splits: Optional[int] = None,
     warps_per_cta: Optional[int] = None,
+    direct_slots: bool = False,
 ) -> torch.Tensor:
     """Direct SM80 split-KV sparse GQA over paged k_buffer/v_buffer (zero scratch KV copy)."""
     ext = load_sm80_qwen4_ext()
@@ -922,7 +923,7 @@ def sm80_qsa_paged_sparse_decode(
     if k_buffer.dtype == torch.bfloat16:
         kv_mode = 0
         k_arg, v_arg = k_buffer, v_buffer
-    elif k_buffer.dtype == torch.float8_e4m3fn:
+    elif k_buffer.dtype in (torch.float8_e4m3fn, torch.uint8):
         kv_mode = 1
         k_arg, v_arg = k_buffer.view(torch.uint8), v_buffer.view(torch.uint8)
     elif k_buffer.dtype == torch.float8_e5m2:
@@ -950,6 +951,7 @@ def sm80_qsa_paged_sparse_decode(
         int(num_splits),
         int(warps_per_cta),
         int(kv_mode),
+        bool(direct_slots),
     )
     return out.reshape(batch, num_q_heads * head_dim)
 

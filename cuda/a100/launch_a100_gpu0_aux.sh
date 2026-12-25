@@ -112,6 +112,12 @@ _do_start() {
     export XTS_COPREFILL=0
     export XTS_DSPARK=0
     export XTS_QWEN4_SM80_OPT="${XTS_QWEN4_SM80_OPT:-1}"
+    export XTS_TIERED_KV="${XTS_TIERED_KV:-1}"
+    export XTS_QSA_INDEXER_KV_DTYPE="${XTS_QSA_INDEXER_KV_DTYPE:-fp8_e4m3}"
+    export XTS_TIERED_KV_LOGICAL_TOKENS="${XTS_TIERED_KV_LOGICAL_TOKENS:-${XTS_AUX_MAX_TOTAL_TOKENS:-8388608}}"
+    export XTS_TIERED_KV_GPU_HOT_TOKENS="${XTS_TIERED_KV_GPU_HOT_TOKENS:-655360}"
+    export XTS_TIERED_KV_CPU_THREADS="${XTS_TIERED_KV_CPU_THREADS:-4}"
+    export XTS_TIERED_KV_COPY_CTAS="${XTS_TIERED_KV_COPY_CTAS:-4}"
     export XTS_AUX_MODEL_PATH="$MODEL_PATH"
 
     DEFAULT_OUTPUT_EDIT="/home/user/lvllm/models/qwen4_uncensored_edit.safetensors"
@@ -153,15 +159,15 @@ _do_start() {
         --ple-offload-backend pinned
         --mamba-ssm-dtype bfloat16
         --kv-cache-dtype "${XTS_AUX_KV_DTYPE:-fp8_e4m3}"
-        --mem-fraction-static "${XTS_AUX_MEM_FRAC:-0.962}"
-        --context-length "${XTS_AUX_CTX_LEN:-262144}"
-        --max-total-tokens "${XTS_AUX_MAX_TOTAL_TOKENS:-1048576}"
+        --mem-fraction-static "${XTS_AUX_MEM_FRAC:-0.92}"
+        --context-length "${XTS_AUX_CTX_LEN:-1048576}"
+        --max-total-tokens "${XTS_AUX_MAX_TOTAL_TOKENS:-8388608}"
         --chunked-prefill-size "${XTS_AUX_CHUNK_SIZE:-4096}"
-        --max-running-requests "${XTS_AUX_MAX_REQS:-4}"
-        --cuda-graph-max-bs-decode "${XTS_AUX_MAX_REQS:-4}"
+        --max-running-requests "${XTS_AUX_MAX_REQS:-8}"
+        --cuda-graph-max-bs-decode "${XTS_AUX_MAX_REQS:-8}"
         --cuda-graph-backend-prefill disabled
         --mm-attention-backend "${XTS_AUX_MM_ATTN_BACKEND:-sdpa}"
-        --max-mamba-cache-size "${XTS_AUX_MAX_MAMBA:-20}"
+        --max-mamba-cache-size "${XTS_AUX_MAX_MAMBA:-40}"
         --reasoning-parser qwen3
         --tool-call-parser qwen3_coder
         --api-key "$api_key"

@@ -44,7 +44,7 @@ def check_zero_gpu() -> None:
 
 
 def check_toolchain_and_patches() -> None:
-    _banner("2. Toolchain, site-packages .pth & Patcher 92/92 Check")
+    _banner("2. Toolchain, site-packages .pth & Patcher 119/119 Check")
     for tool in ("gcc", "g++", "g++-11", "nvcc", "numactl", "curl"):
         p = shutil.which(tool)
         assert p is not None, f"Missing tool in PATH: {tool}"
@@ -79,7 +79,7 @@ def check_toolchain_and_patches() -> None:
     )
     lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
     skip_cnt = sum(1 for ln in lines if ln.startswith("[skip]"))
-    assert skip_cnt == len(lines) and skip_cnt >= 90, f"Unexpected patch check: {skip_cnt}/{len(lines)}\n{proc.stdout}"
+    assert skip_cnt == len(lines) and skip_cnt >= 115, f"Unexpected patch check: {skip_cnt}/{len(lines)}\n{proc.stdout}"
     print(f"  patch_sglang_a100.py --check: {skip_cnt}/{len(lines)} [skip]")
 
 
@@ -88,7 +88,8 @@ def check_so_and_imports() -> None:
     sos = sorted(glob.glob(str(XTS_BASE / "xiaotu_moe_zen4/xiaotu_moe/build/*.so")))
     sos += sorted(glob.glob(str(XTS_BASE / "sm80_mxfp4_ext/*.so")))
     sos += sorted(glob.glob(str(XTS_BASE / "sm80_qwen4_ext/*.so")))
-    assert len(sos) == 6, f"Expected 6 prebuilt .so files (4 xiaotu_moe + 2 sm80), got {sos}"
+    sos += sorted(glob.glob(str(XTS_BASE / "sm80_tiered_kv_ext/*.so")))
+    assert len(sos) == 8, f"Expected 8 prebuilt .so files (4 xiaotu_moe + 1 mxfp4 + 1 qwen4 + 2 tiered_kv), got {sos}"
     for so in sos:
         out = subprocess.run(["ldd", so], capture_output=True, text=True, check=True).stdout
         missing = [ln.strip() for ln in out.splitlines() if "not found" in ln]
@@ -103,6 +104,7 @@ def check_so_and_imports() -> None:
     import sglang.srt.layers.moe.cuda_hybrid_moe as chm
     from sglang.srt.layers.moe import sm80_mxfp4_ops
     from sglang.srt.layers import sm80_qwen4_opt
+    from sglang.kernels.ops.attention import tiered_sparse_kv as tsk
     from sglang.srt.speculative.dspark_components import (
         dspark_adaptive,
         dspark_draft_lmhead,
@@ -115,11 +117,12 @@ def check_so_and_imports() -> None:
     t0 = time.monotonic()
     m1 = sm80_mxfp4_ops.load_sm80_mxfp4_ext()
     m2 = sm80_qwen4_opt.load_sm80_qwen4_ext()
+    m3 = tsk.load_cpu_tiered_kv_ext(required=True)
     dt_ms = (time.monotonic() - t0) * 1000.0
     print(f"  imports OK: torch={torch.__version__} triton={triton.__version__} sgl_kernel={sgl_kernel.__version__} flashinfer={flashinfer.__version__} tilelang={tilelang.__version__}")
     print(f"  xiaotu_moe={xiaotu_moe.__file__} variant={getattr(xiaotu_moe, '__variant__', None)}")
-    print(f"  prebuilt SM80 exts loaded in {dt_ms:.1f} ms: {Path(m1.__file__).name}, {Path(m2.__file__).name}")
-    assert m1 is not None and m2 is not None
+    print(f"  prebuilt exts loaded in {dt_ms:.1f} ms: {Path(m1.__file__).name}, {Path(m2.__file__).name}, {Path(m3.__file__).name}")
+    assert m1 is not None and m2 is not None and m3 is not None
     assert hasattr(chm, "_load_xtup_seed_table_with_counts")
     assert all(m is not None for m in (dspark_adaptive, dspark_draft_lmhead, dspark_recall, dspark_superblock))
 
@@ -135,7 +138,23 @@ def check_cli_and_model_config() -> None:
     )
     assert "MODE=ds41f" in ep.stdout and "--speculative-algorithm DSPARK" in ep.stdout
     assert "XTS_DSPARK_SUPERBLOCK=1" in ep.stdout and "XTS_DSPARK_ADAPTIVE_CONFIG=" in ep.stdout
+    assert "XTS_TIERED_KV=1" in ep.stdout and "XTS_TIERED_KV_LOGICAL_TOKENS=4194304" in ep.stdout
+    assert "XTS_TIERED_KV_GPU_HOT_TOKENS=131072" in ep.stdout and "--context-length 1048576" in ep.stdout
+    assert "--max-total-tokens 4194304" in ep.stdout and "--swa-prefix-tails 2" in ep.stdout
     print("  entrypoint.sh ds41f --dry-run-args: OK")
+
+    ep_q = subprocess.run(
+        ["/usr/local/bin/xiaotu-entrypoint.sh", "qwen4", "--dry-run-args"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, "XTS_API_KEY_FILE": "/nonexistent"},
+    )
+    assert "MODE=qwen4" in ep_q.stdout and "XTS_TIERED_KV=1" in ep_q.stdout
+    assert "XTS_QSA_INDEXER_KV_DTYPE=fp8_e4m3" in ep_q.stdout and "XTS_TIERED_KV_GPU_HOT_TOKENS=655360" in ep_q.stdout
+    assert "--context-length 1048576" in ep_q.stdout and "--max-total-tokens 8388608" in ep_q.stdout
+    assert "--max-running-requests 8" in ep_q.stdout and "--max-mamba-cache-size 40" in ep_q.stdout
+    print("  entrypoint.sh qwen4 --dry-run-args: OK")
 
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.models.registry import ModelRegistry
@@ -359,6 +378,23 @@ def check_real_weight_cpu_moe_forward() -> None:
         assert cos > 0.995, f"Low cosine similarity for T={T}: {cos}"
 
 
+def check_tiered_sparse_kv_unit_tests() -> None:
+    _banner("7. TieredSparseKV Unit Tests (DS41F 4x1M & Qwen4 8x1M, Zero GPU)")
+    test_file = XTS_BASE / "a100" / "test_tiered_sparse_kv_unit.py"
+    assert test_file.is_file(), f"Missing unit test: {test_file}"
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "4"}
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-v", "-s", str(test_file)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    print(proc.stdout, flush=True)
+    if proc.returncode != 0:
+        print(proc.stderr, flush=True)
+        raise AssertionError(f"TieredSparseKV pytest failed (rc={proc.returncode})")
+
+
 def main() -> int:
     check_zero_gpu()
     check_toolchain_and_patches()
@@ -366,6 +402,7 @@ def main() -> int:
     check_cli_and_model_config()
     check_tokenizer_encoding_parsers_and_assets()
     check_real_weight_cpu_moe_forward()
+    check_tiered_sparse_kv_unit_tests()
     print("\nALL_ZERO_GPU_DS41F_CHECKS_PASSED")
     return 0
 

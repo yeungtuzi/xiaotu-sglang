@@ -301,7 +301,7 @@ __global__ void sm80_hc_up_combine_kernel(
 //    KV_MODE: 0 = BF16, 1 = FP8 E4M3FN, 2 = FP8 E5M2.
 // ---------------------------------------------------------------------------
 
-template <int GROUP_SIZE, int HEAD_DIM, int WARPS_PER_CTA, int KV_MODE = 0>
+template <int GROUP_SIZE, int HEAD_DIM, int WARPS_PER_CTA, int KV_MODE = 0, bool DIRECT_SLOTS = false>
 __global__ void sm80_qsa_split_kv_kernel(
     const __nv_bfloat16* __restrict__ q,          // [B, H_q, D]
     const void* __restrict__ k_cache,             // [slots, H_kv, D] bf16 or uint8
@@ -382,7 +382,7 @@ __global__ void sm80_qsa_split_kv_kernel(
         }
     }
 
-    const int32_t* req_row = req_to_token + static_cast<int64_t>(req_idx) * req_stride_0;
+    const int32_t* req_row = DIRECT_SLOTS ? nullptr : (req_to_token + static_cast<int64_t>(req_idx) * req_stride_0);
     const int32_t* idx_row = topk_indices + static_cast<int64_t>(b) * idx_stride_0;
 
     __shared__ int32_t sh_slots[WARPS_PER_CTA][32];
@@ -392,8 +392,14 @@ __global__ void sm80_qsa_split_kv_kernel(
         int32_t slot = -1;
         if (col < c_end) {
             int32_t pos = idx_row[col];
-            if (pos >= 0 && pos < seq_len) {
-                slot = req_row[pos];
+            if constexpr (DIRECT_SLOTS) {
+                if (pos >= 0) {
+                    slot = pos;
+                }
+            } else {
+                if (pos >= 0 && pos < seq_len) {
+                    slot = req_row[pos];
+                }
             }
         }
         sh_slots[warp_id][lane_id] = slot;
@@ -724,7 +730,7 @@ void sm80_hc_mix_fp8(
         1.0f / static_cast<float>(hc));
 }
 
-template <int KV_MODE>
+template <int KV_MODE, bool DIRECT_SLOTS = false>
 void launch_sm80_qsa_split_kv(
     dim3 grid,
     int warps_per_cta,
@@ -751,19 +757,19 @@ void launch_sm80_qsa_split_kv(
     int64_t idx_stride_0,
     float log2e_scale) {
     if (warps_per_cta == 1) {
-        sm80_qsa_split_kv_kernel<8, 256, 1, KV_MODE><<<grid, 32, 0, stream>>>(
+        sm80_qsa_split_kv_kernel<8, 256, 1, KV_MODE, DIRECT_SLOTS><<<grid, 32, 0, stream>>>(
             q, k_cache, v_cache, req_to_token, req_indices, topk_indices, seq_lens,
             partial_o, partial_lse, topk, num_kv_heads, num_splits,
             q_stride_m, q_stride_h, k_stride_s, k_stride_h, v_stride_s, v_stride_h,
             req_stride_0, idx_stride_0, log2e_scale);
     } else if (warps_per_cta == 2) {
-        sm80_qsa_split_kv_kernel<8, 256, 2, KV_MODE><<<grid, 64, 0, stream>>>(
+        sm80_qsa_split_kv_kernel<8, 256, 2, KV_MODE, DIRECT_SLOTS><<<grid, 64, 0, stream>>>(
             q, k_cache, v_cache, req_to_token, req_indices, topk_indices, seq_lens,
             partial_o, partial_lse, topk, num_kv_heads, num_splits,
             q_stride_m, q_stride_h, k_stride_s, k_stride_h, v_stride_s, v_stride_h,
             req_stride_0, idx_stride_0, log2e_scale);
     } else {
-        sm80_qsa_split_kv_kernel<8, 256, 4, KV_MODE><<<grid, 128, 0, stream>>>(
+        sm80_qsa_split_kv_kernel<8, 256, 4, KV_MODE, DIRECT_SLOTS><<<grid, 128, 0, stream>>>(
             q, k_cache, v_cache, req_to_token, req_indices, topk_indices, seq_lens,
             partial_o, partial_lse, topk, num_kv_heads, num_splits,
             q_stride_m, q_stride_h, k_stride_s, k_stride_h, v_stride_s, v_stride_h,
@@ -785,7 +791,8 @@ void sm80_qsa_paged_decode(
     double sm_scale,
     int64_t num_splits,
     int64_t warps_per_cta,
-    int64_t kv_mode = 0) {
+    int64_t kv_mode = 0,
+    bool direct_slots = false) {
     const int B = static_cast<int>(q.size(0));
     const int num_q_heads = static_cast<int>(q.size(1));
     const int num_kv_heads = static_cast<int>(k_cache.size(1));
@@ -815,28 +822,35 @@ void sm80_qsa_paged_decode(
     float* po_ptr = partial_o.data_ptr<float>();
     float* pl_ptr = partial_lse.data_ptr<float>();
 
+#define _XTS_DISPATCH_QSA(MODE)                                                                     \
+    do {                                                                                            \
+        if (direct_slots) {                                                                         \
+            launch_sm80_qsa_split_kv<MODE, true>(                                                   \
+                grid, static_cast<int>(warps_per_cta), stream,                                      \
+                q_ptr, k_ptr, v_ptr, r2t_ptr, req_ptr, topk_ptr, seq_ptr,                           \
+                po_ptr, pl_ptr, topk, num_kv_heads, static_cast<int>(num_splits),                   \
+                q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1),                     \
+                v_cache.stride(0), v_cache.stride(1), req_to_token.stride(0),                       \
+                topk_indices.stride(0), log2e_scale);                                               \
+        } else {                                                                                    \
+            launch_sm80_qsa_split_kv<MODE, false>(                                                  \
+                grid, static_cast<int>(warps_per_cta), stream,                                      \
+                q_ptr, k_ptr, v_ptr, r2t_ptr, req_ptr, topk_ptr, seq_ptr,                           \
+                po_ptr, pl_ptr, topk, num_kv_heads, static_cast<int>(num_splits),                   \
+                q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1),                     \
+                v_cache.stride(0), v_cache.stride(1), req_to_token.stride(0),                       \
+                topk_indices.stride(0), log2e_scale);                                               \
+        }                                                                                           \
+    } while (0)
+
     if (kv_mode == 0) {
-        launch_sm80_qsa_split_kv<0>(
-            grid, static_cast<int>(warps_per_cta), stream,
-            q_ptr, k_ptr, v_ptr, r2t_ptr, req_ptr, topk_ptr, seq_ptr,
-            po_ptr, pl_ptr, topk, num_kv_heads, static_cast<int>(num_splits),
-            q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1),
-            v_cache.stride(0), v_cache.stride(1), req_to_token.stride(0), topk_indices.stride(0), log2e_scale);
+        _XTS_DISPATCH_QSA(0);
     } else if (kv_mode == 1) {
-        launch_sm80_qsa_split_kv<1>(
-            grid, static_cast<int>(warps_per_cta), stream,
-            q_ptr, k_ptr, v_ptr, r2t_ptr, req_ptr, topk_ptr, seq_ptr,
-            po_ptr, pl_ptr, topk, num_kv_heads, static_cast<int>(num_splits),
-            q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1),
-            v_cache.stride(0), v_cache.stride(1), req_to_token.stride(0), topk_indices.stride(0), log2e_scale);
+        _XTS_DISPATCH_QSA(1);
     } else {
-        launch_sm80_qsa_split_kv<2>(
-            grid, static_cast<int>(warps_per_cta), stream,
-            q_ptr, k_ptr, v_ptr, r2t_ptr, req_ptr, topk_ptr, seq_ptr,
-            po_ptr, pl_ptr, topk, num_kv_heads, static_cast<int>(num_splits),
-            q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1),
-            v_cache.stride(0), v_cache.stride(1), req_to_token.stride(0), topk_indices.stride(0), log2e_scale);
+        _XTS_DISPATCH_QSA(2);
     }
+#undef _XTS_DISPATCH_QSA
 
     sm80_qsa_combine_kernel<256><<<B * num_q_heads, 256, 0, stream>>>(
         po_ptr,
@@ -868,5 +882,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("sm_scale"),
         py::arg("num_splits"),
         py::arg("warps_per_cta"),
-        py::arg("kv_mode") = 0);
+        py::arg("kv_mode") = 0,
+        py::arg("direct_slots") = false);
 }

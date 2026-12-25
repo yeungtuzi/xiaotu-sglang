@@ -1351,9 +1351,37 @@ def allocate_hot_experts_from_model(
             if os.environ.get("XTS_HOT_MTP_GPU", "0") == "1":
                 kv_fixed_gb += float(os.environ.get("XTS_DRAFT_GPU_RESERVE_GB", "3.45"))
         avail_for_kv_and_hot = free_b - int(total_b * (1.0 - mem_frac))
-        kv_reserve = int(kv_target * kv_bpt * 1.04) + int(kv_fixed_gb * (1024**3))
-        budget_bytes = max(0, avail_for_kv_and_hot - kv_reserve)
-        total_slots = min(E0 * len(cpu_layers), int(budget_bytes // bytes_per_exp))
+        if os.environ.get("XTS_TIERED_KV", "0") == "1":
+            try:
+                from sglang.kernels.ops.attention.tiered_sparse_kv import (
+                    compute_dsv4_tiered_kv_reserve_bytes,
+                    get_tiered_kv_gpu_hot_tokens,
+                    get_tiered_kv_logical_tokens,
+                )
+            except ImportError:
+                from tiered_sparse_kv import (
+                    compute_dsv4_tiered_kv_reserve_bytes,
+                    get_tiered_kv_gpu_hot_tokens,
+                    get_tiered_kv_logical_tokens,
+                )
+            kv_reserve = compute_dsv4_tiered_kv_reserve_bytes(
+                logical_tokens=get_tiered_kv_logical_tokens(4 * 1024 * 1024),
+                gpu_hot_tokens=get_tiered_kv_gpu_hot_tokens(131072),
+                swa_fixed_bytes=int(0.81 * (1024**3)),
+                fixed_reserve_gb=0.0,
+                enable_dspark=(os.environ.get("XTS_DSPARK", "0") == "1"),
+                hot_mtp_gpu=(os.environ.get("XTS_HOT_MTP_GPU", "0") == "1"),
+                draft_gpu_reserve_gb=float(os.environ.get("XTS_DRAFT_GPU_RESERVE_GB", "3.45")),
+            )
+            # Keep hot-expert pool capped at legacy 46 slots/layer (1849 slots) unless overridden,
+            # so freed KV VRAM directly lifts post-18K-prefill safety headroom!
+            max_slots_cap = int(os.environ.get("XTS_HOT_EXPERTS_MAX_SLOTS", "1849"))
+            budget_bytes = max(0, avail_for_kv_and_hot - kv_reserve)
+            total_slots = min(E0 * len(cpu_layers), max_slots_cap, int(budget_bytes // bytes_per_exp))
+        else:
+            kv_reserve = int(kv_target * kv_bpt * 1.04) + int(kv_fixed_gb * (1024**3))
+            budget_bytes = max(0, avail_for_kv_and_hot - kv_reserve)
+            total_slots = min(E0 * len(cpu_layers), int(budget_bytes // bytes_per_exp))
         if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
             t_slots = torch.tensor([total_slots], dtype=torch.int64, device=dev)
             torch.distributed.all_reduce(t_slots, op=torch.distributed.ReduceOp.MIN)

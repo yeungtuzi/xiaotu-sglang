@@ -82,6 +82,13 @@ if [ "$MODE" = "ds41f" ]; then
     export XTS_MEM_FRAC="${XTS_MEM_FRAC:-0.83}"
     export XTS_KV_TARGET_TOKENS="${XTS_KV_TARGET_TOKENS:-1048576}"
     export XTS_KV_FIXED_RESERVE_GB="${XTS_KV_FIXED_RESERVE_GB:-0.55}"
+    export XTS_TIERED_KV="${XTS_TIERED_KV:-1}"
+    export XTS_TIERED_KV_LOGICAL_TOKENS="${XTS_TIERED_KV_LOGICAL_TOKENS:-4194304}"
+    export XTS_TIERED_KV_GPU_HOT_TOKENS="${XTS_TIERED_KV_GPU_HOT_TOKENS:-131072}"
+    export XTS_TIERED_KV_CPU_THREADS="${XTS_TIERED_KV_CPU_THREADS:-16}"
+    export XTS_TIERED_KV_COPY_CTAS="${XTS_TIERED_KV_COPY_CTAS:-4}"
+    export XTS_DSV4_PREFILL_TRIM_WORKSPACE="${XTS_DSV4_PREFILL_TRIM_WORKSPACE:-1}"
+    export XTS_HOT_EXPERTS_MAX_SLOTS="${XTS_HOT_EXPERTS_MAX_SLOTS:-1849}"
     export XTS_HOT_REFRESH_INTERVAL="${XTS_HOT_REFRESH_INTERVAL:-200}"
     export XTS_HOT_DECODE_POLL_STEPS="${XTS_HOT_DECODE_POLL_STEPS:-8}"
     export XTS_HOT_PREWARM="${XTS_HOT_PREWARM:-1}"
@@ -142,7 +149,7 @@ if [ "$MODE" = "ds41f" ]; then
         --enable-decoder-swa-bounded-replay
         --reasoning-parser deepseek-v41
         --tool-call-parser deepseekv41
-        --context-length "${XTS_CTX_LEN:-524288}"
+        --context-length "${XTS_CTX_LEN:-1048576}"
         --max-running-requests "${XTS_MAX_RUNNING_REQS:-16}"
         --swa-prefix-tails "${XTS_SWA_PREFIX_TAILS:-2}"
         --chunked-prefill-size "${XTS_CHUNKED_PREFILL_SIZE:-8192}"
@@ -150,6 +157,9 @@ if [ "$MODE" = "ds41f" ]; then
         --mem-fraction-static "${XTS_MEM_FRAC:-0.83}"
         --cuda-graph-max-bs-decode "${XTS_CG_MAX_BS:-16}"
     )
+    if [ "${XTS_TIERED_KV:-1}" = "1" ]; then
+        SERVER_ARGS+=(--max-total-tokens "${XTS_TIERED_KV_LOGICAL_TOKENS:-4194304}")
+    fi
     if [ "${XTS_PREFILL_DECODE_INTERVAL:-16}" -gt 0 ] 2>/dev/null; then
         SERVER_ARGS+=(--prefill-decode-interval "${XTS_PREFILL_DECODE_INTERVAL:-16}")
     fi
@@ -215,6 +225,12 @@ if [ "$MODE" = "qwen4" ]; then
     export XTS_COPREFILL=0
     export XTS_DSPARK=0
     export XTS_QWEN4_SM80_OPT="${XTS_QWEN4_SM80_OPT:-1}"
+    export XTS_TIERED_KV="${XTS_TIERED_KV:-1}"
+    export XTS_QSA_INDEXER_KV_DTYPE="${XTS_QSA_INDEXER_KV_DTYPE:-fp8_e4m3}"
+    export XTS_TIERED_KV_LOGICAL_TOKENS="${XTS_TIERED_KV_LOGICAL_TOKENS:-${XTS_AUX_MAX_TOTAL_TOKENS:-8388608}}"
+    export XTS_TIERED_KV_GPU_HOT_TOKENS="${XTS_TIERED_KV_GPU_HOT_TOKENS:-655360}"
+    export XTS_TIERED_KV_CPU_THREADS="${XTS_TIERED_KV_CPU_THREADS:-4}"
+    export XTS_TIERED_KV_COPY_CTAS="${XTS_TIERED_KV_COPY_CTAS:-4}"
     export OMP_NUM_THREADS="${AUX_OMP_NUM_THREADS:-4}"
     export OPENBLAS_NUM_THREADS=4
     export MKL_NUM_THREADS=4
@@ -244,15 +260,15 @@ if [ "$MODE" = "qwen4" ]; then
         --ple-offload-backend pinned
         --mamba-ssm-dtype bfloat16
         --kv-cache-dtype "${XTS_AUX_KV_DTYPE:-fp8_e4m3}"
-        --mem-fraction-static "${XTS_AUX_MEM_FRAC:-0.962}"
-        --context-length "${XTS_AUX_CTX_LEN:-262144}"
-        --max-total-tokens "${XTS_AUX_MAX_TOTAL_TOKENS:-1048576}"
+        --mem-fraction-static "${XTS_AUX_MEM_FRAC:-0.92}"
+        --context-length "${XTS_AUX_CTX_LEN:-1048576}"
+        --max-total-tokens "${XTS_AUX_MAX_TOTAL_TOKENS:-8388608}"
         --chunked-prefill-size "${XTS_AUX_CHUNK_SIZE:-4096}"
-        --max-running-requests "${XTS_AUX_MAX_REQS:-4}"
-        --cuda-graph-max-bs-decode "${XTS_AUX_MAX_REQS:-4}"
+        --max-running-requests "${XTS_AUX_MAX_REQS:-8}"
+        --cuda-graph-max-bs-decode "${XTS_AUX_MAX_REQS:-8}"
         --cuda-graph-backend-prefill disabled
         --mm-attention-backend "${XTS_AUX_MM_ATTN_BACKEND:-sdpa}"
-        --max-mamba-cache-size "${XTS_AUX_MAX_MAMBA:-20}"
+        --max-mamba-cache-size "${XTS_AUX_MAX_MAMBA:-40}"
         --reasoning-parser qwen3
         --tool-call-parser qwen3_coder
     )

@@ -169,6 +169,13 @@ _do_start() {
     export XTS_MEM_FRAC="${XTS_MEM_FRAC:-0.83}"
     export XTS_KV_TARGET_TOKENS="${XTS_KV_TARGET_TOKENS:-1048576}"
     export XTS_KV_FIXED_RESERVE_GB="${XTS_KV_FIXED_RESERVE_GB:-0.55}"
+    export XTS_TIERED_KV="${XTS_TIERED_KV:-1}"
+    export XTS_TIERED_KV_LOGICAL_TOKENS="${XTS_TIERED_KV_LOGICAL_TOKENS:-4194304}"
+    export XTS_TIERED_KV_GPU_HOT_TOKENS="${XTS_TIERED_KV_GPU_HOT_TOKENS:-131072}"
+    export XTS_TIERED_KV_CPU_THREADS="${XTS_TIERED_KV_CPU_THREADS:-16}"
+    export XTS_TIERED_KV_COPY_CTAS="${XTS_TIERED_KV_COPY_CTAS:-4}"
+    export XTS_DSV4_PREFILL_TRIM_WORKSPACE="${XTS_DSV4_PREFILL_TRIM_WORKSPACE:-1}"
+    export XTS_HOT_EXPERTS_MAX_SLOTS="${XTS_HOT_EXPERTS_MAX_SLOTS:-1849}"
     export XTS_HOT_REFRESH_INTERVAL="${XTS_HOT_REFRESH_INTERVAL:-200}"
     export XTS_HOT_DECODE_POLL_STEPS="${XTS_HOT_DECODE_POLL_STEPS:-8}"
     export XTS_HOT_PREWARM="${XTS_HOT_PREWARM:-1}"
@@ -245,15 +252,18 @@ _do_start() {
         local api_key
         api_key="$(tr -d '\r\n' < "$KEY_FILE")"
         SERVER_ARGS+=(
-            --context-length 524288
+            --context-length "${XTS_CTX_LEN:-1048576}"
             --max-running-requests "${XTS_MAX_RUNNING_REQS:-16}"
             --swa-prefix-tails "${XTS_SWA_PREFIX_TAILS:-2}"
             --chunked-prefill-size "${XTS_CHUNKED_PREFILL_SIZE:-8192}"
             --disable-custom-all-reduce
-            --mem-fraction-static "${XTS_MEM_FRAC:-0.80}"
+            --mem-fraction-static "${XTS_MEM_FRAC:-0.83}"
             --cuda-graph-max-bs-decode "${XTS_CG_MAX_BS:-16}"
             --api-key "$api_key"
         )
+        if [ "${XTS_TIERED_KV:-1}" = "1" ]; then
+            SERVER_ARGS+=(--max-total-tokens "${XTS_TIERED_KV_LOGICAL_TOKENS:-4194304}")
+        fi
         if [ "${XTS_PREFILL_DECODE_INTERVAL:-16}" -gt 0 ] 2>/dev/null; then
             SERVER_ARGS+=(--prefill-decode-interval "${XTS_PREFILL_DECODE_INTERVAL:-16}")
         fi
