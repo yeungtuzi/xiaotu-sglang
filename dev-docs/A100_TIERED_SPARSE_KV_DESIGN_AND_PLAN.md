@@ -196,6 +196,35 @@ flowchart TB
 - **DS41F 单模型回滚**：从 `/home/user/lvllm/tmp/tokenz_pg_backup_20261225.sql` 恢复 `mdl_005233ac21` 的 `default_args_json`/`default_env_json`，将其 `default_image_cuda` 设为 `xiaotu/sglang-a100:cuda-cu130-20261223`，调用 `POST /api/v1/admin/instances/inst_epyc-a100-heavy-pd_01/kill`（不影响 GPU0 Qwen4）。
 - **全量回滚**：`docker tag xiaotu/sglang-a100:cuda-cu130-20261223 xiaotu/sglang-a100:cuda-latest`，恢复 Postgres `model_catalog` 与 `/home/user/tokenz-deploy/a100-configs/pools.yaml.bak.20261225`，按需回退 `tokenz/ops:rollback-20261225`。
 
+### 6.3 v1.8 线上事故复盘与修复上线（2026-12-26，`tiered5` 已全量切换并验收通过）
+
+**现象**（用户截图 `12-26 07:00–07:12`，GPU0 Qwen4 `:8701`，`tiered2` `c940e301127c`）：在 `156.2K` 上下文、`98.95%` 缓存命中下出现 **`首 token: 3.4 min`**、`失败 50` 工具调用与错拼工具名 `cua_run_run_code`、`tokenz-router` 10 小时内报告 **14 次 `:8701/get_server_info` 健康检查 `TimedOut`**；实测 4096-token Chunked Prefill 吞吐跌至 **`~474–1,173 tok/s`**（`heavy-pd` DS41F 期间无用户错误与报错日志）。
+
+**已定位并修复的根因**：
+1. **致命质量 Bug（`sm80_tiered_kv_kernels.cu`）**：`qsa_indexer.py:605–610` 在 Decode / TargetVerify / DraftExtend 阶段将 `q` 按 8 头对齐填充（`[B, 8, 128]`，前 4 头有效、后 4 头全 0），而 `sm80_qsa_mqa_decode_fp8_kernel<4, 128>` 硬编码按步长 `b * 4 * 128` 寻址；导致单请求 MTP TargetVerify（`B=4`）中 `b=1,3` 读到全 0 填充（全上下文分数归 0、Top-K 退化为 `0..2047`），`b=2` 错位读到 `q[1, 0..3]`。已改为显式传入 `q_stride_b` / `q_stride_h` 并支持 `H ∈ {4, 8, 16}`；调用侧 `qsa_indexer_forward_pass_scale_cache` 零拷贝传 `q[:, : self.index_n_heads, :]`。
+2. **致命 Prefill 性能 + 尾部截断 Bug（`tiered_sparse_kv.py` / `patch_sglang_a100.py`）**：
+   - `qsa_backend_tiered_prefill_dedup` 原固定 `_sub_q_step = 32768 // 2051 = 15`，4096-token chunk 被切为 `274 × 10 = 2,740` 次小循环与上万次 GPU↔CPU 同步；改为 `prefill_dedup_attention_qsa`（初始 `init_q_step=512`、`max_unique_tokens=65536`，仅在超限时二分缩减，并增加全热零拷快路径与单次 5-int32 元数据拷贝）。
+   - 向 `_sparse_gqa_chunk_prefill` 传入 `_sub_sl = [_n_pk]` 会在高重叠下触发 `visible = query_relative + kv_len - q_len + 1 < 2051`，截断 `topk_indices` 末尾局部近邻 token（`2048..2050`）；现改为精确因果长度 `_true_sub_sl = seq_len - (qe - s1)`。
+   - `TieredQSAKVManager.write_kv` 在 CUDA 上统一走 `write_kv_qsa_decode_uva`（消除 Prefill 期间同步 D2H/H2D 往返拷贝）。
+3. **边界加固（同时保护 Qwen4 与 DS41F）**：`max_misses` 由 `16384` 扩至 `65536`；`sm80_tiered_plan_misses_kernel` 与 `sm80_tiered_alloc_write_slots_kernel` 在发布映射前先检查 `pos < max_misses`（溢出回滚不污染热槽表）；`write_kv` 修正 block 0（Attention Sink token `1..3`）映射；`qsa_mqa_decode_fp8` 零拷贝兼容非连续 `stride(-1)==1` 切片与 3D/4D `q`。
+
+**上线镜像与校验结果**：
+- 镜像：**`xiaotu/sglang-a100:cuda-cu130-20261226-tiered5`**（ID **`23a27b59dc3c`**, Digest `sha256:23a27b59dc3c1e361ea51b0f6a14495fc475bff56ad431f9d285568ce19734dd`, `20.2GB`，已提升为 `cuda-latest`；回滚镜像 `6dd3c1dda8c9` 与 `tiered4` `0dfe05fc189d` 及 Postgres/pools 备份均完整保留）。
+- 新编译哈希：`sm80_tiered_kv_kernels_0aca8966b60d.so`、`cpu_tiered_kv_gather_044090980e97.so`（复用 `sm80_qwen4_kernels_6d3210cbc9fb.so` 与 `sm80_mxfp4_bf16_20873aee7aaa.so`）。
+- 零 GPU 容器校验（`/dev/nvidia*=[]`）：**`ALL_ZERO_GPU_DS41F_CHECKS_PASSED`**（`119/119 [skip]`、8/8 `.so ldd OK`、真实专家 `T=1 cos=0.999998 / T=4 cos=0.999999`、**`pytest 10 passed in 4.24s`** 含 Tests 8–10 回归测试）。
+
+**双模型线上切流与实测验收（经 `tokenz-ops` 调度重建，均 `READY`、`memlock=-1`）**：
+- **Qwen4 `light-pd`（`:8701`，`88 GiB` 初始化 `6.34s + 0.79s = 7.13s`，CUDA Graphs `7.83s`，热身后 GPU0 空闲 `1550 MiB`）**：
+  - 短文 smoke：`wall=0.22s`, `ttft=0.17s`, `OK-TIERED5`。
+  - **`234,333` token 冷 Prefill + 中段双针（~70K/120K）+ `cua_run_code` 工具调用**：`ttft=46.59s`（Chunked Prefill 最高 **`8,908 tok/s`**，160K 附近 `~5,000 tok/s`，234K 尾部 `~3,600–4,200 tok/s`，较修复前 `474–1,173 tok/s` **提升 5×–8×**）；精确输出 `tool_calls=[cua_run_code(alpha="QUARTZ-4821-FALCON", beta="ORION-9375-COBALT", action="verify")]`（零错拼）。
+  - **`234K` 99.99% 前缀命中追问**（`cached_tokens=234,368 / 234,393` & `234,451`）：第 1 轮 **`ttft=0.34s`（`wall=0.59s`）** 精确输出 JSON；第 2 轮 **`ttft=0.31s`（`wall=0.37s`）** 精确输出 `QUARTZ-4821-FALCON`（vs 事故 `3.4 min = 204s`）；`accept len=3.50, accept rate=0.83`。
+  - **`tokenz-router` 巡检**：自上线起 `:8701` **`0` 次健康检查超时**；234K 推理后 GPU0 空闲 **`542–548 MiB`**。
+  - **运维观察**：`GET /health` 触发 1-token probe 且开启 `sleep_on_idle=True` 时会重置跨空闲间隔的前缀缓存（紧邻连续多轮对话稳定 `99.99%` 命中），与本补丁无关，留作后续观察。
+- **DS41F `heavy-pd`（`:8700`，`mapped_layers=38`, `logical_full=4194560`, `gpu_hot_full=131072`, `6.25 GiB/rank` 初始化 `0.35s/0.36s`）**：
+  - 全部不变量保留：Tile-Ring `tile_e=48 slots=2 (860.6 MiB)`、热专家池 **`1849` 槽（`46.2/层`, `16.187 GiB`）**、`swa_tokens=36096 prefix_tails=2`、18 档 Target Verify（`15.31s, 3.35 GB`）+ Draft Verify（`2.11s, 0.08 GB`）；热身后 GPU1/2 空闲 `3333 MiB`。
+  - 冒烟实测：短文 `0.54s` 命中 `OK-DS41F-TIERED5`；**`17,886`-token Needle `9.13s` 精确命中 `SOLARIS-9184-QUARTZ`**，推理后 GPU1/2 空闲 **`1709 MiB`**；`tokenz-router :6868/health = 200 OK`。
+- **清理状态**：已删除远端临时构建目录 `/home/user/lvllm/tmp/xts_a100_docker_build`；`tokenz-agent` 的 `(unhealthy)` 探针实测仅因共享 `ops` 镜像检查非 MUSA 宿主机上的 `musa-exporter`（`Connection refused`），调度接口 200 OK 正常。
+
 ---
 
 ## 7. 变更与修订日志（Living Change Log）
@@ -210,3 +239,4 @@ flowchart TB
 | v1.5 | 2026-12-25 | 规划复核审计修复 3 项 GPU/CUDA Graph 隐患：① `dsv4_backend_tiered_kv_decode` 移至 `match_num_queries` 之后，支持 2D/3D `extra_indices` 并按 `extra_topk_lengths` 零同步屏蔽脏尾部，移除跨 Graph 共享 `_decode_out_bufs`；② QSA 4-token 块冷块写入前整块预热（`alloc_write_slots` 记录冷块 + GPU `copy_qsa_uva` / CPU 整块镜像），消除部分写入脏数据；③ 新增无同步融合核 `sm80_tiered_scatter_and_wt_qsa_kernel` / `write_kv_qsa_decode_uva` 彻底移除 QSA Decode `valid.any()` 主机同步；`sm80_tiered_kv_kernels.cu` 新哈希 `c27af59251ff`。 | §4.1, §6, `sm80_tiered_kv_kernels.cu`, `tiered_sparse_kv.py`, `patch_sglang_a100.py`, `test_tiered_sparse_kv_unit.py` |
 | v1.6 | 2026-12-25 | Step 4 完成：提交 `dc3de5b`、`2818b77` 并离线构建候选镜像 `xiaotu/sglang-a100:cuda-cu130-20261225-tiered`（`2d89530a0ebf` / `20.2GB`），零 GPU 容器验收输出 `ALL_ZERO_GPU_DS41F_CHECKS_PASSED`（含容器内 `pytest 7/7 PASSED`）；`cuda-latest` 保持 `6dd3c1dda8c9` 未动。记录切换前置阻塞项：线上 `tokenz-inst-*` 当前 `Ulimits=null`（64 KiB），且本地 `tokenz/backend/app/agent/docker_client.py:279-281` 仅在 `if spec.rdma_enabled:` 时设置 `memlock=-1`（另 `tokenz-agent` 运行旧镜像 `867d13f1c0c6`），切流前须同步让 A100 推理容器拿到 `memlock=-1`（否则 `cudaHostRegister` 无法锁定 88 GiB / 6.25 GiB DDR5 池）。 | §6, §7 |
 | v1.7 | 2026-12-25 | **Step 5 生产分阶段上线与验收完成**（含 3 项金丝雀问题闭环修复）：① `7404ace`（`tiered2` `c940e301127c`）：宿主机 THP `defrag=[madvise]` 下 `MADV_HUGEPAGE` 引发 Node 2 同步内存规整卡顿（预估 ~18 min），改为 `XTS_TIERED_KV_THP=1` 可选、默认 `MPOL_PREFERRED`、`prefault_threads>=16`、真实 GPU 下 `cudaHostRegister` 失败显式抛错，Qwen4 `88 GiB` 初始化骤降至 **`7.06s`**；② `53f306c`（`tiered3` `9f8d78ddf30f`）：修复 DS41F `KVLayout.V4` 576B 对齐填充页（`74880` / `149760`）aliasing 与 4 处 `sc_view` 截断、Prefill 固定 `extra_page_size` 打包消除 Triton 变长重编译，补齐 `build_a100_image.sh` 回退编译 `PYTHONPATH`；③ `4f064e6`（`tiered4` `0dfe05fc189d`，现 `cuda-latest`）：`TieredDSV4KVManager` 补全全部 34 个低倍率消费者层映射（`mapped_layers=38`）、将 Decode 换入移至 `_forward_prefill_sparse` 之后消除 Prefill 误触发换入、在 `write_fused`/`write_pack` 屏蔽 `loc<=0` dummy 哨兵（`masked_fill` 省临时张量）。双模型均已 `READY` 且全档位 needle 100% 精确命中；`tokenz` 侧提交 `bb0d872` / `tokenz/ops:latest` `960eaee62a9e`；记录 DS41F 1M Graph `+1.24 GB` 引发的 20.9K 峰值 `expandable_segments` 观察项。 | §6, §7 |
+| v1.8 | 2026-12-26 | **线上事故定位、修复、`tiered5` 全量切流与验收通过**：修复 ① `sm80_qsa_mqa_decode_fp8_kernel` 硬编码 `4*128` 步长 vs `q_heads_padded=8`（MTP Verify `B=4` 下 `b=1,3` 读全 0、`b=2` 错位）；② `qsa_backend_tiered_prefill_dedup` `_sub_q_step=15` 性能崩塌（2,740 循环/4K chunk -> `474–1,173 tok/s`）与 `_sub_sl=[_n_pk]` 截断尾部 token；③ `TieredQSAKVManager.write_kv` CUDA 统一走 `write_kv_qsa_decode_uva` 消除同步 D2H/H2D 往返及补全 block 0；④ `max_misses=65536` + 溢出回滚保护。镜像 `xiaotu/sglang-a100:cuda-cu130-20261226-tiered5`（`23a27b59dc3c`，已升为 `cuda-latest`）通过 `ALL_ZERO_GPU_DS41F_CHECKS_PASSED`（`pytest 10/10`、`119/119 [skip]`、8/8 `.so ldd OK`）；实测 Qwen4 **234K 冷 Prefill `46.59s`（最高 `8,908 tok/s`）双针与 `cua_run_code` 精确命中、99.99% 缓存命中 TTFT `0.31–0.34s`、0 Router 超时**，DS41F 保留全部核心不变量（`tile_e=48 slots=2`, `1849` 槽, `tails=2`, 18 图）且 **17.9K Needle 精确命中 `SOLARIS-9184-QUARTZ`**。 | §6.3, §7, `sm80_tiered_kv_kernels.cu`, `tiered_sparse_kv.py`, `patch_sglang_a100.py`, `test_tiered_sparse_kv_unit.py` |

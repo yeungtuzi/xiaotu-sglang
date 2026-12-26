@@ -263,19 +263,23 @@ __global__ void sm80_tiered_plan_misses_kernel(
                     }
                 }
                 if (victim >= 0) {
-                    int32_t old_unit = hot_to_logical[victim];
-                    if (old_unit >= 0 && old_unit < logical_units) {
-                        // Clear old mapping only if it still points to victim.
-                        atomicCAS(&logical_to_hot[old_unit], victim, kSlotCold);
-                    }
-                    hot_to_logical[victim] = unit;
                     int32_t pos = atomicAdd(miss_count, 1);
                     if (pos < max_misses) {
+                        int32_t old_unit = hot_to_logical[victim];
+                        if (old_unit >= 0 && old_unit < logical_units) {
+                            // Clear old mapping only if it still points to victim.
+                            atomicCAS(&logical_to_hot[old_unit], victim, kSlotCold);
+                        }
+                        hot_to_logical[victim] = unit;
                         miss_src_logical[pos] = unit;
                         miss_dst_hot[pos] = victim;
+                        __threadfence();
+                        atomicExch(&logical_to_hot[unit], victim);
+                    } else {
+                        // Overflow guard: do not evict old_unit or publish an uncopied victim slot.
+                        hot_epoch[victim] = 0;
+                        atomicExch(&logical_to_hot[unit], kSlotCold);
                     }
-                    __threadfence();
-                    atomicExch(&logical_to_hot[unit], victim);
                 } else {
                     // Fallback: revert claim if hot buffer completely exhausted by single batch.
                     atomicExch(&logical_to_hot[unit], kSlotCold);
@@ -486,20 +490,27 @@ __global__ void sm80_tiered_alloc_write_slots_kernel(
                     }
                 }
                 if (victim >= 0) {
-                    int32_t old_unit = hot_to_logical[victim];
-                    if (old_unit >= 0 && old_unit < logical_units) {
-                        atomicCAS(&logical_to_hot[old_unit], victim, kSlotCold);
-                    }
-                    hot_to_logical[victim] = unit;
+                    bool ok = true;
                     if (cold_count != nullptr && cold_src_units != nullptr && cold_dst_hot != nullptr) {
                         int32_t cpos = atomicAdd(cold_count, 1);
                         if (cpos < max_cold) {
                             cold_src_units[cpos] = unit;
                             cold_dst_hot[cpos] = victim;
+                        } else {
+                            hot_epoch[victim] = 0;
+                            atomicExch(&logical_to_hot[unit], kSlotCold);
+                            ok = false;
                         }
                     }
-                    __threadfence();
-                    atomicExch(&logical_to_hot[unit], victim);
+                    if (ok) {
+                        int32_t old_unit = hot_to_logical[victim];
+                        if (old_unit >= 0 && old_unit < logical_units) {
+                            atomicCAS(&logical_to_hot[old_unit], victim, kSlotCold);
+                        }
+                        hot_to_logical[victim] = unit;
+                        __threadfence();
+                        atomicExch(&logical_to_hot[unit], victim);
+                    }
                 } else {
                     atomicExch(&logical_to_hot[unit], kSlotCold);
                 }
@@ -740,6 +751,8 @@ __global__ void sm80_qsa_mqa_decode_fp8_kernel(
     const int32_t* __restrict__ page_table,
     const int32_t* __restrict__ context_lens,
     float* __restrict__ logits,
+    int64_t q_stride_b,
+    int64_t q_stride_h,
     int page_size,
     int max_pages,
     int max_model_len,
@@ -760,10 +773,10 @@ __global__ void sm80_qsa_mqa_decode_fp8_kernel(
 
     constexpr int ELEMS_PER_LANE = HEAD_DIM / 32;  // 4
     float q_reg[HEADS][ELEMS_PER_LANE];
-    const __nv_bfloat16* q_base = q + static_cast<int64_t>(b) * HEADS * HEAD_DIM;
+    const __nv_bfloat16* q_base = q + static_cast<int64_t>(b) * q_stride_b;
 #pragma unroll
     for (int h = 0; h < HEADS; ++h) {
-        const __nv_bfloat16* qh = q_base + h * HEAD_DIM + lane * ELEMS_PER_LANE;
+        const __nv_bfloat16* qh = q_base + static_cast<int64_t>(h) * q_stride_h + lane * ELEMS_PER_LANE;
 #pragma unroll
         for (int j = 0; j < ELEMS_PER_LANE; ++j) {
             q_reg[h][j] = __bfloat162float(qh[j]);
@@ -1276,16 +1289,33 @@ void launch_qsa_dequant_compressed_k_fp8(
 }
 
 void launch_qsa_mqa_decode_fp8(
-    torch::Tensor q,              // [B, 1, 4, 128] bf16
+    torch::Tensor q,              // [B, H, 128] or [B, 1, H, 128] bf16 (explicit stride support)
     torch::Tensor k_cache_u8,     // [pages, page_size, 1, 128] uint8
-    torch::Tensor k_scale,        // [pages, page_size, 1] fp16
+    torch::Tensor k_scale,        // [pages, page_size, 1, 4] fp16
     torch::Tensor page_table,     // [B, max_pages] int32
     torch::Tensor context_lens,   // [B] int32
     torch::Tensor logits,         // [B, max_model_len] fp32
     double inv_score_scale
 ) {
+    if (q.dim() == 4) {
+        TORCH_CHECK(q.size(1) == 1, "sm80_qsa_mqa_decode_fp8: expected q.size(1)==1 for 4D q, got ", q.size(1));
+        q = q.squeeze(1);
+    }
+    TORCH_CHECK(
+        q.dim() == 3 && q.size(2) == 128 && q.stride(2) == 1,
+        "sm80_qsa_mqa_decode_fp8: q must be [B, H, 128] with stride(-1)==1, got sizes=",
+        q.sizes(), " strides=", q.strides()
+    );
+    TORCH_CHECK(
+        k_cache_u8.is_contiguous() && k_scale.is_contiguous() && k_scale.size(-1) == 4 &&
+        page_table.is_contiguous() && context_lens.is_contiguous() && logits.is_contiguous(),
+        "sm80_qsa_mqa_decode_fp8: k_cache_u8, k_scale (last dim 4), page_table, context_lens, and logits must be contiguous"
+    );
     const int B = static_cast<int>(q.size(0));
     if (B == 0) return;
+    const int num_heads = static_cast<int>(q.size(1));
+    const int64_t q_stride_b = q.stride(0);
+    const int64_t q_stride_h = q.stride(1);
     const int page_size = static_cast<int>(k_cache_u8.size(1));
     const int max_pages = static_cast<int>(page_table.size(1));
     const int max_model_len = static_cast<int>(logits.size(1));
@@ -1297,18 +1327,31 @@ void launch_qsa_mqa_decode_fp8(
         ? ((max_model_len + WARPS - 1) / WARPS)
         : ((256 + B - 1) / B < 64 ? 64 : ((256 + B - 1) / B));
     dim3 grid(blocks_x, B, 1);
-    sm80_qsa_mqa_decode_fp8_kernel<4, 128, WARPS><<<grid, WARPS * 32, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(q.data_ptr<at::BFloat16>()),
-        k_cache_u8.data_ptr<uint8_t>(),
-        reinterpret_cast<const __half*>(k_scale.data_ptr<at::Half>()),
-        page_table.data_ptr<int32_t>(),
-        context_lens.data_ptr<int32_t>(),
-        logits.data_ptr<float>(),
-        page_size,
-        max_pages,
-        max_model_len,
-        static_cast<float>(inv_score_scale)
-    );
+    const __nv_bfloat16* q_ptr = reinterpret_cast<const __nv_bfloat16*>(q.data_ptr<at::BFloat16>());
+    const uint8_t* k_ptr = k_cache_u8.data_ptr<uint8_t>();
+    const __half* s_ptr = reinterpret_cast<const __half*>(k_scale.data_ptr<at::Half>());
+    const int32_t* pt_ptr = page_table.data_ptr<int32_t>();
+    const int32_t* cl_ptr = context_lens.data_ptr<int32_t>();
+    float* log_ptr = logits.data_ptr<float>();
+    const float inv_sc = static_cast<float>(inv_score_scale);
+    if (num_heads == 4) {
+        sm80_qsa_mqa_decode_fp8_kernel<4, 128, WARPS><<<grid, WARPS * 32, 0, stream>>>(
+            q_ptr, k_ptr, s_ptr, pt_ptr, cl_ptr, log_ptr,
+            q_stride_b, q_stride_h, page_size, max_pages, max_model_len, inv_sc
+        );
+    } else if (num_heads == 8) {
+        sm80_qsa_mqa_decode_fp8_kernel<8, 128, WARPS><<<grid, WARPS * 32, 0, stream>>>(
+            q_ptr, k_ptr, s_ptr, pt_ptr, cl_ptr, log_ptr,
+            q_stride_b, q_stride_h, page_size, max_pages, max_model_len, inv_sc
+        );
+    } else if (num_heads == 16) {
+        sm80_qsa_mqa_decode_fp8_kernel<16, 128, WARPS><<<grid, WARPS * 32, 0, stream>>>(
+            q_ptr, k_ptr, s_ptr, pt_ptr, cl_ptr, log_ptr,
+            q_stride_b, q_stride_h, page_size, max_pages, max_model_len, inv_sc
+        );
+    } else {
+        TORCH_CHECK(false, "sm80_qsa_mqa_decode_fp8: unsupported q_heads=", num_heads);
+    }
 }
 
 }  // namespace

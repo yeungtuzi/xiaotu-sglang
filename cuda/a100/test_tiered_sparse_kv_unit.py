@@ -558,3 +558,259 @@ def test_cpu_gather_ext_direct_if_available():
     out = torch.zeros((100, tsk.DSV4_HOST_STRIDE), dtype=torch.uint8)
     ext.cpu_gather_dsv4_tokens(host_u8, 0, ids, out, tsk.DSV4_PAYLOAD_BYTES, 4)
     assert torch.equal(out[:, : tsk.DSV4_PAYLOAD_BYTES], src[:, : tsk.DSV4_PAYLOAD_BYTES])
+
+
+# ---------------------------------------------------------------------------
+# Test 8: Regression — QSA FP8 MQA Decode Padded 8 Heads Multi-Batch (B=4/8)
+# ---------------------------------------------------------------------------
+
+
+def test_qsa_mqa_decode_fp8_padded_heads_multibatch():
+    torch.manual_seed(1234)
+    dim = 128
+    real_heads = 4
+    padded_heads = 8
+    page_size = 64
+    npages = 16
+    total_k = npages * page_size
+    max_model_len = total_k
+
+    k_bf16 = torch.randn(total_k, 1, dim, dtype=torch.bfloat16)
+    k_u8, k_sc = tsk.quantize_qsa_compressed_k_fp8_ref(k_bf16)
+    k_deq = tsk.dequantize_qsa_compressed_k_fp8_ref(k_u8, k_sc, torch.float32)
+    k_u8_p = k_u8.view(npages, page_size, 1, dim)
+    k_sc_p = k_sc.view(npages, page_size, 1, tsk.QSA_INDEXER_NUM_GROUPS)
+
+    for B in (4, 8):
+        q_real = torch.randn(B, real_heads, dim, dtype=torch.bfloat16)
+        # Ensure rows are strongly distinct so cross-row stride bleed or zero-pad reads fail loudly.
+        q_real *= torch.linspace(0.5, 2.5, B, dtype=torch.bfloat16).view(B, 1, 1)
+        q_padded = torch.zeros(B, padded_heads, dim, dtype=torch.bfloat16)
+        q_padded[:, :real_heads, :] = q_real
+        q_sliced = q_padded[:, :real_heads, :]  # non-contiguous stride=(1024, 128, 1)
+        q_4d = q_real.unsqueeze(1)
+        pt = torch.arange(npages, dtype=torch.int32).unsqueeze(0).expand(B, -1).contiguous()
+        cl = torch.full((B,), total_k, dtype=torch.int32)
+
+        inv_scale = 1.0 / math.sqrt(dim)
+        ref = torch.relu(
+            torch.einsum("bhd,nd->bnh", q_real.float(), k_deq.squeeze(1))
+        ).sum(dim=-1) * inv_scale
+        ref_top = torch.topk(ref, 32, dim=-1).indices
+
+        for label, q_in in (
+            ("padded_8h", q_padded),
+            ("sliced_4h", q_sliced),
+            ("contig_4h", q_real),
+            ("4d_4h", q_4d),
+        ):
+            got = tsk.qsa_mqa_decode_fp8(q_in, k_u8_p, k_sc_p, pt, cl, max_model_len)
+            max_err = (got - ref).abs().max().item()
+            assert max_err < 1e-3, f"B={B} {label}: max_err={max_err}"
+            got_top = torch.topk(got, 32, dim=-1).indices
+            assert torch.equal(got_top, ref_top), f"B={B} {label}: topk mismatch!"
+            # Explicitly confirm verify rows b=1,2,3 are non-zero and distinct from b=0.
+            assert got[1].abs().sum().item() > 0.0
+            assert not torch.allclose(got[1], got[0])
+
+
+# ---------------------------------------------------------------------------
+# Test 9: Regression — QSA Prefill Dedup Exact Causal Length & Adaptive Split
+# ---------------------------------------------------------------------------
+
+
+def test_qsa_prefill_dedup_exact_causal_and_adaptive_split():
+    torch.manual_seed(5678)
+    seq_len = 2500
+    q_len = 64
+    topk_w = 2051  # 2048 expanded + 3 tail tokens (positions 2048..2050)
+    num_kv_heads = 2
+    num_q_heads = 8
+    head_dim = 256
+    logical_tokens = 4096
+    hot_tokens = 512
+    scaling = 1.0 / math.sqrt(head_dim)
+
+    mgr = tsk.TieredQSAKVManager(
+        num_layers=1,
+        logical_tokens=logical_tokens,
+        gpu_hot_tokens=hot_tokens,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        elem_bytes=1,
+        device="cpu",
+        cpu_threads=4,
+    )
+
+    k_fp8 = (torch.randn(seq_len, num_kv_heads, head_dim) * 0.25).to(torch.float8_e4m3fn)
+    v_fp8 = (torch.randn(seq_len, num_kv_heads, head_dim) * 0.25).to(torch.float8_e4m3fn)
+    locs = torch.arange(1, seq_len + 1, dtype=torch.int32)
+    mgr.write_kv(0, locs, k_fp8, v_fp8, is_prefill=True)
+
+    req_to_token = torch.full((2, seq_len), -1, dtype=torch.int32)
+    req_to_token[1, :seq_len] = locs
+
+    # Construct high-overlap topk indices: all 64 queries share positions [0..2047]
+    # and append recent tail tokens [seq_len-3, seq_len-2, seq_len-1] at slots 2048..2050.
+    # Because unique_tokens (~2056) - q_len (64) = 1992 < 2051, the old bug _sub_sl=[_n_pk]
+    # truncated slots 1992..2050 (dropping the tail tokens completely!).
+    shared_base = torch.arange(0, 2048, dtype=torch.int32)
+    tail = torch.tensor([seq_len - 3, seq_len - 2, seq_len - 1], dtype=torch.int32)
+    topk_row = torch.cat([shared_base, tail], dim=0)
+    topk_indices = topk_row.unsqueeze(0).expand(q_len, topk_w).contiguous()
+
+    q = torch.randn(q_len, num_q_heads, head_dim, dtype=torch.float32)
+    cu_seqlens_q = torch.tensor([0, q_len], dtype=torch.int32)
+
+    # Faithfully mimic _sparse_gqa_chunk_prefill's visible / row_topk clamping formula.
+    call_records = []
+
+    def mock_triton_ck(q_sub, k_pk, v_pk, indices, cu_q, cu_k, kv_lens, scale):
+        qs = int(cu_q[0].item())
+        qe = int(cu_q[1].item())
+        ks = int(cu_k[0].item())
+        kv_len = int(kv_lens[0].item())
+        nq = qe - qs
+        call_records.append((nq, int(k_pk.shape[0]), kv_len))
+        out = torch.zeros_like(q_sub)
+        group_size = num_q_heads // num_kv_heads
+        for qr in range(nq):
+            visible = qr + kv_len - nq + 1
+            row_topk = min(int(indices.shape[1]), visible)
+            assert row_topk >= int(indices.shape[1]), (
+                f"Tail truncation detected! qr={qr} kv_len={kv_len} nq={nq} visible={visible} topk={indices.shape[1]}"
+            )
+            idx_row = indices[qs + qr, :row_topk]
+            valid = idx_row >= 0
+            tok = idx_row[valid].long() + ks
+            kk = k_pk[tok].float()
+            vv = v_pk[tok].float()
+            for g in range(num_kv_heads):
+                qg = q_sub[qs + qr, g * group_size : (g + 1) * group_size].float()
+                sc = torch.matmul(qg, kk[:, g].transpose(0, 1)) * scale
+                p = torch.softmax(sc, dim=-1)
+                out[qs + qr, g * group_size : (g + 1) * group_size] = torch.matmul(p, vv[:, g])
+        return out
+
+    # Brute-force full-context reference
+    ref_out = torch.zeros_like(q)
+    k_ref = k_fp8.float()
+    v_ref = v_fp8.float()
+    group_size = num_q_heads // num_kv_heads
+    for qr in range(q_len):
+        idx_row = topk_indices[qr].long()
+        kk = k_ref[idx_row]
+        vv = v_ref[idx_row]
+        for g in range(num_kv_heads):
+            qg = q[qr, g * group_size : (g + 1) * group_size]
+            sc = torch.matmul(qg, kk[:, g].transpose(0, 1)) * scaling
+            p = torch.softmax(sc, dim=-1)
+            ref_out[qr, g * group_size : (g + 1) * group_size] = torch.matmul(p, vv[:, g])
+
+    got_out = tsk.prefill_dedup_attention_qsa(
+        mgr,
+        0,
+        q,
+        req_to_token,
+        [1],
+        [seq_len],
+        cu_seqlens_q,
+        topk_indices,
+        torch.float8_e4m3fn,
+        scaling,
+        mock_triton_ck,
+        max_unique_tokens=16384,
+        init_q_step=64,
+    )
+    max_diff = (got_out - ref_out).abs().max().item()
+    print(f"\n[QSA prefill dedup exact causal] calls={call_records} max_diff={max_diff:.2e}")
+    assert len(call_records) == 1
+    assert max_diff < 1e-5
+
+    # Also test adaptive binary splitting when max_unique_tokens is tighter than unique blocks.
+    call_records.clear()
+    # Use a disjoint topk so halving q_step reduces unique blocks below max_unique_tokens.
+    disjoint_topk = torch.full((q_len, 8), -1, dtype=torch.int32)
+    for r in range(q_len):
+        base = r * 8
+        disjoint_topk[r] = torch.arange(base, base + 8, dtype=torch.int32)
+    ref_disjoint = torch.zeros_like(q)
+    for qr in range(q_len):
+        idx_row = disjoint_topk[qr].long()
+        kk = k_ref[idx_row]
+        vv = v_ref[idx_row]
+        for g in range(num_kv_heads):
+            qg = q[qr, g * group_size : (g + 1) * group_size]
+            sc = torch.matmul(qg, kk[:, g].transpose(0, 1)) * scaling
+            p = torch.softmax(sc, dim=-1)
+            ref_disjoint[qr, g * group_size : (g + 1) * group_size] = torch.matmul(p, vv[:, g])
+
+    got_disjoint = tsk.prefill_dedup_attention_qsa(
+        mgr,
+        0,
+        q,
+        req_to_token,
+        [1],
+        [seq_len],
+        cu_seqlens_q,
+        disjoint_topk,
+        torch.float8_e4m3fn,
+        scaling,
+        mock_triton_ck,
+        max_unique_tokens=128,
+        init_q_step=64,
+    )
+    max_diff_split = (got_disjoint - ref_disjoint).abs().max().item()
+    print(f"[QSA prefill dedup adaptive split] calls={call_records} max_diff={max_diff_split:.2e}")
+    assert len(call_records) >= 4
+    assert all(n_pk <= 128 for _, n_pk, _ in call_records)
+    assert max_diff_split < 1e-5
+
+
+# ---------------------------------------------------------------------------
+# Test 10: Regression — QSA Block-0 Attention Sink Write & max_misses=65536
+# ---------------------------------------------------------------------------
+
+
+def test_qsa_write_kv_block0_and_max_misses():
+    torch.manual_seed(9090)
+    mgr_qsa = tsk.TieredQSAKVManager(
+        num_layers=1,
+        logical_tokens=256,
+        gpu_hot_tokens=64,
+        num_kv_heads=2,
+        head_dim=256,
+        elem_bytes=1,
+        device="cpu",
+    )
+    mgr_ds = tsk.TieredDSV4KVManager(
+        sources_by_ratio={2: [2], 1: [20]},
+        full_logical_size=4096,
+        gpu_hot_full_tokens=1024,
+        page_size=256,
+        device="cpu",
+    )
+    assert mgr_qsa.slot_tables[0].max_misses == 65536
+    assert mgr_ds.get_ratio_pool(2)[0].slot_tables[0].max_misses == 65536
+    assert tsk.get_qsa_prefill_max_unique_tokens() == 65536
+
+    # Write logical tokens [1, 2, 3, 4, 5] including block 0 (tokens 1, 2, 3)
+    locs = torch.tensor([1, 2, 3, 4, 5], dtype=torch.int32)
+    k = (torch.randn(5, 2, 256) * 0.25).to(torch.float8_e4m3fn)
+    v = (torch.randn(5, 2, 256) * 0.25).to(torch.float8_e4m3fn)
+    hot_slots = mgr_qsa.write_kv(0, locs, k, v, is_prefill=True)
+
+    # Verify host contains exact bytes for tokens 1..5
+    for i, loc in enumerate([1, 2, 3, 4, 5]):
+        blk = loc >> 2
+        off = loc & 3
+        assert torch.equal(mgr_qsa.host_k_u8[0][blk, off], k[i].view(torch.uint8))
+        assert torch.equal(mgr_qsa.host_v_u8[0][blk, off], v[i].view(torch.uint8))
+
+    # Verify block 0 was allocated a non-zero hot block and mirrored accurately into hot pool!
+    assert int(mgr_qsa.slot_tables[0].logical_to_hot[0].item()) >= 1
+    assert (hot_slots >= 4).all(), f"Expected real hot slots >= 4, got {hot_slots}"
+    for i in range(5):
+        hs = int(hot_slots[i].item())
+        assert torch.equal(mgr_qsa.hot_k_u8[0][hs], k[i].view(torch.uint8))
+        assert torch.equal(mgr_qsa.hot_v_u8[0][hs], v[i].view(torch.uint8))
