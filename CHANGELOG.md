@@ -23,7 +23,7 @@
 ### 变更（Changed）
 
 - **方案 B 单仓解耦 Monorepo 重构**（`a557539`、`3b8be6f`）：仓库按硬件后端拆分为 `cuda/`、`musa/`、`common/`；新增 `cuda/pyproject.toml`、`cuda/xiaotu_sglang_cuda/` 及各后端独立 `README.md` / `AGENTS.md`。
-- MUSA `qfnmx_cpu_moe.py` 环境变量瘦身（`98b56cc`，仅保留 5 个部署开关，自动激活 CPU 引擎）；移除 `looped-mtp-exp` 工作树中的 50k draft 权重（`e2f70a4`）；将 response-signing 移出引擎仓至独立 `trusted-llm-service`（`1209f9e`）。
+- MUSA `qfnmx_cpu_moe.py` 环境变量瘦身（`98b56cc`，仅保留 5 个部署开关，自动激活 CPU 引擎）；将 response-signing 移出引擎仓至独立 `trusted-llm-service`（`1209f9e`）。
 
 ### 修复与安全（Fixed & Security）
 
